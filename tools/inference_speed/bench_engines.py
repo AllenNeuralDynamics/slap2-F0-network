@@ -5,7 +5,7 @@ usage: bench_engines.py CACHE_DIR CKPT OUT_JSON VARIANT [VARIANT ...]
 The first variant is the reference: the others' baselines are compared with
 it (largest and 99.9th-percentile absolute difference in counts, and
 relative), and with the stored float16 baseline file if --stored is given.
-GPU utilisation is sampled with nvidia-smi every 0.5 s during each variant.
+GPU utilisation of the GPU torch uses is sampled with nvidia-smi every 0.5 s during each variant.
 Times: network (GPU, synchronised) wall seconds per variant.
 """
 
@@ -26,16 +26,20 @@ from slap2_f0.stream import StreamPredictor
 
 
 class GpuSampler:
-    """nvidia-smi utilisation and memory every `dt` seconds in a thread."""
+    """nvidia-smi utilisation and memory every `dt` seconds in a thread, of the
+    GPU that torch uses (selected by UUID, so CUDA_VISIBLE_DEVICES and machines
+    with several GPUs are sampled correctly; the first GPU if torch gives no UUID)."""
 
-    def __init__(self, dt=0.5):
+    def __init__(self, device=None, dt=0.5):
         self.dt, self.samples, self._stop = dt, [], threading.Event()
+        uuid = getattr(torch.cuda.get_device_properties(device or torch.cuda.current_device()), "uuid", None)
+        self.select = [f"--id=GPU-{uuid}"] if uuid else []
 
     def __enter__(self):
         def loop():
             while not self._stop.is_set():
                 try:
-                    o = subprocess.run(["nvidia-smi", "--query-gpu=utilization.gpu,memory.used",
+                    o = subprocess.run(["nvidia-smi", *self.select, "--query-gpu=utilization.gpu,memory.used",
                                         "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=5)
                     u, m = o.stdout.strip().split("\n")[0].split(",")
                     self.samples.append((time.time(), float(u), float(m)))
@@ -94,7 +98,7 @@ def main():
     rows, cols = P.valid_index(tr)
     model, wcfg, ck = P.load_checkpoint(a.ckpt, dev)
     amp = P.prepare(model, dev, "auto")
-    rec = {"cache": a.cache, "torch": torch.__version__, "gpu": torch.cuda.get_device_name(),
+    rec = {"cache": a.cache, "torch": torch.__version__, "gpu": torch.cuda.get_device_name(dev),
            "shape": list(movie.shape),
            "valid": int(len(rows)), "meta": meta, "runs": []}
     stored = None
@@ -117,7 +121,7 @@ def main():
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
         info = {"variant": v}
-        with GpuSampler() as gs:
+        with GpuSampler(dev) as gs:
             torch.cuda.synchronize()
             t0 = time.time()
             if kind == "tiles":
