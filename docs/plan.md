@@ -3036,3 +3036,42 @@ So a network whose output is sampled at 20 Hz and interpolated to the frames wou
    Accept if the scores are within the teacher's checkpoint-to-checkpoint spread and the time falls by at least 2x.
 6. **If the student cannot match the teacher at k = 4:** k = 2 (0.82 M MAC per voxel), or the teacher's architecture at width 16 (about 4x fewer MACs at full rate), distilled the same way.
 
+## Raw-sample simulation: frames formed as SLAP2 forms them (2026-11-29)
+
+First part of the next version's simulator (decision of 2026-11-27: simulate raw photon samples at the raster's sample times and form frames with the same kernel, reference times and motion). `slap2_f0/rawsim.py`, `tools/rawsim_check.py`; not yet used by `simulate.py`.
+
+**Why.** The next version's statistics maps are normalised by each pixel's own photon-noise expectation, which depends on how often the pixel is sampled in a cycle and where each frame's time falls among its samples. Today's simulator draws frame noise with one fitted 7-tap kernel per trial, so its maps would not read 0 under photon noise.
+
+**A registered frame is linear in the raw samples.** Each raw pixel's value at a frame is the weighted mean of its samples within `max(3 dt, P)` lines of the frame's line, weights `exp(-|line distance| / dt)`; registration resamples the raw pixels by the frame's shift, bilinear over four raw pixels, each weighted by its summed sample weights. The map is fixed by the raster's layout, the frame lines and the frames' motion, which GIAnT-Python writes per trial (`giant export-f0-layout`, `<stem>_F0LAYOUT.h5`, version 2; GIAnT-Python#78, #79).
+
+**Principle.** A virtual trial reuses a real trial's geometry and replaces the photons. The same map gives the noise-free target (from expected samples), the event-free movie (from the baseline's drawn photons) and the input (baseline plus event photons).
+
+**Pieces**
+- `FrameEngine(layout, box, frames)`: the raw pixels a window reads over the trial and their slots; per line of the cycle and frame, the cycles in reach and their weights; `pixel_sums` (sample sums per raw pixel and frame), `register` (the ratio of the bilinear sums of sample sums and of freshness, frames grouped by their whole-pixel shift), `frames`. numpy only.
+- `tissue_samples(image, origin)`: every sample shows a tissue image on the registered grid at its own line's motion (`line_motion`, `tissue_area`). Registration reads the raw window at `(i - margin + motion)`, so a raw pixel at `(r, c)` shows the registered grid at `(r + margin - motion)`.
+- `PhotonModel`: Poisson photons per sample; pulse heights of unsplit and split pulses and the split fraction from histograms measured per recording on dim, isolated pairs of consecutive samples; a pulse is split with the next sample on the line with probability `p_split`, only where that sample is a neighbouring pixel. `expected`, `rates` (the rates that give wanted means, solved along each line), `draw`.
+
+**Checks**
+- *The map is exact.* With the recording's own raw samples the engine reproduces the registered movie: 780125 (122 lines per cycle, 2 467 cycles; the densest 96 x 96 px window, 2 254 frames) and GFP 847983 (301 lines per cycle, 995 cycles; 2 242 frames): identical missing pixels, largest relative difference 3e-6 to 5e-6.
+- *Pulses* (measured by the exporter): about half of all pulses are split between two consecutive samples (0.49-0.50 in channel 1, 0.48 in channel 2, on 847983 and on 780125), never over three; unsplit pulses average 112-116 raw units, split ones 146-147 (channel 1) and 137 (channel 2); the split fraction is close to uniform. Consecutive samples of neighbouring pixels correlate by 0.17-0.22; across a jump of the scan to another ROI by -0.01.
+- *A static brightness per slot is the wrong simulation.* Shuffling a recording's own samples over cycles gives the statistics of a simulation that holds each slot at its mean, not the recording's: the brain moves, so slot means are motion-blurred, and registering a static raw image moves it about (fast variance up by a quarter, correlations at lags 2-4 too high). Each sample has to see the tissue through the motion.
+- *GFP 847983, trial 1, path 1, 96 x 96 px, simulated from the recording's mean image moving with the registration's motion* (`python tools/rawsim_check.py LAYOUT MOVIE`), recorded against simulated, medians over pixels in three brightness groups (noise-free mean of 0-0.1, 0.1-0.3 and 0.3-1 pulse heights):
+
+| quantity | recorded | simulated |
+|---|---|---|
+| correlation of the fast part at lag 1 | 0.648, 0.649, 0.650 | 0.645, 0.645, 0.644 |
+| lag 2 | 0.266, 0.267, 0.271 | 0.263, 0.262, 0.263 |
+| with the next pixel along a column | 0.228, 0.238, 0.245 | 0.229, 0.234, 0.234 |
+| with the next pixel along a row | 0.392, 0.406, 0.420 | 0.354, 0.365, 0.364 |
+| fast variance | 28.2, 202, 611 | 30.6, 191, 544 |
+| share of zero frames (dimmest group) | 0.173 | 0.132 |
+
+  Lags 3-8 agree within 0.005.
+
+**What is still off**
+- Variance and the row-neighbour correlation are 6-13% low at brighter pixels and the variance 8% high at the dimmest. The recording's gain rises with brightness (variance per mean of a raw sample from 105 at the dimmest slots to 138 at the brightest, in its registration statistics), and so does the covariance of consecutive samples (17 to 29 per unit mean); the pulse model has one height distribution and one split probability at every brightness. The cause is not understood: sample values start at 1 raw unit with a flat distribution, so there is no digitizer threshold at small values. A calibration against the statistics file's gain curves is the practical next step.
+- The simulated mean image is slightly smoother than the recording's (dim pixels 9% brighter): the mean image is interpolated twice more on the way.
+
+**Cost** (one CPU process, 19 million samples for that window): set-up 0.4 s, draw 0.6 s, frames 1.0 s. Expected samples and exact rates take 4 s, most of it the solve along the lines, which the simulator will replace by rate = brightness / mean pulse height.
+
+**Next:** the virtual trial inside `simulate.py` (baseline, drift, residual motion and events as rates per sample; baseline and events as separate draws), the maps of a virtual trial with registration's definitions, the synchronous-activity kind, and the layout files of the exported sessions.

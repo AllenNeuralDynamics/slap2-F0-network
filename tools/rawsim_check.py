@@ -167,7 +167,10 @@ def main(argv=None):
     args = ap.parse_args(argv)
     layout = read_layout(args.layout)
     n_ch = int(layout["attrs"]["num_channels"])
-    box = tuple(int(v) for v in args.box.split(",")) if args.box else densest_box(args.movie, n_ch, args.channel, args.size)
+    if args.box:
+        box = tuple(int(v) for v in args.box.split(","))
+    else:
+        box = densest_box(args.movie, n_ch, args.channel, args.size)
     real, sim, clean, info = simulate(layout, args.movie, args.channel, box, args.static, args.seed)
     keep = np.isfinite(real).all(0) & np.isfinite(sim).all(0)
     s_real, s_sim = statistics(real, keep), statistics(sim, keep)

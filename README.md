@@ -38,7 +38,7 @@ code/
   run_export.m         per session: trial table -> trim -> MultiRoiRegistration -> SILo -> export
   startup.m            MATLAB path for the capsule (SLAP2 reader, NoRMCorre, Fast_Tiff_Write)
   matlab/              exportF0TrainingData.m, trimTrialTableSLAP2.m
-  slap2_f0/            Python package: io, stats, simulate, data, model, losses, train, ceiling, predict, view, cli
+  slap2_f0/            Python package: io, stats, simulate, rawsim, data, model, losses, train, ceiling, predict, view, cli
   tests/               pytest (blind-spot exactness, simulator, likelihoods, reader, ceiling, training smoke tests)
 environment/           Dockerfile and postInstall (MATLAB R2023b, Slap2DataReader, GIAnT-MATLAB, PyTorch)
 .codeocean/            the capsule's machine (each capsule keeps its own; see below)
