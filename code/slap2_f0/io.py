@@ -10,6 +10,11 @@ grid, cropped to the box around the valid pixels. Arrays (C order):
     mean_image  (channel, row, col)
     varfac      (row, col) or (frame, row, col); TrialFile.varfac is relative to its median over valid pixels
     mask/valid, mask/labeled, mask/footprint_support   (row, col) uint8
+    mask/activity  (frame, row, col) uint8, optional   samples a source may be active in
+                                            (GIAnT-Python ``giant export-f0 --activity-mask``);
+                                            attribute activityMaskTauSeconds = the decay constant
+                                            its widening used (absent: written before GIAnT-Python#77,
+                                            widened by channel 2's tau2, 0.15 s)
     frame/discard, frame/motion_row, ...               (frame,)
     sources/peak_row, sources/peak_col                 (source,)
 
@@ -37,6 +42,9 @@ class Patch:
     labeled: np.ndarray  # (row, col) bool
     support: np.ndarray  # (row, col) bool
     origin: tuple[int, int, int]  # (frame, row, col) of the window's corner
+    # (frame, row, col) bool, the export's mask/activity when read (TrialFile.read(activity_mask=True)); False
+    # outside the trial
+    activity_mask: np.ndarray | None = None
 
 
 def read_mean_image(f: h5py.File, channel: int = 0) -> np.ndarray:
@@ -64,6 +72,10 @@ class TrialFile:
         self.valid = self._f["mask/valid"][:].astype(bool)
         self.labeled = self._f["mask/labeled"][:].astype(bool)
         self.support = self._f["mask/footprint_support"][:].astype(bool)
+        self.has_activity_mask = "mask/activity" in self._f
+        tau = self.attrs.get("activityMaskTauSeconds")
+        # None: no mask, or a mask written before GIAnT-Python#77 (widened by tau2 = 0.15 s)
+        self.activity_mask_tau_s = float(tau) if tau is not None and self.has_activity_mask else None
         self.discard = self._f["frame/discard"][:].astype(bool)
         self.mean_image = read_mean_image(self._f, channel).astype(np.float32)
         vf = self._f["varfac"]
@@ -87,11 +99,15 @@ class TrialFile:
     def __exit__(self, *exc) -> None:
         self.close()
 
-    def read(self, t0: int, nt: int, r0: int, nr: int, c0: int, nc: int) -> Patch:
+    def read(self, t0: int, nt: int, r0: int, nr: int, c0: int, nc: int, activity_mask: bool = False) -> Patch:
         """Window starting at (t0, r0, c0) of size (nt, nr, nc); may extend past
-        the trial on any side, where it is filled with NaN (movie) or 0."""
+        the trial on any side, where it is filled with NaN (movie) or 0.
+        ``activity_mask`` also reads ``mask/activity`` (KeyError without it)."""
+        if activity_mask and not self.has_activity_mask:
+            raise KeyError(f"{self.path}: no mask/activity (export with giant export-f0 --activity-mask)")
         movie = np.full((nt, nr, nc), np.nan, np.float32)
         activity = np.zeros((nt, nr, nc), np.float32)
+        am = np.zeros((nt, nr, nc), bool) if activity_mask else None
         ts, te = max(t0, 0), min(t0 + nt, self.n_frames)
         rs, re = max(r0, 0), min(r0 + nr, self.n_rows)
         cs, ce = max(c0, 0), min(c0 + nc, self.n_cols)
@@ -104,6 +120,8 @@ class TrialFile:
             ch = self.channel
             movie[dt, dr, dc] = self._f["movie"][ch, ts:te, rs:re, cs:ce]
             activity[dt, dr, dc] = self._f["activity"][ch, ts:te, rs:re, cs:ce]
+            if am is not None:
+                am[dt, dr, dc] = self._f["mask/activity"][ts:te, rs:re, cs:ce] > 0
             valid = self.valid[rs:re, cs:ce]
             movie[dt, dr, dc][:, ~valid] = np.nan
             movie[dt, dr, dc][self.discard[ts:te]] = np.nan
@@ -111,7 +129,7 @@ class TrialFile:
             vf[dr, dc] = np.nan_to_num(self.varfac[rs:re, cs:ce])
             lab[dr, dc] = self.labeled[rs:re, cs:ce] & valid
             sup[dr, dc] = self.support[rs:re, cs:ce] & valid
-        return Patch(movie, activity, mean, vf, lab, sup, (t0, r0, c0))
+        return Patch(movie, activity, mean, vf, lab, sup, (t0, r0, c0), am)
 
 
 def _scalar(v):

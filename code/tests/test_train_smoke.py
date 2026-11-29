@@ -156,6 +156,38 @@ def test_mixed_finetuning_with_activity_free_sims(tmp_path):
     assert np.isfinite(float(ev_rows[("sessA", "free")]["lab_bias_net"]))
 
 
+def test_masked_finetuning(tmp_path, capsys):
+    """--activity_mask: mixed fine-tuning on real windows with movie targets outside mask/activity runs end to
+    end, reports the masks (one written before GIAnT-Python#77) and records the option; validation is as
+    without it; a training file without a mask is refused."""
+    for k, label in enumerate(["sessA", "sessA", "sessB", "sessC"]):
+        d = tmp_path / "data" / label / "Path1"
+        d.mkdir(parents=True, exist_ok=True)
+        fn = d / f"trial_{k:03d}.h5"
+        _trial(fn, label, k)
+        am = np.zeros((160, 20, 24), np.uint8)
+        am[50:60, 7:12, 7:12] = 1
+        with h5py.File(fn, "a") as f:
+            f["mask/activity"] = am
+            if k:
+                f.attrs["activityMaskTauSeconds"] = 0.024
+    args = ["--data", "mix", "--sim_frac", "0.5", "--activity_mask", "--val_sessions", "sessC", "--steps", "2",
+            "--batch", "2", "--width", "4", "--temporal_dilations", "1,2", "--spatial_dilations", "1,1", "--gap", "2",
+            "--window_reach", "6", "--out_frames", "16", "--out_px", "8", "--workers", "0", "--val_windows", "2",
+            "--val_every", "2"]
+    out = tmp_path / "out"
+    main(["train", str(tmp_path / "data"), "--out", str(out)] + args)
+    log = capsys.readouterr().out
+    assert "activity masks: 3 training files; 1 written before GIAnT-Python#77" in log and "0.024 s" in log
+    assert json.loads((out / "config.json").read_text())["args"]["activity_mask"] is True
+    rows = list(csv.DictReader(open(out / "metrics.csv")))
+    assert all(np.isfinite(float(r["real_loss"])) for r in rows)
+    with h5py.File(tmp_path / "data" / "sessB" / "Path1" / "trial_002.h5", "a") as f:
+        del f["mask/activity"]
+    with pytest.raises(SystemExit, match="no mask/activity"):
+        main(["train", str(tmp_path / "data"), "--out", str(tmp_path / "out2")] + args)
+
+
 def test_activity_subtracted_windows(tmp_path):
     """With subtract_frac 1, a real window's input is movie - activity (the
     target itself) and its whole-trial maps are the residual's."""
