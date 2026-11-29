@@ -32,7 +32,7 @@ from typing import Optional, Sequence, Tuple, Union
 import h5py
 import numpy as np
 
-LAYOUT_VERSION = 1
+LAYOUT_VERSION = 2  # slots/next links neighbouring pixels only
 
 
 def read_layout(path: Union[str, Path]) -> dict:

@@ -37,7 +37,7 @@ def make_layout(seed=0, p=7, n_cycles=60, win=(14, 18), margin=3, n_frames=40, h
     motion[9] = [0.5, 0.0]
     motion[12] = np.nan  # a frame without data
     return {
-        "attrs": dict(layout_version=1, lines_per_cycle=p, kernel_dt_lines=dt, reach_lines=reach, margin=margin,
+        "attrs": dict(layout_version=2, lines_per_cycle=p, kernel_dt_lines=dt, reach_lines=reach, margin=margin,
                       cycle0=cycle0, n_cycles=n_cycles, total_lines=(cycle0 + n_cycles) * p,
                       window_rows=win[0], window_cols=win[1], compensated=False),
         "frames/lines": lines, "frames/motion": motion,
