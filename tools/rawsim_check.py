@@ -57,12 +57,18 @@ def movie_box(path, n_channels, channel, box):
 
 
 def densest_box(path, n_channels, channel, size):
-    """The ``size`` x ``size`` window with the most imaged pixels."""
+    """The ``size`` x ``size`` window with the most pixels imaged in every one of a dozen frames spread over
+    the trial. Frames without any data (no motion was found for them) are left out; if none of the dozen has
+    data, there is no window to choose."""
     with h5py.File(path, "r") as f:
         data = f[next(iter(f.keys()))]
         n = data.shape[0] // n_channels
         frames = [np.swapaxes(data[k * n_channels + channel], -1, -2) for k in range(n // 4, n, max(1, n // 12))]
-    imaged = np.isfinite(np.stack(frames)).all(0).astype(np.float64)
+    finite = np.isfinite(np.stack(frames))
+    finite = finite[finite.any((1, 2))]
+    if finite.shape[0] == 0:
+        raise ValueError(f"{path}: none of the frames sampled for the window has data")
+    imaged = finite.all(0).astype(np.float64)
     size_r, size_c = min(size, imaged.shape[0]), min(size, imaged.shape[1])
     cs = np.cumsum(np.cumsum(np.pad(imaged, ((1, 0), (1, 0))), 0), 1)
     count = cs[size_r:, size_c:] - cs[:-size_r, size_c:] - cs[size_r:, :-size_c] + cs[:-size_r, :-size_c]

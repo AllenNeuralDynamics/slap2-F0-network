@@ -350,7 +350,7 @@ def test_frame_selection_does_not_change_the_samples():
         np.testing.assert_allclose(got, all_frames[np.asarray(pick)], rtol=1e-5, atol=1e-4, equal_nan=True)
 
 
-def test_check_tool_keeps_frame_gaps_out_of_its_statistics():
+def test_check_tool_keeps_frame_gaps_out_of_its_statistics(tmp_path):
     """The comparison tool's fast part and lags count frame periods: a frame
     without data blanks the windows that hold it, and no lag pairs frames
     across it as neighbours."""
@@ -364,6 +364,20 @@ def test_check_tool_keeps_frame_gaps_out_of_its_statistics():
     rng = np.random.default_rng(0)
     n = 400
     t = np.arange(n)
+    # the window is chosen among imaged pixels although some frames have no data
+    pages = np.full((n, 30, 20), np.nan, dtype=np.float32)  # (frames, cols, rows): 20 rows x 30 cols
+    pages[:, 18:26, 10:17] = 1.0
+    empty = tmp_path / "empty.h5"
+    path = tmp_path / "movie.h5"
+    with h5py.File(path, "w") as f:
+        sampled = np.arange(n // 4, n, n // 12)
+        pages[sampled[2]] = np.nan  # one of the frames the window is chosen from
+        f["data"] = pages
+    assert tool.densest_box(path, 1, 0, 6) == (10, 16, 18, 24)
+    with h5py.File(empty, "w") as f:
+        f["data"] = np.full((n, 30, 20), np.nan, dtype=np.float32)
+    with pytest.raises(ValueError, match="none of the frames"):
+        tool.densest_box(empty, 1, 0, 6)
     # an alternating signal: lag 1 is -1 when frames keep their places
     movie = (np.where(t % 2 == 0, 1.0, -1.0)[:, None, None] * np.ones((1, 2, 3))).astype(np.float32)
     movie += rng.normal(0, 1e-3, movie.shape).astype(np.float32)
