@@ -81,8 +81,12 @@ class FrameEngine:
     slot_pixel : ndarray of int
         Their raw pixel, an index into ``pixel_row`` / ``pixel_col``.
     slot_next : ndarray of int
-        The slot sampled right after each on its line, as an index into
-        ``slots`` (-1: none, or outside the window's slots).
+        The slot that shares photon pulses with each: the one sampled right
+        after it on its line, if that is a neighbouring raw pixel, as an
+        index into ``slots`` (-1: none, or outside the window's slots).
+        Consecutive samples of pixels that are not neighbours (the scan
+        jumps from one ROI to the next) share no pulses: on GFP 847983 their
+        correlation is -0.01, against 0.17-0.22 for neighbouring pixels.
     pixel_row, pixel_col : ndarray of int
         The raw pixels' positions in the registration window.
     n_cycles, cycle0 : int
@@ -148,7 +152,11 @@ class FrameEngine:
         self._pixel_flat = rr[pixels] * self.raw_shape[1] + cc[pixels]
         new = np.full(line.size, -1, dtype=np.int64)
         new[keep] = np.arange(keep.size)
-        nxt = np.asarray(layout["slots/next"], dtype=np.int64)[keep]
+        nxt = np.asarray(layout["slots/next"], dtype=np.int64)
+        pix = np.asarray(layout["slots/pixel"], dtype=np.int64)
+        to = np.maximum(nxt, 0)
+        near = (np.abs(row[pix[to]] - row[pix]) <= 1) & (np.abs(col[pix[to]] - col[pix]) <= 1)
+        nxt = np.where((nxt >= 0) & near, nxt, -1)[keep]
         self.slot_next = np.where(nxt >= 0, new[np.maximum(nxt, 0)], -1)
         # slots of each line, as a run of the line-sorted slot order
         self._lines, start = np.unique(self.slot_line, return_index=True)
@@ -196,6 +204,87 @@ class FrameEngine:
         """Global one-based line of every sample, ``(slots, cycles)``."""
         cyc = (self.cycle0 + np.arange(self.n_cycles, dtype=np.int64)) * self.p
         return cyc[None, :] + self.slot_line[:, None]
+
+    def tissue_area(self) -> Tuple[int, int, int, int]:
+        """The part of the registered grid, rows ``r0:r1`` and columns
+        ``c0:c1``, that the engine's raw pixels show over the trial: the
+        tissue image given to ``tissue_samples`` must cover it. It is the
+        box widened by the range of the motion (the raw pixels the box reads
+        at one frame show other tissue at another)."""
+        mot = self.motion[self.moved]
+        if mot.size == 0:
+            mot = np.zeros((1, 2))
+        lo = np.floor(mot.min(0)).astype(int)
+        hi = np.ceil(mot.max(0)).astype(int)
+        m = self.margin
+        r0 = self.raw_r0 + m - hi[0]
+        c0 = self.raw_c0 + m - hi[1]
+        r1 = self.raw_r0 + self.raw_shape[0] - 1 + m - lo[0] + 2
+        c1 = self.raw_c0 + self.raw_shape[1] - 1 + m - lo[1] + 2
+        return int(r0), int(r1), int(c0), int(c1)
+
+    def line_motion(self, extra: Optional[np.ndarray] = None) -> np.ndarray:
+        """The motion at every line of the samples' cycles, ``(cycles x P,
+        2)``: the frames' motion (plus ``extra``, ``(frames, 2)``, if given)
+        interpolated linearly between the frames with motion and held
+        beyond the first and last."""
+        lines = (self.cycle0 * self.p + 1) + np.arange(self.n_cycles * self.p)
+        mot = self.motion if extra is None else self.motion + np.asarray(extra, dtype=np.float64)
+        ok = np.isfinite(mot).all(1)
+        if not ok.any():
+            return np.zeros((lines.size, 2))
+        t = self.lines[ok].astype(np.float64)
+        return np.stack([np.interp(lines, t, mot[ok, a]) for a in range(2)], 1)
+
+    def tissue_samples(self, image: np.ndarray, origin: Sequence[int],
+                       motion: Optional[np.ndarray] = None) -> np.ndarray:
+        """What every sample shows of a tissue image that moves with the
+        brain.
+
+        Registration reads the raw window at ``(i - margin + motion_r, j -
+        margin + motion_c)`` for the registered pixel ``(i, j)``, so that
+        the tissue stays in place on the registered grid. A raw pixel at
+        window position ``(r, c)``, sampled on a line at which the motion is
+        ``(m_r, m_c)``, therefore shows the registered grid at ``(r +
+        margin - m_r, c + margin - m_c)``.
+
+        Parameters
+        ----------
+        image : ndarray
+            ``(rows, cols)`` tissue brightness on the registered grid,
+            without NaN, covering ``tissue_area()``.
+        origin : (row, col)
+            The registered-grid position of ``image[0, 0]``.
+        motion : ndarray, optional
+            ``(cycles x P, 2)`` motion at every line (default:
+            ``line_motion()``, the registration's).
+
+        Returns
+        -------
+        ndarray of float32
+            ``(slots, cycles)``, the image interpolated bilinearly at every
+            sample's position (positions outside the image are held at its
+            border).
+        """
+        image = np.asarray(image, dtype=np.float32)
+        if not np.isfinite(image).all():
+            raise ValueError("the tissue image has NaN or infinite values")
+        motion = self.line_motion() if motion is None else np.asarray(motion, dtype=np.float64)
+        h, w = image.shape
+        out = np.empty((self.slots.size, self.n_cycles), dtype=np.float32)
+        base_r = self.pixel_row[self.slot_pixel] + self.margin - origin[0]
+        base_c = self.pixel_col[self.slot_pixel] + self.margin - origin[1]
+        cyc = np.arange(self.n_cycles) * self.p
+        for a, (s0, s1) in enumerate(zip(self._runs[:-1], self._runs[1:])):
+            mot = motion[cyc + (self._lines[a] - 1)]  # this line of the cycle, at every cycle
+            y = np.clip(base_r[s0:s1, None] - mot[None, :, 0], 0, h - 1.001)
+            x = np.clip(base_c[s0:s1, None] - mot[None, :, 1], 0, w - 1.001)
+            y0, x0 = np.floor(y).astype(np.int64), np.floor(x).astype(np.int64)
+            fy, fx = (y - y0).astype(np.float32), (x - x0).astype(np.float32)
+            top = image[y0, x0] * (1 - fx) + image[y0, x0 + 1] * fx
+            bottom = image[y0 + 1, x0] * (1 - fx) + image[y0 + 1, x0 + 1] * fx
+            out[s0:s1] = top * (1 - fy) + bottom * fy
+        return out
 
     def pixel_sums(self, samples: np.ndarray) -> np.ndarray:
         """Each raw pixel's weighted sample sum at every frame.

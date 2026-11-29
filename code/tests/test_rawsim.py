@@ -130,6 +130,13 @@ def test_constant_samples_give_constant_frames_and_lines():
     nxt = eng.slot_next
     has = nxt >= 0
     assert has.any() and np.array_equal(eng.slot_line[nxt[has]], eng.slot_line[has])
+    # pulses are shared with the next sample only if it is a neighbouring pixel
+    step_r = np.abs(eng.pixel_row[eng.slot_pixel[nxt[has]]] - eng.pixel_row[eng.slot_pixel[has]])
+    step_c = np.abs(eng.pixel_col[eng.slot_pixel[nxt[has]]] - eng.pixel_col[eng.slot_pixel[has]])
+    assert step_r.max() <= 1 and step_c.max() <= 1
+    whole = FrameEngine(layout)
+    listed = (layout["slots/next"][whole.slots] >= 0).sum()
+    assert 0 < (whole.slot_next >= 0).sum() < listed  # the synthetic lines visit pixels in random order
     with pytest.raises(ValueError, match="samples are"):
         eng.frames(np.zeros((3, 3)))
     with pytest.raises(ValueError, match="box"):
@@ -217,3 +224,34 @@ def test_photon_model_without_split_pulses_and_from_layout():
     assert PhotonModel.from_layout(layout, 1).own == 100.0
     with pytest.raises(ValueError, match="no pulses"):
         PhotonModel(np.zeros(1024), hs, np.ones(20))
+
+
+def test_tissue_stays_in_place_on_the_registered_grid():
+    """Samples of a moving tissue image, formed into frames and registered
+    with the same motion, give the image back: the registered movie does not
+    move."""
+    layout = make_layout(seed=7, holes=0.0, n_frames=60)
+    layout["frames/motion"][12] = layout["frames/motion"][11]  # every frame has motion
+    box = (6, 13, 7, 16)
+    eng = FrameEngine(layout, box)
+    r0, r1, c0, c1 = eng.tissue_area()
+    assert r0 <= box[0] and r1 >= box[1] and c0 <= box[2] and c1 >= box[3]
+    yy, xx = np.mgrid[r0:r1, c0:c1]
+    image = (50 + 3.0 * yy + 2.0 * xx).astype(np.float32)  # a plane: bilinear interpolation is exact
+    samples = eng.tissue_samples(image, (r0, c0))
+    assert samples.shape == (eng.slots.size, eng.n_cycles)
+    frames = eng.frames(samples)
+    want = image[box[0] - r0: box[1] - r0, box[2] - c0: box[3] - c0]
+    inner = frames[5:-5]  # away from the trial's ends, where the motion is held
+    assert np.isfinite(inner).mean() > 0.7  # the motion takes part of the box off the small window
+    # the motion changes within a frame's kernel (in this layout it jumps by
+    # a pixel between some frames), so a frame is a blurred view: on a plane
+    # that leaves a shift far below the motion itself
+    assert np.nanmedian(np.abs(inner - want[None])) < 0.6  # brightness changes by 3 and 2 per pixel
+    static = eng.frames(np.repeat(samples.mean(1, keepdims=True), eng.n_cycles, 1))
+    assert np.nanstd(static[5:-5] - want[None]) > 3 * np.nanstd(inner - want[None])
+    # with a given motion: none, so every sample of a slot is the same
+    still = eng.tissue_samples(image, (r0, c0), np.zeros((eng.n_cycles * eng.p, 2)))
+    assert np.abs(still - still[:, :1]).max() == 0
+    with pytest.raises(ValueError, match="NaN"):
+        eng.tissue_samples(np.full_like(image, np.nan), (r0, c0))

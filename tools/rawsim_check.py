@@ -1,22 +1,30 @@
 """Simulated photon noise against a recording without activity.
 
-    python tools/rawsim_check.py LAYOUT MOVIE [--channel 0] [--size 96] [--box r0,r1,c0,c1] [--seed 0] [--out FILE]
+    python tools/rawsim_check.py LAYOUT MOVIE [--channel 0] [--size 96] [--box r0,r1,c0,c1] [--static]
+                                 [--seed 0] [--out FILE]
 
 LAYOUT is a trial's ``<stem>_F0LAYOUT.h5`` (GIAnT-Python ``giant export-f0-layout``) and MOVIE its registered
 movie (``<stem>_REGISTERED_DOWNSAMPLED-80Hz.h5``). For the densest window of the trial (or ``--box`` on the
-registered grid) the script draws raw photon samples at each slot's recorded mean (``slap2_f0.rawsim``), forms
-the window's frames from them, and compares the simulated movie with the recorded one, pixel by pixel:
+registered grid) the script simulates the trial with ``slap2_f0.rawsim`` and compares the simulated movie with
+the recorded one, pixel by pixel.
 
-    mean        the simulation's mean over the recording's
+The simulated tissue is the recording's mean image. It moves under the raster as the registration says the
+brain moved (every sample sees it at its own line's motion), the samples are Poisson photons with the
+recording's measured pulses, and the frames are formed and registered as the recording's were. ``--static``
+instead gives every slot its recorded mean at all times: the motion is then baked into the slots' means as a
+blur, and the registration moves that blurred image about, which adds variance that the recording does not
+have (kept for comparison).
+
+    mean        the movie's mean over the noise-free simulation's
     zeros       share of frames that are exactly 0
     var         variance of the fast part (frame minus a 65-frame running mean)
     lag 1-8     the fast part's covariance between frames 1-8 apart, over its variance
     skew        its third moment over variance^1.5
-    row, col    its covariance with the next pixel along a row and along a column, over the variance
+    row, col    its correlation with the next pixel along a row and along a column
 
 A recording of a label without activity (GFP) differs from the simulation by what is not photon noise: drift
-within 65 frames, residual motion, and whatever the pulse model misses. Results are medians over pixels in
-brightness groups (photons per frame at the pixel, from the mean and the model's mean pulse height).
+within 65 frames, motion the registration left, and whatever the pulse model misses. Results are medians over
+pixels, in groups by the noise-free simulation's mean (the same pixels for both movies).
 """
 
 from __future__ import annotations
@@ -35,12 +43,16 @@ LAGS = 8
 
 
 def movie_box(path, n_channels, channel, box):
-    """The recorded frames of one channel in ``box``: ``(frames, rows, cols)``."""
+    """The recorded frames of one channel in ``box``: ``(frames, rows, cols)``, NaN outside the movie."""
     r0, r1, c0, c1 = box
     with h5py.File(path, "r") as f:
         data = f[next(iter(f.keys()))]
-        pages = data[channel::n_channels, c0:c1, r0:r1]  # pages are (cols, rows)
-    return np.swapaxes(pages, -1, -2).astype(np.float32)
+        n_cols, n_rows = data.shape[1:]  # pages are (cols, rows)
+        a0, a1, b0, b1 = max(r0, 0), min(r1, n_rows), max(c0, 0), min(c1, n_cols)
+        pages = data[channel::n_channels, b0:b1, a0:a1]
+    out = np.full((pages.shape[0], r1 - r0, c1 - c0), np.nan, dtype=np.float32)
+    out[:, a0 - r0: a1 - r0, b0 - c0: b1 - c0] = np.swapaxes(pages, -1, -2)
+    return out
 
 
 def densest_box(path, n_channels, channel, size):
@@ -55,6 +67,23 @@ def densest_box(path, n_channels, channel, size):
     count = cs[size_r:, size_c:] - cs[:-size_r, size_c:] - cs[size_r:, :-size_c] + cs[:-size_r, :-size_c]
     r0, c0 = np.unravel_index(int(np.argmax(count)), count.shape)
     return int(r0), int(r0) + size_r, int(c0), int(c0) + size_c
+
+
+def fill_missing(image):
+    """``image`` with its NaN pixels filled from their valid neighbours, outwards (0 if nothing is valid)."""
+    out = np.array(image, dtype=np.float64)
+    for _ in range(max(out.shape)):
+        bad = ~np.isfinite(out)
+        if not bad.any() or bad.all():
+            break
+        pad = np.pad(out, 1, constant_values=np.nan)
+        near = np.stack([pad[1 + dr: 1 + dr + out.shape[0], 1 + dc: 1 + dc + out.shape[1]]
+                         for dr in (-1, 0, 1) for dc in (-1, 0, 1)])
+        ok = np.isfinite(near)
+        n = ok.sum(0)
+        mean = np.where(ok, near, 0).sum(0) / np.maximum(n, 1)
+        out[bad & (n > 0)] = mean[bad & (n > 0)]
+    return np.nan_to_num(out)
 
 
 def fast_part(x):
@@ -93,6 +122,38 @@ def statistics(movie, keep):
     return out
 
 
+def simulate(layout, movie, channel, box, static=False, seed=0):
+    """The recorded, the simulated and the noise-free simulated movie of ``box``, and timings."""
+    n_ch = int(layout["attrs"]["num_channels"])
+    model = PhotonModel.from_layout(layout, channel)
+    t0 = time.perf_counter()
+    eng = FrameEngine(layout, box)
+    seconds = {"setup": time.perf_counter() - t0}
+    t0 = time.perf_counter()
+    if static:
+        mean = np.nan_to_num(layout["slots/mean"][channel][eng.slots].astype(np.float64))
+        expected = np.repeat(mean[:, None], eng.n_cycles, 1)
+    else:
+        area = eng.tissue_area()
+        tissue = fill_missing(np.nanmean(movie_box(movie, n_ch, channel, area), 0))
+        expected = eng.tissue_samples(tissue, (area[0], area[2])).astype(np.float64)
+    rate = model.rates(expected, eng.slot_next)
+    seconds["samples"] = time.perf_counter() - t0
+    t0 = time.perf_counter()
+    samples = model.draw(rate, eng.slot_next, np.random.default_rng(seed))
+    seconds["draw"] = time.perf_counter() - t0
+    t0 = time.perf_counter()
+    sim = eng.frames(samples)
+    seconds["frames"] = time.perf_counter() - t0
+    clean = eng.frames(model.expected(rate, eng.slot_next).astype(np.float32))
+    real = movie_box(movie, n_ch, channel, box)
+    moved = eng.moved
+    info = {"slots": int(eng.slots.size), "raw_pixels": int(eng.pixel_row.size), "samples": int(samples.size),
+            "pulses_per_sample": float(rate.mean()), "p_split": model.p_split, "mean_pulse": model.own + model.spill,
+            "seconds": seconds}
+    return real[moved], sim[moved], clean[moved], info
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("layout")
@@ -100,56 +161,41 @@ def main(argv=None):
     ap.add_argument("--channel", type=int, default=0)
     ap.add_argument("--size", type=int, default=96)
     ap.add_argument("--box", default="")
+    ap.add_argument("--static", action="store_true", help="every slot at its recorded mean, without motion")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", default="")
     args = ap.parse_args(argv)
     layout = read_layout(args.layout)
     n_ch = int(layout["attrs"]["num_channels"])
     box = tuple(int(v) for v in args.box.split(",")) if args.box else densest_box(args.movie, n_ch, args.channel, args.size)
-    real = movie_box(args.movie, n_ch, args.channel, box)
-    model = PhotonModel.from_layout(layout, args.channel)
-    t0 = time.perf_counter()
-    eng = FrameEngine(layout, box)
-    t_setup = time.perf_counter() - t0
-    mean = np.nan_to_num(layout["slots/mean"][args.channel][eng.slots].astype(np.float64))
-    rate = model.rates(mean, eng.slot_next)
-    rng = np.random.default_rng(args.seed)
-    t0 = time.perf_counter()
-    samples = model.draw(np.repeat(rate[:, None], eng.n_cycles, 1), eng.slot_next, rng)
-    t_draw = time.perf_counter() - t0
-    t0 = time.perf_counter()
-    sim = eng.frames(samples)
-    t_frames = time.perf_counter() - t0
-    moved = eng.moved
-    keep = np.isfinite(real[moved]).all(0) & np.isfinite(sim[moved]).all(0)
-    real, sim = real[moved], sim[moved]
+    real, sim, clean, info = simulate(layout, args.movie, args.channel, box, args.static, args.seed)
+    keep = np.isfinite(real).all(0) & np.isfinite(sim).all(0)
     s_real, s_sim = statistics(real, keep), statistics(sim, keep)
-    photons = s_real["mean"] / (model.own + model.spill)
-    edges = [0, 0.1, 0.3, 1, 3, 10, np.inf]
-    info = {
-        "layout": str(args.layout), "channel": args.channel, "box": list(box), "pixels": int(keep.sum()),
-        "frames": int(moved.sum()), "slots": int(eng.slots.size), "raw_pixels": int(eng.pixel_row.size),
-        "samples": int(samples.size), "pulses_per_sample": float(rate.mean()), "p_split": model.p_split,
-        "mean_pulse": model.own + model.spill, "seconds": {"setup": t_setup, "draw": t_draw, "frames": t_frames},
-        "groups": [],
-    }
+    ref = clean.reshape(clean.shape[0], -1)[:, keep.ravel()].mean(0, dtype=np.float64)
+    info.update({"layout": str(args.layout), "channel": args.channel, "box": list(box), "static": bool(args.static),
+                 "pixels": int(keep.sum()), "frames": int(real.shape[0]), "groups": []})
+    sec = info["seconds"]
     print(f"box {box}: {info['pixels']} pixels, {info['frames']} frames, {info['slots']} slots of "
-          f"{info['raw_pixels']} raw pixels, {samples.size / 1e6:.1f} M samples; p_split {model.p_split:.3f}, "
+          f"{info['raw_pixels']} raw pixels, {info['samples'] / 1e6:.1f} M samples; p_split {info['p_split']:.3f}, "
           f"mean pulse {info['mean_pulse']:.1f}")
-    print(f"time: set-up {t_setup:.2f} s, draw {t_draw:.2f} s, frames {t_frames:.2f} s")
+    print(f"time: set-up {sec['setup']:.2f} s, expected samples and rates {sec['samples']:.2f} s, "
+          f"draw {sec['draw']:.2f} s, frames {sec['frames']:.2f} s")
     keys = ["zeros", "var", "skew"] + [f"lag {k}" for k in range(1, LAGS + 1)] + ["row", "col"]
-    for lo, hi in zip(edges[:-1], edges[1:]):
-        sel = (photons >= lo) & (photons < hi)
+    unit = info["mean_pulse"]
+    for lo, hi in zip([0, 0.1, 0.3, 1, 3, 10], [0.1, 0.3, 1, 3, 10, np.inf]):
+        sel = (ref >= lo * unit) & (ref < hi * unit)
         if sel.sum() < 20:
             continue
-        g = {"photons": [lo, hi if np.isfinite(hi) else None], "pixels": int(sel.sum()),
-             "mean_ratio": float(np.median(s_sim["mean"][sel] / s_real["mean"][sel]))}
-        print(f"\n{lo}-{hi} photons per frame: {g['pixels']} pixels; mean sim/real {g['mean_ratio']:.4f}")
-        print(f"  {'':8s} {'real':>10s} {'sim':>10s} {'sim/real':>9s}")
+        g = {"pulses_per_frame_value": [lo, hi if np.isfinite(hi) else None], "pixels": int(sel.sum()),
+             "mean_real": float(s_real["mean"][sel].sum() / ref[sel].sum()),
+             "mean_sim": float(s_sim["mean"][sel].sum() / ref[sel].sum())}
+        print(f"\nnoise-free mean {lo}-{hi} pulse heights: {g['pixels']} pixels; mean over it: recorded "
+              f"{g['mean_real']:.4f}, simulated {g['mean_sim']:.4f}")
+        print(f"  {'':8s} {'recorded':>10s} {'simulated':>10s} {'sim/rec':>9s}")
         for k in keys:
             a, b = float(np.nanmedian(s_real[k][sel])), float(np.nanmedian(s_sim[k][sel]))
             ratio = b / a if abs(a) > 1e-12 else float("nan")
-            g[k] = {"real": a, "sim": b}
+            g[k] = {"recorded": a, "simulated": b}
             print(f"  {k:8s} {a:10.4g} {b:10.4g} {ratio:9.3f}")
         info["groups"].append(g)
     if args.out:
