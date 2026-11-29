@@ -155,3 +155,65 @@ def test_read_layout(tmp_path):
         f.attrs["layout_version"] = 0
     with pytest.raises(ValueError, match="version"):
         read_layout(path)
+
+
+def pulse_histograms(rng, n=400_000, p=0.5, k=4.0, theta=30.0):
+    """Histograms as the layout file holds them (the pulses of a pair's
+    earlier slot): gamma pulses split with probability ``p`` by a fraction
+    that is triangular around 0.5, the split ones taller."""
+    heights = np.clip(np.round(rng.gamma(k, theta, n)), 1, 1024).astype(int)
+    split = rng.random(n) < p
+    tall = np.clip(np.round(heights * 1.25), 1, 1024).astype(int)
+    u = (rng.random(n) + rng.random(n)) / 2
+    hs = np.bincount(heights[~split] - 1, minlength=1024)
+    hp = np.bincount(tall[split] - 1, minlength=1024)
+    fr = np.bincount((u[split] * 20).astype(int), minlength=20)
+    return hs, hp, fr
+
+
+def test_photon_model_moments():
+    from slap2_f0.rawsim import PhotonModel
+
+    rng = np.random.default_rng(0)
+    model = PhotonModel(*pulse_histograms(rng))
+    assert abs(model.p_split - 0.5) < 0.01
+    assert abs(model.own + model.spill - (0.5 * 120 + 0.5 * 150)) < 2.0
+    # a line of 6 slots at different rates, many cycles
+    nxt = np.array([1, 2, 3, 4, 5, -1])
+    rate = np.repeat(np.array([0.05, 0.4, 1.5, 0.2, 3.0, 0.7])[:, None], 150_000, 1)
+    x = model.draw(rate, nxt, rng).astype(np.float64)
+    assert x.shape == rate.shape and x.min() >= 0
+    want = model.expected(rate[:, 0], nxt)
+    np.testing.assert_allclose(x.mean(1), want, rtol=0.02)
+    # variance: the pulses of the slot itself and the parts passed on to it
+    var = model.var_own * rate[:, 0]
+    var[1:] += model.var_spill * rate[:-1, 0]
+    np.testing.assert_allclose(x.var(1), var, rtol=0.06)  # the dimmest slot has 7 500 pulses
+    cov = [np.cov(x[i], x[i + 1])[0, 1] for i in range(5)]
+    np.testing.assert_allclose(cov, model.cov_next * rate[:-1, 0], rtol=0.06)
+    assert abs(np.cov(x[0], x[2])[0, 1]) < 4 * x[0].std() * x[2].std() / np.sqrt(x.shape[1])
+    # zeros: no photon of its own, and no part passed on
+    zero = np.exp(-rate[:, 0])
+    zero[1:] *= np.exp(-model.p_split * rate[:-1, 0])
+    np.testing.assert_allclose((x == 0).mean(1), zero, rtol=0.03, atol=2e-3)
+    # the rates that give a wanted mean
+    back = model.rates(want, nxt)
+    np.testing.assert_allclose(back, rate[:, 0], rtol=1e-9)
+    assert model.rates(np.array([10.0, 0.0, 5.0]), np.array([1, 2, -1]))[1] == 0.0
+
+
+def test_photon_model_without_split_pulses_and_from_layout():
+    from slap2_f0.rawsim import PhotonModel
+
+    hs = np.zeros(1024)
+    hs[99] = 10  # every pulse 100 raw units
+    model = PhotonModel(hs, np.zeros(1024), np.zeros(20))
+    assert model.p_split == 0.0 and model.own == 100.0 and model.spill == 0.0
+    rng = np.random.default_rng(3)
+    x = model.draw(np.full((4, 1000), 0.3), np.array([1, 2, 3, -1]), rng)
+    assert set(np.unique(x)) <= {0.0, 100.0, 200.0, 300.0, 400.0, 500.0}
+    layout = {"photon/height_single": np.stack([hs, hs]), "photon/height_split": np.zeros((2, 1024)),
+              "photon/split_fraction": np.zeros((2, 20))}
+    assert PhotonModel.from_layout(layout, 1).own == 100.0
+    with pytest.raises(ValueError, match="no pulses"):
+        PhotonModel(np.zeros(1024), hs, np.ones(20))

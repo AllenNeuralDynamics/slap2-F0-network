@@ -275,3 +275,132 @@ class FrameEngine:
         """Registered frames ``(frames, rows, cols)`` of ``samples``
         ``(slots, cycles)``."""
         return self.register(self.pixel_sums(samples))
+
+
+class PhotonModel:
+    """Raw samples of Poisson photons, with a recording's measured pulses.
+
+    A raw sample is the summed height of the photon pulses that arrived in
+    it. A pulse falls into one sample or, with probability ``p_split``, is
+    split between its sample and the next one on the line, the earlier
+    sample getting the fraction ``u``. Heights of unsplit and of split
+    pulses and ``u`` are drawn from the histograms that GIAnT-Python measures
+    on dim, isolated pairs of consecutive samples (the layout file's
+    ``photon/`` group). They count the pulses that arrived in the pair's
+    earlier slot, so the share of split pulses among them is ``p_split``.
+
+    Parameters
+    ----------
+    height_single, height_split : array_like
+        Histograms of pulse heights, bin ``i`` holding the height ``i + 1``
+        (raw units).
+    split_fraction : array_like
+        Histogram of ``u`` over equal bins of (0, 1).
+
+    Attributes
+    ----------
+    p_split : float
+    own, spill : float
+        Mean raw units per photon that stay in the photon's sample and that
+        go to the next one; ``own + spill`` is the mean pulse height.
+    var_own, var_spill, cov_next : float
+        Per photon of a sample: the second moment of what stays in it, of
+        what it passes on, and their product's mean (the covariance of
+        consecutive samples per photon of the earlier one).
+    """
+
+    TABLE = 1 << 16
+
+    def __init__(self, height_single, height_split, split_fraction):
+        hs = np.asarray(height_single, dtype=np.float64)
+        hp = np.asarray(height_split, dtype=np.float64)
+        fr = np.asarray(split_fraction, dtype=np.float64)
+        if hs.sum() <= 0:
+            raise ValueError("no pulses were measured")
+        n1, n2 = hs.sum(), hp.sum()
+        self.p_split = float(n2 / (n1 + n2))
+        if n2 <= 0 or fr.sum() <= 0:
+            hp, fr, self.p_split = hs, np.ones(1), 0.0
+        q = (np.arange(self.TABLE) + 0.5) / self.TABLE
+        heights = np.arange(1, hs.size + 1, dtype=np.float32)
+        self._single = heights[np.searchsorted(np.cumsum(hs) / n1, q).clip(0, hs.size - 1)]
+        self._split = heights[np.searchsorted(np.cumsum(hp) / hp.sum(), q).clip(0, hp.size - 1)]
+        # u: the quantile's bin, and linearly within it
+        cdf = np.concatenate([[0.0], np.cumsum(fr) / fr.sum()])
+        b = np.searchsorted(cdf, q, side="right").clip(1, fr.size) - 1
+        width = np.maximum(cdf[b + 1] - cdf[b], 1e-12)
+        self._frac = ((b + (q - cdf[b]) / width) / fr.size).astype(np.float32)
+        self._p16 = int(round(self.p_split * self.TABLE))
+        e1, e2 = float(self._single.mean()), float(self._split.mean())
+        m1, m2 = float((self._single**2).mean()), float((self._split**2).mean())
+        u = self._frac.astype(np.float64)
+        p = self.p_split
+        self.own = (1 - p) * e1 + p * e2 * float(u.mean())
+        self.spill = p * e2 * float((1 - u).mean())
+        self.var_own = (1 - p) * m1 + p * m2 * float((u**2).mean())
+        self.var_spill = p * m2 * float(((1 - u) ** 2).mean())
+        self.cov_next = p * m2 * float((u * (1 - u)).mean())
+
+    @classmethod
+    def from_layout(cls, layout: dict, channel: int = 0) -> "PhotonModel":
+        """The model of one channel of a layout file."""
+        return cls(layout["photon/height_single"][channel], layout["photon/height_split"][channel],
+                   layout["photon/split_fraction"][channel])
+
+    @staticmethod
+    def _previous(slot_next: np.ndarray) -> np.ndarray:
+        """The slot sampled right before each (-1: none)."""
+        nxt = np.asarray(slot_next, dtype=np.int64)
+        prev = np.full(nxt.size, -1, dtype=np.int64)
+        has = nxt >= 0
+        prev[nxt[has]] = np.flatnonzero(has)
+        return prev
+
+    def expected(self, rate: np.ndarray, slot_next: np.ndarray) -> np.ndarray:
+        """Expected samples for photon rates ``(slots, ...)`` per sample: each
+        slot's own part, plus what the slot before it passes on."""
+        rate = np.asarray(rate)
+        prev = self._previous(slot_next)
+        out = self.own * rate
+        has = prev >= 0
+        out[has] += self.spill * rate[prev[has]]
+        return out
+
+    def rates(self, mean: np.ndarray, slot_next: np.ndarray) -> np.ndarray:
+        """Photon rates whose expected samples are ``mean`` ``(slots, ...)``,
+        solved along each line from its first slot; a negative rate is set
+        to 0 (the expectation then exceeds ``mean`` there)."""
+        mean = np.asarray(mean, dtype=np.float64)
+        nxt = np.asarray(slot_next, dtype=np.int64)
+        prev = self._previous(nxt)
+        rate = np.zeros_like(mean)
+        cur = np.flatnonzero(prev < 0)
+        first = True
+        while cur.size:
+            passed = 0.0 if first else self.spill * rate[prev[cur]]
+            rate[cur] = np.maximum(mean[cur] - passed, 0.0) / self.own
+            cur = nxt[cur]
+            cur = cur[cur >= 0]
+            first = False
+        return rate
+
+    def draw(self, rate: np.ndarray, slot_next: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+        """Samples ``(slots, cycles)`` float32 of Poisson photons at ``rate``
+        photons per sample. The part of a split pulse that would go to a
+        slot outside ``slot_next`` (-1) is lost, as at a window's edge."""
+        rate = np.asarray(rate)
+        n_slots, n_cycles = rate.shape
+        counts = rng.poisson(rate)
+        flat = np.flatnonzero(counts)
+        idx = np.repeat(flat, counts.ravel()[flat])  # one entry per pulse
+        r = rng.integers(0, self.TABLE, size=(3, idx.size), dtype=np.uint16)
+        split = r[0] < self._p16
+        height = np.where(split, self._split[r[1]], self._single[r[1]])
+        u = self._frac[r[2]]
+        out = np.bincount(idx, weights=np.where(split, height * u, height), minlength=rate.size)
+        moved = idx[split]
+        nxt = np.asarray(slot_next, dtype=np.int64)[moved // n_cycles]
+        ok = nxt >= 0
+        out += np.bincount(nxt[ok] * n_cycles + moved[ok] % n_cycles,
+                           weights=(height[split] * (1 - u[split]))[ok], minlength=rate.size)
+        return out.reshape(n_slots, n_cycles).astype(np.float32)
