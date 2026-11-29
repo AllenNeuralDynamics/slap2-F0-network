@@ -292,6 +292,32 @@ def without_noise_stats(files: list[Path], stats: dict) -> list[Path]:
     return [f for f in files if bad(stats[str(f)])]
 
 
+def check_activity_masks(files: list[Path]) -> str:
+    """Refuse training files without ``mask/activity`` (``--activity_mask``); return a note on masks written
+    before GIAnT-Python#77 (no ``activityMaskTauSeconds``: widened by channel 2's tau2, 0.15 s, not the
+    activity channel's decay), which are used as they are."""
+    import h5py
+
+    missing, old, taus = [], 0, set()
+    for f in files:
+        with h5py.File(f, "r") as h:
+            if "mask/activity" not in h:
+                missing.append(str(f))
+            elif "activityMaskTauSeconds" in h.attrs:
+                taus.add(round(float(np.asarray(h.attrs["activityMaskTauSeconds"]).ravel()[0]), 4))
+            else:
+                old += 1
+    if missing:
+        raise SystemExit(f"--activity_mask: {len(missing)} training file(s) have no mask/activity (export with "
+                         f"giant export-f0 --activity-mask), e.g. {missing[0]}")
+    note = f"activity masks: {len(files)} training files"
+    if old:
+        note += f"; {old} written before GIAnT-Python#77 (widened by tau2 = 0.15 s), used as they are"
+    if taus:
+        note += "; decay constants " + ", ".join(f"{t:g} s" for t in sorted(taus))
+    return note
+
+
 def _drop_files(files: list[Path], stats: dict) -> set[str]:
     """Print and return the files without finite noise statistics."""
     bad = without_noise_stats(files, stats)
@@ -835,7 +861,10 @@ def train(args) -> None:
                         w_unfitted=args.w_unfitted, real_edge_s=args.real_edge_s)
     # event masking only in training windows, so validation metrics stay comparable across runs
     wcfg_train = replace(wcfg, event_mask=args.event_mask, event_margin=args.event_margin,
-                         sim_event_weight=args.sim_event_weight, edge_frac=args.edge_frac)
+                         sim_event_weight=args.sim_event_weight, edge_frac=args.edge_frac,
+                         activity_mask=args.activity_mask and args.data != "sim")
+    if wcfg_train.activity_mask:  # validation keeps movie - activity, so its scores compare across runs
+        print(check_activity_masks(train_files), flush=True)
     device = torch.device(args.device if args.device != "auto" else ("cuda" if torch.cuda.is_available() else "cpu"))
     amp_dtype = None
     if device.type == "cuda" and not args.no_amp:
@@ -1358,6 +1387,10 @@ def add_arguments(p) -> None:
                    help="real training windows: no loss where GIAnT activity exceeds this times its RMS over the trial, "
                         "and --event_margin frames around (the target there holds unfitted activity; 0 = off)")
     p.add_argument("--event_margin", type=int, default=8)
+    p.add_argument("--activity_mask", action="store_true",
+                   help="real training windows: the target is the movie, with no loss in the export's mask/activity "
+                        "(GIAnT-Python giant export-f0 --activity-mask: samples a source may be active in), instead of "
+                        "movie - activity; validation is unchanged")
     p.add_argument("--real_edge_s", type=float, default=2.0,
                    help="real windows: no loss within this many seconds of a trial's first or last frame, where "
                         "GIAnT's baseline (so the target) is biased; also in validation (0 = keep the edges)")

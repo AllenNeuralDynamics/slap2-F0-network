@@ -27,6 +27,18 @@ and 3 s, well outside the blind spot), so a network rewarded for predicting
 it puts activity into the baseline. Simulations teach the baseline during
 events, with the true baseline as target.
 
+Masked real windows (``activity_mask``, the user's training notes of
+2026-11-28): the target is the movie itself, not movie - activity, and the
+samples in the export's ``mask/activity`` (where SILo's source-level fit says
+a source may be active: frames above k noise SDs, widened in time, over the
+footprint plus a margin; GIAnT-Python ``giant export-f0 --activity-mask``)
+weigh 0. The baseline is then learned where the recording shows no activity,
+and the noise head sees the variance without events (``noisy`` is the movie
+too, with the same weights), instead of a target that holds the part of the
+events the fit missed and the fit's own errors. The other real-window weights
+(trial edges, fit artifacts, ``w_unfitted``, ``event_mask`` if also given)
+apply as before.
+
 Simulated windows (``sim=SimConfig()``): each item is a new virtual trial
 built on a random template (see ``simulate``); the target is the noise-free
 baseline, and every valid pixel and frame has weight 1, or ``sim_event_weight``
@@ -95,6 +107,8 @@ class WindowConfig:
     # real windows: no loss within real_edge_s of a trial's first or last frame, where GIAnT's
     # baseline, and so the target movie - activity, is biased (0 = keep the edges)
     real_edge_s: float = 2.0
+    # real windows: target = the movie, no loss in the export's mask/activity (instead of movie - activity)
+    activity_mask: bool = False
 
 
 def _crop(a: np.ndarray, r0: int, nr: int, c0: int, nc: int, fill=np.nan) -> np.ndarray:
@@ -130,6 +144,9 @@ class WindowDataset(Dataset):
             raise ValueError(f"flip must be rows, both or none, not {flip!r}")
         self.sim_frac = sim_frac
         self.subtract_frac = subtract_frac
+        if cfg.activity_mask and subtract_frac > 0:
+            raise ValueError("activity_mask trains real windows on the movie: subtract_frac (residual inputs) "
+                             "does not apply")
         self.max_open = max_open
         self._open: OrderedDict[str, TrialFile] = OrderedDict()
         self._tpl: dict[str, Template] = {}
@@ -190,10 +207,11 @@ class WindowDataset(Dataset):
                     ev = _dilate_time(w["activity"] > 0.5 * sd[None], c.event_margin)
                     weight *= np.where(ev, np.float32(c.sim_event_weight), np.float32(1.0))
             else:
-                p = tr.read(t0, nt, r0, ns, c0, ns)
+                p = tr.read(t0, nt, r0, ns, c0, ns, activity_mask=c.activity_mask)
                 movie, mean_image, varfac = p.movie, p.mean_image, p.varfac
                 labeled, support = p.labeled, p.support
-                target = noisy = p.movie - p.activity
+                # the movie itself where the activity mask leaves the loss; movie - activity otherwise
+                target = noisy = p.movie.copy() if c.activity_mask else p.movie - p.activity
                 var_map = np.where(np.isfinite(mean_image), _crop(st["var_movie"], r0, ns, c0, ns), np.nan)
                 mean_act = np.where(np.isfinite(mean_image), _crop(st["mean_act"], r0, ns, c0, ns), np.nan)
                 if use_sub:  # the residual as input, with its own whole-trial maps; no events left to see
@@ -214,6 +232,8 @@ class WindowDataset(Dataset):
                     e = int(round(c.real_edge_s * float(tr.attrs.get("alignHz", 80.0))))
                     tt = t0 + np.arange(nt)  # the trial frame of each window frame
                     weight[(tt < e) | (tt >= tr.n_frames - e)] = 0
+                if c.activity_mask:  # samples a source may be active in: no loss
+                    weight *= ~p.activity_mask
                 if c.event_mask > 0:
                     rms = np.sqrt(np.maximum(_crop(st["mean_act2"], r0, ns, c0, ns, 0.0), 0))
                     ev = np.nan_to_num(p.activity) > c.event_mask * np.maximum(rms, 1e-6)[None]

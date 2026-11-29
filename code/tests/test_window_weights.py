@@ -87,3 +87,69 @@ def test_trials_without_sources_weigh_every_valid_pixel(tmp_path):
     lab, sup = w0["labeled"].numpy().astype(bool), w0["support"].numpy().astype(bool)
     frames = w0["weight"].numpy().max((1, 2)) > 0
     assert (w0["weight"].numpy()[frames][:, lab & ~sup] == 1).all()  # a GFP control: no activity anywhere
+
+
+def _with_activity_mask(fn, tau_s=None):
+    """Add mask/activity: the event's frames (60-65) over the footprint plus 1 px, widened 4 frames forward."""
+    am = np.zeros((T, R, C), np.uint8)
+    am[60:70, 2:9, 2:9] = 1
+    with h5py.File(fn, "a") as f:
+        f["mask/activity"] = am
+        if tau_s is not None:
+            f.attrs["activityMaskTauSeconds"] = tau_s
+    return am.astype(bool)
+
+
+def test_activity_mask_trains_on_the_movie_outside_the_mask(tmp_path):
+    """activity_mask: the target (and noisy) is the movie, not movie - activity, and the mask's samples weigh 0;
+    every other weight is as without it."""
+    fn = _trial(tmp_path / "trial_001.h5")
+    am = _with_activity_mask(fn, 0.024)
+    stats = load_stats([fn])
+    plain = _window([fn], stats)
+    masked = _window([fn], stats, activity_mask=True)
+    movie = masked["movie"].numpy()
+    assert np.array_equal(movie, plain["movie"].numpy(), equal_nan=True)  # the same window
+    inside = np.isfinite(movie).any((1, 2))
+    t0 = int(np.flatnonzero(inside)[0])
+    r0, c0 = np.argwhere(masked["support"].numpy().astype(bool)).min(0) - 3
+    s = float(masked["scale"])
+    want = np.nan_to_num(movie / s)
+    assert np.allclose(masked["target"].numpy(), want) and np.allclose(masked["noisy"].numpy(), want)
+    # movie - activity without the mask: the event is subtracted there
+    assert not np.allclose(plain["target"].numpy(), want)
+    w, w0 = masked["weight"].numpy(), plain["weight"].numpy()
+    m = np.zeros_like(w, bool)
+    m[t0:t0 + T, r0:r0 + R, c0:c0 + C] = am
+    assert m.sum() == am.sum() and (w[m] == 0).all() and (w0[m] > 0).any()
+    assert np.array_equal(w[~m], w0[~m])
+
+
+def test_activity_mask_needs_the_mask(tmp_path):
+    """A trial without mask/activity is refused (not trained on movie targets without a mask), and residual
+    inputs (subtract_frac) do not combine with movie targets."""
+    import pytest
+
+    fn = _trial(tmp_path / "trial_001.h5")
+    stats = load_stats([fn])
+    with pytest.raises(KeyError, match="mask/activity"):
+        _window([fn], stats, activity_mask=True)
+    cfg = WindowConfig(out_frames=2 * T, out_px=2 * R, activity_mask=True)
+    with pytest.raises(ValueError, match="subtract_frac"):
+        WindowDataset([fn], cfg, stats, length=1, subtract_frac=0.5)
+
+
+def test_check_activity_masks(tmp_path):
+    """train.check_activity_masks refuses files without a mask and counts masks written before GIAnT-Python#77
+    (no activityMaskTauSeconds)."""
+    import pytest
+
+    from slap2_f0.train import check_activity_masks
+
+    a, b, c = (_trial(tmp_path / f"trial_00{k}.h5") for k in (1, 2, 3))
+    _with_activity_mask(a)  # old: no decay constant
+    _with_activity_mask(b, 0.024)
+    note = check_activity_masks([a, b])
+    assert "1 written before GIAnT-Python#77" in note and "0.024 s" in note
+    with pytest.raises(SystemExit, match="no mask/activity"):
+        check_activity_masks([a, b, c])
