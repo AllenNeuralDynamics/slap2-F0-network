@@ -125,18 +125,18 @@ def test_constant_samples_give_constant_frames_and_lines():
     got = eng.frames(np.full((eng.slots.size, eng.n_cycles), 4.0))
     assert np.nanmax(np.abs(got - 4.0)) < 1e-5 and np.isfinite(got).mean() > 0.9
     lines = eng.sample_lines()
-    assert lines.shape == (eng.slots.size, eng.n_cycles)
-    assert np.array_equal(lines[:, 0], layout["attrs"]["cycle0"] * eng.p + eng.slot_line)
-    nxt = eng.slot_next
+    assert lines.shape == (eng.photon_slots.size, eng.n_cycles)
+    assert np.array_equal(lines[:, 0], layout["attrs"]["cycle0"] * eng.p + eng.photon_line)
+    assert np.array_equal(eng.photon_slots[: eng.slots.size], eng.slots)
+    nxt = eng.photon_next
     has = nxt >= 0
-    assert has.any() and np.array_equal(eng.slot_line[nxt[has]], eng.slot_line[has])
+    assert has.any() and np.array_equal(eng.photon_line[nxt[has]], eng.photon_line[has])
     # pulses are shared with the next sample only if it is a neighbouring pixel
-    step_r = np.abs(eng.pixel_row[eng.slot_pixel[nxt[has]]] - eng.pixel_row[eng.slot_pixel[has]])
-    step_c = np.abs(eng.pixel_col[eng.slot_pixel[nxt[has]]] - eng.pixel_col[eng.slot_pixel[has]])
-    assert step_r.max() <= 1 and step_c.max() <= 1
+    assert np.abs(eng.photon_row[nxt[has]] - eng.photon_row[has]).max() <= 1
+    assert np.abs(eng.photon_col[nxt[has]] - eng.photon_col[has]).max() <= 1
     whole = FrameEngine(layout)
     listed = (layout["slots/next"][whole.slots] >= 0).sum()
-    assert 0 < (whole.slot_next >= 0).sum() < listed  # the synthetic lines visit pixels in random order
+    assert 0 < (whole.photon_next >= 0).sum() < listed  # the synthetic lines visit pixels in random order
     with pytest.raises(ValueError, match="samples are"):
         eng.frames(np.zeros((3, 3)))
     with pytest.raises(ValueError, match="box"):
@@ -239,7 +239,7 @@ def test_tissue_stays_in_place_on_the_registered_grid():
     yy, xx = np.mgrid[r0:r1, c0:c1]
     image = (50 + 3.0 * yy + 2.0 * xx).astype(np.float32)  # a plane: bilinear interpolation is exact
     samples = eng.tissue_samples(image, (r0, c0))
-    assert samples.shape == (eng.slots.size, eng.n_cycles)
+    assert samples.shape == (eng.photon_slots.size, eng.n_cycles)
     frames = eng.frames(samples)
     want = image[box[0] - r0: box[1] - r0, box[2] - c0: box[3] - c0]
     inner = frames[5:-5]  # away from the trial's ends, where the motion is held
@@ -255,3 +255,130 @@ def test_tissue_stays_in_place_on_the_registered_grid():
     assert np.abs(still - still[:, :1]).max() == 0
     with pytest.raises(ValueError, match="NaN"):
         eng.tissue_samples(np.full_like(image, np.nan), (r0, c0))
+
+
+def row_layout(n_frames=30):
+    """A raster whose lines scan a row of pixels in order, so that every
+    sample shares pulses with the next one: 12 x 20 pixels, each row on its
+    own line of the cycle."""
+    rows, cols = np.mgrid[0:12, 0:20]
+    rows, cols = rows.ravel(), cols.ravel()
+    p, dt = 13, 9
+    reach = max(3 * dt, p)
+    line = rows + 2  # line 1 has no samples
+    pos = cols.copy()
+    nxt = np.where(cols < 19, np.arange(rows.size) + 1, -1)
+    rng = np.random.default_rng(11)
+    lines = np.ceil(2 * p + reach + 1 + 8.6 * np.arange(n_frames)).astype(np.int64)
+    return {
+        "attrs": dict(layout_version=2, lines_per_cycle=p, kernel_dt_lines=dt, reach_lines=reach, margin=2,
+                      cycle0=2, n_cycles=40, total_lines=42 * p, window_rows=12, window_cols=20, compensated=False),
+        "frames/lines": lines, "frames/motion": np.cumsum(rng.normal(0, 0.1, (n_frames, 2)), 0),
+        "slots/line": line.astype(np.int32), "slots/pos": pos.astype(np.int32),
+        "slots/pixel": np.arange(rows.size).astype(np.int32), "slots/next": nxt.astype(np.int32),
+        "pixels/row": rows.astype(np.int32), "pixels/col": cols.astype(np.int32),
+    }
+
+
+def test_photon_slots_include_the_slots_before_the_window():
+    """A window's first slot on a line holds parts of the pulses of the slot
+    before it, which the frames do not use: that slot is simulated too."""
+    layout = row_layout()
+    box = (5, 10, 9, 15)  # registered grid; the raw window starts 2 pixels in
+    plain = FrameEngine(layout, box, upstream=0)
+    assert np.array_equal(plain.photon_slots, plain.slots)
+    assert plain.pixel_col.min() > 0  # the window does not reach the start of the rows
+    heads = plain.photon_next.size - (plain.photon_next >= 0).sum()
+    for depth in (1, 3):
+        eng = FrameEngine(layout, box, upstream=depth)
+        n = eng.slots.size
+        assert np.array_equal(eng.photon_slots[:n], plain.slots)
+        extra = eng.photon_slots[n:]
+        assert extra.size == depth * np.unique(plain.pixel_row).size  # one more slot per row and step
+        # every slot of the frames now has the slot before it
+        prev = np.full(eng.photon_slots.size, -1)
+        has = eng.photon_next >= 0
+        prev[eng.photon_next[has]] = np.flatnonzero(has)
+        assert (prev[:n] >= 0).all()
+        assert (eng.photon_next >= 0).sum() == (plain.photon_next >= 0).sum() + extra.size
+        r0, r1, c0, c1 = eng.tissue_area()
+        image = np.ones((r1 - r0, c1 - c0), dtype=np.float32)
+        samples = eng.tissue_samples(image, (r0, c0))
+        assert samples.shape == (n + extra.size, eng.n_cycles)
+        np.testing.assert_allclose(eng.frames(samples), plain.frames(samples[:n]), equal_nan=True)
+    assert heads == np.unique(plain.pixel_row).size
+    # the window's first slots get what the slot before passes on: with it,
+    # their mean is the same as that of the slots further in
+    from slap2_f0.rawsim import PhotonModel
+
+    hs = np.zeros(1024)
+    hs[99] = 1
+    hp = np.zeros(1024)
+    hp[99] = 1
+    model = PhotonModel(hs, hp, np.ones(20))  # every pulse 100 high, half of them split
+    rng = np.random.default_rng(5)
+    means = {}
+    for depth in (0, 1):
+        eng = FrameEngine(layout, box, upstream=depth)
+        rate = np.full((eng.photon_slots.size, 4000), 0.5)
+        x = model.draw(rate, eng.photon_next, rng)[: eng.slots.size]
+        first = eng.pixel_col[eng.slot_pixel] == eng.pixel_col.min()
+        means[depth] = (x[first].mean(), x[~first & (eng.pixel_col[eng.slot_pixel] < eng.pixel_col.max())].mean())
+    assert means[0][0] < 0.85 * means[0][1]  # without the slot before: a quarter of the charge is missing
+    assert abs(means[1][0] / means[1][1] - 1) < 0.03
+
+
+def test_frame_selection_does_not_change_the_samples():
+    """The motion at the samples' lines and the tissue they show are the
+    whole trial's, whichever frames are formed."""
+    layout = make_layout(seed=9, holes=0.0, n_frames=60)
+    layout["frames/motion"][12] = layout["frames/motion"][11]
+    box = (6, 13, 7, 16)
+    full = FrameEngine(layout, box)
+    r0, r1, c0, c1 = full.tissue_area()
+    yy, xx = np.mgrid[r0:r1, c0:c1]
+    image = (20 + yy * 1.5 + np.sin(xx) * 4).astype(np.float32)
+    all_frames = full.frames(full.tissue_samples(image, (r0, c0)))
+    for pick in ([20], [3, 30, 31], np.arange(10, 40)):
+        eng = FrameEngine(layout, box, frames=pick)
+        assert np.array_equal(eng.line_motion(), full.line_motion())
+        a0, a1, b0, b1 = eng.tissue_area()  # within the whole trial's: fewer raw pixels are read
+        assert r0 <= a0 and a1 <= r1 and c0 <= b0 and b1 <= c1
+        # the same slots, or fewer (the selected frames move the box less)
+        assert np.isin(eng.photon_slots, full.photon_slots).all()
+        got = eng.frames(eng.tissue_samples(image, (r0, c0)))
+        np.testing.assert_allclose(got, all_frames[np.asarray(pick)], rtol=1e-5, atol=1e-4, equal_nan=True)
+
+
+def test_check_tool_keeps_frame_gaps_out_of_its_statistics():
+    """The comparison tool's fast part and lags count frame periods: a frame
+    without data blanks the windows that hold it, and no lag pairs frames
+    across it as neighbours."""
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location(
+        "rawsim_check", Path(__file__).resolve().parents[2] / "tools" / "rawsim_check.py")
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    rng = np.random.default_rng(0)
+    n = 400
+    t = np.arange(n)
+    # an alternating signal: lag 1 is -1 when frames keep their places
+    movie = (np.where(t % 2 == 0, 1.0, -1.0)[:, None, None] * np.ones((1, 2, 3))).astype(np.float32)
+    movie += rng.normal(0, 1e-3, movie.shape).astype(np.float32)
+    keep = np.ones((2, 3), bool)
+    valid = np.ones(n, bool)
+    whole = tool.statistics(movie, keep, valid)
+    assert np.allclose(whole["lag 1"], -1, atol=0.02) and np.allclose(whole["lag 2"], 1, atol=0.02)
+    valid[200] = False  # one frame without data in the middle
+    gap = tool.statistics(movie, keep, valid)
+    assert np.allclose(gap["lag 1"], -1, atol=0.02) and np.allclose(gap["lag 2"], 1, atol=0.02)
+    fast = tool.fast_part(movie.reshape(n, -1), valid)
+    half = tool.WINDOW // 2
+    assert np.isnan(fast[200 - half: 200 + half + 1]).all() and np.isfinite(fast[200 + half + 1]).all()
+    assert np.isnan(fast[:half]).all() and np.isnan(fast[-half:]).all()
+    # dropping the frame instead would make its neighbours lag-1 partners of the same sign
+    squeezed = movie[valid]
+    wrong = (squeezed[1:] * squeezed[:-1]).mean() / (squeezed**2).mean()
+    assert wrong > -0.999

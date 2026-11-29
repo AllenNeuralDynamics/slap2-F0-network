@@ -69,26 +69,46 @@ class FrameEngine:
         The window on the registered grid, rows ``r0:r1`` and columns
         ``c0:c1`` (default: the whole registered frame).
     frames : sequence of int, optional
-        The trial's frames to form (default: all).
+        The trial's frames to form (default: all). The samples, their
+        motion and the tissue they show are the whole trial's whatever is
+        selected here.
+    upstream : int
+        How many slots before the window's own, along each run of samples
+        that share pulses, are simulated too (default 1). A slot's samples
+        hold parts of the pulses of the slot before it, so that slot needs
+        photons of its own even when the window's frames do not use it; 1
+        is enough for a draw from given rates, and ``PhotonModel.rates``,
+        which solves along the run, is accurate to ``(spill / own) **
+        upstream`` (4 leaves about 1%).
 
     Attributes
     ----------
     slots : ndarray of int
         The layout's slots whose samples the window's frames use, ordered by
-        their line; ``samples`` given to the engine are in this order.
+        their line.
     slot_line : ndarray of int
         Their one-based line within the cycle.
     slot_pixel : ndarray of int
         Their raw pixel, an index into ``pixel_row`` / ``pixel_col``.
-    slot_next : ndarray of int
+    photon_slots : ndarray of int
+        The layout's slots to draw photons for: ``slots`` first, in the same
+        order, then the upstream slots. Per-sample arrays (``sample_lines``,
+        ``tissue_samples``, a ``PhotonModel`` draw) have one row per photon
+        slot; ``frames`` and ``pixel_sums`` use the first ``slots.size``
+        rows.
+    photon_line, photon_row, photon_col : ndarray of int
+        Their line within the cycle and their raw pixel's position in the
+        registration window.
+    photon_next : ndarray of int
         The slot that shares photon pulses with each: the one sampled right
         after it on its line, if that is a neighbouring raw pixel, as an
-        index into ``slots`` (-1: none, or outside the window's slots).
+        index into ``photon_slots`` (-1: none, or not simulated).
         Consecutive samples of pixels that are not neighbours (the scan
         jumps from one ROI to the next) share no pulses: on GFP 847983 their
         correlation is -0.01, against 0.17-0.22 for neighbouring pixels.
     pixel_row, pixel_col : ndarray of int
-        The raw pixels' positions in the registration window.
+        The positions in the registration window of the raw pixels that the
+        frames use.
     n_cycles, cycle0 : int
         The samples' cycles: ``cycle0 ... cycle0 + n_cycles - 1``.
     shape : (frames, rows, cols)
@@ -96,8 +116,9 @@ class FrameEngine:
     """
 
     def __init__(self, layout: dict, box: Optional[Sequence[int]] = None,
-                 frames: Optional[Sequence[int]] = None):
+                 frames: Optional[Sequence[int]] = None, upstream: int = 1):
         at = layout["attrs"]
+        self.upstream = int(upstream)
         self.p = int(at["lines_per_cycle"])
         self.dt = int(at["kernel_dt_lines"])
         self.reach = int(at["reach_lines"])
@@ -113,8 +134,12 @@ class FrameEngine:
             raise ValueError(f"box {self.box} is not inside the registered frame {full}")
         index = np.arange(layout["frames/lines"].size) if frames is None else np.asarray(frames, dtype=np.int64)
         self.frame_index = index
-        self.lines = np.asarray(layout["frames/lines"], dtype=np.int64)[index]
-        self.motion = np.asarray(layout["frames/motion"], dtype=np.float64)[index]
+        # the whole trial's frames: the samples' motion and the tissue they
+        # show do not depend on which frames are formed
+        self._all_lines = np.asarray(layout["frames/lines"], dtype=np.int64)
+        self._all_motion = np.asarray(layout["frames/motion"], dtype=np.float64)
+        self.lines = self._all_lines[index]
+        self.motion = self._all_motion[index]
         self.moved = np.isfinite(self.motion).all(1)
         self.shape = (index.size, r1 - r0, c1 - c0)
         self._select(layout, win)
@@ -150,14 +175,34 @@ class FrameEngine:
         self.slot_pixel = slot_pixel[keep]
         self.pixel_row, self.pixel_col = row[pixels], col[pixels]
         self._pixel_flat = rr[pixels] * self.raw_shape[1] + cc[pixels]
-        new = np.full(line.size, -1, dtype=np.int64)
-        new[keep] = np.arange(keep.size)
         nxt = np.asarray(layout["slots/next"], dtype=np.int64)
         pix = np.asarray(layout["slots/pixel"], dtype=np.int64)
         to = np.maximum(nxt, 0)
         near = (np.abs(row[pix[to]] - row[pix]) <= 1) & (np.abs(col[pix[to]] - col[pix]) <= 1)
-        nxt = np.where((nxt >= 0) & near, nxt, -1)[keep]
-        self.slot_next = np.where(nxt >= 0, new[np.maximum(nxt, 0)], -1)
+        nxt = np.where((nxt >= 0) & near, nxt, -1)
+        # the slots to draw photons for: the frames' own, then the slots
+        # before them along the sharing runs, whose pulses reach into them
+        prev = np.full(line.size, -1, dtype=np.int64)
+        prev[nxt[nxt >= 0]] = np.flatnonzero(nxt >= 0)
+        member = np.zeros(line.size, dtype=bool)
+        member[keep] = True
+        parts, frontier = [keep], keep
+        for _ in range(self.upstream):
+            before = np.unique(prev[frontier])
+            before = before[before >= 0]
+            before = before[~member[before]]
+            if before.size == 0:
+                break
+            member[before] = True
+            parts.append(before)
+            frontier = before
+        photon = np.concatenate(parts)
+        new = np.full(line.size, -1, dtype=np.int64)
+        new[photon] = np.arange(photon.size)
+        self.photon_slots = photon
+        self.photon_line = line[photon]
+        self.photon_row, self.photon_col = row[pix[photon]], col[pix[photon]]
+        self.photon_next = np.where(nxt[photon] >= 0, new[np.maximum(nxt[photon], 0)], -1)
         # slots of each line, as a run of the line-sorted slot order
         self._lines, start = np.unique(self.slot_line, return_index=True)
         self._runs = np.append(start, keep.size)
@@ -201,39 +246,44 @@ class FrameEngine:
     # ------------------------------------------------------------- frames
 
     def sample_lines(self) -> np.ndarray:
-        """Global one-based line of every sample, ``(slots, cycles)``."""
+        """Global one-based line of every sample, ``(photon slots,
+        cycles)``."""
         cyc = (self.cycle0 + np.arange(self.n_cycles, dtype=np.int64)) * self.p
-        return cyc[None, :] + self.slot_line[:, None]
+        return cyc[None, :] + self.photon_line[:, None]
+
+    def _motion_range(self) -> Tuple[np.ndarray, np.ndarray]:
+        """Whole-pixel bounds of the trial's motion (rows, cols)."""
+        mot = self._all_motion[np.isfinite(self._all_motion).all(1)]
+        if mot.size == 0:
+            mot = np.zeros((1, 2))
+        return np.floor(mot.min(0)).astype(int), np.ceil(mot.max(0)).astype(int)
 
     def tissue_area(self) -> Tuple[int, int, int, int]:
         """The part of the registered grid, rows ``r0:r1`` and columns
-        ``c0:c1``, that the engine's raw pixels show over the trial: the
+        ``c0:c1``, that the simulated raw pixels show over the trial: the
         tissue image given to ``tissue_samples`` must cover it. It is the
-        box widened by the range of the motion (the raw pixels the box reads
-        at one frame show other tissue at another)."""
-        mot = self.motion[self.moved]
-        if mot.size == 0:
-            mot = np.zeros((1, 2))
-        lo = np.floor(mot.min(0)).astype(int)
-        hi = np.ceil(mot.max(0)).astype(int)
+        raw pixels' extent widened by the range of the whole trial's motion
+        (a raw pixel shows other tissue as the brain moves)."""
+        lo, hi = self._motion_range()
         m = self.margin
-        r0 = self.raw_r0 + m - hi[0]
-        c0 = self.raw_c0 + m - hi[1]
-        r1 = self.raw_r0 + self.raw_shape[0] - 1 + m - lo[0] + 2
-        c1 = self.raw_c0 + self.raw_shape[1] - 1 + m - lo[1] + 2
+        r0 = int(self.photon_row.min()) + m - hi[0]
+        c0 = int(self.photon_col.min()) + m - hi[1]
+        r1 = int(self.photon_row.max()) + m - lo[0] + 2
+        c1 = int(self.photon_col.max()) + m - lo[1] + 2
         return int(r0), int(r1), int(c0), int(c1)
 
     def line_motion(self, extra: Optional[np.ndarray] = None) -> np.ndarray:
         """The motion at every line of the samples' cycles, ``(cycles x P,
-        2)``: the frames' motion (plus ``extra``, ``(frames, 2)``, if given)
-        interpolated linearly between the frames with motion and held
-        beyond the first and last."""
+        2)``: the motion of all the trial's frames (plus ``extra``, one row
+        per frame of the trial, if given) interpolated linearly between the
+        frames with motion and held beyond the first and last. It does not
+        depend on the frames the engine forms."""
         lines = (self.cycle0 * self.p + 1) + np.arange(self.n_cycles * self.p)
-        mot = self.motion if extra is None else self.motion + np.asarray(extra, dtype=np.float64)
+        mot = self._all_motion if extra is None else self._all_motion + np.asarray(extra, dtype=np.float64)
         ok = np.isfinite(mot).all(1)
         if not ok.any():
             return np.zeros((lines.size, 2))
-        t = self.lines[ok].astype(np.float64)
+        t = self._all_lines[ok].astype(np.float64)
         return np.stack([np.interp(lines, t, mot[ok, a]) for a in range(2)], 1)
 
     def tissue_samples(self, image: np.ndarray, origin: Sequence[int],
@@ -262,28 +312,31 @@ class FrameEngine:
         Returns
         -------
         ndarray of float32
-            ``(slots, cycles)``, the image interpolated bilinearly at every
-            sample's position (positions outside the image are held at its
-            border).
+            ``(photon slots, cycles)``, the image interpolated bilinearly at
+            every sample's position (positions outside the image are held at
+            its border).
         """
         image = np.asarray(image, dtype=np.float32)
         if not np.isfinite(image).all():
             raise ValueError("the tissue image has NaN or infinite values")
         motion = self.line_motion() if motion is None else np.asarray(motion, dtype=np.float64)
         h, w = image.shape
-        out = np.empty((self.slots.size, self.n_cycles), dtype=np.float32)
-        base_r = self.pixel_row[self.slot_pixel] + self.margin - origin[0]
-        base_c = self.pixel_col[self.slot_pixel] + self.margin - origin[1]
+        out = np.empty((self.photon_slots.size, self.n_cycles), dtype=np.float32)
+        base_r = self.photon_row + self.margin - origin[0]
+        base_c = self.photon_col + self.margin - origin[1]
         cyc = np.arange(self.n_cycles) * self.p
-        for a, (s0, s1) in enumerate(zip(self._runs[:-1], self._runs[1:])):
-            mot = motion[cyc + (self._lines[a] - 1)]  # this line of the cycle, at every cycle
-            y = np.clip(base_r[s0:s1, None] - mot[None, :, 0], 0, h - 1.001)
-            x = np.clip(base_c[s0:s1, None] - mot[None, :, 1], 0, w - 1.001)
+        order = np.argsort(self.photon_line, kind="stable")
+        lines, start = np.unique(self.photon_line[order], return_index=True)
+        for ln, s0, s1 in zip(lines, start, np.append(start[1:], order.size)):
+            sel = order[s0:s1]
+            mot = motion[cyc + (ln - 1)]  # this line of the cycle, at every cycle
+            y = np.clip(base_r[sel, None] - mot[None, :, 0], 0, h - 1.001)
+            x = np.clip(base_c[sel, None] - mot[None, :, 1], 0, w - 1.001)
             y0, x0 = np.floor(y).astype(np.int64), np.floor(x).astype(np.int64)
             fy, fx = (y - y0).astype(np.float32), (x - x0).astype(np.float32)
             top = image[y0, x0] * (1 - fx) + image[y0, x0 + 1] * fx
             bottom = image[y0 + 1, x0] * (1 - fx) + image[y0 + 1, x0 + 1] * fx
-            out[s0:s1] = top * (1 - fy) + bottom * fy
+            out[sel] = top * (1 - fy) + bottom * fy
         return out
 
     def pixel_sums(self, samples: np.ndarray) -> np.ndarray:
@@ -292,7 +345,8 @@ class FrameEngine:
         Parameters
         ----------
         samples : ndarray
-            ``(slots, cycles)`` values of the engine's slots.
+            ``(slots, cycles)`` values of the engine's slots; further rows
+            (the upstream slots of ``photon_slots``) are not used.
 
         Returns
         -------
@@ -300,8 +354,9 @@ class FrameEngine:
             ``(pixels, frames)``.
         """
         samples = np.asarray(samples)
-        if samples.shape != (self.slots.size, self.n_cycles):
-            raise ValueError(f"samples are {samples.shape}, expected {(self.slots.size, self.n_cycles)}")
+        if samples.ndim != 2 or samples.shape[0] < self.slots.size or samples.shape[1] != self.n_cycles:
+            raise ValueError(f"samples are {samples.shape}, expected {(self.slots.size, self.n_cycles)} "
+                             f"or {(self.photon_slots.size, self.n_cycles)}")
         out = np.zeros((self._pixel_flat.size, self.lines.size), dtype=np.float32)
         for a, (s0, s1) in enumerate(zip(self._runs[:-1], self._runs[1:])):
             x = samples[s0:s1]
@@ -361,8 +416,8 @@ class FrameEngine:
         return out
 
     def frames(self, samples: np.ndarray) -> np.ndarray:
-        """Registered frames ``(frames, rows, cols)`` of ``samples``
-        ``(slots, cycles)``."""
+        """Registered frames ``(frames, rows, cols)`` of ``samples``, one row
+        per slot (or per photon slot) and one column per cycle."""
         return self.register(self.pixel_sums(samples))
 
 
@@ -475,8 +530,19 @@ class PhotonModel:
 
     def draw(self, rate: np.ndarray, slot_next: np.ndarray, rng: np.random.Generator) -> np.ndarray:
         """Samples ``(slots, cycles)`` float32 of Poisson photons at ``rate``
-        photons per sample. The part of a split pulse that would go to a
-        slot outside ``slot_next`` (-1) is lost, as at a window's edge."""
+        photons per sample.
+
+        A pulse of a slot without a next slot (-1) is split like any other
+        and the part that would go on is lost. This is what the recordings
+        show at the end of a run of sharing samples, where the scan jumps or
+        the line ends: with the slot before them at zero, the samples of
+        run-end slots average 95.5 (847983) and 97.1 (780125) raw units, as
+        the own parts of the pulses of slots inside a run do (96.2, 97.1),
+        not the 118.6 and 118.9 of pulses that were not split. A slot whose
+        next is not simulated loses that part in the same way; give the
+        model the engine's ``photon_slots`` and ``photon_next``, which
+        include the slots before the window's, so that nothing is missing
+        on the way in."""
         rate = np.asarray(rate)
         n_slots, n_cycles = rate.shape
         counts = rng.poisson(rate)

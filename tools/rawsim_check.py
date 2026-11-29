@@ -18,13 +18,14 @@ have (kept for comparison).
     mean        the movie's mean over the noise-free simulation's
     zeros       share of frames that are exactly 0
     var         variance of the fast part (frame minus a 65-frame running mean)
-    lag 1-8     the fast part's covariance between frames 1-8 apart, over its variance
+    lag 1-8     the fast part's covariance between frames 1-8 frame periods apart, over its variance
     skew        its third moment over variance^1.5
     row, col    its correlation with the next pixel along a row and along a column
 
 A recording of a label without activity (GFP) differs from the simulation by what is not photon noise: drift
 within 65 frames, motion the registration left, and whatever the pulse model misses. Results are medians over
-pixels, in groups by the noise-free simulation's mean (the same pixels for both movies).
+pixels, in groups by the noise-free simulation's mean (the same pixels for both movies). Frames without data
+keep their places: a running-mean window that holds one is left out, and so is a lag pair without it.
 """
 
 from __future__ import annotations
@@ -86,72 +87,81 @@ def fill_missing(image):
     return np.nan_to_num(out)
 
 
-def fast_part(x):
-    """Frames minus a centred running mean over ``WINDOW`` frames, for the frames with a whole window:
-    ``(frames - WINDOW + 1, pixels)`` float64."""
-    x = x.astype(np.float64)
-    cs = np.concatenate([np.zeros((1, x.shape[1])), np.cumsum(x, 0)])
-    mean = (cs[WINDOW:] - cs[:-WINDOW]) / WINDOW
+def fast_part(x, valid):
+    """Frames minus a centred running mean over ``WINDOW`` frames: ``(frames, pixels)`` float64, NaN at frames
+    whose window is not complete (the trial's ends, and windows that hold a frame without data). The frames keep
+    their places, so that a lag is a number of frame periods whatever is missing."""
+    x = np.where(valid[:, None], x, 0.0).astype(np.float64)
     half = WINDOW // 2
-    return x[half: x.shape[0] - half] - mean
+    cs = np.concatenate([np.zeros((1, x.shape[1])), np.cumsum(x, 0)])
+    count = np.concatenate([[0], np.cumsum(valid)])
+    out = np.full(x.shape, np.nan)
+    whole = (count[WINDOW:] - count[:-WINDOW]) == WINDOW
+    centre = np.arange(half, x.shape[0] - half)
+    mean = (cs[WINDOW:] - cs[:-WINDOW]) / WINDOW
+    out[centre[whole]] = x[centre[whole]] - mean[whole]
+    return out
 
 
-def statistics(movie, keep):
-    """Per-pixel statistics of a movie ``(frames, rows, cols)`` at the pixels ``keep`` (rows, cols bool)."""
+def statistics(movie, keep, valid):
+    """Per-pixel statistics of a movie ``(frames, rows, cols)`` at the pixels ``keep`` (rows, cols bool), over
+    the frames ``valid``; a lag pairs frames that many frame periods apart, both with a complete window."""
     n, h, w = movie.shape
     x = movie.reshape(n, h * w)
     idx = np.flatnonzero(keep.ravel())
-    fast = fast_part(x[:, idx])
-    var = (fast**2).mean(0)
-    out = {"mean": x[:, idx].mean(0, dtype=np.float64), "zeros": (x[:, idx] == 0).mean(0), "var": var,
-           "skew": (fast**3).mean(0) / np.maximum(var, 1e-30) ** 1.5}
+    fast = fast_part(x[:, idx], valid)
+    var = np.nanmean(fast**2, 0)
+    out = {"mean": x[valid][:, idx].mean(0, dtype=np.float64), "zeros": (x[valid][:, idx] == 0).mean(0),
+           "var": var, "skew": np.nanmean(fast**3, 0) / np.maximum(var, 1e-30) ** 1.5}
     for lag in range(1, LAGS + 1):
-        out[f"lag {lag}"] = (fast[lag:] * fast[:-lag]).mean(0) / np.maximum(var, 1e-30)
+        out[f"lag {lag}"] = np.nanmean(fast[lag:] * fast[:-lag], 0) / np.maximum(var, 1e-30)
     # neighbours that are kept too
-    full = np.full((fast.shape[0], h * w), np.nan)
+    full = np.full((n, h * w), np.nan)
     full[:, idx] = fast
-    full = full.reshape(-1, h, w)
+    full = full.reshape(n, h, w)
     v = np.full(h * w, np.nan)
     v[idx] = var
     v = v.reshape(h, w)
     row = np.full((h, w), np.nan)
     col = np.full((h, w), np.nan)
-    row[:, :-1] = (full[:, :, :-1] * full[:, :, 1:]).mean(0) / np.sqrt(v[:, :-1] * v[:, 1:])
-    col[:-1] = (full[:, :-1] * full[:, 1:]).mean(0) / np.sqrt(v[:-1] * v[1:])
+    with np.errstate(invalid="ignore"):
+        row[:, :-1] = np.nanmean(full[:, :, :-1] * full[:, :, 1:], 0) / np.sqrt(v[:, :-1] * v[:, 1:])
+        col[:-1] = np.nanmean(full[:, :-1] * full[:, 1:], 0) / np.sqrt(v[:-1] * v[1:])
     out["row"], out["col"] = row.ravel()[idx], col.ravel()[idx]
     return out
 
 
 def simulate(layout, movie, channel, box, static=False, seed=0):
-    """The recorded, the simulated and the noise-free simulated movie of ``box``, and timings."""
+    """The recorded, the simulated and the noise-free simulated movie of ``box`` (every frame of the trial),
+    which frames have data, and timings."""
     n_ch = int(layout["attrs"]["num_channels"])
     model = PhotonModel.from_layout(layout, channel)
     t0 = time.perf_counter()
-    eng = FrameEngine(layout, box)
+    eng = FrameEngine(layout, box, upstream=4)  # the rates are solved along the runs
     seconds = {"setup": time.perf_counter() - t0}
     t0 = time.perf_counter()
     if static:
-        mean = np.nan_to_num(layout["slots/mean"][channel][eng.slots].astype(np.float64))
+        mean = np.nan_to_num(layout["slots/mean"][channel][eng.photon_slots].astype(np.float64))
         expected = np.repeat(mean[:, None], eng.n_cycles, 1)
     else:
         area = eng.tissue_area()
         tissue = fill_missing(np.nanmean(movie_box(movie, n_ch, channel, area), 0))
         expected = eng.tissue_samples(tissue, (area[0], area[2])).astype(np.float64)
-    rate = model.rates(expected, eng.slot_next)
+    rate = model.rates(expected, eng.photon_next)
     seconds["samples"] = time.perf_counter() - t0
     t0 = time.perf_counter()
-    samples = model.draw(rate, eng.slot_next, np.random.default_rng(seed))
+    samples = model.draw(rate, eng.photon_next, np.random.default_rng(seed))
     seconds["draw"] = time.perf_counter() - t0
     t0 = time.perf_counter()
     sim = eng.frames(samples)
     seconds["frames"] = time.perf_counter() - t0
-    clean = eng.frames(model.expected(rate, eng.slot_next).astype(np.float32))
+    clean = eng.frames(model.expected(rate, eng.photon_next).astype(np.float32))
     real = movie_box(movie, n_ch, channel, box)
-    moved = eng.moved
-    info = {"slots": int(eng.slots.size), "raw_pixels": int(eng.pixel_row.size), "samples": int(samples.size),
+    info = {"slots": int(eng.slots.size), "photon_slots": int(eng.photon_slots.size),
+            "raw_pixels": int(eng.pixel_row.size), "samples": int(samples.size),
             "pulses_per_sample": float(rate.mean()), "p_split": model.p_split, "mean_pulse": model.own + model.spill,
             "seconds": seconds}
-    return real[moved], sim[moved], clean[moved], info
+    return real, sim, clean, eng.moved, info
 
 
 def main(argv=None):
@@ -171,12 +181,13 @@ def main(argv=None):
         box = tuple(int(v) for v in args.box.split(","))
     else:
         box = densest_box(args.movie, n_ch, args.channel, args.size)
-    real, sim, clean, info = simulate(layout, args.movie, args.channel, box, args.static, args.seed)
-    keep = np.isfinite(real).all(0) & np.isfinite(sim).all(0)
-    s_real, s_sim = statistics(real, keep), statistics(sim, keep)
-    ref = clean.reshape(clean.shape[0], -1)[:, keep.ravel()].mean(0, dtype=np.float64)
+    real, sim, clean, valid, info = simulate(layout, args.movie, args.channel, box, args.static, args.seed)
+    valid = valid & np.isfinite(real).any((1, 2))  # frames with data, in their places
+    keep = np.isfinite(real[valid]).all(0) & np.isfinite(sim[valid]).all(0)
+    s_real, s_sim = statistics(real, keep, valid), statistics(sim, keep, valid)
+    ref = clean[valid].reshape(int(valid.sum()), -1)[:, keep.ravel()].mean(0, dtype=np.float64)
     info.update({"layout": str(args.layout), "channel": args.channel, "box": list(box), "static": bool(args.static),
-                 "pixels": int(keep.sum()), "frames": int(real.shape[0]), "groups": []})
+                 "pixels": int(keep.sum()), "frames": int(valid.sum()), "groups": []})
     sec = info["seconds"]
     print(f"box {box}: {info['pixels']} pixels, {info['frames']} frames, {info['slots']} slots of "
           f"{info['raw_pixels']} raw pixels, {info['samples'] / 1e6:.1f} M samples; p_split {info['p_split']:.3f}, "
