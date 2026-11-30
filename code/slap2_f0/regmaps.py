@@ -12,14 +12,16 @@ An export does not name its statistics file. Its stem is that of the
 baseline file (``baselineFile``: ``<stem>_BASELINE-80Hz.h5``) when the
 export used a network baseline, or the attribute ``registrationStem``;
 without either, the candidates are the statistics files of the trial's
-imaging path (``...DMD<path>``). Candidates under a folder that shares the
-trial file's session token (``<mouse>_<date>_<time>`` in its path) come
-before the others. The pairing is then checked on the data: the export's
-mean image against the statistics file's mean on the export's box. The
-candidate that agrees best is taken if the two correlate by at least
-``min_r`` over the valid pixels. A trial whose stem is not known is thereby
-told apart from the other trials of its path, whose mean images differ from
-it by their noise. The default (0.999) also refuses another registration of
+imaging path (``...DMD<path>``). The pairing is then checked on the data:
+the export's mean image against the statistics file's mean on the export's
+box. The candidate that agrees best is taken if the two correlate by at
+least ``min_r`` over the valid pixels. Candidates under a folder that shares
+the trial file's session token (``<mouse>_<date>_<time>`` in its path) are
+tried first, and the others only if none of those passes: a session's own
+statistics win over an equal copy elsewhere, and a session whose own are of
+another registration can still be matched. A trial whose stem is not known
+is thereby told apart from the other trials of its path, whose mean images
+differ from it by their noise. The default (0.999) also refuses another registration of
 the same trial: the maps must be on the export's grid. On GFP 847983 the
 mean image of a copy that was registered separately correlates with the
 original's by 0.9998 where both registrations chose the same anchor, by 0.99
@@ -147,14 +149,16 @@ def find_statistics(files: Sequence, roots: Iterable, min_r: float = 0.999, chan
                 cands = [p for s, fl in index.items() if re.search(rf"DMD{path}$", s) for p in fl]
                 what = f"path {path}"
             token = SESSION.search(fn.as_posix())
-            if token:
-                near = [p for p in cands if token.group(0) in p.as_posix()]
-                cands = near or cands
+            near = [p for p in cands if token and token.group(0) in p.as_posix()]
             best = None
-            for p in cands:
-                r, scale = agreement(tr, p)
-                if r == r and (best is None or r > best[1]):
-                    best = (p, r, scale)
+            # the session's own candidates first; the others only if none of those passes
+            for part in (near, [p for p in cands if p not in near]):
+                for p in part:
+                    r, scale = agreement(tr, p)
+                    if r == r and (best is None or r > best[1]):
+                        best = (p, r, scale)
+                if best is not None and best[1] >= min_r:
+                    break
             if best is not None and best[1] >= min_r:
                 found[str(given)] = {"file": str(best[0]), "channel": statistics_channel(tr),
                                      "box": [int(v) for v in trial_box(tr)], "r": best[1], "scale": best[2]}
