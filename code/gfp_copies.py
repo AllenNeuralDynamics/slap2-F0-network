@@ -92,8 +92,9 @@ SEED_STEP = 1000
 """What each further try adds to the seed (far from the other copies' seeds, which differ by 1)."""
 UNCALIBRATED = "cannot be calibrated"
 """In the injection tool's message when a source it placed has no data at its peak pixel in the stretch it
-calibrates sizes on (seen on a registration with online compensation, 1 of 60 sources): other sources, drawn
-with another seed, are then tried."""
+calibrates sizes on (seen on registrations with online compensation, 1 or 2 of 60 sources): other sources, drawn
+with another seed, are then tried. From GIAnT-Python#84 (dev 72664df, the mode's default) the tool moves such a
+source itself and stops only after five moves, so this is a second guard."""
 """What a copy's settings may hold (the injection tool's options of the same names)."""
 
 
