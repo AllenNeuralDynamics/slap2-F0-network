@@ -115,11 +115,13 @@
 #         [--copies all] [--gfp_spec /root/capsule/data/<asset>/copies.json]
 #         [--inject_trials ""] [--keep_movie_trials 4,5] [--gfp_seed 20261130]
 #   copies: names from the list in code/gfp_copies.py (base, sparse, busy,
-#   small, large, dense, dense_busy, small_busy), or of gfp_spec. inject_trials: trials
-#   to inject (default all; the loader holds trials out by --gfp_holdout).
-#   keep_movie_trials: trials whose registered movies stay in the results,
-#   for tools/injection_invariance.py. Results in results/gfp_copies/<session>
-#   (see code/gfp_copies.py), one data asset per recording.
+#   small, large, dense, dense_busy, small_busy), or of gfp_spec.
+#   inject_trials: trials to inject (default all; the loader holds trials
+#   out by --gfp_holdout). keep_movie_trials: trials whose registered movies
+#   and alignment files stay in the results, for
+#   tools/injection_invariance.py. Results in results/gfp_copies/<session>
+#   (see code/gfp_copies.py), one data asset per recording. The whole
+#   recording is used; max_duration_s does not apply.
 #
 # See README.md for the output formats.
 set -uo pipefail
