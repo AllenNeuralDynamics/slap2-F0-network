@@ -20,7 +20,7 @@ Each file (1.9 MB) holds the weights, the model configuration and the window set
 How to use them:
 - **By name:** `--ckpt` takes the name in place of a path, for example `slap2-f0 predict-registered MOCO_DIR --ckpt s7_ft --out DIR`. The first use downloads the file into `$SLAP2_F0_CKPT_CACHE` (default `~/.cache/slap2_f0/checkpoints`) and checks its sha256; later uses take the cached file.
 - **As a path:** `slap2-f0 checkpoint s7_ft` downloads it the same way and prints the path, for programs that need a file, such as `giant silo TABLE --f0-ckpt "$(slap2-f0 checkpoint s7_ft)"`.
-- **Loading:** checkpoints are loaded with `torch.load(..., weights_only=True)`: tensors and plain values only, so a file from elsewhere cannot run code when it is loaded.
+- **Loading:** prediction (`predict`, `predict-registered`) loads a checkpoint file or released name with `torch.load(..., weights_only=True)`: tensors and plain values only, so such a file from elsewhere cannot run code when it is loaded. `avg:` specs and the training and evaluation commands (`train --init`, `evaluate`, `average`) still use full pickle loading, so give them only checkpoints you trust.
 
 ### What they are built for
 

@@ -3,6 +3,7 @@
 import hashlib
 import io
 import pickle
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import torch
@@ -49,6 +50,23 @@ def test_wrong_checksum_keeps_nothing(fake_release, tmp_path):
     with pytest.raises(RuntimeError, match="sha256"):
         C.fetch("tiny")
     assert not any((tmp_path / "cache").iterdir())  # neither the file nor a partial download
+
+
+def test_failed_request_keeps_nothing(fake_release, tmp_path, monkeypatch):
+    def refuse(address, timeout=None):
+        raise OSError("no network")
+
+    monkeypatch.setattr(C.urllib.request, "urlopen", refuse)
+    with pytest.raises(OSError):
+        C.fetch("tiny")
+    assert not any((tmp_path / "cache").iterdir())
+
+
+def test_concurrent_fetches_share_no_temporary_file(fake_release, tmp_path):
+    with ThreadPoolExecutor(8) as ex:
+        paths = list(ex.map(lambda _: C.fetch("tiny"), range(8)))
+    assert set(paths) == {tmp_path / "cache" / "tiny.pt"} and paths[0].read_bytes() == fake_release["data"]
+    assert [f.name for f in (tmp_path / "cache").iterdir()] == ["tiny.pt"]
 
 
 def test_paths_win_and_unknown_names_fail(tmp_path):

@@ -75,9 +75,11 @@ def load_checkpoint(path: str | Path, device: torch.device) -> tuple[SlabBlindSp
     downloaded once and checked, ``checkpoints.resolve``), or
     ``avg:SPEC;SPEC;...``: a weighted average of checkpoints made in memory
     (``train.averaged_checkpoint``, as in ``evaluate``), e.g. a WiSE-FT blend
-    of a fine-tuning run's kept steps. Files are read with
-    ``weights_only=True``: tensors and plain values only, so a checkpoint
-    from elsewhere cannot run code when it is loaded."""
+    of a fine-tuning run's kept steps. A file or released name is read with
+    ``weights_only=True``: tensors and plain values only, so such a
+    checkpoint from elsewhere cannot run code when it is loaded. ``avg:``
+    specs (and the training and evaluation commands) still read their files
+    with full pickle loading: give them only checkpoints you trust."""
     if str(path).startswith("avg:"):
         ck = averaged_checkpoint(str(path)[4:])
     else:

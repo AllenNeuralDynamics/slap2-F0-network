@@ -15,6 +15,8 @@ import argparse
 import hashlib
 import os
 import shutil
+import tempfile
+import time
 import urllib.request
 from pathlib import Path
 
@@ -50,27 +52,55 @@ def url(name: str) -> str:
 
 def fetch(name: str, dest: str | Path | None = None) -> Path:
     """The local file of a released checkpoint: the cached one if its sha256
-    is right, else downloaded (to a temporary name, checked, then renamed, so
-    a failed or corrupted download never takes the file's place)."""
+    is right, else downloaded (to a temporary file of this call's own, checked,
+    then renamed over the cached name in one step, so a failed, corrupted or
+    concurrent download never leaves a partial or unchecked file there)."""
     if name not in RELEASED:
         raise KeyError(f"{name} is not a released checkpoint ({', '.join(RELEASED)})")
     _, fname, digest = RELEASED[name]
     folder = Path(dest) if dest else cache_dir()
     out = folder / fname
-    if out.is_file() and sha256(out) == digest:
+    if _checked(out, digest):
         return out
     folder.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_name(f"{fname}.part{os.getpid()}")
+    fd, tmp = tempfile.mkstemp(prefix=f"{fname}.", suffix=".part", dir=folder)
+    tmp = Path(tmp)
     try:
-        with urllib.request.urlopen(url(name), timeout=60) as r, open(tmp, "wb") as f:
+        with os.fdopen(fd, "wb") as f, urllib.request.urlopen(url(name), timeout=60) as r:  # the file is closed if the request fails
             shutil.copyfileobj(r, f)
         got = sha256(tmp)
         if got != digest:
             raise RuntimeError(f"{url(name)}: sha256 {got}, expected {digest}; the file was not kept")
-        os.replace(tmp, out)
+        _put_in_place(tmp, out, digest)
     finally:
         tmp.unlink(missing_ok=True)
     return out
+
+
+def _checked(path: Path, digest: str) -> bool:
+    """Whether the file is there with this sha256 (False while another call is
+    replacing it, on Windows)."""
+    try:
+        return path.is_file() and sha256(path) == digest
+    except PermissionError:
+        return False
+
+
+def _put_in_place(tmp: Path, out: Path, digest: str, tries: int = 100) -> None:
+    """Rename the checked download over the cached name. On Windows the rename
+    is refused while another call has that file open or is renaming its own
+    copy there; then the call retries for up to 10 s, and stops as soon as the
+    cached file is a checked one (only complete, checked files are ever put
+    there)."""
+    for _ in range(tries):
+        try:
+            os.replace(tmp, out)
+            return
+        except PermissionError:
+            if _checked(out, digest):
+                return
+            time.sleep(0.1)
+    raise PermissionError(f"could not put the downloaded {out.name} in place in {out.parent}")
 
 
 def resolve(ckpt: str | Path) -> Path:
