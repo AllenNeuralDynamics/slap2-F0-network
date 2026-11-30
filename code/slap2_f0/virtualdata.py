@@ -145,8 +145,11 @@ class VirtualTemplate:
         g = model.gains(np.nan_to_num(mean))
         with np.errstate(invalid="ignore"):
             per_mean = g["g2"] * geometry["var_q"] + 2 * g["c2"] * geometry["var_qa"]
-            ok = valid & np.isfinite(per_mean) & (geometry["var_q"] > 0)
-            ref = float(np.median(geometry["var_q"][ok])) if ok.any() else 1.0
+            # the variance factor's reference: every valid pixel that has one, whatever its brightness (a
+            # pixel without photons has no gain, but its frames are formed like the others')
+            formed = valid & np.isfinite(geometry["var_q"]) & (geometry["var_q"] > 0)
+            ok = formed & np.isfinite(per_mean)
+        ref = float(np.median(geometry["var_q"][formed])) if formed.any() else 1.0
         gain = float(np.median(per_mean[ok])) if ok.any() else float("nan")
         return cls(layout=layout, model=model, mean=mean, tissue=tissue_rate(fill_missing(mean), model), valid=valid,
                    labeled=labeled_pixels(np.where(valid, mean, np.nan), threshold=limit), geometry=geometry,
@@ -316,6 +319,9 @@ class VirtualWindowDataset(Dataset):
         n = tp.n_frames
         sl = (slice(c.t_reach, c.t_reach + c.out_frames), slice(c.s_reach, c.s_reach + c.out_px),
               slice(c.s_reach, c.s_reach + c.out_px))
+        maps = trial["maps"]
+        mean_image = maps["mean"].astype(np.float32)
+        sd = np.sqrt(np.maximum(tp.gain * np.nan_to_num(mean_image), 1e-6))  # a frame's photon noise
         for _ in range(20):
             if c.edge_frac > 0 and rng.random() < c.edge_frac:
                 e = int(rng.integers(-c.edge_frames, c.edge_frames + 1))
@@ -331,15 +337,11 @@ class VirtualWindowDataset(Dataset):
                     a[ts - t0:te - t0] = trial[k][ts:te]
                 cut[k] = a
             weight = np.isfinite(cut["movie"]).astype(np.float32)
+            if c.sim_event_weight != 1:  # before the cut is accepted: events may leave it without loss
+                ev = _dilate_time(np.nan_to_num(cut["activity"]) > 0.5 * sd[None], c.event_margin)
+                weight *= np.where(ev, np.float32(c.sim_event_weight), np.float32(1.0))
             if weight[sl].mean() >= c.min_valid_fraction:
                 break
-        maps = trial["maps"]
-        mean_image = maps["mean"].astype(np.float32)
-        activity = np.nan_to_num(cut["activity"])
-        if c.sim_event_weight != 1:
-            sd = np.sqrt(np.maximum(tp.gain * np.nan_to_num(mean_image), 1e-6))
-            ev = _dilate_time(activity > 0.5 * sd[None], c.event_margin)
-            weight *= np.where(ev, np.float32(c.sim_event_weight), np.float32(1.0))
         mean_act = np.where(np.isfinite(mean_image), trial["mean_act"], np.nan)
         planes = {"mean_image": mean_image, "var_map": maps["var"], "varfac": trial["varfac"], "mean_act": mean_act,
                   "support": trial["support"], "labeled": trial["labeled"] & trial["valid"]}

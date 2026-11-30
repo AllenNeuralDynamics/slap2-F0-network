@@ -86,6 +86,26 @@ def test_template(tmp_path):
     assert abs(tp.tissue[6, 6] - 0.4) < 1e-9 and abs(tp.tissue[6, 20] - 0.04) < 1e-9
     assert tp.tissue[0, 0] > 0  # filled from its neighbours
     assert tp.labeled[6, 6] and not tp.labeled[6, 20] and not tp.labeled[0, 6]  # the dim part is not labeled
+    # the variance factor's reference does not depend on a pixel having a gain: pixels without photons (mean 0,
+    # no gain in a model without background) with another variance factor still count
+    with h5py.File(stats, "r+") as f:
+        mean = f["maps/mean"][...]
+        var_q = f["maps/var_q"][...]
+        dark = np.isfinite(mean)  # most of the valid pixels: columns 10 and up (the file holds cols, rows)
+        dark[:, :10] = False
+        mean[dark] = 0.0
+        var_q[dark] = 2.0
+        f["maps/mean"][...] = mean
+        f["maps/var_q"][...] = var_q
+    tp2 = VirtualTemplate.load(lay, stats)
+    dark2 = tp2.valid & (tp2.mean == 0)
+    assert dark2.sum() > 20 and tp2.model.background is None
+    assert np.isnan(tp2.model.gains(np.array([0.0]))["g2"][0])
+    want = np.median(np.where(dark2, 2.0, 0.5)[tp2.valid])
+    assert want == 2.0 and dark2[:, 10:].sum() == dark2.sum()  # the dark pixels set the reference
+    np.testing.assert_allclose(tp2.varfac[tp2.valid & ~dark2], 0.5 / want, rtol=1e-6)
+    np.testing.assert_allclose(tp2.varfac[dark2], 2.0 / want, rtol=1e-6)
+    assert abs(tp2.gain - 38.75) < 1e-6  # the gain is still that of the pixels with photons
     with h5py.File(stats, "r+") as f:
         f["maps/n_valid"][...] = 0
     with pytest.raises(ValueError, match="no pixel"):
@@ -195,6 +215,24 @@ def test_dataset_items(tmp_path):
                                  flip="none", events=EventConfig(density_factor=(1.0, 1.0)))
     lw = np.unique(np.concatenate([light[i]["weight"].numpy().ravel() for i in range(6)]))
     assert set(lw) <= {0.0, 0.25, 1.0} and 0.25 in lw
+    # events without loss: a cut that they leave without its share of loss is not accepted. Events fill the
+    # first half of a trial here, so the cuts come from the second half; without the events they come from both
+    strict = WindowConfig(out_frames=32, out_px=6, t_reach=8, s_reach=3, sim_event_weight=0.0, event_margin=2,
+                          min_valid_fraction=0.4)
+    loose = WindowConfig(out_frames=32, out_px=6, t_reach=8, s_reach=3, sim_event_weight=1.0, min_valid_fraction=0.4)
+    quiet = VirtualWindowDataset(files, strict, length=12, seed=7, per_trial=12, flip="none")
+    free = VirtualWindowDataset(files, loose, length=12, seed=7, per_trial=12, flip="none")
+    trial = quiet._trial(0)[1]
+    assert np.isfinite(trial["movie"][:, 3:9, 3:9]).mean() > 0.9  # a box with data
+    trial["activity"][:N_FRAMES // 2] = 1e6
+    trial["activity"][N_FRAMES // 2:] = 0
+    kept, moved = [], []
+    for i in range(12):
+        a, b = quiet[i], free[i]
+        kept.append(a["weight"].numpy()[8:40, 3:9, 3:9].mean())
+        moved.append(not np.array_equal(a["movie"].numpy(), b["movie"].numpy(), equal_nan=True))
+        assert set(np.unique(a["weight"].numpy())) <= {0.0, 1.0}
+    assert min(kept) >= 0.4 and any(moved) and not all(moved)
     flipped = VirtualWindowDataset([f + (stats,) for f in files], cfg, length=12, seed=3, per_trial=3, flip="both",
                                    events=EventConfig(density_factor=(1.0, 1.0)))
     for i in range(6):
