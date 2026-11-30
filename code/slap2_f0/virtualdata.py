@@ -96,6 +96,19 @@ def _same_trial(layout_file: Path, stats_file: Path) -> bool:
         return False
 
 
+def _no_photon_model(layout_file: Path, channel: int) -> Optional[str]:
+    """Why a layout file gives no photon model for ``channel`` (``PhotonModel.from_layout``), or None if it gives
+    one. A trial-path in which no pulses were measured has neither a burst library nor height histograms: the
+    noise of a virtual trial could not be drawn from it."""
+    try:
+        PhotonModel.from_layout(read_layout(layout_file), channel)
+    except KeyError as e:  # a file without the pulse statistics
+        return f"no {e.args[0]}"
+    except (OSError, IndexError, ValueError) as e:
+        return str(e) or type(e).__name__
+    return None
+
+
 def find_templates(found: dict, roots: Iterable, events: bool = True) -> tuple:
     """The templates of exported trials: for each trial with a statistics
     file (``regmaps.find_statistics``) its layout file and, for activity,
@@ -103,7 +116,9 @@ def find_templates(found: dict, roots: Iterable, events: bool = True) -> tuple:
 
     The layout file has the statistics file's stem (``<stem>_F0LAYOUT.h5``)
     and must be of the same registered trial (grid, frames, alignment
-    file). The candidates are the files under ``roots`` and the one beside
+    file) and hold pulses of the trial's channel (a photon model,
+    ``PhotonModel.from_layout``: a trial-path without any measured pulses
+    is no template). The candidates are the files under ``roots`` and the one beside
     the statistics file, whether it lies under ``roots`` or not. Of several
     the one in the statistics file's folder comes first, then the ones
     under a folder with its session token; a trial with more than one left
@@ -127,9 +142,9 @@ def find_templates(found: dict, roots: Iterable, events: bool = True) -> tuple:
         Trial file -> ``(layout file, statistics file, EventStats or None,
         channel)``, an entry of ``VirtualWindowDataset``'s ``templates``.
     report : list of str
-        One line per trial without a layout file, and one per export and
-        path whose event statistics could not be read (its templates have
-        no activity).
+        One line per trial without a layout file or without a photon
+        model in it, and one per export and path whose event statistics
+        could not be read (its templates have no activity).
     """
     index = index_layouts(roots)
     templates, report, stats_of = {}, [], {}
@@ -151,6 +166,10 @@ def find_templates(found: dict, roots: Iterable, events: bool = True) -> tuple:
         if len(cands) != 1:
             report.append(f"{fn}: {len(cands) or 'no'} layout file{'s' if len(cands) > 1 else ''} for "
                           f"{stats_file.name}")
+            continue
+        why = _no_photon_model(cands[0], int(rec["channel"]))
+        if why is not None:
+            report.append(f"{fn}: no photon model in {cands[0].name}, channel {int(rec['channel']) + 1} ({why})")
             continue
         ev = None
         ev_file = Path(fn).parent.parent / "event_statistics.json"
@@ -418,8 +437,11 @@ class VirtualWindowDataset(Dataset):
     def _template(self, i: int) -> VirtualTemplate:
         if i not in self._loaded:
             t = self.templates[i]
-            self._loaded[i] = VirtualTemplate.load(t[0], t[1], int(t[3]) if len(t) > 3 else self.channel,
-                                                   t[2] if len(t) > 2 else None)
+            try:
+                self._loaded[i] = VirtualTemplate.load(t[0], t[1], int(t[3]) if len(t) > 3 else self.channel,
+                                                       t[2] if len(t) > 2 else None)
+            except (OSError, KeyError, IndexError, ValueError) as e:  # name the file: the error surfaces in a worker
+                raise ValueError(f"template {t[0]}: {e}") from e
             while self.max_open > 0 and len(self._loaded) > self.max_open:
                 self._loaded.pop(next(iter(self._loaded)))
         return self._loaded[i]

@@ -392,10 +392,12 @@ def kind_data(args, shares: dict, train_files: list[Path], val_files: list[Path]
     found, templates = None, {}
     if roots:
         every = train_files + val_files + gfp_train + gfp_val
+        t0 = time.time()
         found, lines = find_statistics(every, roots)
         print(f"registration's statistics files for {len(found)} of {len(every)} trials"
               + (f"; the other {len(lines)} are left out" if lines else ""), flush=True)
         _report("no maps", lines)
+        print(f"statistics files paired in {time.time() - t0:.0f} s", flush=True)
         train_files, val_files, gfp_train, gfp_val = ([f for f in fl if str(f) in found]
                                                       for fl in (train_files, val_files, gfp_train, gfp_val))
     if "gfp" in shares and not gfp_train:
@@ -406,6 +408,7 @@ def kind_data(args, shares: dict, train_files: list[Path], val_files: list[Path]
             raise SystemExit("--shares virtual: virtual trials are rendered from registration's statistics files "
                              "(--regstats) and layout files (--layouts)")
         sensor = {str(f): found[str(f)] for f in train_files + val_files}
+        t0 = time.time()
         templates, lines = find_templates(sensor, _folders(getattr(args, "layouts", "")) or roots)
         n_train = sum(str(f) in templates for f in train_files)
         quiet = sum(t[2] is None for t in templates.values())
@@ -413,6 +416,7 @@ def kind_data(args, shares: dict, train_files: list[Path], val_files: list[Path]
               f"{len(templates) - n_train} of {len(val_files)} validation trials"
               + (f"; {quiet} without event statistics (no activity)" if quiet else ""), flush=True)
         _report("no template", lines)
+        print(f"templates found in {time.time() - t0:.0f} s", flush=True)
         if not n_train:
             raise SystemExit("--shares virtual: no training trial has a layout file (--layouts)")
     if ("real" in shares or not shares) and not train_files:

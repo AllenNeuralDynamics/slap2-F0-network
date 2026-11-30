@@ -3558,3 +3558,22 @@ An injection that stops because a source it placed cannot be calibrated (no data
 - **No statistics sidecars.** The Python exporter writes no `slap2_f0` stats sidecars, so training first computed every trial's statistics from the movies: 929 files in 2.5 h. That time also counts against a stage's `max_hours`, and cut the first smoke run's pretraining to one step. The statistics are now the data asset `f0v3_stats`, passed with `--stats_from`. New exports need sidecars or such an asset.
 - **Pushes from outside reach runs only after the IDE's listed changes are discarded.** This is true of the GPU capsule as of the stage capsule. Until the user did, a run used the old code (`unrecognized arguments: --activity_mask`).
 - **Checkpoint compatibility.** S7's checkpoints save `window.activity_mask`. Code older than #36 refuses them in `load_checkpoint`, even though the field only affects training. The GFP check used copies without it, to keep s6_ft's prediction code.
+
+## Next version, training: first probe with the three kinds on Code Ocean (2026-11-30)
+
+A short run of both stages with the statistics encoder (`--stats_width 24`, 30 steps each), from S7's pretrained checkpoint, on 30 training and 4 validation sessions (exports, registration assets for the statistics files, layout assets), S7's run and trial statistics, and a five-trial GFP copy: 105 data assets. Stage 1 `--shares gfp=0.4,virtual=0.6`, stage 2 `--shares real=0.5,virtual=0.25,gfp=0.25 --activity_mask`; `--regstats` and `--layouts` name the whole data folder.
+
+**What it showed before it stopped**
+- The 105 assets attach. Trial statistics of 929 files were read in 127 s (from the statistics asset).
+- Statistics files were paired with 921 of 939 trials. The five unpaired ones that the log lists are trials of 780125_2025-03-18, path 1: the best statistics file agrees with the export's mean image by r = 0.22 to 0.28 only, so that path's export and its registration asset are not of one registration. They are left out, as intended.
+- Templates for virtual trials: 796 of 796 training trials and 115 of 115 validation trials.
+- The checkpoint without the encoder starts the model with it: 394 tensors copied, 1 widened, 82 new; 499,460 parameters; window 718 frames by 102 by 102 pixels for a loss on 192 by 48 by 48.
+- It stopped at the first validation, in a loader worker: `PhotonModel.from_layout` raised "no pulses were measured" for one template. A layout file can hold no pulses for a channel (no burst library, empty height histograms), and the search for templates did not look.
+
+**Changed with this**
+- `find_templates` builds each layout's photon model once (`PhotonModel.from_layout`) and leaves a trial without one out of the templates, with a line of the report that names the file, the channel and the reason. The trial stays in the other kinds.
+- A template that fails to load in a worker now names its layout file in the error.
+- The time of the two pairing steps is printed (`statistics files paired in ... s`, `templates found in ... s`). The run took 38 minutes in all, the machine's start included, and ended at the first validation; the log accounts for 127 s of that (the trial statistics), so where the rest went is not known yet.
+
+**Not measured yet**: step time and memory with the encoder, and the wait for rendered virtual trials on 16 CPUs. The probe did not reach a training step.
+
