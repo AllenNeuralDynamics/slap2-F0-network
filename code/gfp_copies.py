@@ -71,15 +71,19 @@ COPIES = {
     "dense": {"rate_hz": 1.0, "sizes": SIZES, "n_sources": 150, "min_separation_px": 3.0},
     "dense_busy": {"rate_hz": 3.0, "sizes": SIZES, "n_sources": 150, "min_separation_px": 3.0},
     "small_busy": {"rate_hz": 3.0, "sizes": (0.25, 0.5, 1.0), "n_sources": 60, "min_separation_px": 6.0},
+    "sync": {"rate_hz": 1.0, "sizes": SIZES, "n_sources": 60, "min_separation_px": 6.0, "sync_share": 0.5},
 }
 """The copies made by default: event rate per source, size classes (drawn with equal weights), sources per path
 and their smallest distance. ``base`` is the setting of the ground-truth set 847983_inj with other sources and
 events. ``small`` and ``small_busy`` hold only events that add little to a bright source's mean, which the present
 networks take into the baseline (docs/plan.md, the leak by size). Every copy has its own seed (``--seed`` plus
-its place in this list, or its ``seed``). Events of different sources are independent: the injection tool has no
-synchronous events."""
+its place in this list, or its ``seed``). Events of different sources are independent, except in ``sync``, where
+about half of every source's events come at onsets common to all sources of the path (``sync_share``, GIAnT-Python
+from #83): activity in many sources at once, which pooling over the pixels of a frame could take for a change of
+the baseline."""
 
-KEYS = {"rate_hz", "sizes", "class_weights", "n_sources", "min_separation_px", "tau_s", "sigma_px", "seed"}
+KEYS = {"rate_hz", "sizes", "class_weights", "n_sources", "min_separation_px", "tau_s", "sigma_px", "seed",
+        "sync_share"}
 """What a copy's settings may hold (the injection tool's options of the same names)."""
 
 
@@ -99,7 +103,7 @@ def read_spec(path) -> dict:
 def inject_args(settings: dict, seed: int) -> list:
     """The injection tool's options for a copy's settings."""
     out = ["--seed", str(int(settings.get("seed", seed)))]
-    for key in ("rate_hz", "n_sources", "min_separation_px", "tau_s", "sigma_px"):
+    for key in ("rate_hz", "n_sources", "min_separation_px", "tau_s", "sigma_px", "sync_share"):
         if key in settings:
             out += ["--" + key.replace("_", "-"), str(settings[key])]
     for key in ("sizes", "class_weights"):

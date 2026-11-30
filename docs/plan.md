@@ -3438,7 +3438,7 @@ The training data of the kind `gfp`. A GFP recording has no activity, so events 
 
 The copies' raw data are deleted as each copy is finished. Kept per copy: the trial files, the truth file, the statistics files (the maps the network reads), and for the trials held out of training (4 and 5) the registered movies and alignment files, so that `tools/injection_invariance.py --inj <asset> --copy <copy> --orig orig` scores a trained network on new events. A trial that the export skips is listed in the copy's report and does not fail the copy, provided the export accounted for every trial-path; a step that ends abnormally fails it, and an original whose registration or layouts fail stops the recording with its log kept.
 
-**The copies (proposed; `COPIES` in `code/gfp_copies.py`, or a JSON file with `--gfp_spec`)**
+**The copies (proposed; `COPIES` in `code/gfp_copies.py`, or a JSON file with `--gfp_spec`)** (nine with `sync`, added after the first eight; the cost below is for eight)
 
 | copy | events per source | size classes | sources per path | smallest distance |
 |---|---|---|---|---|
@@ -3450,10 +3450,11 @@ The copies' raw data are deleted as each copy is finished. Kept per copy: the tr
 | `dense` | 1 Hz | 0.25-8 | 150 | 3 px |
 | `dense_busy` | 3 Hz | 0.25-8 | 150 | 3 px |
 | `small_busy` | 3 Hz | 0.25, 0.5, 1 | 60 | 6 px |
+| `sync` | 1 Hz, about half at onsets common to all sources | 0.25-8 | 60 | 6 px |
 
 - `base` has the settings of the ground-truth set `847983_inj` with other sources and events (every copy has its own seed, fixed by its place in the list). Sizes are the injection tool's (peaks in 200 Hz frames, in units of 25 raw counts); decay 24 ms and footprint width 1.33 px as before.
 - Rates and density span sparse to busy fields. `small` and `small_busy` hold only events that add little to a bright source's mean, which the present networks take into the baseline; `large` holds those the baseline over-corrects for. `small` and `large` also put other sizes on sources of the same brightness, which the size-or-brightness question above needs (scored on the held-out trials).
-- No synchronous events: the injection tool draws every source's events independently. Synchrony is in the virtual trials only.
+- `sync` has activity in many sources at once, which pooling over the pixels of a frame could take for a change of the baseline: about half of every source's events (0.53 at these settings) come at onsets common to all 60 sources of the path, with sizes of their own (`sync_share` 0.5; GIAnT-Python#83, dev 6ce6cd3, which the mode now checks out). In the other copies every source's events are independent.
 - All seven trials are injected in every copy; the loader holds trials 4 and 5 out (`--gfp_holdout 4,5`), so the same copies give the validation set and the held-out scores.
 
 **Training with them**: `slap2-f0 train ... --shares gfp=<share>,... --gfp_root <asset>/<session> --gfp_holdout 4,5 --regstats <asset>/<session>`. A trial file is paired with its statistics file by its `registrationStem` and its mean image; a copy's own file agrees exactly, the original's and other copies' less.

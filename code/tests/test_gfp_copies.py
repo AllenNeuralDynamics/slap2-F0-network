@@ -290,4 +290,7 @@ def test_seeds_do_not_depend_on_what_is_made():
     """A copy's seed is its place in the whole list, so making some copies again gives the same events."""
     assert gc.inject_args(gc.COPIES["busy"], 5)[:2] == ["--seed", "5"]
     assert gc.inject_args({"seed": 9, "rate_hz": 2.0}, 5) == ["--seed", "9", "--rate-hz", "2.0"]
-    assert list(gc.COPIES) == ["base", "sparse", "busy", "small", "large", "dense", "dense_busy", "small_busy"]
+    assert list(gc.COPIES) == ["base", "sparse", "busy", "small", "large", "dense", "dense_busy", "small_busy",
+                               "sync"]
+    assert "--sync-share 0.5" in " ".join(gc.inject_args(gc.COPIES["sync"], 1))
+    assert "--sync-share" not in " ".join(gc.inject_args(gc.COPIES["base"], 1))
