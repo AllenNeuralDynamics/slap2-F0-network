@@ -3206,3 +3206,16 @@ Fast residual motion is 20-250 ms, slow 1-10 s. With slow residual motion of 0.0
 - One mouse and two fields: the test should be repeated on the sensor sessions (their fast statistics then differ by the activity) and on new GFP sessions.
 
 **Cost**: a window takes about 14 s (render, maps and frame statistics of the recorded and the simulated movie); ten trials with two windows each 5 minutes on one process.
+
+## Raw-sample simulation: training windows from virtual trials (2026-11-29)
+
+`slap2_f0/virtualdata.py` turns virtual trials into training items. Not yet used by `train.py`.
+
+- **Template** (`VirtualTemplate.load`): one registered trial and path, from its layout file and registration's statistics file; with the event statistics of its path it has activity. The statistics file's mean image becomes the tissue; valid pixels have data in more than two thirds of the frames; the scale is the median of the mean image over them, as for an exported trial. No movie is read.
+- **A virtual trial at a window's pixels** (`virtual_trial`): the scene (drift, slow residual motion), the sources, the render and the trial's maps (`trialmaps`, gains measured on the render's samples). The window may reach beyond the registered grid (NaN there).
+- **Items** (`VirtualWindowDataset`): the fields of `data.WindowDataset`'s items, so that one model can be trained on both kinds, plus the trial's maps `slow_rel`, `fast_rel`, `fast_skew_rel` and `var_ph`. The target is the noise-free baseline; `noisy`, the noise head's target, is the baseline's photons alone, so the noise head learns the variance of the movie without events (where `movie - activity` holds the events' own photon noise). `mean_image` and `var_map` are the virtual trial's own; `varfac` is the statistics file's `var_q` over its median; `gain` is the photon variance per unit mean of a frame value, median over the template's valid pixels.
+- **One render for several items.** The maps are a trial's, so the whole trial is rendered at the window's pixels, and `per_trial` consecutive items (3 by default) cut their frames from one render; an item depends on the seed and its index only.
+
+On GFP 847983 (trial 1, path 1; window of 718 frames x 96 x 96 px, loss region 192 x 48 x 48): a template loads in 4 s; an item with a new render takes 15 s, the next two 0.2 s each (5 s per item on average, against 2.4 s for the template simulator). The template's gain is 8.1 raw units (the network's own estimate for that trial was 7.8); the item's `var_map` over `gain x mean_image` has a median of 1.00.
+
+**Not yet there**: the same maps for real windows (from their trial's statistics file, cropped to the export's box); fixed fractions per kind and session; the training script's use of the new kind.

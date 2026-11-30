@@ -1,0 +1,349 @@
+"""Training windows from virtual trials (``virtual``, ``rawsim``).
+
+A template is one registered trial and imaging path: its layout file
+(``<stem>_F0LAYOUT.h5``: the raster, the frame lines, the registration's
+motion and the photon model), registration's statistics of it
+(``<stem>_REGSTATS-80Hz.h5``: the mean image, which becomes the tissue, the
+valid frames per pixel, and the terms of the photon-noise expectations) and,
+for activity, the event statistics of its path. No movie is needed.
+
+A virtual trial is rendered whole at a window's pixels: the maps that the
+network sees (``trialmaps``) are those of a trial, as registration computes
+them for a recording, not of a window. ``VirtualWindowDataset`` therefore
+renders one virtual trial for every ``per_trial`` consecutive items and cuts
+each item's frames from it; consecutive items go to one worker, which keeps
+the last render.
+
+An item has the fields of ``data.WindowDataset``'s, so that a model can be
+trained on both kinds, with these meanings:
+
+``movie``        all photons
+``target``       the noise-free baseline (``truth``)
+``noisy``        the baseline's photons alone (``quiet``): the noise head then
+                 learns the variance of the movie without events, where
+                 ``movie - activity`` holds the events' own photon noise
+``weight``       1 where the movie has data
+``mean_image``, ``var_map``   the virtual trial's own mean and variance
+``varfac``       the statistics file's ``var_q`` (the frame formation's
+                 variance per unit gain, which ``varFacDS`` measures) over
+                 its median on the valid pixels
+``gain``         the photon variance per unit mean of a frame value, median
+                 over the template's valid pixels
+``scale``        the template's (median of its mean image on valid pixels)
+``mean_act``, ``support``, ``labeled``   the mean of the noise-free activity,
+                 the pixels inside a source's footprint, the field's labeled
+                 pixels
+
+and, new, the trial's normalised maps ``slow_rel``, ``fast_rel``,
+``fast_skew_rel`` and the photon variance of a frame value ``var_ph``
+(``trialmaps.trial_maps``, gains measured on the render's samples).
+
+Orientation: rows and columns of the registered grid, as registration's
+statistics and the exports have them.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Optional, Sequence
+
+import numpy as np
+import torch
+from torch.utils.data import Dataset
+
+from .data import WindowConfig, _dilate_time
+from .rawsim import FrameEngine, PhotonModel, read_layout
+from .trialmaps import GEOMETRY, gain_curves, read_maps, trial_maps
+from .virtual import (EventConfig, EventStats, SceneConfig, draw_scene, draw_sources, labeled_pixels, labeled_threshold,
+                      render, tissue_rate)
+
+MAPS = ("slow_rel", "fast_rel", "fast_skew_rel", "var_ph")
+"""The trial maps that an item carries beside ``data.WindowDataset``'s fields."""
+
+
+def fill_missing(image: np.ndarray) -> np.ndarray:
+    """``image`` with its NaN pixels filled from their valid neighbours,
+    outwards (0 if nothing is valid)."""
+    out = np.array(image, dtype=np.float64)
+    for _ in range(max(out.shape)):
+        bad = ~np.isfinite(out)
+        if not bad.any() or bad.all():
+            break
+        pad = np.pad(out, 1, constant_values=np.nan)
+        near = np.stack([pad[1 + dr:1 + dr + out.shape[0], 1 + dc:1 + dc + out.shape[1]]
+                         for dr in (-1, 0, 1) for dc in (-1, 0, 1)])
+        ok = np.isfinite(near)
+        n = ok.sum(0)
+        mean = np.where(ok, near, 0).sum(0) / np.maximum(n, 1)
+        out[bad & (n > 0)] = mean[bad & (n > 0)]
+    return np.nan_to_num(out)
+
+
+def _crop(a: np.ndarray, box: Sequence[int], fill=np.nan) -> np.ndarray:
+    """``a[r0:r1, c0:c1]`` of a box that may reach beyond the array (``fill``
+    there)."""
+    r0, r1, c0, c1 = box
+    out = np.full((r1 - r0, c1 - c0), fill, dtype=a.dtype if a.dtype != bool else bool)
+    rs, re, cs, ce = max(r0, 0), min(r1, a.shape[0]), max(c0, 0), min(c1, a.shape[1])
+    if rs < re and cs < ce:
+        out[rs - r0:re - r0, cs - c0:ce - c0] = a[rs:re, cs:ce]
+    return out
+
+
+@dataclass
+class VirtualTemplate:
+    """What virtual trials of one registered trial and path are made from.
+
+    layout : the layout file's contents.
+    model : its photon model.
+    mean : ``(rows, cols)`` the recording's mean image on the registered grid
+        (raw units; NaN where not imaged).
+    tissue : the same as photon events per sample, without NaN (``tissue_rate``
+        of the mean, missing pixels filled from their neighbours).
+    valid : pixels with data in more than ``1 - nan_thresh`` of the frames.
+    labeled : the field's labeled pixels (``labeled_threshold`` of the mean).
+    geometry : registration's geometry terms (``trialmaps.GEOMETRY``).
+    varfac : ``var_q`` over its median on the valid pixels.
+    scale, gain : the trial's scale and photon gain (module docstring).
+    frame_hz, line_period_s : the frame rate and the seconds per line.
+    events : the event statistics of the path (None: no activity).
+    name : for messages.
+    """
+
+    layout: dict
+    model: PhotonModel
+    mean: np.ndarray
+    tissue: np.ndarray
+    valid: np.ndarray
+    labeled: np.ndarray
+    geometry: dict
+    varfac: np.ndarray
+    scale: float
+    gain: float
+    frame_hz: float
+    line_period_s: float
+    events: Optional[EventStats] = None
+    name: str = ""
+    n_frames: int = field(default=0)
+
+    @classmethod
+    def load(cls, layout_file, stats_file, channel: int = 0, events: Optional[EventStats] = None,
+             nan_thresh: float = 0.33) -> "VirtualTemplate":
+        """From a trial's layout file and statistics file."""
+        layout = read_layout(layout_file)
+        at = layout["attrs"]
+        model = PhotonModel.from_layout(layout, channel)
+        maps = read_maps(stats_file, ("mean", "n_valid") + GEOMETRY, channel)
+        mean = maps["mean"]
+        n_frames = int(np.asarray(layout["frames/lines"]).size)
+        valid = np.isfinite(mean) & (np.nan_to_num(maps["n_valid"]) > (1 - nan_thresh) * n_frames)
+        if not valid.any():
+            raise ValueError(f"{stats_file}: no pixel has data in {1 - nan_thresh:.0%} of the frames")
+        geometry = {k: maps[k] for k in GEOMETRY}
+        limit = labeled_threshold(np.where(valid, mean, np.nan))
+        g = model.gains(np.nan_to_num(mean))
+        with np.errstate(invalid="ignore"):
+            per_mean = g["g2"] * geometry["var_q"] + 2 * g["c2"] * geometry["var_qa"]
+            ok = valid & np.isfinite(per_mean) & (geometry["var_q"] > 0)
+            ref = float(np.median(geometry["var_q"][ok])) if ok.any() else 1.0
+        gain = float(np.median(per_mean[ok])) if ok.any() else float("nan")
+        return cls(layout=layout, model=model, mean=mean, tissue=tissue_rate(fill_missing(mean), model), valid=valid,
+                   labeled=labeled_pixels(np.where(valid, mean, np.nan), threshold=limit), geometry=geometry,
+                   varfac=(geometry["var_q"] / ref).astype(np.float32), scale=float(np.median(mean[valid])), gain=gain,
+                   frame_hz=float(at.get("align_hz", 80.0)), line_period_s=float(at["line_period_s"]), events=events,
+                   name=Path(str(layout_file)).name, n_frames=n_frames)
+
+
+def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, events: EventConfig,
+                  rng: np.random.Generator) -> dict:
+    """One virtual trial at the pixels of ``box`` (rows ``r0:r1`` and columns
+    ``c0:c1`` of the registered grid; it may reach beyond the grid).
+
+    Returns
+    -------
+    dict
+        ``movie``, ``quiet``, ``truth``, ``activity``: ``(frames, rows,
+        cols)`` float32 in raw units, NaN where the registered movie has no
+        data and beyond the grid; ``maps``: the trial's maps
+        (``trialmaps.trial_maps``) on the box; ``support``, ``labeled``,
+        ``valid`` ``(rows, cols)`` bool; ``varfac`` ``(rows, cols)``;
+        ``sources``: how many sources were drawn.
+    """
+    shape = tp.mean.shape
+    inner = (max(box[0], 0), min(box[1], shape[0]), max(box[2], 0), min(box[3], shape[1]))
+    size = (box[1] - box[0], box[3] - box[2])
+    out = {"sources": 0, "labeled": _crop(tp.labeled, box, False), "valid": _crop(tp.valid, box, False),
+           "varfac": _crop(tp.varfac, box), "support": np.zeros(size, dtype=bool)}
+    empty = np.full((tp.n_frames,) + size, np.nan, dtype=np.float32)
+    if inner[0] >= inner[1] or inner[2] >= inner[3]:
+        out.update({k: empty.copy() for k in ("movie", "quiet", "truth", "activity")})
+        out["maps"] = {k: np.full(size, np.nan) for k in MAPS + ("mean", "var")}
+        return out
+    eng = FrameEngine(tp.layout, inner, upstream=tp.model.reach)
+    area = eng.tissue_area()
+    pad = max(0, -area[0], -area[2], area[1] - shape[0], area[3] - shape[1])
+    grid = np.pad(tp.tissue, pad, mode="edge")  # motion can show tissue just beyond the grid: its edge, held
+    tissue = grid[area[0] + pad:area[1] + pad, area[2] + pad:area[3] + pad]
+    origin = (area[0], area[2])
+    made = draw_scene(eng, tissue, scene, tp.frame_hz, rng)
+    sources = []
+    if tp.events is not None:
+        act = draw_sources(eng, tissue, origin, tp.events, events, tp.line_period_s, rng,
+                           labeled=_crop(tp.labeled, area, False))
+        sources = act["sources"]
+        support = np.zeros(shape, dtype=bool)
+        for src in sources:  # the pixels inside a footprint: above a tenth of its peak
+            peak = float(src.footprint.max())
+            if peak <= 0:
+                continue
+            rows, cols = np.nonzero(src.footprint > 0.1 * peak)
+            rows, cols = rows + src.origin[0], cols + src.origin[1]
+            ok = (rows >= 0) & (rows < shape[0]) & (cols >= 0) & (cols < shape[1])
+            support[rows[ok], cols[ok]] = True
+        out["support"] = _crop(support, box, False)
+        out["sources"] = len(sources)
+    got = render(eng, tp.model, made["images"], origin, made["courses"], sources, made["residual"], rng,
+                 keep_samples=True)
+    geometry = {k: _crop(v, inner) for k, v in tp.geometry.items()}
+    maps = trial_maps(got["movie"], geometry, gain_curves(got["samples"], eng.photon_next))
+    place = (slice(None), slice(inner[0] - box[0], inner[1] - box[0]), slice(inner[2] - box[2], inner[3] - box[2]))
+    for k in ("movie", "quiet", "truth", "activity"):
+        full = empty.copy()
+        full[place] = got[k]
+        out[k] = full
+    out["maps"] = {}
+    for k in MAPS + ("mean", "var"):
+        full = np.full(size, np.nan)
+        full[place[1:]] = maps[k]
+        out["maps"][k] = full
+    return out
+
+
+class VirtualWindowDataset(Dataset):
+    """Each item is a window of a virtual trial; ``per_trial`` consecutive
+    items share one virtual trial (module docstring).
+
+    Parameters
+    ----------
+    templates : sequence
+        ``(layout file, statistics file)`` or ``(layout file, statistics
+        file, EventStats)`` per trial and path.
+    cfg : data.WindowConfig
+        The window's size and reach, ``min_valid_fraction``,
+        ``sim_event_weight``, ``event_margin``, ``edge_frac`` and
+        ``edge_frames``.
+    length, seed : int
+        Items, and the seed of their draws (an item depends on ``seed`` and
+        its index only).
+    scene, events : SceneConfig, EventConfig
+        How the baseline and the activity are drawn.
+    per_trial : int
+        Items cut from one virtual trial.
+    flip : str
+        "rows" (default), "both" or "none", as ``data.WindowDataset``.
+    max_open : int
+        Templates a worker keeps loaded (a few tens of MB each).
+    """
+
+    def __init__(self, templates, cfg: WindowConfig, length: int = 10000, seed: int = 0,
+                 scene: Optional[SceneConfig] = None, events: Optional[EventConfig] = None, per_trial: int = 3,
+                 flip: str = "rows", max_open: int = 8, channel: int = 0):
+        self.templates = [tuple(t) for t in templates]
+        if not self.templates:
+            raise ValueError("no templates")
+        if flip not in ("rows", "both", "none"):
+            raise ValueError(f"flip must be rows, both or none, not {flip!r}")
+        self.cfg, self.length, self.seed = cfg, int(length), int(seed)
+        self.scene = scene or SceneConfig()
+        self.events = events or EventConfig()
+        self.per_trial, self.flip, self.max_open, self.channel = max(int(per_trial), 1), flip, int(max_open), channel
+        self._loaded: dict = {}
+        self._last: tuple = (None, None)
+
+    def __len__(self) -> int:
+        return self.length
+
+    def _template(self, i: int) -> VirtualTemplate:
+        if i not in self._loaded:
+            t = self.templates[i]
+            self._loaded[i] = VirtualTemplate.load(t[0], t[1], self.channel, t[2] if len(t) > 2 else None)
+            while self.max_open > 0 and len(self._loaded) > self.max_open:
+                self._loaded.pop(next(iter(self._loaded)))
+        return self._loaded[i]
+
+    def _trial(self, group: int):
+        """The virtual trial that the items of ``group`` share."""
+        if self._last[0] == group:
+            return self._last[1]
+        rng = np.random.default_rng((self.seed, group, 0))
+        c = self.cfg
+        ns = c.out_px + 2 * c.s_reach
+        tp = self._template(int(rng.integers(len(self.templates))))
+        rows, cols = np.nonzero(tp.valid)  # centred on a valid pixel, where the data are
+        k = int(rng.integers(rows.size))
+        r0, c0 = int(rows[k]) - ns // 2, int(cols[k]) - ns // 2
+        trial = virtual_trial(tp, (r0, r0 + ns, c0, c0 + ns), self.scene, self.events, rng)
+        self._last = (group, (tp, trial))
+        return self._last[1]
+
+    def __getitem__(self, idx: int) -> dict:
+        c = self.cfg
+        tp, trial = self._trial(idx // self.per_trial)
+        rng = np.random.default_rng((self.seed, idx, 1))
+        nt = c.out_frames + 2 * c.t_reach
+        n = tp.n_frames
+        sl = (slice(c.t_reach, c.t_reach + c.out_frames), slice(c.s_reach, c.s_reach + c.out_px),
+              slice(c.s_reach, c.s_reach + c.out_px))
+        for _ in range(20):
+            if c.edge_frac > 0 and rng.random() < c.edge_frac:
+                e = int(rng.integers(-c.edge_frames, c.edge_frames + 1))
+                t0 = e if rng.random() < 0.5 else n - c.out_frames + e
+            else:
+                t0 = int(rng.integers(-c.out_frames // 2, n - c.out_frames // 2))
+            t0 -= c.t_reach
+            ts, te = max(t0, 0), min(t0 + nt, n)
+            cut = {}
+            for k in ("movie", "quiet", "truth", "activity"):
+                a = np.full((nt,) + trial[k].shape[1:], np.nan, dtype=np.float32)
+                if ts < te:
+                    a[ts - t0:te - t0] = trial[k][ts:te]
+                cut[k] = a
+            weight = np.isfinite(cut["movie"]).astype(np.float32)
+            if weight[sl].mean() >= c.min_valid_fraction:
+                break
+        maps = trial["maps"]
+        mean_image = maps["mean"].astype(np.float32)
+        activity = np.nan_to_num(cut["activity"])
+        if c.sim_event_weight != 1:
+            sd = np.sqrt(np.maximum(tp.gain * np.nan_to_num(mean_image), 1e-6))
+            ev = _dilate_time(activity > 0.5 * sd[None], c.event_margin)
+            weight *= np.where(ev, np.float32(c.sim_event_weight), np.float32(1.0))
+        has = np.isfinite(trial["movie"])  # the mean of the activity over the trial's frames with data
+        count = has.sum(0)
+        mean_act = np.where(has, trial["activity"], 0).sum(0, dtype=np.float64) / np.maximum(count, 1)
+        mean_act = np.where((count > 0) & np.isfinite(mean_image), mean_act, np.nan)
+        planes = {"mean_image": mean_image, "var_map": maps["var"], "varfac": trial["varfac"], "mean_act": mean_act,
+                  "support": trial["support"], "labeled": trial["labeled"] & trial["valid"]}
+        planes.update({k: maps[k] for k in MAPS})
+        if self.flip != "none":
+            axes = [ax for ax in ((1, 2) if self.flip == "both" else (1,)) if rng.random() < 0.5]
+            if axes:
+                cut = {k: np.ascontiguousarray(np.flip(v, axes)) for k, v in cut.items()}
+                weight = np.ascontiguousarray(np.flip(weight, axes))
+                planes = {k: np.ascontiguousarray(np.flip(v, [ax - 1 for ax in axes])) for k, v in planes.items()}
+        s = np.float32(tp.scale)
+        target, noisy = cut["truth"], cut["quiet"]
+        item = {
+            "movie": torch.from_numpy(cut["movie"]),
+            "scale": torch.tensor(s),
+            "gain": torch.tensor(np.float32(tp.gain)),
+            "target": torch.from_numpy(np.nan_to_num(target / s).astype(np.float32)),
+            "noisy": torch.from_numpy(np.nan_to_num(noisy / s).astype(np.float32)),
+            "weight": torch.from_numpy((weight * np.isfinite(target) * np.isfinite(noisy)).astype(np.float32)),
+            "support": torch.from_numpy(planes["support"].astype(np.uint8)),
+            "labeled": torch.from_numpy(planes["labeled"].astype(np.uint8)),
+        }
+        for k in ("mean_image", "var_map", "varfac", "mean_act") + MAPS:
+            item[k] = torch.from_numpy(np.asarray(planes[k], dtype=np.float32))
+        return item

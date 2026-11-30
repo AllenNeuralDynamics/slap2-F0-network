@@ -42,6 +42,7 @@ import numpy as np
 
 from slap2_f0.rawsim import FrameEngine, PhotonModel, read_layout
 from slap2_f0.virtual import render, tissue_rate
+from slap2_f0.virtualdata import fill_missing  # noqa: F401
 
 WINDOW = 65
 LAGS = 8
@@ -78,23 +79,6 @@ def densest_box(path, n_channels, channel, size):
     count = cs[size_r:, size_c:] - cs[:-size_r, size_c:] - cs[size_r:, :-size_c] + cs[:-size_r, :-size_c]
     r0, c0 = np.unravel_index(int(np.argmax(count)), count.shape)
     return int(r0), int(r0) + size_r, int(c0), int(c0) + size_c
-
-
-def fill_missing(image):
-    """``image`` with its NaN pixels filled from their valid neighbours, outwards (0 if nothing is valid)."""
-    out = np.array(image, dtype=np.float64)
-    for _ in range(max(out.shape)):
-        bad = ~np.isfinite(out)
-        if not bad.any() or bad.all():
-            break
-        pad = np.pad(out, 1, constant_values=np.nan)
-        near = np.stack([pad[1 + dr: 1 + dr + out.shape[0], 1 + dc: 1 + dc + out.shape[1]]
-                         for dr in (-1, 0, 1) for dc in (-1, 0, 1)])
-        ok = np.isfinite(near)
-        n = ok.sum(0)
-        mean = np.where(ok, near, 0).sum(0) / np.maximum(n, 1)
-        out[bad & (n > 0)] = mean[bad & (n > 0)]
-    return np.nan_to_num(out)
 
 
 def fast_part(x, valid):
