@@ -28,7 +28,8 @@ training) are kept for the original and every copy, so that ``tools/injection_in
 --copy <copy> --orig orig`` runs on them; the other movies and alignment files (0.1-0.2 GB each) and the copies'
 raw data are deleted as each copy is finished. The work is done in
 ``--scratch`` and only these files are moved to OUT, so the trial tables' own folders (``datadr``, ``savedr``) are
-those of the run, not of the asset.
+those of the run, not of the asset. A folder ``OUT/<session>/<copy>`` (or ``orig``) of an earlier run is replaced by
+the copy made now.
 
 For training: ``slap2-f0 train ... --shares gfp=<share>,... --gfp_root OUT/<session> --gfp_holdout 4,5 --regstats
 OUT/<session>`` (the copies' statistics files are paired with their trial files by name and mean image).
@@ -39,6 +40,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -116,6 +118,19 @@ def _run(cmd: list, log: Path, steps: list, name: str, env=None) -> bool:
     return code == 0
 
 
+def export_trials(log_text: str) -> tuple:
+    """What ``giant export-f0-injected`` said of each trial in the last export of a copy's log: the number it
+    wrote and those it skipped, ``[{"path", "trial", "reason"}]``."""
+    last = log_text.rsplit("export-f0-injected ", 1)[-1]  # after the command line of the last export
+    written, skipped = 0, []
+    for m in re.finditer(r"^\[export-f0-injected\] \S+ path (\d+) trial (\d+) \(original \d+\): (.*)$", last, re.M):
+        if re.fullmatch(r"\d+ frames", m.group(3).strip()):
+            written += 1
+        else:
+            skipped.append({"path": int(m.group(1)), "trial": int(m.group(2)), "reason": m.group(3).strip()})
+    return written, skipped
+
+
 def _stems(moco: Path) -> list:
     return sorted(p.name[: -len("_ALIGNMENTDATA.h5")] for p in Path(moco).glob("*_ALIGNMENTDATA.h5"))
 
@@ -143,6 +158,15 @@ def publish_moco(moco: Path, dest: Path, keep_trials: set) -> dict:
     return counts
 
 
+def good_copies(folder: Path) -> list:
+    """The copies in a recording's results folder that were made without an error, of this run or earlier ones."""
+    out = []
+    for info in sorted(Path(folder).glob("*/copy.json")):
+        if not json.loads(info.read_text()).get("error"):
+            out.append(info.parent.name)
+    return out
+
+
 def run_original(name: str, raw: Path, work: Path, device: str, max_duration_s: float) -> dict:
     """Trial table, registration with online compensation and layouts of the original, in ``work``."""
     work.mkdir(parents=True, exist_ok=True)
@@ -163,8 +187,9 @@ def run_copy(label: str, settings: dict, seed: int, orig: Path, work: Path, dest
              trials: str, keep_trials: set, giant_ref: str) -> dict:
     """One copy: inject, register, compare, export; its files moved to ``dest`` and the rest deleted."""
     t0 = time.time()
-    if work.exists():
-        shutil.rmtree(work)
+    for old in (work, dest):  # this run makes the copy anew: nothing of an earlier one is counted or kept
+        if old.exists():
+            shutil.rmtree(old)
     work.parent.mkdir(parents=True, exist_ok=True)
     dest.mkdir(parents=True, exist_ok=True)
     log, steps = dest / "copy.log", []
@@ -180,9 +205,16 @@ def run_copy(label: str, settings: dict, seed: int, orig: Path, work: Path, dest
                             "--device", device] + (["--giant-ref", giant_ref] if giant_ref else [])),
     )
     for step, cmd in stages:
-        if not _run(cmd, log, steps, step):
-            rep["error"] = f"{step} failed (exit {steps[-1]['exit_code']}); see copy.log"
-            break
+        if _run(cmd, log, steps, step):
+            continue
+        if step == "export" and steps[-1]["exit_code"] == 1:
+            # the command exits 1 when it skipped a trial (one without valid pixels, say) and wrote the others:
+            # a per-trial report, unless it said nothing of any trial
+            written, rep["skipped"] = export_trials(log.read_text(errors="replace"))
+            if written and rep["skipped"]:
+                continue
+        rep["error"] = f"{step} failed (exit {steps[-1]['exit_code']}); see copy.log"
+        break
     rep["steps"] = steps
     rep["trial_files"] = len(list((dest / "f0_export").glob("Path*/trial_*.h5")))
     if "error" not in rep and rep["trial_files"] == 0:
@@ -215,9 +247,12 @@ def run_session(name: str, raw: Path, out: Path, scratch: Path, copies: dict, se
                            args.trials, keep, env_info.get("giant_python_commit", ""))
             rep["copies"].append(one)
             why = f" ({one['error']})" if one.get("error") else ""
-            print(f"{name} {label}: {one['trial_files']} trial files, {one['seconds']:.0f} s{why}", flush=True)
+            left = f", {len(one['skipped'])} trial(s) skipped" if one.get("skipped") else ""
+            print(f"{name} {label}: {one['trial_files']} trial files{left}, {one['seconds']:.0f} s{why}", flush=True)
         # the original's files last: the copies read its registration where it was made
         dest = out / name / "orig"
+        if dest.exists():
+            shutil.rmtree(dest)
         dest.mkdir(parents=True, exist_ok=True)
         for small in ("trial_table.h5", "orig.log"):
             if (work / "orig" / small).is_file():
@@ -229,7 +264,7 @@ def run_session(name: str, raw: Path, out: Path, scratch: Path, copies: dict, se
               "layout": "orig/motion_correction (statistics, layouts; movies and alignment files of the kept "
                         "trials); <copy>/f0_export/Path<k>/trial_<NNN>.h5 (kind gfp_injected), <copy>/"
                         "injection_truth.h5, <copy>/motion_correction (statistics; kept trials), <copy>/copy.json",
-              "copies": [c["copy"] for c in rep["copies"] if not c.get("error")],
+              "copies": good_copies(out / name),
               "kept_movie_trials": sorted(keep), "online_compensation": True, **env_info}
     (out / name / "stage_asset.json").write_text(json.dumps(record, indent=1))
     return rep

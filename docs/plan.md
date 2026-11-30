@@ -3376,6 +3376,7 @@ A recording and its copy with injected events (GIAnT-Python's injection tool, wi
 | GFP 847983, s4_ctrl | | +0.80 | +0.51 | +0.05 | -0.51 | -0.49 |
 
 - Activity that adds less than about 2% to a source's mean is taken into the baseline almost whole; above 4-8% the baseline of the copy is lower than the original's (by 16-27% of the injected activity for s6_ft, 50% for the S4 models). A pooled leak near zero is the sum of the two.
+- **Size or brightness.** Every source gets the same events, so a source's relative size is fixed by its brightness and the classes cannot tell the two apart. Per source and trial the leak's rank correlation is -0.88 with the relative size, +0.87 with the brightness and -0.10 with the absolute size on 780125 (-0.54, +0.47 and -0.24 on GFP). At about the same absolute size the dim third of the sources is at -0.1 to -0.3 on both recordings and the bright third at +0.94 to +0.97 on 780125 and +0.02 to +0.49 on GFP. Within the middle and bright thirds the leak falls as the absolute size grows (780125 middle +0.80 to +0.26, GFP bright +0.49 to +0.02), so size counts at a given brightness; at the same relative size (4-8%) 780125's dim third is at -0.10 and its middle third at +0.37, so brightness counts at a given relative size. Copies with other sizes on the same sources separate them (the `small` and `large` GFP copies below, on the held-out trials).
 - The size here is the events' mean over the trial at the source (1 Hz, 24 ms decay: a mean of 1% is events that average about 40% of the baseline at their peak, before the frames' smoothing). Every source gets the same events, so the small classes are the bright sources, not rare events.
 - The two recordings differ in the 2-8% classes (780125 +0.73 and +0.23; GFP +0.22 and -0.24). Whether that is the sensor's own activity, the brightness, or the registration (780125 was not compensated) is not known from one recording of each.
 - The held-out GFP trials 4 and 5 alone show the same course for s6_ft (+0.78, +0.54, +0.26, -0.23, -0.27 from 0.5-1% up; 4, 15, 48, 82 and 68 sources).
@@ -3419,7 +3420,45 @@ All future exports register with online compensation (`giant register --compensa
 - *The definition* (synthetic raster, offsets switching every 15-40 lines, whole frame and three windows, one of them at a corner): the engine's frames equal a direct evaluation, missing pixels included; with the offsets ignored they differ.
 - *A still brain under a switching correction* gives any image back exactly; a brain that moves smoothly gives a plane back with the error of the same raster without compensation (the motion's change within a frame's kernel). Samples taken as if the frames' shifts were the motion are wrong where the correction had switched.
 - *Recorded data* (GFP 847983 registered with compensation; trial 1 path 1: x offsets -9 to 3, y 0 to 4, 273 changes of the frames' own offset; trial 4 path 2: 565 changes). With the recording's own samples the engine reproduces the registered movie: whole window of trial 1 path 1 (885 frames, 539 of them at a change), and the densest 96 x 96 px window of both trial-paths (2 315 and 460 of the windows' slots have their own pixel outside): identical missing pixels, largest difference 6e-5 to 8e-5 raw units (relative 4e-6 to 7e-6). Ignoring the offsets changes the frames by 2.7-4.5 raw units on average.
+- *A second recording* (sensor session 780125, six trials registered with compensation; 122 and 179 lines per cycle, x offsets -1 to 11 and -9 to 0, y -10 to 2 and 0 to 4, 542 and 353 switches in a trial): the densest 96 x 96 px window of trial 1 path 1 (960 frames, 638 at a change) and of trial 3 path 2 (876, 529) equal the registered movie, with identical missing pixels and a largest relative difference of 7e-6 and 4e-6. Ignoring the offsets changes the frames by 13 and 2.2 raw units on means of 192 and 11.
 - *The sign of the motion, on the recording.* Between consecutive frames the shift changes by a median of 0.66-0.71 px where the frames' own offset changed and 0.08-0.11 px elsewhere; the shift plus the offset changes by 0.08-0.13 px at the changes, as elsewhere. Per line, the motion steps by up to 4 px and the motion plus the line's offset by at most 0.02 px.
 - *Virtual trials from compensated layouts* (`tools/virtual_match.py`, the ten trial-paths, two windows each, 52 000 pixels, default scene): area under the ROC curve of all statistics together 0.545, as for the registration without compensation (0.55). `slow_rel` is higher in a compensated registration (recorded +0.09 to +0.23 by brightness, against -0.03 to +0.12 without) and the virtual trials follow it (+0.07 to +0.22; areas 0.50-0.52). What still tells them apart is the row correlation at bright pixels (0.391 against 0.414; areas 0.60-0.67 above 15 raw units), as before. A window takes about 18 s with other jobs running (14 s before on a quiet machine).
 
-**Not covered.** Invalid samples are still not reproduced (none in the checked trials). The matching was run on one mouse.
+- *A sensor session through the same tool* (780125 with compensation, twelve trial-paths, 103 000 pixels; the virtual trials have no activity, the recording has): area 0.69 for all statistics together. Between 2 and 5 raw units (38 000 pixels) no statistic tells them apart (areas 0.50-0.52). Above 15 raw units the recording has what activity adds: `slow_rel` +0.51 to +0.68 against +0.16 to +0.23, `var_rel` +0.05 to +0.08 against 0.00, higher correlations between frames and with the neighbouring pixels (areas 0.6-0.78). Below 2 raw units (8 000 pixels) the recording's fast variance and skewness lie below the simulation's (`var_rel` -0.05 against 0.00, `fast_skew_rel` -0.96 against -0.45), which the GFP recording did not show. The comparison with events in the virtual trials, drawn from the session's own statistics, is still to do.
+
+**Not covered.** Invalid samples are still not reproduced (none in the checked trials). Without activity the matching was run on one mouse (GFP).
+
+## Next version, data: GFP training copies (`code/run --mode gfp_copies`) (2026-11-30)
+
+The training data of the kind `gfp`. A GFP recording has no activity, so events injected into a copy of its raw samples are known exactly: the copy's movie less the injected activity is the true event-free movie, under the recording's own noise, motion and sampling. The injected events can be redrawn without limit; the recording under them stays two fields of one mouse (847983, seven trials of 28 s on each path). `code/gfp_copies.py`, `code/tests/test_gfp_copies.py`; nothing has been run on Code Ocean.
+
+**What the mode does**, for every GFP recording attached to the capsule:
+1. the original: trial table, registration with online compensation (as all exports from now on), registration's statistics files and the raster layouts;
+2. each copy: events injected into a copy of the raw data (GIAnT-Python's injection tool), the copy registered the same way, its registration recorded in the truth file (`injection compare`), and the trial files written (`giant export-f0-injected --expected`: movie, drawn and expected injected activity, footprint supports, kind `gfp_injected`).
+
+The copies' raw data are deleted as each copy is finished. Kept per copy: the trial files, the truth file, the statistics files (the maps the network reads), and for the trials held out of training (4 and 5) the registered movies and alignment files, so that `tools/injection_invariance.py --inj <asset> --copy <copy> --orig orig` scores a trained network on new events. A trial that the export skips is listed in the copy's report and does not fail the copy; a step that ends abnormally does.
+
+**The copies (proposed; `COPIES` in `code/gfp_copies.py`, or a JSON file with `--gfp_spec`)**
+
+| copy | events per source | size classes | sources per path | smallest distance |
+|---|---|---|---|---|
+| `base` | 1 Hz | 0.25-8 | 60 | 6 px |
+| `sparse` | 0.3 Hz | 0.25-8 | 60 | 6 px |
+| `busy` | 3 Hz | 0.25-8 | 60 | 6 px |
+| `small` | 1 Hz | 0.25, 0.5, 1 | 60 | 6 px |
+| `large` | 1 Hz | 2, 4, 8, 16 | 60 | 6 px |
+| `dense` | 1 Hz | 0.25-8 | 150 | 3 px |
+| `dense_busy` | 3 Hz | 0.25-8 | 150 | 3 px |
+| `small_busy` | 3 Hz | 0.25, 0.5, 1 | 60 | 6 px |
+
+- `base` has the settings of the ground-truth set `847983_inj` with other sources and events (every copy has its own seed, fixed by its place in the list). Sizes are the injection tool's (peaks in 200 Hz frames, in units of 25 raw counts); decay 24 ms and footprint width 1.33 px as before.
+- Rates and density span sparse to busy fields. `small` and `small_busy` hold only events that add little to a bright source's mean, which the present networks take into the baseline; `large` holds those the baseline over-corrects for. `small` and `large` also put other sizes on sources of the same brightness, which the size-or-brightness question above needs (scored on the held-out trials).
+- No synchronous events: the injection tool draws every source's events independently. Synchrony is in the virtual trials only.
+- All seven trials are injected in every copy; the loader holds trials 4 and 5 out (`--gfp_holdout 4,5`), so the same copies give the validation set and the held-out scores.
+
+**Training with them**: `slap2-f0 train ... --shares gfp=<share>,... --gfp_root <asset>/<session> --gfp_holdout 4,5 --regstats <asset>/<session>`. A trial file is paired with its statistics file by its `registrationStem` and its mean image; a copy's own file agrees exactly, the original's and other copies' less.
+
+**Checked**
+- With a stub in place of GIAnT-Python's commands: settings and seeds reach the injection, only the files above reach the results, failures are reported per copy, a rerun replaces a copy.
+- With the real commands on the workstation's CPU (847983, the first 30 s: one whole trial on both paths and a trimmed one; copies `small` and `dense`): see the next lines.
+

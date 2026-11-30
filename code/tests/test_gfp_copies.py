@@ -62,10 +62,19 @@ STUB = textwrap.dedent('''
     elif tool == "giant" and cmd == "export-f0-injected":
         copy, out = Path(a[0]), Path(a[1])
         assert "--expected" in a and json.loads((copy / "injection_truth.h5").read_text())["compared"]
+        label, skip, crash = a[a.index("--label") + 1], os.environ.get("STUB_SKIP_TRIAL"), os.environ.get("STUB_CRASH")
         for f in sorted((copy / "motion_correction").glob("*_ALIGNMENTDATA.h5")):
             t, k = f.name.split("T")[1].split("DMD")[0], f.name.split("DMD")[1][0]
+            if t == skip:  # as the command reports a trial it cannot export, exiting 1 at the end
+                print(f"[export-f0-injected] {label} path {k} trial {t} (original {t}): no valid pixels")
+                continue
             (out / f"Path{k}").mkdir(parents=True, exist_ok=True)
             (out / f"Path{k}" / f"trial_{int(t):03d}.h5").write_text(json.dumps({"args": a[2:]}))
+            print(f"[export-f0-injected] {label} path {k} trial {t} (original {t}): 2242 frames")
+            if crash:  # killed after its first trial
+                sys.exit(1 if crash == "quiet" else 137)
+        if skip:
+            sys.exit(1)
     else:
         sys.exit(f"unexpected command {tool} {cmd}")
 ''')
@@ -160,6 +169,15 @@ def test_a_failed_copy_and_the_trials(stubbed, monkeypatch, capsys):
     assert gc.main([str(data), str(out), "--copies", "large", "--device", "cpu", "--scratch", str(scratch)]) == 1
     large = json.loads((sess / "large" / "copy.json").read_text())
     assert large["error"].startswith("register failed (exit 4)") and not list(scratch.iterdir())
+    # a copy made again replaces the earlier one: nothing of it is left or counted
+    (sess / "busy" / "f0_export" / "Path1" / "trial_099.h5").write_text("stale")
+    monkeypatch.delenv("STUB_FAIL_REGISTER")
+    assert gc.main([str(data), str(out), "--copies", "busy", "--device", "cpu", "--scratch", str(scratch)]) == 0
+    again = json.loads((sess / "busy" / "copy.json").read_text())
+    assert again["trial_files"] == 10 and not (sess / "busy" / "f0_export" / "Path1" / "trial_099.h5").exists()
+    assert (sess / "large" / "copy.json").is_file()  # other copies stay
+    assert gc.main([str(data), str(out), "--copies", "sparse", "--device", "cpu", "--scratch", str(scratch)]) == 0
+    assert json.loads((sess / "stage_asset.json").read_text())["copies"] == ["busy", "sparse"]  # the good ones
 
 
 def test_the_original_must_register_and_the_choices(stubbed, monkeypatch, capsys, tmp_path):
@@ -196,6 +214,29 @@ def test_the_original_must_register_and_the_choices(stubbed, monkeypatch, capsys
     assert not (tmp_path / "local" / "_work").exists()
     assert json.loads((tmp_path / "local" / "mine" / "orig" / "trial_table.h5").read_text())["trim"] == [
         "--max-duration-s", "60.0"]
+
+
+def test_a_skipped_trial_does_not_fail_the_copy(stubbed, monkeypatch, capsys):
+    """``giant export-f0-injected`` exits 1 when it skips a trial (a trimmed trial without valid pixels) and
+    writes the others: the copy stands, with the skipped trials in its report. An export that ends otherwise
+    fails the copy, also with exit 1 if it named no skipped trial."""
+    data, out, scratch = stubbed
+    monkeypatch.setenv("STUB_SKIP_TRIAL", "2")
+    assert gc.main([str(data), str(out), "--copies", "base", "--device", "cpu", "--scratch", str(scratch)]) == 0
+    info = json.loads((out / "gfp_2026-02-24" / "base" / "copy.json").read_text())
+    assert "error" not in info and info["trial_files"] == 8 and info["steps"][-1] == dict(
+        info["steps"][-1], step="export", exit_code=1)
+    assert info["skipped"] == [{"path": k, "trial": 2, "reason": "no valid pixels"} for k in (1, 2)]
+    assert "base: 8 trial files, 2 trial(s) skipped" in capsys.readouterr().out
+    monkeypatch.delenv("STUB_SKIP_TRIAL")
+    for crash, code in (("killed", 137), ("quiet", 1)):
+        monkeypatch.setenv("STUB_CRASH", crash)
+        assert gc.main([str(data), str(out), "--copies", "base", "--device", "cpu", "--scratch", str(scratch)]) == 1
+        info = json.loads((out / "gfp_2026-02-24" / "base" / "copy.json").read_text())
+        assert info["error"].startswith(f"export failed (exit {code})") and info["trial_files"] == 1
+    assert gc.export_trials("$ x export-f0-injected a b\n[export-f0-injected] c path 1 trial 3 (original 3): 10 "
+                            "frames\n$ y export-f0-injected a b\n[export-f0-injected] c path 2 trial 1 (original "
+                            "1): frames differ\n") == (0, [{"path": 2, "trial": 1, "reason": "frames differ"}])
 
 
 def test_seeds_do_not_depend_on_what_is_made():
