@@ -1333,7 +1333,10 @@ def evaluate_checkpoints(args) -> None:
     (0 for runs up to S4: a window whose loss region has too few weighted
     pixels is drawn again, so the weights can change which windows are
     drawn). With --per_window, windows.csv has
-    each window's error sums (see ``evaluate``)."""
+    each window's error sums (see ``evaluate``). With --regstats the windows
+    carry their trials' maps, which a checkpoint with a statistics encoder
+    needs; trials without a statistics file are left out (the windows of
+    the older simulator carry no maps: flags 0)."""
     files = quality_files(list_trials(args.root), args)
     if not files:
         raise SystemExit(f"no trial files under {args.root}")
@@ -1352,6 +1355,16 @@ def evaluate_checkpoints(args) -> None:
     bad = _drop_files(files, stats)
     if bad:
         files = [f for f in files if str(f) not in bad]
+        groups = session_groups(files)
+    found = None
+    if _folders(getattr(args, "regstats", "")):
+        found, lines = find_statistics(files, _folders(args.regstats))
+        print(f"registration's statistics files for {len(found)} of {len(files)} trials"
+              + (f"; the other {len(lines)} are left out" if lines else ""), flush=True)
+        _report("no maps", lines)
+        files = [f for f in files if str(f) in found]
+        if not files:
+            raise SystemExit("no trial has a statistics file under --regstats")
         groups = session_groups(files)
     excess_report(groups, stats, out / "excess.csv")
     rows = []
@@ -1435,7 +1448,8 @@ def evaluate_checkpoints(args) -> None:
             for kind in args.kinds.split(","):
                 sim = eval_sim(kind, pz_legacy=args.pz_legacy)
                 seed = EVAL_SEEDS[_base_kind(kind)] + args.seed
-                ds = WindowDataset(groups[sess], wcfg, stats, length=args.windows, seed=seed, sim=sim, flip=False)
+                ds = WindowDataset(groups[sess], wcfg, stats, length=args.windows, seed=seed, sim=sim, flip=False,
+                                   regstats=found)
                 loader = DataLoader(ds, batch_size=args.batch, num_workers=args.workers,
                                     pin_memory=device.type == "cuda")
                 t1 = time.time()
@@ -1529,6 +1543,10 @@ def add_eval_arguments(p) -> None:
     p.add_argument("--sidecars", default="",
                    help="comma-separated stats overlay folders (<session>/<path>/<trial>_stats_v5.npz, e.g. a data "
                         "asset made by `slap2-f0 stats ROOT --out DIR`), searched after each trial's own sidecar")
+    p.add_argument("--regstats", default="",
+                   help="comma-separated folders with registration's statistics files (<stem>_REGSTATS-80Hz.h5): the "
+                        "windows carry their trials' maps (needed by checkpoints with a statistics encoder); trials "
+                        "without a file are left out")
     add_quality_arguments(p)
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--device", default="auto")

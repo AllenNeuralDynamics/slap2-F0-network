@@ -1,6 +1,7 @@
 """The statistics encoder: its input, the identity at the start (exact warm start), the blind spot with the
 context in use, and the region output."""
 
+import numpy as np
 import pytest
 import torch
 
@@ -493,6 +494,84 @@ def test_same_frame_estimate_in_the_temporal_branches(which, weights):
         SlabBlindSpotNet(ModelConfig(**KW, pool_to_arms=True))
 
 
+@pytest.mark.parametrize("box", [False, True])
+def test_tiles_with_the_maps(tmp_path, box):
+    """predict_trial gives a model with the encoder the trial's maps: small tiles and one tile over the whole
+    trial give the same baseline and variance (the halo covers the encoder at every tile), and the maps are
+    read; without them it stops."""
+    from slap2_f0.data import WindowConfig
+    from slap2_f0.io import TrialFile
+    from slap2_f0.predict import predict_trial
+    from slap2_f0.stats import load_stats
+    from slap2_f0.trialmaps import MAPS
+    from test_predict import _trial
+
+    torch.manual_seed(3)
+    kw = dict(gap=2, width=4, temporal_dilations=[1, 2], spatial_dilations=[1, 1], full_res_blocks=1, window_reach=6,
+              checkpoint=False, fuse_blocks=1, stats_width=6)
+    if box:  # pooled scales within the reach, the slab branches reaching further than the half-planes
+        kw.update(box_radius=1, hp_width=4, hp_temporal_dilations=[1, 1], hp_spatial_dilations=[1, 1],
+                  hp_full_res_blocks=1, pool_scales=[2], spatial_dilations=[2, 2], pool_weights=2,
+                  norm_channels=True)
+    cfg = ModelConfig(**kw)
+    model = SlabBlindSpotNet(cfg).eval()
+    activate(model)
+    wcfg = WindowConfig(out_frames=16, out_px=8, t_reach=cfg.gap + 1 + cfg.temporal_reach, s_reach=cfg.spatial_reach)
+    fn = tmp_path / "s" / "Path1" / "trial_000.h5"
+    fn.parent.mkdir(parents=True)
+    _trial(fn, 1)
+    st = load_stats([fn])[str(fn)]
+    cpu = torch.device("cpu")
+    rng = np.random.default_rng(0)
+    with TrialFile(fn) as tr:
+        shape = (tr.n_rows, tr.n_cols)
+        maps = {k: rng.standard_normal(shape).astype(np.float32) for k in MAPS}
+        maps["var_ph"] = np.abs(maps["var_ph"]) + 1
+        maps["slow_rel"][3:6, 4:9] = np.nan  # pixels without a slow map
+        mu_a, var_a = predict_trial(model, wcfg, tr, st, cpu, out_frames=16, out_px=8, batch=3, maps=maps)
+        mu_b, var_b = predict_trial(model, wcfg, tr, st, cpu, out_frames=160, out_px=26, batch=1, maps=maps)
+        other = {k: v[::-1].copy() for k, v in maps.items()}
+        mu_c, _ = predict_trial(model, wcfg, tr, st, cpu, out_frames=160, out_px=26, batch=1, maps=other)
+        with pytest.raises(ValueError, match="pass maps"):
+            predict_trial(model, wcfg, tr, st, cpu, out_frames=160, out_px=26)
+    assert np.isfinite(mu_a).all() and np.isfinite(var_a).all()
+    assert np.allclose(mu_a, mu_b, rtol=1e-4, atol=1e-4) and np.allclose(var_a, var_b, rtol=1e-4, atol=1e-4)
+    assert np.abs(mu_c - mu_b).max() > 1e-2  # the maps are read
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the tile sizing probes run on a GPU only")
+def test_gpu_tile_sizing_with_the_encoder(tmp_path):
+    """On a GPU the tile length is sized by probing the model: a checkpoint with the encoder is probed with
+    maps, and predict_trial with the default tile length (0) then runs and agrees with the CPU."""
+    from slap2_f0.data import WindowConfig
+    from slap2_f0.io import TrialFile
+    from slap2_f0.predict import predict_trial, tile_frames
+    from slap2_f0.stats import load_stats
+    from slap2_f0.trialmaps import MAPS
+    from test_predict import _trial
+
+    torch.manual_seed(3)
+    cfg = ModelConfig(gap=2, width=4, temporal_dilations=[1, 2], spatial_dilations=[1, 1], full_res_blocks=1,
+                      window_reach=6, checkpoint=False, fuse_blocks=1, stats_width=6)
+    model = SlabBlindSpotNet(cfg).eval()
+    activate(model)
+    wcfg = WindowConfig(out_frames=16, out_px=8, t_reach=cfg.gap + 1 + cfg.temporal_reach, s_reach=cfg.spatial_reach)
+    fn = tmp_path / "s" / "Path1" / "trial_000.h5"
+    fn.parent.mkdir(parents=True)
+    _trial(fn, 1)
+    st = load_stats([fn])[str(fn)]
+    rng = np.random.default_rng(0)
+    gpu = torch.device("cuda")
+    with TrialFile(fn) as tr:
+        maps = {k: rng.standard_normal((tr.n_rows, tr.n_cols)).astype(np.float32) for k in MAPS}
+        maps["var_ph"] = np.abs(maps["var_ph"]) + 1
+        cpu_mu, _ = predict_trial(model, wcfg, tr, st, torch.device("cpu"), out_frames=160, maps=maps)
+        model = model.to(gpu)
+        assert tile_frames(model, wcfg, tr.n_frames, gpu) == tr.n_frames  # this small trial fits in one tile
+        gpu_mu, _ = predict_trial(model, wcfg, tr, st, gpu, maps=maps)  # out_frames 0: sized by the probes
+    assert np.allclose(cpu_mu, gpu_mu, rtol=1e-3, atol=1e-3)
+
+
 def test_training_with_the_encoder(tmp_path, capsys):
     """A run with the statistics encoder on kinds with the maps; a checkpoint without the encoder starts one
     with it at the same validation scores; without the maps the encoder is refused; the probe runs with it."""
@@ -533,6 +612,31 @@ def test_training_with_the_encoder(tmp_path, capsys):
     for k in ("real_mse_net", "gfp_mse_net", "real_loss"):
         assert abs(float(rows[0][k]) / float(last[k]) - 1) < 1e-4, k
     assert len(rows) == 2 and all(float(r["virtual_mse_net"]) > 0 for r in rows)
+    # the evaluate command scores a checkpoint with the encoder when its windows carry the maps: the held-out
+    # session's first windows are the training validation's, with the same scores
+    ev = tmp_path / "eval"
+    main(["evaluate", str(data), "--ckpt", f"enc={tmp_path / 'enc' / 'last.pt'}", "--out", str(ev), "--windows", "4",
+          "--workers", "0", "--kinds", "real", "--regstats", str(reg), "--real_edge_s", "0.5", "--batch", "4"])
+    scored = {r["session"]: r for r in csv.DictReader(open(ev / "eval.csv"))}
+    assert set(scored) == set(SESSIONS)
+    final = list(csv.DictReader(open(tmp_path / "enc" / "metrics.csv")))[-1]
+    for k in ("mse8_net", "mse8_mean_image", "bias_net"):
+        assert float(scored[SESSIONS[3]][k]) == pytest.approx(float(final[f"real_{k}"]), rel=1e-5, abs=1e-7), k
+    # and the predict command writes its baseline, given the statistics files
+    pred = tmp_path / "pred"
+    main(["predict", str(data), "--ckpt", f"enc={tmp_path / 'enc' / 'last.pt'}", "--out", str(pred), "--regstats",
+          str(reg), "--no_silo", "--no_movie", "--files", "trial_004", "--out_frames", "32"])
+    done = list(pred.rglob("trial_004.h5"))
+    assert len(done) == 1
+    import h5py
+    with h5py.File(done[0], "r") as f:
+        assert np.isfinite(f["baseline/enc"][...]).all()
+    with pytest.raises(SystemExit, match="give --regstats"):
+        main(["predict", str(data), "--ckpt", f"enc={tmp_path / 'enc' / 'last.pt'}", "--out", str(tmp_path / "p2"),
+              "--no_silo", "--no_movie", "--files", "trial_004"])
+    with pytest.raises(SystemExit, match="the windows need the trials' maps"):
+        main(["evaluate", str(data), "--ckpt", f"enc={tmp_path / 'enc' / 'last.pt'}", "--out", str(tmp_path / "ev2"),
+              "--windows", "4", "--workers", "0", "--kinds", "real", "--real_edge_s", "0.5"])
     with pytest.raises(SystemExit, match="--stats_width: the statistics encoder reads the trials' maps"):
         main(["train", str(data), "--out", str(tmp_path / "o3"), "--steps", "1", "--stats_width", "8"] + MODEL)
     main(["probe", "--out", str(tmp_path / "probe"), "--batches", "1", "--widths", "4", "--full_res_list", "1",
