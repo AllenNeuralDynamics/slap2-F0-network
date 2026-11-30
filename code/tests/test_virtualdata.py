@@ -1,0 +1,246 @@
+"""Training windows from virtual trials: the template, a trial at a window's pixels, the dataset's items."""
+
+import h5py
+import numpy as np
+import pytest
+import torch
+
+from slap2_f0.data import WindowConfig
+from slap2_f0.virtual import EventConfig, EventStats, SceneConfig
+from slap2_f0.virtualdata import MAPS, VirtualTemplate, VirtualWindowDataset, _crop, fill_missing, virtual_trial
+from test_rawsim import make_layout
+
+N_FRAMES = 600
+TERMS = {"var_q": 0.5, "var_qa": 0.05, "slow_q": 0.01, "slow_qa": 0.001, "fast_q": 0.45, "fast_qa": 0.04,
+         "fast_q3": 0.3, "fast_q3a": 0.01, "fast_q3b": 0.01}
+
+
+def write_files(folder, seed=0, mean=40.0, stem="E1T1DMD1"):
+    """A small trial's layout file and statistics file: 600 frames, events of 100 raw units (half of them split
+    with the next sample), a mean image of ``mean`` with a dim half and a border that was not imaged."""
+    layout = make_layout(seed=seed, holes=0.0, n_frames=N_FRAMES)
+    t = np.arange(N_FRAMES)
+    layout["frames/motion"] = 0.4 * np.stack([np.sin(t / 7.0), np.cos(t / 11.0)], 1)  # the raster stays in place
+    last = int(layout["frames/lines"][-1])
+    at = layout["attrs"]
+    at["n_cycles"] = (last + at["reach_lines"]) // at["lines_per_cycle"] + 3
+    at["total_lines"] = (at["cycle0"] + at["n_cycles"]) * at["lines_per_cycle"]
+    at.update(line_period_s=1e-3, align_hz=116.0, num_channels=1)
+    layout["photon/burst_counts"] = np.array([[1, 1, 0, 0, 0]])
+    layout["photon/burst_examples"] = np.array([[4, 4, 0, 0]])
+    layout["photon/burst_1"] = np.full((1, 4, 1), 100, dtype=np.int16)
+    layout["photon/burst_2"] = np.full((1, 4, 2), 50, dtype=np.int16)
+    layout["photon/burst_3"] = np.zeros((1, 4, 3), dtype=np.int16)
+    layout["photon/burst_4"] = np.zeros((1, 4, 4), dtype=np.int16)
+    lay = folder / f"{stem}_F0LAYOUT.h5"
+    with h5py.File(lay, "w") as f:
+        for k, v in at.items():
+            f.attrs[k] = v
+        for k, v in layout.items():
+            if k != "attrs":
+                f[k] = v
+    shape = (at["window_rows"] + 2 * at["margin"], at["window_cols"] + 2 * at["margin"])  # 20 x 24
+    image = np.full(shape, mean)
+    image[:, 14:] = 0.1 * mean  # the right part is dim
+    image[:2] = np.nan  # not imaged
+    image[:, :2] = np.nan
+    n_valid = np.where(np.isfinite(image), N_FRAMES, 0.0)
+    n_valid[5, 5] = 100  # data in a sixth of the frames only
+    stats = folder / f"{stem}_REGSTATS-80Hz.h5"
+    with h5py.File(stats, "w") as f:
+        for name, full in [("mean", image), ("n_valid", n_valid)] + [(k, np.full(shape, v)) for k, v in TERMS.items()]:
+            # the file holds (channels, cols, rows)
+            f.create_dataset(f"maps/{name}", data=np.swapaxes(full[None].astype(np.float32), 1, 2))
+    return lay, stats, shape
+
+
+def events_record():
+    source = {"rc": [5.0, 5.0], "width": 1.2, "snr": 8.0, "kineticScore": 1.0, "events": 50, "ratePerMin": 600.0,
+              "sizeDff": {"q10": 0.5, "q25": 0.7, "q50": 1.0, "q75": 1.5, "q90": 2.5, "mean": 1.2}}
+    return EventStats.from_record({"path": 1, "tau_s": 0.024, "sources": [source] * 6}, labeled_pixels=6 / 0.2)
+
+
+def test_fill_and_crop():
+    a = np.arange(12.0).reshape(3, 4)
+    a[1, 1] = np.nan
+    filled = fill_missing(a)
+    assert np.isfinite(filled).all() and abs(filled[1, 1] - np.nanmean(a[0:3, 0:3])) < 1e-9
+    assert fill_missing(np.full((2, 2), np.nan)).max() == 0
+    part = _crop(a, (-1, 2, 2, 6))
+    assert part.shape == (3, 4) and np.isnan(part[0]).all() and np.isnan(part[:, 2:]).all()
+    np.testing.assert_array_equal(part[1:, :2], a[0:2, 2:4])
+    assert not _crop(np.ones((3, 4), bool), (5, 7, 0, 2), False).any()
+
+
+def test_template(tmp_path):
+    """The mean image becomes the tissue; valid pixels have data in most frames; scale, gain and the variance
+    factor follow their definitions."""
+    lay, stats, shape = write_files(tmp_path)
+    tp = VirtualTemplate.load(lay, stats)
+    assert tp.mean.shape == shape and tp.n_frames == N_FRAMES and tp.frame_hz == 116.0 and tp.line_period_s == 1e-3
+    assert not tp.valid[:2].any() and not tp.valid[:, :2].any() and not tp.valid[5, 5] and tp.valid[6, 6]
+    assert tp.scale == 40.0 and tp.events is None and tp.name == "E1T1DMD1_F0LAYOUT.h5"
+    # events of 100, or of 50 + 50: variance 75 per raw unit of mean, covariance with the next sample 12.5
+    assert abs(tp.gain - (75 * 0.5 + 2 * 12.5 * 0.05)) < 1e-6
+    assert np.allclose(tp.varfac[tp.valid], 1.0) and np.isfinite(tp.tissue).all()
+    assert abs(tp.tissue[6, 6] - 0.4) < 1e-9 and abs(tp.tissue[6, 20] - 0.04) < 1e-9
+    assert tp.tissue[0, 0] > 0  # filled from its neighbours
+    assert tp.labeled[6, 6] and not tp.labeled[6, 20] and not tp.labeled[0, 6]  # the dim part is not labeled
+    # the variance factor's reference does not depend on a pixel having a gain: pixels without photons (mean 0,
+    # no gain in a model without background) with another variance factor still count
+    with h5py.File(stats, "r+") as f:
+        mean = f["maps/mean"][...]
+        var_q = f["maps/var_q"][...]
+        dark = np.isfinite(mean)  # most of the valid pixels: columns 10 and up (the file holds cols, rows)
+        dark[:, :10] = False
+        mean[dark] = 0.0
+        var_q[dark] = 2.0
+        f["maps/mean"][...] = mean
+        f["maps/var_q"][...] = var_q
+    tp2 = VirtualTemplate.load(lay, stats)
+    dark2 = tp2.valid & (tp2.mean == 0)
+    assert dark2.sum() > 20 and tp2.model.background is None
+    assert np.isnan(tp2.model.gains(np.array([0.0]))["g2"][0])
+    want = np.median(np.where(dark2, 2.0, 0.5)[tp2.valid])
+    assert want == 2.0 and dark2[:, 10:].sum() == dark2.sum()  # the dark pixels set the reference
+    np.testing.assert_allclose(tp2.varfac[tp2.valid & ~dark2], 0.5 / want, rtol=1e-6)
+    np.testing.assert_allclose(tp2.varfac[dark2], 2.0 / want, rtol=1e-6)
+    assert abs(tp2.gain - 38.75) < 1e-6  # the gain is still that of the pixels with photons
+    with h5py.File(stats, "r+") as f:
+        f["maps/n_valid"][...] = 0
+    with pytest.raises(ValueError, match="no pixel"):
+        VirtualTemplate.load(lay, stats)
+
+
+@pytest.mark.filterwarnings("ignore:Mean of empty slice")
+def test_virtual_trial_at_a_window(tmp_path):
+    """A box that reaches beyond the grid: NaN there; the trial's maps on the box; activity and footprints only
+    with event statistics."""
+    lay, stats, shape = write_files(tmp_path)
+    plain = VirtualTemplate.load(lay, stats)
+    rng = np.random.default_rng(0)
+    box = (-3, 9, 4, 16)
+    trial = virtual_trial(plain, box, SceneConfig(), EventConfig(), rng)
+    assert trial["movie"].shape == (N_FRAMES, 12, 12) and trial["sources"] == 0
+    assert np.isnan(trial["movie"][:, :3]).all() and np.isfinite(trial["movie"][:, 6:, 2:8]).any()
+    assert not trial["valid"][:5].any() and trial["valid"][6, 3] and not trial["support"].any()
+    assert np.nanmax(np.abs(trial["activity"])) == 0
+    inside = trial["valid"] & np.isfinite(trial["maps"]["mean"])
+    assert inside.sum() > 20
+    truth, quiet = np.nanmean(trial["truth"], 0), np.nanmean(trial["quiet"], 0)
+    assert abs(np.mean(quiet[inside]) / np.mean(truth[inside]) - 1) < 0.03
+    np.testing.assert_allclose(trial["maps"]["mean"][inside], np.nanmean(trial["movie"], 0)[inside], rtol=1e-5)
+    # the maps need most of a trial's frames: pixels that the motion leaves without data often have none
+    whole = inside & (np.isfinite(trial["movie"]).mean(0) > 0.95)
+    assert whole.sum() > 10
+    for k in MAPS:
+        assert np.isfinite(trial["maps"][k][whole]).all(), k
+    assert np.isnan(trial["maps"]["mean"][:3]).all() and np.allclose(trial["varfac"][inside], 1.0)
+    # wholly beyond the grid, or on its unimaged margin where no raster pixel shows: nothing but NaN
+    for where in ((40, 46, 0, 6), (0, 2, 0, 2)):
+        none = virtual_trial(plain, where, SceneConfig(), EventConfig(), rng)
+        assert np.isnan(none["movie"]).all() and np.isnan(none["maps"]["mean"]).all()
+        assert none["movie"].shape[0] == N_FRAMES and np.isnan(none["mean_act"]).all() and none["sources"] == 0
+    # a box inside the grid: the render itself, without padding
+    exact = virtual_trial(plain, (4, 14, 4, 16), SceneConfig(), EventConfig(), np.random.default_rng(5))
+    assert np.isfinite(exact["movie"]).any() and exact["movie"].dtype == np.float32
+    assert exact["movie"].shape == (N_FRAMES, 10, 12) and np.nanmax(np.abs(exact["mean_act"])) == 0
+    assert exact["mean_act"].shape == (10, 12) and set(exact["maps"]) == set(MAPS) | {"mean", "var"}
+    # with event statistics: sources on the labeled part, their footprints, their activity
+    active = VirtualTemplate.load(lay, stats, events=events_record())
+    trial = virtual_trial(active, (2, 16, 2, 22), SceneConfig(), EventConfig(density_factor=(1.0, 1.0)), rng)
+    assert trial["sources"] > 0 and trial["support"].any() and not trial["support"][:, 14:].any()
+    assert np.nanmax(trial["activity"]) > 0
+    surplus = np.nanmean(trial["movie"] - trial["quiet"], 0)
+    assert np.nanmean(surplus[trial["support"]]) > 5 * abs(np.nanmean(surplus[~trial["support"] & trial["valid"]]))
+    # the mean of the activity over the frames with data, once per trial
+    has = np.isfinite(trial["movie"])
+    want = np.where(has, trial["activity"], 0).sum(0) / np.maximum(has.sum(0), 1)
+    seen = has.any(0)
+    np.testing.assert_allclose(trial["mean_act"][seen], want[seen], rtol=1e-5, atol=1e-7)
+    assert np.isnan(trial["mean_act"][~seen]).all() and np.nanmax(trial["mean_act"]) > 0
+
+
+def reference_keys():
+    return {"movie", "mean_image", "varfac", "var_map", "mean_act", "scale", "gain", "target", "noisy", "weight",
+            "support", "labeled"}  # the fields of data.WindowDataset's items
+
+
+@pytest.mark.filterwarnings("ignore:Mean of empty slice")
+def test_dataset_items(tmp_path):
+    """Items have the fields of real windows plus the maps; consecutive items share a virtual trial; an item
+    depends on the seed and its index only."""
+    files = [write_files(tmp_path, seed=s, stem=f"E1T{s + 1}DMD1")[:2] for s in range(2)]
+    cfg = WindowConfig(out_frames=32, out_px=6, t_reach=8, s_reach=3, min_valid_fraction=0.05)
+    stats = events_record()
+    ds = VirtualWindowDataset([f + (stats,) for f in files], cfg, length=12, seed=3, per_trial=3, flip="none",
+                              events=EventConfig(density_factor=(1.0, 1.0)))
+    assert len(ds) == 12
+    items = [ds[i] for i in range(6)]
+    a = items[0]
+    assert set(a) == reference_keys() | set(MAPS)
+    assert a["movie"].shape == (48, 12, 12) and a["target"].shape == (48, 12, 12) and a["weight"].shape == (48, 12, 12)
+    for k in ("mean_image", "var_map", "varfac", "mean_act", "support", "labeled") + MAPS:
+        assert a[k].shape == (12, 12), k
+    assert a["scale"].item() == 40.0 and abs(a["gain"].item() - 38.75) < 1e-4 and a["support"].dtype == torch.uint8
+    # weight: where the movie has data; target and noisy in units of the scale, 0 where there is no data
+    w = a["weight"].numpy()
+    assert set(np.unique(w)) <= {0.0, 1.0} and ((w > 0) == np.isfinite(a["movie"].numpy())).all()
+    assert 0.05 < w[8:40, 3:9, 3:9].mean() and (a["target"].numpy()[w == 0] == 0).all()
+    assert abs((a["noisy"].numpy() - a["target"].numpy())[w > 0].mean()) < 0.1
+    assert 0.02 < a["target"].numpy()[w > 0].mean() < 1.5
+    # three items of one trial: the same maps, other frames; the fourth is another trial
+    for other in items[1:3]:
+        np.testing.assert_array_equal(other["mean_image"].numpy(), a["mean_image"].numpy())
+        np.testing.assert_array_equal(other["slow_rel"].numpy(), a["slow_rel"].numpy())
+    assert not np.array_equal(items[1]["movie"].numpy(), a["movie"].numpy(), equal_nan=True)
+    assert not np.array_equal(items[3]["mean_image"].numpy(), a["mean_image"].numpy(), equal_nan=True)
+    # the same item again, from this dataset and from a new one
+    again = VirtualWindowDataset([f + (stats,) for f in files], cfg, length=12, seed=3, per_trial=3, flip="none",
+                                 events=EventConfig(density_factor=(1.0, 1.0)))[4]
+    for k in again:
+        np.testing.assert_array_equal(again[k].numpy(), items[4][k].numpy(), err_msg=k)
+        np.testing.assert_array_equal(ds[4][k].numpy(), items[4][k].numpy(), err_msg=k)
+    other_seed = VirtualWindowDataset([f + (stats,) for f in files], cfg, length=12, seed=4, per_trial=3,
+                                      flip="none")[4]
+    assert not np.array_equal(other_seed["movie"].numpy(), items[4]["movie"].numpy(), equal_nan=True)
+    # windows at the trial's ends run past them: frames without data
+    edge = VirtualWindowDataset(files, WindowConfig(out_frames=32, out_px=6, t_reach=8, s_reach=3, edge_frac=1.0,
+                                                    edge_frames=4), length=6, seed=1, flip="none")
+    ends = [edge[i]["weight"].numpy().any((1, 2)) for i in range(6)]
+    assert any(not e[0] or not e[-1] for e in ends) and edge[0]["support"].sum() == 0  # no event statistics
+    # events weigh less with sim_event_weight; flips keep maps and movie together
+    light = VirtualWindowDataset([f + (stats,) for f in files], WindowConfig(out_frames=32, out_px=6, t_reach=8,
+                                 s_reach=3, sim_event_weight=0.25, event_margin=2), length=12, seed=3, per_trial=3,
+                                 flip="none", events=EventConfig(density_factor=(1.0, 1.0)))
+    lw = np.unique(np.concatenate([light[i]["weight"].numpy().ravel() for i in range(6)]))
+    assert set(lw) <= {0.0, 0.25, 1.0} and 0.25 in lw
+    # events without loss: a cut that they leave without its share of loss is not accepted. Events fill the
+    # first half of a trial here, so the cuts come from the second half; without the events they come from both
+    strict = WindowConfig(out_frames=32, out_px=6, t_reach=8, s_reach=3, sim_event_weight=0.0, event_margin=2,
+                          min_valid_fraction=0.4)
+    loose = WindowConfig(out_frames=32, out_px=6, t_reach=8, s_reach=3, sim_event_weight=1.0, min_valid_fraction=0.4)
+    quiet = VirtualWindowDataset(files, strict, length=12, seed=7, per_trial=12, flip="none")
+    free = VirtualWindowDataset(files, loose, length=12, seed=7, per_trial=12, flip="none")
+    trial = quiet._trial(0)[1]
+    assert np.isfinite(trial["movie"][:, 3:9, 3:9]).mean() > 0.9  # a box with data
+    trial["activity"][:N_FRAMES // 2] = 1e6
+    trial["activity"][N_FRAMES // 2:] = 0
+    kept, moved = [], []
+    for i in range(12):
+        a, b = quiet[i], free[i]
+        kept.append(a["weight"].numpy()[8:40, 3:9, 3:9].mean())
+        moved.append(not np.array_equal(a["movie"].numpy(), b["movie"].numpy(), equal_nan=True))
+        assert set(np.unique(a["weight"].numpy())) <= {0.0, 1.0}
+    assert min(kept) >= 0.4 and any(moved) and not all(moved)
+    flipped = VirtualWindowDataset([f + (stats,) for f in files], cfg, length=12, seed=3, per_trial=3, flip="both",
+                                   events=EventConfig(density_factor=(1.0, 1.0)))
+    for i in range(6):
+        f = flipped[i]
+        m = np.nanmean(np.where(f["weight"].numpy() > 0, f["movie"].numpy(), np.nan), 0)
+        ok = np.isfinite(m) & np.isfinite(f["mean_image"].numpy()) & (f["weight"].numpy().sum(0) > 20)
+        assert ok.sum() > 5 and np.corrcoef(m[ok], f["mean_image"].numpy()[ok])[0, 1] > 0.8
+    with pytest.raises(ValueError, match="flip"):
+        VirtualWindowDataset(files, cfg, flip="left")
+    with pytest.raises(ValueError, match="no templates"):
+        VirtualWindowDataset([], cfg)
