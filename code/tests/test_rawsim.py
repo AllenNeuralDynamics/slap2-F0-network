@@ -47,20 +47,27 @@ def make_layout(seed=0, p=7, n_cycles=60, win=(14, 18), margin=3, n_frames=40, h
     }
 
 
-def compensate(layout, seed=11):
+def compensate(layout, seed=11, odd_line=None):
     """The layout as a registration that undid the online correction would give it: offsets that switch every
     15-40 lines, each frame's own offset (the kernel-weighted mean of its lines', rounded), every slot's raster
-    position, and every window pixel listed (a moved sample can land on any)."""
+    position, and every window pixel listed (a moved sample can land on any).
+
+    ``odd_line``: instead, offsets that never switch, except that this line of every cycle is one column off.
+    Its samples then never land on their own pixels, and the pixel list is what the exporter writes: exactly
+    the pixels that some sample lands on, with ``slots/pixel`` -1 for a slot whose own pixel is not among
+    them."""
     rng = np.random.default_rng(seed)
     at = dict(layout["attrs"], layout_version=4, compensated=True)
     p, dt, reach = at["lines_per_cycle"], at["kernel_dt_lines"], at["reach_lines"]
     n = at["n_cycles"] * p
     x, y = np.zeros(n, dtype=np.int64), np.zeros(n, dtype=np.int64)
     a = 0
-    while a < n:
+    while a < n and odd_line is None:
         b = a + int(rng.integers(15, 41))
         x[a:b], y[a:b] = rng.integers(-1, 3), rng.integers(-1, 2)
         a = b
+    if odd_line is not None:
+        x[np.arange(n) % p == odd_line - 1] = 1
     first = at["cycle0"] * p + 1  # the line of the offsets' first entry
     ref = np.zeros((layout["frames/lines"].size, 2), dtype=np.int64)
     for f, t in enumerate(layout["frames/lines"]):
@@ -77,6 +84,20 @@ def compensate(layout, seed=11):
                 "slots/row": rows[pix].astype(np.int32), "slots/col": cols[pix].astype(np.int32),
                 "slots/pixel": (rows[pix] * w + cols[pix]).astype(np.int32),
                 "pixels/row": grid_r.ravel().astype(np.int32), "pixels/col": grid_c.ravel().astype(np.int32)})
+    if odd_line is not None:  # the pixels that a sample lands on in some frame, and no others
+        land = np.zeros(h * w, dtype=bool)
+        cyc = at["cycle0"] + np.arange(at["n_cycles"])
+        g_line = cyc[None, :] * p + layout["slots/line"][:, None].astype(np.int64)
+        for f, t in enumerate(layout["frames/lines"]):
+            rr = rows[pix][:, None] + y[g_line - first] - ref[f, 1]
+            cc = cols[pix][:, None] + x[g_line - first] - ref[f, 0]
+            on = (np.abs(t - g_line) <= reach) & (rr >= 0) & (rr < h) & (cc >= 0) & (cc < w)
+            land[(rr * w + cc)[on]] = True
+        listed = np.flatnonzero(land)
+        number = np.full(h * w, -1, dtype=np.int64)
+        number[listed] = np.arange(listed.size)
+        out.update({"pixels/row": (listed // w).astype(np.int32), "pixels/col": (listed % w).astype(np.int32),
+                    "slots/pixel": number[rows[pix] * w + cols[pix]].astype(np.int32)})
     return out
 
 
@@ -90,9 +111,13 @@ def direct_frames(layout, samples, box=None):
     lines, motion = layout["frames/lines"], layout["frames/motion"]
     cyc = at["cycle0"] + np.arange(at["n_cycles"])
     g_line = cyc[None, :] * p + layout["slots/line"][:, None].astype(np.int64)
-    pix = layout["slots/pixel"].astype(np.int64)
-    slot_r = np.broadcast_to(layout["pixels/row"].astype(np.int64)[pix][:, None], g_line.shape)
-    slot_c = np.broadcast_to(layout["pixels/col"].astype(np.int64)[pix][:, None], g_line.shape)
+    if "slots/row" in layout:  # version 4: a slot's own pixel need not be in the pixel list (slots/pixel -1)
+        own_r, own_c = layout["slots/row"].astype(np.int64), layout["slots/col"].astype(np.int64)
+    else:  # version 3: it always is
+        pix = layout["slots/pixel"].astype(np.int64)
+        own_r, own_c = layout["pixels/row"].astype(np.int64)[pix], layout["pixels/col"].astype(np.int64)[pix]
+    slot_r = np.broadcast_to(own_r[:, None], g_line.shape)
+    slot_c = np.broadcast_to(own_c[:, None], g_line.shape)
     comp = bool(at.get("compensated", False))
     out = np.full((lines.size, r1 - r0, c1 - c0), np.nan)
     for f, t in enumerate(lines):
@@ -172,6 +197,28 @@ def test_compensated_frames_match_the_definition(box):
                                    equal_nan=True)
         # a slot outside the window whose samples land in it is among the window's slots
         assert (eng.slot_pixel < 0).any() or eng.slots.size == samples.shape[0]
+
+
+@pytest.mark.parametrize("box", [None, (2, 15, 3, 19)])
+def test_compensated_slots_without_a_listed_pixel(box):
+    """A version 4 file lists the pixels that samples land on. A slot whose samples never land on its own
+    pixel (here: every sample of one line of the cycle is a column off) has no pixel in the list unless other
+    samples land there (``slots/pixel`` -1); its samples still count, where they land."""
+    layout = compensate(make_layout(seed=6), odd_line=4)
+    lost = layout["slots/pixel"] < 0
+    assert lost.any() and (layout["slots/line"][lost] == 4).all()
+    assert layout["pixels/row"].size < layout["attrs"]["window_rows"] * layout["attrs"]["window_cols"]
+    rng = np.random.default_rng(2)
+    samples = rng.poisson(3.0, (layout["slots/line"].size, layout["attrs"]["n_cycles"])).astype(np.float64) * 11
+    want = direct_frames(layout, samples, box)
+    eng = FrameEngine(layout, box)
+    assert (eng.slot_pixel < 0).any()
+    got = eng.frames(samples[eng.slots])
+    assert np.array_equal(np.isnan(got), np.isnan(want)) and np.isfinite(want).mean() > 0.2
+    np.testing.assert_allclose(got, want, rtol=2e-5, atol=1e-3, equal_nan=True)
+    # the lost slots' samples are in the frames: without them the frames differ
+    fewer = np.where(lost[:, None], 0.0, samples)
+    assert np.nanmax(np.abs(eng.frames(fewer[eng.slots]) - got)) > 5
 
 
 def test_compensated_tissue_stays_in_place():
