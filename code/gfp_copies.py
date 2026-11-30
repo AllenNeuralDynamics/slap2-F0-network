@@ -28,13 +28,14 @@ The registered movies and alignment files of ``--keep_movie_trials`` (default 4,
 training) are kept for the original and every copy, so that ``tools/injection_invariance.py --inj OUT/<session>
 --copy <copy> --orig orig`` runs on them; the other movies and alignment files (0.1-0.2 GB each) and the copies'
 raw data are deleted as each copy is finished. Every trial is injected in every copy (the loader holds trials out),
-so a copy's trials are the original's. ``--max_trials`` uses only the recording's first trials (whole trials, with
-their numbers: the work folder gets links to their raw files). The work is done in
-``--scratch`` (default ``OUT/_work``) and only these files are moved to OUT, so the trial tables' own folders
-(``datadr``, ``savedr``) are those of the run, not of the asset. It needs room: the original's registration, one
-copy's raw data and its registration at a time, and every copy's trial files (``WORK_FACTOR``, ``COPY_FACTOR``
-times the raw data used); a recording that would not fit is stopped after its trial table, before any
-registration. A folder ``OUT/<session>/<copy>`` (or ``orig``) of an earlier run is replaced by the copy made now.
+so a copy's trials are the original's. ``--max_trials`` uses only the recording's first trials (the lowest trial
+numbers it has, whole and under their own numbers: the work folder gets links to their raw files). The work is
+done in ``--scratch`` (default ``OUT/_work``) and only these files are moved to OUT, so the trial tables' own
+folders (``datadr``, ``savedr``) are those of the run, not of the asset. It needs room: the original's
+registration, one copy's raw data and its registration at a time in the work folder, and every copy's trial files
+in OUT (``WORK_FACTOR``, ``COPY_FACTOR`` times the raw data used); a recording that would not fit on their disks
+is stopped after its trial table, before any registration. A folder ``OUT/<session>/<copy>`` (or ``orig``) of an
+earlier run is replaced by the copy made now.
 
 For training: ``slap2-f0 train ... --shares gfp=<share>,... --gfp_root OUT/<session> --gfp_holdout 4,5 --regstats
 OUT/<session>`` (the copies' statistics files are paired with their trial files by name and mean image).
@@ -196,24 +197,37 @@ def good_copies(folder: Path) -> list:
     return out
 
 
-def first_trials(raw: Path, dest: Path, max_trials: int) -> Path:
-    """A folder ``dest`` that holds the recording's first ``max_trials`` trials: links to everything in ``raw``
-    but the raw files of later trials (copies where links cannot be made). The trials keep their numbers."""
-    dest.mkdir(parents=True, exist_ok=True)
-    for f in sorted(Path(raw).iterdir()):
-        m = TRIAL_FILE.search(f.name)
-        if m and int(m.group(1)) > max_trials:
-            continue
+def _link(src: Path, to: Path) -> None:
+    """``to`` as a link to the file ``src``: symbolic, else hard (no right to make symbolic links, as on
+    Windows), else a copy."""
+    try:
+        os.symlink(src.resolve(), to)
+    except OSError:
         try:
-            os.symlink(f.resolve(), dest / f.name, target_is_directory=f.is_dir())
-        except OSError:  # no right to make symbolic links (Windows): a hard link or a copy
-            if f.is_dir():
-                shutil.copytree(f, dest / f.name)
-            else:
-                try:
-                    os.link(f, dest / f.name)
-                except OSError:
-                    shutil.copy2(f, dest / f.name)
+            os.link(src, to)
+        except OSError:
+            shutil.copy2(src, to)
+
+
+def first_trials(raw: Path, dest: Path, max_trials: int) -> Path:
+    """A folder ``dest`` that holds the recording's first ``max_trials`` trials: the ``max_trials`` lowest trial
+    numbers that ``raw`` has, on every path, under their own numbers. The folders of ``raw`` are made anew and
+    its files linked, without the raw files of the other trials. The folders are real ones, not links: the trial
+    table looks for the reference stacks with a search that does not enter linked folders."""
+    raw = Path(raw)
+    numbers = sorted({int(m.group(1)) for f in raw.rglob("*") for m in [TRIAL_FILE.search(f.name)] if m})
+    keep = set(numbers[:max_trials])
+    dest.mkdir(parents=True, exist_ok=True)
+    for f in sorted(raw.rglob("*")):
+        to = dest / f.relative_to(raw)
+        if f.is_dir():
+            to.mkdir(parents=True, exist_ok=True)
+            continue
+        m = TRIAL_FILE.search(f.name)
+        if m and int(m.group(1)) not in keep:
+            continue
+        to.parent.mkdir(parents=True, exist_ok=True)
+        _link(f, to)
     return dest
 
 
@@ -232,22 +246,49 @@ def raw_bytes(table: Path) -> int:
         return 0
 
 
-def run_original(name: str, raw: Path, work: Path, device: str, max_duration_s: float, n_copies: int = 1) -> dict:
+def _same_disk(a: Path, b: Path) -> bool:
+    """Whether two existing folders are on one file system."""
+    return os.stat(a).st_dev == os.stat(b).st_dev
+
+
+def room(used: int, n_copies: int, work: Path, out: Path) -> dict:
+    """What a recording needs against what is free: ``raw_gb`` (the raw data used), ``work_gb`` (the work at a
+    time, ``WORK_FACTOR``), ``copies_gb`` (``n_copies`` finished copies in ``out``, ``COPY_FACTOR`` each),
+    ``free_gb`` (the work's disk) and, where ``out`` is on another disk, ``out_free_gb``. ``error`` if the work
+    or the copies do not fit on their disk, or both together on the one they share."""
+    need_work, need_out = used * WORK_FACTOR, used * COPY_FACTOR * n_copies
+    free_work, free_out = shutil.disk_usage(work).free, shutil.disk_usage(out).free
+    rep = {"raw_gb": round(used / 1e9, 2), "work_gb": round(need_work / 1e9, 1),
+           "copies_gb": round(need_out / 1e9, 1), "free_gb": round(free_work / 1e9, 1)}
+    what = f"not enough room: {rep['raw_gb']} GB of raw data and {n_copies} copies"
+    if _same_disk(work, out):
+        if need_work + need_out > free_work:
+            rep["error"] = (f"{what} need about {(need_work + need_out) / 1e9:.1f} GB (the work {rep['work_gb']}, "
+                            f"the copies {rep['copies_gb']}), and {work} has {rep['free_gb']} GB free")
+        return rep
+    rep["out_free_gb"] = round(free_out / 1e9, 1)
+    if need_work > free_work:
+        rep["error"] = f"{what}: the work needs about {rep['work_gb']} GB, and {work} has {rep['free_gb']} GB free"
+    elif need_out > free_out:
+        rep["error"] = (f"{what}: the copies need about {rep['copies_gb']} GB, and {out} has "
+                        f"{rep['out_free_gb']} GB free")
+    return rep
+
+
+def run_original(name: str, raw: Path, work: Path, device: str, max_duration_s: float, n_copies: int = 1,
+                 out: Path = None) -> dict:
     """Trial table, registration with online compensation and layouts of the original, in ``work``. The
-    registration is not started if the work and ``n_copies`` copies would not fit on the disk."""
+    registration is not started if the work and ``n_copies`` copies in ``out`` (default: beside the work) would
+    not fit on their disks (``room``)."""
     work.mkdir(parents=True, exist_ok=True)
     rep, steps, log = {"raw": str(raw)}, [], work / "orig.log"
     table = work / "trial_table.h5"
     trim = ["--max-duration-s", str(max_duration_s)] if max_duration_s else []
     ok = _run(GIANT + ["trial-table", raw, "--save-dir", work] + trim, log, steps, "trial_table")
     if ok:
-        used, free = raw_bytes(table), shutil.disk_usage(work).free
-        need = used * (WORK_FACTOR + COPY_FACTOR * n_copies)
-        rep.update(raw_gb=round(used / 1e9, 2), needed_gb=round(need / 1e9, 1), free_gb=round(free / 1e9, 1))
-        if need > free:
+        rep.update(room(raw_bytes(table), n_copies, work, out or work))
+        if "error" in rep:
             rep.update(steps=steps, registered=0)
-            rep["error"] = (f"not enough room: {rep['raw_gb']} GB of raw data and {n_copies} copies need about "
-                            f"{rep['needed_gb']} GB, and {work} has {rep['free_gb']} GB free")
             return rep
     ok = ok and _run(GIANT + ["register", table, "--compensate-online", "--device", device], log, steps, "register")
     rep.update(steps=steps, registered=len(_stems(work / "motion_correction")))
@@ -342,7 +383,7 @@ def run_session(name: str, raw: Path, out: Path, scratch: Path, copies: dict, se
     dest.mkdir(parents=True)
     if args.max_trials:
         raw = first_trials(raw, work / "raw.first", args.max_trials)  # no copy can have this name
-    rep["orig"] = run_original(name, raw, work / "orig", args.device, args.max_duration_s, len(copies))
+    rep["orig"] = run_original(name, raw, work / "orig", args.device, args.max_duration_s, len(copies), out)
     if rep["orig"].get("error"):
         print(f"{name}: {rep['orig']['error']}", flush=True)
     if "error" not in rep["orig"]:
@@ -382,7 +423,8 @@ def main(argv=None) -> int:
     p.add_argument("--keep_movie_trials", default="4,5", help="trials whose registered movies are kept")
     p.add_argument("--max_duration_s", type=float, default=0, help="use only the recording's first seconds (the "
                                                                    "last trial is cut short)")
-    p.add_argument("--max_trials", type=int, default=0, help="use only the recording's first trials, whole (0: all)")
+    p.add_argument("--max_trials", type=int, default=0,
+                   help="use only the recording's first trials: this many of its lowest trial numbers, whole (0: all)")
     p.add_argument("--seed", type=int, default=20261130, help="the first copy's seed; each copy has its own")
     p.add_argument("--device", default="auto", help="auto (cuda if there is one), cpu or cuda")
     p.add_argument("--scratch", type=Path, default=None,

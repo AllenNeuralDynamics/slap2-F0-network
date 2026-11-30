@@ -340,11 +340,22 @@ def test_the_first_trials_only(stubbed):
                                     + [f"activity_DMD{k}-TRIAL{t:06d}.dat" for t in range(1, 6) for k in (1, 2)])
     assert not (scratch / "gfp_2026-02-24").exists()  # the links go with the work
     assert len(_names(dyn)) == 17 and (dyn / "activity_DMD2-TRIAL000007.dat").read_bytes() == b"27"  # untouched
-    # the folder itself: the files are the recording's, the subfolder too
+    # the folder itself: the files are the recording's; a subfolder is a real folder with its files linked, so
+    # that a search through the folders (rglob, which does not enter linked folders) finds the reference stack
     first = gc.first_trials(dyn, scratch / "two", 2)
     assert (first / "activity_DMD2-TRIAL000002.dat").read_bytes() == b"22"
-    assert (first / "reference_stack" / "stack.tif").read_bytes() == b"s"
+    assert (first / "reference_stack").is_dir() and not (first / "reference_stack").is_symlink()
+    assert [f.read_bytes() for f in first.rglob("stack.tif")] == [b"s"]
     assert not (first / "activity_DMD1-TRIAL000003.dat").exists()
+    # the first trials that are there, whatever their numbers: of 1, 3 and 4 the first two are 1 and 3
+    gaps = data / "gaps"
+    gaps.mkdir()
+    for t in (1, 3, 4):
+        for k in (1, 2):
+            (gaps / f"activity_DMD{k}-TRIAL{t:06d}.dat").write_bytes(b"x")
+    assert _names(gc.first_trials(gaps, scratch / "gaps", 2)) == [
+        f"activity_DMD{k}-TRIAL{t:06d}.dat" for k in (1, 2) for t in (1, 3)]
+    assert len(_names(gc.first_trials(gaps, scratch / "gaps_all", 9))) == 6  # more than there are: all
     # all of it without the option
     assert run(data, out, "--copies", "base", "--scratch", str(scratch), "--device", "cpu") == 0
     table = json.loads((out / "gfp_2026-02-24" / "orig" / "trial_table.h5").read_text())
@@ -369,7 +380,23 @@ def test_a_recording_without_room_is_stopped_before_its_registration(stubbed, mo
     # one copy fits (42.5 GB)
     assert run(data, out, "--copies", "base", "--scratch", str(scratch), "--device", "cpu") == 0
     orig = json.loads((out / "summary.json").read_text())["sessions"][0]["orig"]
-    assert (orig["raw_gb"], orig["needed_gb"], orig["free_gb"]) == (10.0, 42.5, 48.0)
+    assert (orig["raw_gb"], orig["work_gb"], orig["copies_gb"], orig["free_gb"]) == (10.0, 35.0, 7.5, 48.0)
+    assert "out_free_gb" not in orig
+    # the work and the results on two disks: each is checked against its own
+    free = {"work": 100e9, "out": 5e9}
+    monkeypatch.setattr(gc, "_same_disk", lambda a, b: False)
+    monkeypatch.setattr(gc.shutil, "disk_usage", lambda folder: types.SimpleNamespace(
+        free=int(free["out" if Path(folder) == out else "work"])))
+    assert run(data, out, "--copies", "base", "--scratch", str(scratch), "--device", "cpu") == 1
+    orig = json.loads((out / "summary.json").read_text())["sessions"][0]["orig"]
+    assert "the copies need about 7.5 GB" in orig["error"] and "5.0 GB free" in orig["error"]
+    assert str(out) in orig["error"] and orig["out_free_gb"] == 5.0
+    free.update(work=30e9, out=100e9)
+    assert run(data, out, "--copies", "base", "--scratch", str(scratch), "--device", "cpu") == 1
+    orig = json.loads((out / "summary.json").read_text())["sessions"][0]["orig"]
+    assert "the work needs about 35.0 GB" in orig["error"] and "30.0 GB free" in orig["error"]
+    free.update(work=36e9, out=8e9)  # less than both together, enough for each
+    assert run(data, out, "--copies", "base", "--scratch", str(scratch), "--device", "cpu") == 0
 
     # the raw data of a trial table: the files it lists; nothing for a table or a file that cannot be read
     h5py = pytest.importorskip("h5py")
