@@ -39,6 +39,15 @@ events the fit missed and the fit's own errors. The other real-window weights
 (trial edges, fit artifacts, ``w_unfitted``, ``event_mask`` if also given)
 apply as before.
 
+GFP recordings with injected events (trial files of kind ``gfp_injected``,
+GIAnT-Python ``giant export-f0-injected``): the activity is the injected
+events' photons exactly, so movie - activity is the recording itself, noise
+included, at every frame. The target and ``noisy`` are always that
+recording, whatever ``activity_mask`` says, and every valid sample weighs 1:
+the trial-edge exclusion, the fit-artifact pixels, ``w_unfitted`` and
+``event_mask`` are GIAnT's and do not apply. Their windows may sit at the
+trial's ends (``edge_frac``).
+
 Simulated windows (``sim=SimConfig()``): each item is a new virtual trial
 built on a random template (see ``simulate``); the target is the noise-free
 baseline, and every valid pixel and frame has weight 1, or ``sim_event_weight``
@@ -69,6 +78,15 @@ probability ``sim_frac`` and real otherwise, so one batch can hold both
 (e.g. fine-tuning on real residuals with simulated activity-free regions
 as counterexamples to "bright labeled pixels always carry activity").
 
+Registration's maps (``regstats``): with the trials' statistics files
+(``regmaps.find_statistics``), every item also carries the trial's
+``trialmaps.MAPS`` (``slow_rel``, ``fast_rel``, ``fast_skew_rel``,
+``var_ph``) on the window's pixels, as ``virtualdata.VirtualWindowDataset``'s
+items do: the maps of the registered movie the window was cut from, NaN
+where a pixel has none. They describe the movie with its activity, so
+``subtract_frac`` (residual inputs) cannot be combined with them, and the
+windows of the older simulator (``sim``) have none (NaN).
+
 Every item also carries ``noisy`` (movie - activity, for the noise head), the
 whole-trial variance map and the trial's gain (``stats``), and the support and
 labeled masks for evaluation. ``flip`` flips windows at random: "rows"
@@ -87,7 +105,12 @@ import torch
 from torch.utils.data import Dataset
 
 from .io import TrialFile
+from .regmaps import export_maps
 from .simulate import SimConfig, Template, draw, window
+from .trialmaps import MAPS
+
+GFP_INJECTED = "gfp_injected"
+"""The ``kind`` attribute of a GFP recording with injected events."""
 
 
 @dataclass
@@ -132,7 +155,7 @@ class WindowDataset(Dataset):
 
     def __init__(self, files, cfg: WindowConfig, stats: dict, length: int = 10000, seed: int = 0,
                  sim: SimConfig | None = None, flip: str | bool = "rows", sim_frac: float = 1.0,
-                 subtract_frac: float = 0.0, max_open: int = 32):
+                 subtract_frac: float = 0.0, max_open: int = 32, regstats: dict | None = None):
         self.files = [str(f) for f in files]
         self.cfg = cfg
         self.stats = {str(k): v for k, v in stats.items()}
@@ -148,8 +171,19 @@ class WindowDataset(Dataset):
             raise ValueError("activity_mask trains real windows on the movie: subtract_frac (residual inputs) "
                              "does not apply")
         self.max_open = max_open
+        # trial file -> its statistics file's record (regmaps.find_statistics); None: items without the maps
+        self.regstats = None if regstats is None else {str(k): v for k, v in regstats.items()}
+        if self.regstats is not None:
+            if subtract_frac > 0:
+                raise ValueError("the registration maps describe the movie with its activity: subtract_frac "
+                                 "(residual inputs) does not apply")
+            missing = [f for f in self.files if f not in self.regstats]
+            if missing:
+                raise ValueError(f"{len(missing)} of {len(self.files)} trials have no statistics file, e.g. "
+                                 f"{missing[0]}: leave them out or train without the maps")
         self._open: OrderedDict[str, TrialFile] = OrderedDict()
         self._tpl: dict[str, Template] = {}
+        self._maps: dict[str, dict] = {}
 
     def __len__(self) -> int:
         return self.length
@@ -163,8 +197,15 @@ class WindowDataset(Dataset):
         while self.max_open > 0 and len(self._open) > self.max_open:
             old, otf = self._open.popitem(last=False)
             self._tpl.pop(old, None)  # a template refers to its trial
+            self._maps.pop(old, None)
             otf.close()
         return tf
+
+    def _regmaps(self, fn: str) -> dict:
+        """The trial's registration maps on the export's grid (kept while the trial is open)."""
+        if fn not in self._maps:
+            self._maps[fn] = export_maps(self.regstats[fn])
+        return self._maps[fn]
 
     def _template(self, fn: str) -> Template:
         if fn not in self._tpl:
@@ -182,9 +223,11 @@ class WindowDataset(Dataset):
         for _ in range(50):
             fn = self.files[rng.integers(len(self.files))]
             tr, st = self._trial(fn), self.stats[fn]
-            # windows at the first or last frames of the trial: simulated ones (and real ones only
-            # when real windows keep their edges)
-            if c.edge_frac > 0 and (use_sim or c.real_edge_s <= 0) and rng.random() < c.edge_frac:
+            # a GFP recording with injected events: movie - activity is the recording itself
+            exact = not use_sim and tr.attrs.get("kind") == GFP_INJECTED
+            # windows at the first or last frames of the trial: simulated ones and exact ones (and other
+            # real ones only when real windows keep their edges)
+            if c.edge_frac > 0 and (use_sim or exact or c.real_edge_s <= 0) and rng.random() < c.edge_frac:
                 e = int(rng.integers(-c.edge_frames, c.edge_frames + 1))
                 t0 = e if rng.random() < 0.5 else tr.n_frames - c.out_frames + e
             else:
@@ -207,11 +250,12 @@ class WindowDataset(Dataset):
                     ev = _dilate_time(w["activity"] > 0.5 * sd[None], c.event_margin)
                     weight *= np.where(ev, np.float32(c.sim_event_weight), np.float32(1.0))
             else:
-                p = tr.read(t0, nt, r0, ns, c0, ns, activity_mask=c.activity_mask)
+                masked = c.activity_mask and not exact
+                p = tr.read(t0, nt, r0, ns, c0, ns, activity_mask=masked)
                 movie, mean_image, varfac = p.movie, p.mean_image, p.varfac
                 labeled, support = p.labeled, p.support
                 # the movie itself where the activity mask leaves the loss; movie - activity otherwise
-                target = noisy = p.movie.copy() if c.activity_mask else p.movie - p.activity
+                target = noisy = p.movie.copy() if masked else p.movie - p.activity
                 var_map = np.where(np.isfinite(mean_image), _crop(st["var_movie"], r0, ns, c0, ns), np.nan)
                 mean_act = np.where(np.isfinite(mean_image), _crop(st["mean_act"], r0, ns, c0, ns), np.nan)
                 if use_sub:  # the residual as input, with its own whole-trial maps; no events left to see
@@ -223,23 +267,32 @@ class WindowDataset(Dataset):
                     var_map = np.where(inside, _crop(st["var_res"], r0, ns, c0, ns), np.nan)
                     mean_act = np.where(inside, 0.0, np.nan).astype(np.float32)
                 weight = np.isfinite(target).astype(np.float32)
-                w_unf = c.w_unfitted if tr.attrs.get("nSources", 1) else 1.0  # no sources: no activity
+                # no sources: no activity; exact: the activity is known everywhere
+                w_unf = c.w_unfitted if tr.attrs.get("nSources", 1) and not exact else 1.0
                 weight *= np.where(labeled & ~support, w_unf, 1.0).astype(np.float32)[None]
-                unfit = st.get("unfit")
+                unfit = None if exact else st.get("unfit")
                 if unfit is not None and unfit.any():  # GIAnT fit artifacts (stats.unfit_pixels): no loss
                     weight *= (_crop(unfit.astype(np.float32), r0, ns, c0, ns, 0.0) < 0.5).astype(np.float32)[None]
-                if c.real_edge_s > 0:  # trial edges: GIAnT's baseline is biased there
+                if c.real_edge_s > 0 and not exact:  # trial edges: GIAnT's baseline is biased there
                     e = int(round(c.real_edge_s * float(tr.attrs.get("alignHz", 80.0))))
                     tt = t0 + np.arange(nt)  # the trial frame of each window frame
                     weight[(tt < e) | (tt >= tr.n_frames - e)] = 0
-                if c.activity_mask:  # samples a source may be active in: no loss
+                if masked:  # samples a source may be active in: no loss
                     weight *= ~p.activity_mask
-                if c.event_mask > 0:
+                if c.event_mask > 0 and not exact:
                     rms = np.sqrt(np.maximum(_crop(st["mean_act2"], r0, ns, c0, ns, 0.0), 0))
                     ev = np.nan_to_num(p.activity) > c.event_mask * np.maximum(rms, 1e-6)[None]
                     weight *= ~_dilate_time(ev & (rms > 0)[None], c.event_margin)
             if weight[sl].mean() >= c.min_valid_fraction:
                 break
+        maps = {}
+        if self.regstats is not None:
+            inside = np.isfinite(mean_image)
+            if use_sim:  # the older simulator has no such maps
+                maps = {k: np.full((ns, ns), np.nan, np.float32) for k in MAPS}
+            else:
+                full = self._regmaps(fn)
+                maps = {k: np.where(inside, _crop(full[k], r0, ns, c0, ns), np.nan).astype(np.float32) for k in MAPS}
         if self.flip != "none":
             axes = [ax for ax in ((1, 2) if self.flip == "both" else (1,)) if rng.random() < 0.5]
             if axes:
@@ -248,8 +301,10 @@ class WindowDataset(Dataset):
                 movie, target, noisy, weight = f3(movie), f3(target), f3(noisy), f3(weight)
                 mean_image, var_map, varfac, mean_act, labeled, support = (
                     f2(a) for a in (mean_image, var_map, varfac, mean_act, labeled, support))
+                maps = {k: f2(v) for k, v in maps.items()}
         s = np.float32(tr.scale)
         return {
+            **{k: torch.from_numpy(v) for k, v in maps.items()},
             "movie": torch.from_numpy(movie.astype(np.float32)),
             "mean_image": torch.from_numpy(mean_image.astype(np.float32)),
             "varfac": torch.from_numpy(varfac.astype(np.float32)),

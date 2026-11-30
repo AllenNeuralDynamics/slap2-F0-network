@@ -3218,4 +3218,17 @@ Fast residual motion is 20-250 ms, slow 1-10 s. With slow residual motion of 0.0
 
 On GFP 847983 (trial 1, path 1; window of 718 frames x 96 x 96 px, loss region 192 x 48 x 48): a template loads in 4 s; an item with a new render takes 15 s, the next two 0.2 s each (5 s per item on average, against 2.4 s for the template simulator). The template's gain is 8.1 raw units (the network's own estimate for that trial was 7.8); the item's `var_map` over `gain x mean_image` has a median of 1.00.
 
-**Not yet there**: the same maps for real windows (from their trial's statistics file, cropped to the export's box); fixed fractions per kind and session; the training script's use of the new kind.
+**Not yet there**: fixed fractions per kind and session; the training script's use of the new kind. The same maps for real windows are in the next section.
+
+## Real windows with registration's maps; GFP recordings with injected events (2026-11-29)
+
+**Maps on real windows** (`slap2_f0/regmaps.py`, `WindowDataset(regstats=...)`). A real window now carries the same four maps as a virtual one (`slow_rel`, `fast_rel`, `fast_skew_rel`, `var_ph`), read from registration's statistics file of its trial (`<stem>_REGSTATS-80Hz.h5`) on the export's box (`cropOriginRC`).
+
+- *Which file.* An export does not name its statistics file. The stem comes from the baseline file's name (`baselineFile`, network-baseline exports) or an attribute `registrationStem`; without either, the candidates are the statistics files of the trial's path. Candidates in a folder with the trial's session token (`<mouse>_<date>_<time>`) come first.
+- *Checked on the data.* The export's mean image must correlate with the statistics file's mean on the export's box by 0.999 over the valid pixels; the best candidate is taken. On GFP 847983, a copy registered separately correlates with the original's statistics by 0.9998 where both registrations chose the same anchor, 0.99 where they differ by part of a pixel and 0.91-0.96 where they differ by a pixel; other trials of the same path reach 0.92-0.98. So the check refuses both another trial and another registration of the same trial, whose maps would sit on another grid.
+- *Units.* `var_ph` is scaled by the square of the export's scale against the registered movie (1 for the Python exporter).
+- Every trial of the dataset needs its statistics file (`find_statistics` reports the ones without); `subtract_frac` cannot be combined with the maps, which describe the movie with its activity; windows of the older simulator carry NaN maps.
+
+**GFP recordings with injected events** (`kind` = `gfp_injected`, GIAnT-Python `giant export-f0-injected`). Their activity is the injected events' photons exactly, so `movie - activity` is the recording itself at every frame. `WindowDataset` gives such trials that target (and `noisy`) whatever `activity_mask` says, full weight on every valid sample, and no trial-edge exclusion, fit-artifact pixels, `w_unfitted` or `event_mask`, which belong to GIAnT's fit; their windows may sit at the trial's ends (`edge_frac`). They can therefore share a dataset with masked sensor trials.
+
+**Not yet there**: fixed fractions per kind and session; the training script's use of the kinds and the maps; session-level maps (`combine_trials`), which virtual trials do not have.
