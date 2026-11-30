@@ -3148,3 +3148,30 @@ Dim pixels without a brighter neighbour are at 0.99-1.00; those beside a pixel t
 - The statistics describe events above SILo's detection limit (6 noise SDs); smaller events are not drawn.
 
 With the statistics of 847983 with injected events (63 sources, 0.0073 per labeled pixel, median rate 4.1 Hz, median dF/F 0.61) on the GFP window above: 74 sources and 12 800 events in one trial, activity above a tenth of the median baseline in 5% of the pixel-frames; drawing the sources takes 0.5 s, the scene and the render 14 s.
+
+## Raw-sample simulation: the summary maps of a virtual trial (2026-11-29)
+
+The next network takes registration's summary maps as inputs (GIAnT-Python's `<stem>_REGSTATS-80Hz.h5`: how much a pixel varies slowly and fast beyond photon noise, and the skew of its fast part), so a virtual trial has to come with the same maps, with the same meaning. `slap2_f0/trialmaps.py` computes them for any movie on the registered grid.
+
+- **Moments** (`moments`): registration's definitions (variance over the valid frames; variance of 64-frame block means; second and third central moments of a frame less its 65-frame running mean). On the recorded movie of GFP 847983 (trial 1, path 1, the 96 x 96 px window) they equal the statistics file's maps to float rounding (largest difference 1e-6 of the largest value, the same pixels present).
+- **Expectation under photon noise**: `mu (g2 m_q + 2 c2 m_qa)` per moment (three terms for the third). `m_q` and `m_qa` depend only on how frames are formed from samples (raster, frame lines, motion); a virtual trial has its template's, read from the template's statistics file (`read_geometry`).
+- **Gains** (`gain_curves`, `gains_at`): measured on the virtual trial's own raw samples as registration measures them on a recording (second differences over three successive cycles, 16 groups of slots by brightness; `render(keep_samples=True)` returns the samples). The measurement has a property that matters: its dimmest groups read low (105 against about 125 at 0.6 raw units per sample), because slots are grouped by the mean of the very samples that are measured. The simulated samples reproduce it (108 at 0.5). `PhotonModel.gains` gives the gains the events themselves imply; with those, the dimmest pixels' maps would read 0.04 lower than a recording's.
+
+**Photon noise only, simulated against recorded** (medians over pixels of the normalised maps, by the pixel's mean; the simulation has no drift, motion or events):
+
+| mean (raw units) | 0-2 | 2-5 | 5-15 | 15-45 | 45-150 |
+|---|---|---|---|---|---|
+| `var_rel`, simulated | -0.023 | -0.041 | -0.025 | -0.003 | +0.004 |
+| recorded | +0.017 | -0.031 | -0.020 | -0.000 | +0.013 |
+| `fast_rel`, simulated | -0.020 | -0.042 | -0.022 | -0.003 | +0.003 |
+| recorded | +0.021 | -0.042 | -0.031 | -0.007 | +0.003 |
+| `fast_skew_rel`, simulated | -0.56 | -0.42 | -0.16 | -0.06 | -0.00 |
+| recorded | -0.19 | -0.44 | -0.18 | -0.07 | -0.01 |
+| `slow_rel`, simulated | -0.019 | -0.036 | -0.029 | -0.010 | -0.018 |
+| recorded | +0.033 | +0.004 | +0.067 | +0.102 | +0.120 |
+
+The maps do not read exactly 0 under photon noise in either (the expectation takes a registered pixel's four raw pixels as equally bright), and the simulation has the recording's pattern: within 0.01 for the variance and the fast part above 2 raw units and within 0.04 below. The skew's median at the dimmest pixels is far below its mean in both (the third moment of a few photons is heavy-tailed). The recording's `slow_rel` is its real slow change (drift, motion), which this simulation left out.
+
+**Cost**: the moments of 2 242 frames of 96 x 96 px take 1.5 s, the gain curves of 19 million samples 1.0 s.
+
+**Not yet there**: the shares of zeros and the shared modes (the SVD's weights and time courses, which need a coarse movie of the whole field); the loader.

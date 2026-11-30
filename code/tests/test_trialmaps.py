@@ -1,0 +1,172 @@
+"""Registration's summary maps for a movie: moments by their definitions, gains, normalised maps."""
+
+import h5py
+import numpy as np
+import pytest
+
+from slap2_f0.rawsim import PhotonModel
+from slap2_f0.trialmaps import (GEOMETRY, gain_curves, gains_at, moments, read_geometry, read_maps, trial_maps)
+
+
+def direct_moments(x):
+    """The definitions, one pixel at a time."""
+    out = {k: np.full(x.shape[1:], np.nan) for k in ("mean", "var", "zero_share", "slow_var", "fast_var", "fast_m3")}
+    counts = {k: np.zeros(x.shape[1:]) for k in ("n_valid", "n_blocks", "n_fast")}
+    n_t = x.shape[0]
+    for i in np.ndindex(x.shape[1:]):
+        v = x[(slice(None),) + i].astype(np.float64)
+        ok = np.isfinite(v)
+        counts["n_valid"][i] = ok.sum()
+        if ok.any():
+            out["mean"][i] = v[ok].mean()
+            out["zero_share"][i] = (v[ok] == 0).mean()
+        if ok.sum() >= 64:
+            out["var"][i] = (v[ok] ** 2).mean() - v[ok].mean() ** 2
+        blocks = [v[a:a + 64] for a in range(0, n_t - n_t % 64, 64)]
+        means = [b[np.isfinite(b)].mean() for b in blocks if np.isfinite(b).sum() >= 48]
+        counts["n_blocks"][i] = len(means)
+        if len(means) >= 8:
+            out["slow_var"][i] = np.var(means, ddof=1)
+        z = []
+        for t in range(32, n_t - 32):
+            w = v[t - 32:t + 33]
+            if ok[t] and np.isfinite(w).sum() >= 49:
+                z.append(v[t] - w[np.isfinite(w)].mean())
+        counts["n_fast"][i] = len(z)
+        if len(z) >= 64:
+            z = np.array(z)
+            out["fast_var"][i] = z.var()
+            out["fast_m3"][i] = ((z - z.mean()) ** 3).mean()
+    out.update(counts)
+    return out
+
+
+def test_moments_follow_the_definitions():
+    """Against a direct evaluation, with missing values: a pixel without
+    data, one with too few frames, blocks and windows short of valid
+    frames, a trailing partial block."""
+    rng = np.random.default_rng(0)
+    x = rng.poisson(3.0, (700, 3, 4)).astype(np.float32)  # 10 whole blocks and 60 more frames
+    x[:, 0, 0] = np.nan  # no data
+    x[40:, 0, 1] = np.nan  # too few frames
+    x[rng.random(700) < 0.3, 1, 1] = np.nan  # some blocks and windows short of valid frames
+    x[128:256, 2, 2] = np.nan  # two blocks without data
+    x[:, 1, 2] = 0.0
+    got, want = moments(x), direct_moments(x)
+    for k in want:
+        np.testing.assert_allclose(got[k], want[k], rtol=1e-9, atol=1e-9, equal_nan=True, err_msg=k)
+    assert np.isnan(got["var"][0, 0]) and np.isnan(got["var"][0, 1]) and got["n_valid"][0, 1] == 40
+    assert got["n_blocks"][2, 2] == 8 and got["n_blocks"][0, 2] == 10 and got["zero_share"][1, 2] == 1.0
+    assert got["n_blocks"][1, 1] < 10 and got["n_fast"][1, 1] < 700 - 64
+    short = moments(rng.random((30, 2, 2)))  # shorter than the fast window and a block
+    assert np.isnan(short["fast_var"]).all() and np.isnan(short["slow_var"]).all() and (short["n_fast"] == 0).all()
+
+
+def burst_model():
+    """Events of one sample (100) or of two that share 140, and a background
+    of 60."""
+    two = np.array([[90.0, 50.0], [50.0, 90.0], [70.0, 70.0], [100.0, 40.0]])
+    return PhotonModel([np.full((4, 1), 100.0), two], [1, 1], (0.004, [np.full((4, 1), 60.0)], [1]))
+
+
+def test_gains_of_the_model_and_of_its_samples():
+    """The model's gains are the moments of its samples per unit mean; the
+    curves measured on the samples as registration measures them agree with
+    them where the groups are bright, and interpolate in log(mean)."""
+    model = burst_model()
+    rng = np.random.default_rng(1)
+    n_runs, per_run = 48, 40
+    nxt = np.arange(1, n_runs * per_run + 1)
+    nxt[per_run - 1::per_run] = -1
+    level = np.repeat(np.geomspace(0.01, 1.0, n_runs), per_run)  # events per sample, one level per run
+    x = model.draw(np.repeat(level[:, None], 3000, 1).astype(np.float32), nxt, rng)
+    inner = np.flatnonzero((np.arange(level.size) % per_run >= 2) & (nxt >= 0))  # slots that get every part
+    mean = model.expected(level, nxt)
+    g = model.gains(mean)
+    xi, xn = x[inner].astype(np.float64), x[nxt[inner]].astype(np.float64)
+    di, dn = xi - xi.mean(1, keepdims=True), xn - xn.mean(1, keepdims=True)
+    for lo, hi in ((0.01, 0.05), (0.2, 1.0)):
+        sel = (level[inner] >= lo) & (level[inner] <= hi)
+        m = xi[sel].mean()
+        got = [(di[sel] ** 2).mean() / m, (di[sel] * dn[sel]).mean() / m, (di[sel] ** 3).mean() / m,
+               (di[sel] ** 2 * dn[sel]).mean() / m, (di[sel] * dn[sel] ** 2).mean() / m]
+        want = [np.average(g[k][inner][sel], weights=mean[inner][sel]) for k in ("g2", "c2", "g3", "c3a", "c3b")]
+        np.testing.assert_allclose(got, want, rtol=0.06)
+    # the dimmest samples have a larger share of background, which lowers the gains
+    assert g["g2"][inner][0] < g["g2"][inner][-1] and abs(g["g2"][inner][-1] / (10325 / 120) - 1) < 0.01
+    assert abs(model.gains(np.array([0.0]))["g2"][0] - 60.0) < 1e-9  # below the background: its own
+    plain = PhotonModel([np.full((4, 1), 100.0)], [1])
+    assert plain.gains(np.array([5.0]))["g2"][0] == 100.0 and plain.gains(np.array([5.0]))["c2"][0] == 0.0
+    # measured as registration measures them
+    curves = gain_curves(x, nxt)
+    assert curves["mu"].size == 16 and (np.diff(curves["mu"]) > 0).all() and curves["mu_pair"].size == 16
+    bright = curves["mu"] > 20
+    np.testing.assert_allclose(curves["g2"][bright], model.gains(curves["mu"][bright])["g2"], rtol=0.03)
+    np.testing.assert_allclose(curves["g3"][bright], model.gains(curves["mu"][bright])["g3"], rtol=0.15)
+    pb = curves["mu_pair"] > 20
+    np.testing.assert_allclose(curves["c2"][pb], model.gains(curves["mu_pair"][pb])["c2"], rtol=0.08)
+    at = gains_at(curves, np.array([1e-6, curves["mu"][3], np.sqrt(curves["mu"][3] * curves["mu"][4]), 1e9]))
+    assert at["g2"][0] == curves["g2"][0] and at["g2"][-1] == curves["g2"][-1] and at["g2"][1] == curves["g2"][3]
+    assert abs(at["g2"][2] - 0.5 * (curves["g2"][3] + curves["g2"][4])) < 1e-9
+    # without pairs, without cycles
+    alone = gain_curves(x[:64])
+    assert alone["c2"].size == 0 and gains_at(alone, np.array([3.0]))["c2"][0] == 0.0
+    assert gain_curves(x[:, :2])["mu"].size == 0 and gain_curves(np.zeros((0, 10)))["mu"].size == 0
+
+
+def test_normalised_maps_read_zero_under_photon_noise(tmp_path):
+    """Frames that are one sample each have known expectations per unit
+    gain; with them the normalised maps of photon noise are 0, and a slow
+    drift, events and extra fast noise each raise their own map."""
+    rng = np.random.default_rng(2)
+    n_t, shape = 3200, (8, 9)
+    j = n_t // 64
+    geo = {"var_q": 1 - 1 / n_t, "var_qa": 0.0, "slow_q": 1 / 64, "slow_qa": 0.0, "fast_q": 1 - 1 / 65,
+           "fast_qa": 0.0, "fast_q3": (1 - 1 / 65) * (1 - 2 / 65), "fast_q3a": 0.0, "fast_q3b": 0.0}
+    geo = {k: np.full(shape, v) for k, v in geo.items()}
+    model = PhotonModel([np.full((4, 1), 100.0)], [1])
+    rate = np.full((n_t,) + shape, 0.4)
+    quiet = (rng.poisson(rate) * 100.0).astype(np.float32)
+    maps = trial_maps(quiet, geo, model.gains)
+    assert j == 50 and abs(np.mean(maps["mean"]) / 40.0 - 1) < 0.01
+    for k, tol in (("var_rel", 0.01), ("slow_rel", 0.06), ("fast_rel", 0.01), ("fast_skew_rel", 0.03)):
+        assert abs(np.mean(maps[k])) < tol, (k, np.mean(maps[k]))
+    np.testing.assert_allclose(maps["gain_g2"], 100.0)
+    np.testing.assert_allclose(maps["var_ph"], maps["mean"] * 100 * (1 - 1 / n_t))
+    # the same with gains measured on the samples (here a frame is a sample)
+    curves = gain_curves(quiet.reshape(n_t, -1).T)
+    measured = trial_maps(quiet, geo, curves)
+    assert abs(np.mean(measured["var_rel"])) < 0.02 and abs(np.mean(measured["fast_rel"])) < 0.02
+    # a slow drift: the slow map only
+    drift = 1 + 0.2 * np.sin(np.arange(n_t) / 300.0)[:, None, None]
+    slow = trial_maps((rng.poisson(rate * drift) * 100.0).astype(np.float32), geo, model.gains)
+    # block means: drift variance (40 x 0.2)^2 / 2 = 32 against photon noise 100 x 40 / 64 = 62.5
+    assert abs(np.mean(slow["slow_rel"]) - 0.5) < 0.15 and abs(np.mean(slow["fast_rel"])) < 0.02
+    assert abs(np.mean(slow["fast_skew_rel"])) < 0.05
+    # brief events on some pixels: fast variance and skew there
+    events = np.zeros((n_t,) + shape)
+    events[::40, :4] = 3.0
+    active = trial_maps((rng.poisson(rate + events) * 100.0).astype(np.float32), geo, model.gains)
+    assert np.mean(active["fast_skew_rel"][:4]) > 1 and np.mean(active["fast_rel"][:4]) > 0.3
+    assert abs(np.mean(active["fast_skew_rel"][4:])) < 0.05 and abs(np.mean(active["fast_rel"][4:])) < 0.02
+    # a pixel without data, and a statistics file's maps
+    quiet[:, 0, 0] = np.nan
+    gap = trial_maps(quiet, geo, model.gains)
+    assert np.isnan(gap["var_rel"][0, 0]) and np.isnan(gap["gain_g2"][0, 0]) and np.isfinite(gap["var_rel"][1, 1])
+    path = tmp_path / "E1T1DMD1_REGSTATS-80Hz.h5"
+    with h5py.File(path, "w") as f:
+        for i, name in enumerate(GEOMETRY + ("mean",)):
+            full = np.arange(2 * 5 * 7, dtype=np.float32).reshape(2, 5, 7) + 100 * i  # (channels, rows, cols)
+            f.create_dataset(f"maps/{name}", data=np.swapaxes(full, 1, 2))  # the file holds (channels, cols, rows)
+    whole = read_geometry(path, 1)
+    assert set(whole) == set(GEOMETRY) and whole["var_q"].shape == (5, 7)
+    np.testing.assert_array_equal(whole["var_qa"], np.arange(35, 70).reshape(5, 7) + 100)
+    part = read_maps(path, ["mean"], 0, (3, 7, -2, 4))["mean"]
+    assert part.shape == (4, 6) and np.isnan(part[2:]).all() and np.isnan(part[:, :2]).all()
+    np.testing.assert_array_equal(part[:2, 2:], (np.arange(35).reshape(5, 7) + 900)[3:5, 0:4])
+    # boxes wholly beyond the grid, on every side: nothing but NaN
+    for box in ((-8, -2, 0, 4), (0, 4, -9, -3), (5, 9, 0, 4), (0, 4, 7, 12), (-8, -2, -9, -3)):
+        beyond = read_maps(path, ["mean"], 0, box)["mean"]
+        assert beyond.shape == (box[1] - box[0], box[3] - box[2]) and np.isnan(beyond).all()
+    with pytest.raises(KeyError):
+        read_maps(path, ["nothing"])
