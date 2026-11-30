@@ -1,0 +1,82 @@
+"""The matching tool's own arithmetic: windows, areas under the ROC curve, the classifier."""
+
+import importlib.util
+import sys
+from pathlib import Path
+
+import h5py
+import numpy as np
+
+
+def load_tool():
+    tools = Path(__file__).resolve().parents[2] / "tools"
+    if str(tools) not in sys.path:
+        sys.path.insert(0, str(tools))
+    spec = importlib.util.spec_from_file_location("virtual_match", tools / "virtual_match.py")
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    return tool
+
+
+def test_windows_do_not_overlap_and_need_imaged_pixels(tmp_path):
+    tool = load_tool()
+    pages = np.full((48, 40, 30), np.nan, dtype=np.float32)  # (frames, cols, rows): 30 rows x 40 cols
+    pages[:, 2:12, 3:13] = 1.0  # rows 3-12, cols 2-11: a full window
+    pages[:, 25:35, 15:20] = 1.0  # half a window
+    pages[:, 0, 29] = 1.0  # one pixel
+    path = tmp_path / "movie.h5"
+    with h5py.File(path, "w") as f:
+        f["data"] = pages
+    got = tool.windows(path, 1, 0, 10, 5)
+    assert got[0] == (3, 13, 2, 12) and len(got) == 2  # the lone pixel's window has too few imaged pixels
+    r0, r1, c0, c1 = got[1]
+    assert r0 <= 15 and r1 >= 20 and c0 <= 25 and c1 >= 35
+    assert tool.windows(path, 1, 0, 10, 1) == [got[0]]
+    with h5py.File(path, "w") as f:
+        f["data"] = np.full((48, 40, 30), np.nan, dtype=np.float32)
+    assert tool.windows(path, 1, 0, 10, 3) == []
+
+
+def test_auc_and_classifier():
+    """The area is the chance that a labelled item scores higher (ties half); statistics that do not differ
+    give 0.5 alone and together, one that differs is found, alone and by the classifier across trials."""
+    tool = load_tool()
+    assert tool.auc([1, 2, 3, 4], [False, False, True, True]) == 1.0
+    assert tool.auc([4, 3, 2, 1], [False, False, True, True]) == 0.0
+    assert tool.auc([1, 1, 1, 1], [False, True, False, True]) == 0.5
+    assert tool.auc([1, 2, 2, 3], [False, False, True, True]) == 0.875  # one tie between the two kinds
+    assert np.isnan(tool.auc([1, 2], [True, True]))
+    rng = np.random.default_rng(0)
+    n, k = 4000, len(tool.FEATURES)
+
+    def trial(shift):
+        """Pixels of one trial: recorded and simulated, the simulated ones' fourth statistic shifted."""
+        mean = np.exp(rng.uniform(np.log(0.5), np.log(100), (2, n)))
+        real = np.concatenate([mean[0][:, None], rng.normal(0, 1, (n, k))], 1)
+        sim = np.concatenate([mean[1][:, None], rng.normal(0, 1, (n, k))], 1)
+        sim[:, 4] += shift
+        real[:5, 2] = np.nan  # pixels with a missing statistic are left out
+        return {"real": real, "sim": sim}
+
+    same = [trial(0.0) for _ in range(4)]
+    rows = tool.summarise(same)
+    assert [r["band"] for r in rows] == [list(b) for b in tool.BANDS]
+    areas = np.array([[r["stats"][name]["auc"] for name in tool.FEATURES] for r in rows])
+    assert np.abs(areas - 0.5).max() < 0.06 and abs(tool.classifier_auc(same) - 0.5) < 0.03
+    assert sum(r["pixels"][0] for r in rows) <= 4 * (n - 5)
+    off = [trial(1.0) for _ in range(4)]
+    rows = tool.summarise(off)
+    name = tool.FEATURES[3]
+    for r in rows:
+        assert r["stats"][name]["auc"] < 0.3  # recorded pixels score lower: the simulated ones were shifted up
+        assert abs(r["stats"][name]["simulated"] - r["stats"][name]["recorded"] - 1.0) < 0.15
+        others = [r["stats"][f]["auc"] for f in tool.FEATURES if f != name]
+        assert np.abs(np.array(others) - 0.5).max() < 0.06
+    assert tool.classifier_auc(off) > 0.72  # a shift of one SD in one statistic: 0.76 at best
+    assert np.isnan(tool.classifier_auc(off[:1]))
+    # the regression itself: a separable direction is found
+    x = rng.normal(0, 1, (2000, 3))
+    y = (x[:, 0] - 0.5 * x[:, 2] + rng.normal(0, 0.3, 2000) > 0).astype(float)
+    w = tool.logistic(x, y)
+    assert w[0] > 1 and w[2] < -0.5 and abs(w[1]) < 0.3 * w[0]
+    assert tool.auc(x @ w[:3] + w[3], y > 0.5) > 0.95
