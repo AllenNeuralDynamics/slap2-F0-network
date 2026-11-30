@@ -173,7 +173,7 @@ def test_draw_scene_and_tissue_rate():
     np.testing.assert_allclose(tissue, (40.0 - 0.6) / 100.0)
     assert tissue_rate(np.zeros((2, 2)), model).max() == 0
     rng = np.random.default_rng(5)
-    cfg = SceneConfig(motion_sd_px=(0.2, 0.4))
+    cfg = SceneConfig(motion_sd_px=(0.2, 0.4), slow_motion_sd_px=(0.0, 0.0))
     scene = draw_scene(eng, tissue, cfg, 80.0, rng)
     n = layout["frames/lines"].size
     assert scene["images"].shape == (3, r1 - r0, c1 - c0) and len(scene["courses"]) == 3
@@ -185,8 +185,18 @@ def test_draw_scene_and_tissue_rate():
     # raster's short runs (up to a quarter)
     assert 0.65 * 40 < np.nanmean(out["truth"]) < 1.1 * 40
     assert abs(np.nanmean(out["quiet"]) / np.nanmean(out["truth"]) - 1) < 0.05
-    still = draw_scene(eng, tissue, SceneConfig(), 80.0, rng)
+    usual = draw_scene(eng, tissue, SceneConfig(), 80.0, rng)  # slow residual motion by default
+    assert 0.03 < usual["residual"].std() < 0.3
+    still = draw_scene(eng, tissue, SceneConfig(slow_motion_sd_px=(0.0, 0.0)), 80.0, rng)
     assert still["residual"] is None
+    # slow residual motion: its own process, added to the fast one
+    slow = draw_scene(eng, tissue, SceneConfig(slow_motion_sd_px=(0.3, 0.3), slow_motion_tau_s=(2.0, 2.0)), 80.0, rng)
+    step = np.abs(np.diff(slow["residual"], axis=0)).mean()
+    fast = draw_scene(eng, tissue, SceneConfig(motion_sd_px=(0.3, 0.3), motion_tau_s=(0.02, 0.02),
+                                               slow_motion_sd_px=(0.0, 0.0)), 80.0, rng)
+    assert step < 0.3 * np.abs(np.diff(fast["residual"], axis=0)).mean()  # it changes far less from frame to frame
+    both = draw_scene(eng, tissue, SceneConfig(motion_sd_px=(0.3, 0.3), slow_motion_sd_px=(0.3, 0.3)), 80.0, rng)
+    assert both["residual"].shape == (n, 2)
 
 
 def stats_record(n=40, seed=0):

@@ -216,9 +216,19 @@ class SceneConfig:
     field_px: tuple = (15.0, 40.0)  # spatial scale of the fields
     field_tau_s: tuple = (0.5, 5.0)
     # residual motion: per axis an OU process at the frame rate with SD uniform
-    # in motion_sd_px (pixels) and time constant log-uniform in motion_tau_s
+    # in motion_sd_px (pixels) and time constant log-uniform in motion_tau_s,
+    # plus a slow one (slow_motion_sd_px, slow_motion_tau_s). What registration
+    # leaves is slow: on GFP 847983 (ten trials, tools/virtual_match.py) 0.08-0.16
+    # px over 1-10 s gives the recording's slow_rel at every brightness (+0.12
+    # at 15-150 raw units, where drift alone gives +0.01 to +0.04) and leaves
+    # the fast statistics as they are, while 0.1-0.25 px of fast motion adds
+    # fast variance and frame-to-frame correlation that the recording does not
+    # have. The viewer trials of five sensor sessions gave 0.07-0.22 px of slow
+    # local motion (simulate.SimConfig.local_sd_px)
     motion_sd_px: tuple = (0.0, 0.0)
     motion_tau_s: tuple = (0.02, 0.25)
+    slow_motion_sd_px: tuple = (0.08, 0.16)
+    slow_motion_tau_s: tuple = (1.0, 10.0)
 
 
 def draw_scene(engine: FrameEngine, tissue: np.ndarray, cfg: SceneConfig, frame_hz: float,
@@ -261,9 +271,11 @@ def draw_scene(engine: FrameEngine, tissue: np.ndarray, cfg: SceneConfig, frame_
     lines = engine.line_course(drift)
     courses = [(1.0 + lines[0]).astype(np.float32)] + [lines[i].astype(np.float32) for i in range(1, k + 1)]
     residual = None
-    if cfg.motion_sd_px[1] > 0:
-        taus_m = np.exp(rng.uniform(*np.log(cfg.motion_tau_s), 2)) * frame_hz
-        residual = _ou(n, taus_m, rng.uniform(*cfg.motion_sd_px, 2), rng).T
+    for sd, tau in ((cfg.motion_sd_px, cfg.motion_tau_s), (cfg.slow_motion_sd_px, cfg.slow_motion_tau_s)):
+        if sd[1] > 0:
+            taus_m = np.exp(rng.uniform(*np.log(tau), 2)) * frame_hz
+            part = _ou(n, taus_m, rng.uniform(*sd, 2), rng).T
+            residual = part if residual is None else residual + part
     return {"images": np.stack(images), "courses": courses, "residual": residual, "drift": drift}
 
 
