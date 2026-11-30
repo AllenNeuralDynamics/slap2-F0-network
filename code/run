@@ -136,12 +136,14 @@
 #   The run goes on in that checkout's code/run with the same parameters,
 #   so a change of the code needs no push to the capsule (after a push from
 #   outside, a capsule's workspace keeps the old files until its changes
-#   are discarded in the IDE). The environment stays the capsule's.
+#   are discarded in the IDE). The environment stays the capsule's. The
+#   Python package is the checkout's as well: the run stops if python3
+#   would import slap2_f0 from elsewhere (the folder the run started in).
 #
 # selfcheck: which code runs (seconds; nothing else is done).
 #   ./run --mode selfcheck [--f0_ref <ref>]
-#   results/logs/selfcheck.txt: the code folder, its commit (with --f0_ref)
-#   and the disks.
+#   results/logs/selfcheck.txt: the code folder, its commit (with --f0_ref),
+#   where python3 finds the package slap2_f0, and the disks.
 #
 # See README.md for the output formats.
 set -uo pipefail
@@ -218,7 +220,11 @@ if [[ -n "$f0_ref" && -z "${F0_BOOTSTRAPPED:-}" ]]; then
         exit 1
     fi
     echo "slap2-F0-network $f0_ref -> $(git -C "$src" rev-parse HEAD)"
-    export F0_BOOTSTRAPPED=1
+    # PYTHONSAFEPATH: Python (3.11 on) leaves the working directory out of its import path. Commands run with
+    # -m, as `python3 -m slap2_f0.cli`, would else take the package of the folder the run was started in (the
+    # capsule's own code) before the checkout's on PYTHONPATH. The working directory itself stays, so relative
+    # paths in the parameters mean what they meant.
+    export F0_BOOTSTRAPPED=1 PYTHONSAFEPATH=1
     exec bash "$src/code/run" "${args[@]}"
 fi
 
@@ -238,6 +244,25 @@ DATA=$ROOT/data
 RESULTS=$ROOT/results
 SCRATCH=$ROOT/scratch
 CODE=$(cd "$(dirname "$0")" && pwd)
+
+# where python3 finds the package slap2_f0, as the commands below run it (the working directory, PYTHONPATH)
+package_origin() {
+    PYTHONPATH="$CODE" python3 -c 'import importlib.util as u
+s = u.find_spec("slap2_f0")
+print(s.origin if s and s.origin else "nowhere")' 2>/dev/null || echo "nowhere"
+}
+
+# with --f0_ref the package must be the checkout's too: a Python before 3.11 knows no PYTHONSAFEPATH and
+# would run the working directory's package under the checkout's commit
+if [[ -n "${F0_BOOTSTRAPPED:-}" ]]; then
+    if ! PYTHONPATH="$CODE" python3 -c 'import importlib.util as u, os, sys
+s = u.find_spec("slap2_f0")
+real = lambda f: os.path.normcase(os.path.realpath(f))
+sys.exit(0 if s and s.origin and real(os.path.dirname(os.path.dirname(s.origin))) == real(sys.argv[1]) else 1)' "$CODE"; then
+        echo "With --f0_ref, python3 would import slap2_f0 from $(package_origin), not from $CODE"
+        exit 1
+    fi
+fi
 mkdir -p "$RESULTS/logs" "$SCRATCH"
 df -h /root/capsule/scratch /root/capsule/results /tmp 2>/dev/null | tee "$RESULTS/logs/disk.txt"
 
@@ -246,6 +271,7 @@ if [[ "$mode" == "selfcheck" ]]; then
         echo "code: $CODE"
         echo "commit: $(git -C "$CODE" rev-parse HEAD 2>/dev/null || echo "none (the capsule's own code)")"
         echo "f0_ref: ${f0_ref:-none}"
+        echo "slap2_f0: $(package_origin)"
         echo "features: f0_ref, selfcheck, gfp_max_trials (gfp_copies works on the results disk)"
         df -h / "$RESULTS" 2>/dev/null
     } | tee "$RESULTS/logs/selfcheck.txt"
