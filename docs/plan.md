@@ -3500,3 +3500,61 @@ An injection that stops because a source it placed cannot be calibrated (no data
 
 **Code from GitHub in place of the capsule's (`code/run --f0_ref <commit, branch or tag>`, any mode).** The run script clones slap2-F0-network at that ref and goes on in its `code/run` with the same parameters; the environment stays the capsule's. A push to a capsule from outside leaves its workspace with the old files until their owner discards them in the IDE, and runs use the workspace: with `--f0_ref` a change of the code needs a commit on GitHub only. `--mode selfcheck` writes which code runs (`results/logs/selfcheck.txt`: the code folder, its commit, the disks). Tried outside a capsule (`CAPSULE_ROOT` and `F0_REPO` in the environment name another root folder and repository): without a ref the script's own folder runs; with a commit or a branch name the clone at that commit runs and reports it; an unknown ref, or a file's path in place of one (which `git checkout` alone would accept, staying on the default branch), ends the run with exit 1 before anything else. GIAnT-Python's ref (`--giant_python_ref`) is checked out the same way. The Python package is the checkout's too: `python3 -m slap2_f0.cli` puts the working directory before `PYTHONPATH`, and a run started in the capsule's `code` folder would import the capsule's package under the checkout's commit, so the script sets `PYTHONSAFEPATH` (Python 3.11 on: the working directory is left out of the import path) and stops if `slap2_f0` would still be imported from elsewhere. Tried from a folder that holds another copy of the package: the checkout's is found; with a `python3` that ignores `PYTHONSAFEPATH` the run stops.
 
+
+## S7: masked fine-tuning on the re-extraction's exports; s7_ft is locked in (2026-11-30)
+
+**In short.** S7 is S6's recipe on the re-extraction's exports, with real windows fine-tuned on the movie and the loss zeroed during activity (`--activity_mask`, #36). On the GFP control with injected events, s7_ft beats s6_ft on every bias and error measure. Its baseline is closer to the truth without activity (1.75% below instead of 2.29%) and at the injected sources (0.61% instead of 3.02%). One change goes the other way: at active sources the baseline now rises by 17% of the mean injected activity, where s6_ft's fell by 12% of it (so that 112% of the injected activity was removed). The user locked in s7_ft on 2026-11-30.
+
+**What the run was trained on.**
+
+- **Data:** the 38 exports `f0v3_<session>` of the re-extraction (#31), 5 min per session.
+  - Made by GIAnT-Python's SILo with the s6_ft network baseline and the Python exporter, at GIAnT-Python 0584a32.
+  - Registrations without online compensation. All exports from now on use online compensation.
+  - Split: 30 sessions for training, 4 for validation (878030, 794237, 834788, 804730) and 4 held out (776270, 810196, 829704, 876767), as in S4 and S6.
+  - 17,161 s of training path-time, about a third of S6's; the earlier held-out comparison found that more mice help and more minutes do not.
+- **Masks:** `mask/activity` of these exports widens each crossing by 0.15 s (channel 2's decay constant). The intended widening is 2 × the activity channel's 24 ms. GIAnT-Python#77 fixed it for future exports, and the user chose to train on the existing files. So the masks hide more frames than the corrected rule would: on the GFP check copies, 45–50% of footprint samples instead of 35–39%. All 814 training files are of this kind; the training log counts them.
+- **Recipe:** the deep architecture.
+  - Pretraining on simulations built from these exports: 3,000 steps from f0v6r_run, 3.7 h.
+  - Fine-tuning on real and simulated windows: 1,700 steps, 2.7 h. In it, `--activity_mask` replaced `--event_mask 0.5`.
+  - Validation is unchanged (movie − activity), so its scores compare with earlier runs.
+
+**Held-out evaluation** (ES7_mask on the 8 sessions' f0v3 exports; `tools/trusted_scores.py`). Three checkpoints: s6_ft (the model locked before), s7_pre (S7's pretrained model) and s7_ft (fine-tuned, step 1,700). Mean over the 8 mice; error is the 8-frame error in % against the mean image (lower is better). A positive bias means the baseline is below the target.
+
+| measure | s6_ft | s7_pre | s7_ft |
+|---|---|---|---|
+| real labeled pixels outside footprints, error | −3.24 | −2.49 | −3.47 |
+| activity-free sims: footprints / labeled / background | −26 / −31 / −22 | −22 / −28 / −29 | −32 / −38 / −30 |
+| dim activity-free sims: footprints / background | −11 / −21 | +4 / −25 | −14 / −29 |
+| bias: real labeled / real background | +1.50 / +1.05 | +2.08 / +0.68 | +1.16 / −0.02 |
+| bias: activity-free / dim activity-free | +2.03 / +2.78 | +2.12 / +3.35 | +1.40 / +2.28 |
+
+- **Real labeled pixels:** s7_ft is better than s6_ft in 5 of 8 mice (mean −0.23 points), which cannot be told apart. It is better than s7_pre in all 8.
+- **Simulations:** the evaluation's simulations come from the f0v3 exports, like S7's training simulations; s6_ft's came from the older exports. Part of S7's lead on them may be that match.
+
+**Ground truth: GFP 847983 with injected events** (trial 1, both paths; `tools/gfp_check.py`, `tools/gfp_mse.py`; the same prediction code as s6_ft's baselines). Mean of the two paths:
+
+| measure | s6_ft | s7_ft | s7_pre |
+|---|---|---|---|
+| baseline below the movie, no activity | +2.29% | +1.75% | +2.53% |
+| same, dim / mid / bright third of pixels | +0.67 / +3.28 / +2.15 | −0.02 / +2.30 / +1.71 | −0.19 / +3.16 / +2.51 |
+| baseline below the truth at injected sources | +3.02% | +0.61% | +2.89% |
+| leak: share of the injected mean activity in the baseline | −0.12 | +0.17 | −0.05 |
+| leak, least / middle / most active third of sources | +0.24 / −0.22 / −0.33 | +0.44 / +0.12 / −0.01 | +0.26 / −0.14 / −0.20 |
+| following the events' time course | 0.003 | 0.003 | 0.002 |
+| 8-frame error vs the truth, all pixels (original) | −0.25% | −0.44% | +0.13% |
+| same at injected source cores (oracle −3.72%) | −2.17% | −3.57% | −2.41% |
+
+- **Better than s6_ft** on the bias without activity (in every brightness third), the bias at sources and the 8-frame error. At source cores the error comes close to the oracle.
+- **The leak changes sign.** s7_ft's baseline at active sources sits higher, by 17% of their mean activity and 44% at the least active third. It is a level shift: the baseline does not follow the events in time. Part of s7_ft's near-zero bias at sources is this rise offsetting its 1.8% low level elsewhere. The masked loss gives no real-data signal during activity, so only the simulations constrain the baseline there; the over-wide masks add to that.
+- **Fine-tuning does the work:** S7's pretrained model is no better than s6_ft.
+
+**Locked in (the user, 2026-11-30): s7_ft** = S7_mask fine-tuned, step 1,700.
+- File: `Z:/kaspar.podgorski/f0_codeocean_state/locked/slap2_f0_s7_ft.pt`, sha256 196353df…8e51. Its README has the evidence and hashes.
+- On Code Ocean: `/root/capsule/data/f0s7_mask/steps/step_001700.pt` (asset "slap2-F0 S7_mask fine-tuning run").
+- s6_ft stays in the folder.
+
+**Issues the new data showed, and what was done.**
+
+- **No statistics sidecars.** The Python exporter writes no `slap2_f0` stats sidecars, so training first computed every trial's statistics from the movies: 929 files in 2.5 h. That time also counts against a stage's `max_hours`, and cut the first smoke run's pretraining to one step. The statistics are now the data asset `f0v3_stats`, passed with `--stats_from`. New exports need sidecars or such an asset.
+- **Pushes from outside reach runs only after the IDE's listed changes are discarded.** This is true of the GPU capsule as of the stage capsule. Until the user did, a run used the old code (`unrecognized arguments: --activity_mask`).
+- **Checkpoint compatibility.** S7's checkpoints save `window.activity_mask`. Code older than #36 refuses them in `load_checkpoint`, even though the field only affects training. The GFP check used copies without it, to keep s6_ft's prediction code.
