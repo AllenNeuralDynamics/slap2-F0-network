@@ -792,13 +792,13 @@ def adapt_varfac_input(state: dict, width: int) -> dict:
     return state
 
 
-def fusion_columns(src: ModelConfig, dst: ModelConfig) -> list[tuple[slice, slice]]:
-    """(source columns, target columns) of the first fusion layer for each input
-    part (``ModelConfig.fusion_inputs``) the source has; the target must have
-    each with the same size."""
-    def offsets(cfg):  # name -> (first column, count)
+def part_columns(src: list[tuple[str, int]], dst: list[tuple[str, int]], what: str) -> list[tuple[slice, slice]]:
+    """(source columns, target columns) of a layer whose input is made of
+    named parts (name, count), for each part the source has; the target
+    must have each with the same size."""
+    def offsets(parts):  # name -> (first column, count)
         out, at = {}, 0
-        for name, n in cfg.fusion_inputs():
+        for name, n in parts:
             out[name], at = (at, n), at + n
         return out
 
@@ -809,9 +809,29 @@ def fusion_columns(src: ModelConfig, dst: ModelConfig) -> list[tuple[slice, slic
             continue
         b, m = d[name]
         if m != n:
-            raise SystemExit(f"checkpoint fusion input {name} ({n} channels) does not fit the model's ({m})")
+            raise SystemExit(f"checkpoint {what} input {name} ({n} channels) does not fit the model's ({m})")
         pairs.append((slice(a, a + n), slice(b, b + n)))
     return pairs
+
+
+def fusion_columns(src: ModelConfig, dst: ModelConfig) -> list[tuple[slice, slice]]:
+    """(source columns, target columns) of the first fusion layer for each input
+    part (``ModelConfig.fusion_inputs``) the source has; the target must have
+    each with the same size."""
+    return part_columns(src.fusion_inputs(), dst.fusion_inputs(), "fusion")
+
+
+def branch_columns(key: str, src: ModelConfig, dst: ModelConfig) -> list[tuple[slice, slice]] | None:
+    """As ``fusion_columns`` for the first layer of a branch (``key``: its
+    weight in the state: past, future, or a half-plane trunk); None for
+    other tensors."""
+    if key in ("past.inp.weight", "future.inp.weight"):
+        temporal = True
+    elif key == "hp.inp.weight" or (key.startswith("hp_views.") and key.endswith(".inp.weight")):
+        temporal = False
+    else:
+        return None
+    return part_columns(src.branch_input_parts(temporal), dst.branch_input_parts(temporal), "branch")
 
 
 def load_compatible(model: torch.nn.Module, state: dict, src_config: dict | ModelConfig) -> str:
@@ -823,7 +843,10 @@ def load_compatible(model: torch.nn.Module, state: dict, src_config: dict | Mode
     matched by input part (``ModelConfig.fusion_inputs``), whether it grew or
     not: a new part may sit before an old one (motion or box features added to
     a model with edge features), and a checkpoint part the model lacks is
-    refused even when the widths agree. Returns a summary."""
+    refused even when the widths agree. The branches' first layers likewise
+    (``ModelConfig.branch_input_parts``): the normalised channels added to a
+    checkpoint that already reads pooled inputs sit before them. Returns a
+    summary."""
     own = model.state_dict()
     copied, grown, new = 0, [], []
     state = dict(state)
@@ -841,8 +864,10 @@ def load_compatible(model: torch.nn.Module, state: dict, src_config: dict | Mode
             continue
         w = state[k]
         fits = w.dim() == v.dim() >= 2 and w.shape[0] == v.shape[0] and w.shape[2:] == v.shape[2:]
-        if k == "fuse.0.weight" and fits:  # by input part, also at equal width
-            pairs = fusion_columns(src_config, model.cfg)
+        pairs = fusion_columns(src_config, model.cfg) if k == "fuse.0.weight" and fits else None
+        if pairs is None and fits:
+            pairs = branch_columns(k, src_config, model.cfg)
+        if pairs is not None:  # by input part, also at equal width
             if sum(s.stop - s.start for s, _ in pairs) != w.shape[1]:
                 raise SystemExit(f"checkpoint tensor {k} {tuple(w.shape)} does not match its config")
             nv = torch.zeros_like(v)

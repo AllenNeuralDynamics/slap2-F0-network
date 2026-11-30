@@ -213,6 +213,11 @@ def test_normalised_channels():
     assert c[0, :, 2].abs().sum() == 0
     x[0, 0, 0, 0, 0], x[0, 2, :, 0, 0] = 5.0, 0.0  # a pixel without a mean image: floored, clamped
     assert normalised_channels(x, torch.tensor([gs]))[0, 0, 0, 0, 0] == 20
+    # a frame at its mean reads 0 however dim the pixel: the floor is in the denominators only
+    dim = torch.zeros(1, 5, 1, 1, 2)
+    dim[0, 0, 0, 0], dim[0, 1], dim[0, 2, 0, 0] = torch.tensor([0.005, 0.0075]), 1, torch.tensor([0.005, 0.005])
+    c = normalised_channels(dim, torch.tensor([gs]))
+    assert c[0, :, 0, 0, 0].abs().max() == 0 and abs(c[0, 0, 0, 0, 1] - 0.25) < 1e-6  # 0.0025 over the floor 0.01
 
 
 @pytest.mark.parametrize("which", [0, 1])  # mu, var
@@ -318,6 +323,70 @@ def test_weighted_pooling_in_the_model(which):
     for bad in (dict(KW, stats_width=8, pool_weights=2), dict(kw, pool_weights=2)):
         with pytest.raises(ValueError, match="pool_weights needs"):
             SlabBlindSpotNet(ModelConfig(**bad))
+
+
+def test_weightings_diverge_in_training():
+    """After a warm start the K weightings are not copies of one another: they start near 1 but each with its
+    own layer, and a few training steps move their fusion columns and their layers apart."""
+    torch.manual_seed(19)
+    kw = dict(KW, **BOX, stats_width=8)
+    old = SlabBlindSpotNet(ModelConfig(**kw)).double()
+    activate(old)
+    new = SlabBlindSpotNet(ModelConfig(**kw, pool_weights=3)).double()
+    load_compatible(new, old.state_dict(), old.cfg)
+    x, stats = inputs(T=30, H=17, W=18)
+    w0 = torch.nn.functional.softplus(new.pool_w(new.stats(stats)) + 0.5413248546129181)
+    assert (w0 - 1).abs().max() < 0.2 and (w0[:, 0] - w0[:, 1]).abs().max() > 1e-4  # near 1, not alike
+    n = new.cfg.n_pool
+    cols = [slice(new.fuse[0].weight.shape[1] - (3 - k) * n, new.fuse[0].weight.shape[1] - (2 - k) * n)
+            for k in range(3)]
+    assert all(new.fuse[0].weight[:, c].abs().max() == 0 for c in cols)
+    start = new.pool_w.weight.detach().clone()
+    opt = torch.optim.SGD(new.parameters(), lr=0.05)
+    new.train()
+    target = torch.rand(1, 10, 17, 18, dtype=torch.float64)
+    for _ in range(4):
+        mu, _ = new(x, region=(slice(10, 20), slice(None), slice(None)), stats=stats)
+        loss = ((mu - target) ** 2).mean()
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    blocks = [new.fuse[0].weight[:, c].detach() for c in cols]
+    assert all(b.abs().max() > 0 for b in blocks)
+    assert (blocks[0] - blocks[1]).abs().max() > 1e-9 and (blocks[1] - blocks[2]).abs().max() > 1e-9
+    moved = new.pool_w.weight.detach() - start
+    assert moved.abs().max() > 0 and (moved[0] - moved[1]).abs().max() > 1e-12  # each weighting its own way
+
+
+def test_options_added_in_any_order_keep_their_columns():
+    """A checkpoint that already reads pooled inputs keeps their first-layer columns when the normalised
+    channels (which sit before them) or the weightings are added: the same outputs."""
+    torch.manual_seed(23)
+    kw = dict(KW, **BOX, stats_width=8)
+    x, stats = inputs(T=30, H=17, W=18)
+    old = SlabBlindSpotNet(ModelConfig(**kw, pool_to_arms=True, arm_scales=[3, 0])).double().eval()
+    activate(old)
+    for branch in (old.past, old.future):
+        torch.nn.init.normal_(branch.inp.weight, std=0.5)  # the pooled inputs are in use
+    ref = old(x, stats=stats)
+    more = SlabBlindSpotNet(ModelConfig(**kw, pool_to_arms=True, arm_scales=[3, 0], norm_channels=True)).double().eval()
+    msg = load_compatible(more, old.state_dict(), old.cfg)
+    assert "past.inp.weight" in msg
+    assert torch.equal(more.past.inp.weight[:, 7:], old.past.inp.weight[:, 5:])  # after the two new channels
+    assert more.past.inp.weight[:, 5:7].abs().max() == 0
+    out = more(x, stats=stats)
+    assert torch.allclose(out[0], ref[0], atol=1e-12) and torch.allclose(out[1], ref[1], atol=1e-12)
+    # then the weightings: their pooled inputs come after the unweighted ones
+    most = SlabBlindSpotNet(ModelConfig(**kw, pool_to_arms=True, arm_scales=[3, 0], norm_channels=True,
+                                        pool_weights=2)).double().eval()
+    load_compatible(most, more.state_dict(), more.cfg)
+    assert most.past.inp.weight.shape[1] == 7 + 2 + 4 and most.past.inp.weight[:, 9:].abs().max() == 0
+    out = most(x, stats=stats)
+    assert torch.allclose(out[0], ref[0], atol=1e-12) and torch.allclose(out[1], ref[1], atol=1e-12)
+    # a checkpoint with other scales for the pooled inputs does not fit
+    other = SlabBlindSpotNet(ModelConfig(**kw, pool_to_arms=True, arm_scales=[3])).double()
+    with pytest.raises(SystemExit, match="branch input pooled"):
+        load_compatible(other, old.state_dict(), old.cfg)
 
 
 def test_pooled_frames_match_the_pooled_features():
