@@ -3231,4 +3231,24 @@ On GFP 847983 (trial 1, path 1; window of 718 frames x 96 x 96 px, loss region 1
 
 **GFP recordings with injected events** (`kind` = `gfp_injected`, GIAnT-Python `giant export-f0-injected`). Their activity is the injected events' photons exactly, so `movie - activity` is the recording itself at every frame. `WindowDataset` gives such trials that target (and `noisy`) whatever `activity_mask` says, full weight on every valid sample, and no trial-edge exclusion, fit-artifact pixels, `w_unfitted` or `event_mask`, which belong to GIAnT's fit; their windows may sit at the trial's ends (`edge_frac`). They can therefore share a dataset with masked sensor trials.
 
-**Not yet there**: fixed fractions per kind and session; the training script's use of the kinds and the maps; session-level maps (`combine_trials`), which virtual trials do not have.
+**Not yet there** (then): fixed fractions per kind and session and the training script's use of the kinds and the maps, which the next section adds; session-level maps (`combine_trials`), which virtual trials do not have.
+
+## Kinds of training windows in fixed shares (2026-11-29)
+
+`slap2-f0 train --shares real=0.4,virtual=0.5,gfp=0.1` trains on kinds of windows with fixed shares, instead of `--data` and one probability per window (`--sim_frac`) with trials drawn by the minutes available.
+
+**The kinds**
+- `real`: the exported sensor trials (with `--activity_mask`, the movie as target and no loss during activity).
+- `gfp`: GFP recordings with injected events (trial files of kind `gfp_injected`, under the root or `--gfp_root`); the target is the recording itself. The original trials of `--gfp_holdout` (default 4,5: the split of 847983) are kept out of training and form the validation set `gfp`, whose targets are exact.
+- `virtual`: virtual trials rendered from the training trials' templates (`virtualdata.find_templates`): the layout file with the stem of the trial's statistics file (same grid, frames and alignment file; beside the statistics file, or under `--layouts`), and the event statistics of the trial's path from the export's `event_statistics.json`. A template without event statistics gives trials without activity. Validation sessions' templates form the validation set `virtual`, one rendered trial per batch.
+
+**Shares** (`slap2_f0/mixdata.py`, `MixedWindows`)
+- *Per kind.* Each item of a batch goes to the kind that is owed most (its share of the items so far, less what it got), so over any stretch of batches a kind's count is within one item of its share and no batch depends on chance for its composition. The kinds' items are numbered on their own (0, 1, 2, ... per kind).
+- *Render groups.* `--per_trial` consecutive virtual items share one rendered trial, kept by the loader worker that rendered it. A `DataLoader` hands batch `j` to worker `j mod workers`, so the batches are split into as many lanes as workers and a group's items are consecutive within a lane. Checked with real loaders (4, 6 and 3 workers; batches of 4, 2 and 8): none of about 400 groups reached two workers, against all of them (half with batches of 8) when the items were numbered without lanes.
+- *Per session* (`--session_shares equal`, the default with `--shares`): within a kind the session is drawn first, every session alike, then one of its trials or templates (`data.SessionShares`), so a session's share does not depend on its minutes. `trials` keeps the earlier draw by trial.
+
+**Maps** (`--regstats`): with the folders of registration's statistics files every window carries its trial's maps, and trials without a file are left out (reported). The virtual kind needs them, since its templates are built on the statistics files. The current model ignores the maps.
+
+**Records**: `config.json` holds the shares, the GFP training and held-out files, the templates (layout file, statistics file, whether with event statistics, channel) and every trial's statistics-file record; the step lines show the mean loss by kind; without `--select_on` the checkpoint is chosen on `real` (or `virtual`, then `gfp`, when `real` is not trained on).
+
+**Not yet there**: knobs for the virtual scene and events on the command line (`SceneConfig`, `EventConfig` defaults are used, synchronous events included only at their default); the old simulator's validation sets stay as they are and carry NaN maps; the model does not read the maps yet.

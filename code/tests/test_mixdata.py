@@ -1,0 +1,299 @@
+"""Kinds of training windows in fixed shares: the layout of the batches, sessions with equal shares, the
+templates of exported trials, and a training run on all three kinds."""
+
+import csv
+import json
+
+import h5py
+import numpy as np
+import pytest
+import torch
+
+from slap2_f0.cli import main
+from slap2_f0.data import SessionShares, WindowConfig, WindowDataset
+from slap2_f0.mixdata import MixedWindows, layout, parse_shares
+from slap2_f0.regmaps import find_statistics
+from slap2_f0.stats import load_stats
+from slap2_f0.trialmaps import MAPS
+from slap2_f0.virtualdata import VirtualWindowDataset, find_templates
+from test_virtualdata import write_files
+
+BOX = (2, 20, 2, 24)  # an export's box on the 20 x 24 grid of ``write_files``: its imaged part
+SOURCE = {"rc": [5.0, 5.0], "width": 1.2, "snr": 8.0, "kineticScore": 1.0, "events": 50, "ratePerMin": 600.0,
+          "sizeDff": {"q10": 0.5, "q25": 0.7, "q50": 1.0, "q75": 1.5, "q90": 2.5, "mean": 1.2}}
+
+
+class Part:
+    """A dataset whose items name their index."""
+
+    def __init__(self, per_trial=1, extra=False):
+        self.per_trial, self.extra = per_trial, extra
+
+    def __getitem__(self, i):
+        item = {"i": torch.tensor(i)}
+        if self.extra:
+            item["more"] = torch.tensor(1.0)
+        return item
+
+
+def test_shares_and_batches():
+    shares = parse_shares("real=0.4, virtual=0.5,gfp=0.1,none=0")
+    assert shares == {"real": 0.4, "virtual": 0.5, "gfp": 0.1} and parse_shares("virtual") == {"virtual": 1.0}
+    for bad in ("real=-1", "real=x", "real=1,real=2", "real=0", ""):
+        with pytest.raises(ValueError):
+            parse_shares(bad)
+    # every batch is full, and over any stretch from the start a kind is within an item of its share
+    counts = layout([0.4, 0.5, 0.1], 500, 4)
+    assert (counts.sum(1) == 4).all() and (counts >= 0).all()
+    owed = np.cumsum(counts, 0) - 4 * np.arange(1, 501)[:, None] * np.array([0.4, 0.5, 0.1])
+    assert np.abs(owed).max() <= 1.0
+    assert (layout([1, 1], 3, 1).sum(0) == [2, 1]).all()  # the first of equals
+    # the mixer: the kinds' own numbering, the kind of an item, its fields
+    parts = {"real": Part(), "virtual": Part(per_trial=3, extra=True), "gfp": Part()}
+    mix = MixedWindows(parts, shares, 4000, batch=4, lanes=8, keys=("i",))
+    assert len(mix) == 4000 and mix.names == ["real", "virtual", "gfp"]
+    assert mix.counts() == {"real": 1600, "virtual": 2000, "gfp": 400}
+    items = [mix[i] for i in range(4000)]
+    kind = np.array([int(it["kind"]) for it in items])
+    index = np.array([int(it["i"]) for it in items])
+    assert all(set(it) == {"i", "kind"} for it in items[:8])
+    for k in (0, 2):  # plain kinds: 0, 1, 2, ... in order
+        assert (index[kind == k] == np.arange((kind == k).sum())).all()
+    # the grouped kind: every index once, a group's items in one lane (one worker) and consecutive there
+    v = index[kind == 1]
+    lane = (np.arange(4000) // 4 % 8)[kind == 1]
+    assert np.unique(v).size == v.size
+    group = v // 3
+    for g in np.unique(group)[:200]:
+        mine = group == g
+        assert np.unique(lane[mine]).size == 1
+        in_lane = np.flatnonzero(lane == lane[mine][0])
+        where = np.searchsorted(in_lane, np.flatnonzero(mine))
+        assert (np.diff(where) == 1).all() and (v[mine] % 3 == np.arange(mine.sum())).all()
+    sizes = np.bincount(group)
+    assert (sizes[sizes > 0] == 3).mean() > 0.98  # but for the last group of each lane
+    # one lane: the grouped kind is numbered like the others
+    one = MixedWindows(parts, shares, 40, batch=4, lanes=1)
+    idx = np.array([int(one[i]["i"]) for i in range(40)])
+    kinds = np.array([int(one[i]["kind"]) for i in range(40)])
+    assert (idx[kinds == 1] == np.arange(20)).all() and "more" in one[int(np.flatnonzero(kinds == 1)[0])]
+    with pytest.raises(KeyError, match="kind real lack more"):
+        [MixedWindows(parts, shares, 8, keys=("i", "more"))[i] for i in range(8)]
+    with pytest.raises(ValueError, match="no dataset for gfp"):
+        MixedWindows({"real": Part()}, {"real": 1, "gfp": 1}, 8)
+    assert MixedWindows(parts, {"real": 0.0, "gfp": 2.0}, 8).names == ["gfp"]
+
+
+def test_session_shares():
+    rng = np.random.default_rng(0)
+    eq = SessionShares({"a": list(range(9)), "b": [9], "empty": []})
+    assert eq.names == ["a", "b"] and np.allclose(eq.shares, 0.5)
+    draws = np.array([eq.draw(rng) for _ in range(4000)])
+    assert abs((draws == 9).mean() - 0.5) < 0.03 and np.unique(draws).size == 10
+    w = SessionShares({"a": [0], "b": [1], "c": [2]}, {"a": 3, "b": 1})  # c has no share
+    draws = np.array([w.draw(rng) for _ in range(4000)])
+    assert abs((draws == 0).mean() - 0.75) < 0.03 and (draws != 2).all()
+    for groups, weights in (({}, None), ({"a": []}, None), ({"a": [1]}, {"a": 0}), ({"a": [1]}, {"a": -1})):
+        with pytest.raises(ValueError):
+            SessionShares(groups, weights)
+
+
+def write_trial(fn, image, level=1.0, seed=0, frames=160, **attrs):
+    """An exported trial cut from the registered image of ``write_files`` (its imaged part), ``level`` times
+    as bright, with one event and its mask."""
+    fn.parent.mkdir(parents=True, exist_ok=True)
+    r0, r1, c0, c1 = BOX
+    rng = np.random.default_rng(seed)
+    mean = level * image[r0:r1, c0:c1]
+    movie = (rng.poisson(4 * np.broadcast_to(mean, (frames,) + mean.shape)) / 4).astype(np.float32)[None]
+    act = np.zeros_like(movie)
+    act[0, 50:55, 6:9, 6:9] = 4.0
+    movie += act
+    lab = np.zeros(mean.shape, np.uint8)
+    lab[3:12, 3:10] = 1
+    sup = np.zeros(mean.shape, np.uint8)
+    sup[5:10, 5:10] = 1
+    am = np.zeros((frames,) + mean.shape, np.uint8)
+    am[48:60, 5:10, 5:10] = 1
+    with h5py.File(fn, "w") as f:
+        f["movie"] = movie
+        f["activity"] = act
+        f["mean_image"] = (movie - act).mean(1)
+        f["varfac"] = np.ones(mean.shape, np.float32)
+        f["mask/valid"] = np.ones(mean.shape, np.uint8)
+        f["mask/labeled"] = lab
+        f["mask/footprint_support"] = sup
+        f["frame/discard"] = np.zeros(frames, np.uint8)
+        f.attrs["nSources"] = 1
+        f.attrs["alignHz"] = 20.0
+        f.attrs["cropOriginRC"] = np.array([float(r0), float(c0)])
+        f.attrs["channels"] = np.array([1.0])
+        f.attrs["path"] = 1.0
+        for k, v in attrs.items():
+            f.attrs[k] = v
+        if attrs.get("kind") != "gfp_injected":
+            f["mask/activity"] = am
+    return fn
+
+
+def registered(folder, stem, seed=0, mean=40.0):
+    """A registered trial: its layout file and its statistics file (with the maps), and the registered image."""
+    folder.mkdir(parents=True, exist_ok=True)
+    lay, stats, shape = write_files(folder, seed=seed, mean=mean, stem=stem)
+    with h5py.File(stats, "r+") as f:
+        image = np.asarray(f["maps/mean"][0]).T
+        for k, name in enumerate(MAPS):
+            f.create_dataset(f"maps/{name}", data=np.full((1,) + shape[::-1], 0.1 * (k + 1), np.float32))
+    return lay, stats, np.nan_to_num(image)
+
+
+def test_window_datasets_by_session(tmp_path):
+    """With groups a session's share of the windows does not depend on its number of trials."""
+    files, levels = [], {}
+    image = registered(tmp_path / "reg", "E1T1DMD1")[2]
+    for k, (label, level) in enumerate([("a", 1.0), ("a", 1.0), ("a", 1.0), ("b", 3.0)]):
+        fn = write_trial(tmp_path / label / "Path1" / f"trial_{k:03d}.h5", image, level, seed=k)
+        files.append(fn)
+        levels[str(fn)] = label
+    stats = load_stats(files)
+    cfg = WindowConfig(out_frames=16, out_px=8, t_reach=2, s_reach=1, real_edge_s=0.0)
+    groups = {"a": files[:3], "b": files[3:]}
+    scale_b = WindowDataset(files[3:], cfg, stats, length=1)[0]["scale"].item()
+
+    def share_b(**kw):
+        ds = WindowDataset(files, cfg, stats, length=200, seed=2, **kw)
+        return np.mean([abs(ds[i]["scale"].item() - scale_b) < 1e-3 for i in range(200)])
+
+    assert abs(share_b() - 0.25) < 0.08 and abs(share_b(groups=groups) - 0.5) < 0.08
+    assert abs(share_b(groups=groups, group_weights={"a": 1, "b": 9}) - 0.9) < 0.06
+    with pytest.raises(ValueError, match="every trial file once"):
+        WindowDataset(files, cfg, stats, groups={"a": files[:3]})
+    # virtual trials: templates of two sessions, three of one and one of the other
+    tpl = [registered(tmp_path / "v", f"E1T{k}DMD1", seed=k)[:2] for k in range(1, 5)]
+    vcfg = WindowConfig(out_frames=16, out_px=4, t_reach=2, s_reach=1)
+    vd = VirtualWindowDataset(tpl, vcfg, length=90, seed=1, per_trial=3, flip="none", groups={"a": [0, 1, 2], "b": [3]})
+    names = [vd._trial(g)[0].name for g in range(30)]
+    assert 9 <= sum(n.startswith("E1T4") for n in names) <= 21 and len(set(names)) == 4
+    plain = VirtualWindowDataset(tpl, vcfg, length=90, seed=1, per_trial=3, flip="none")
+    assert sum(plain._trial(g)[0].name.startswith("E1T4") for g in range(30)) <= 12
+    with pytest.raises(ValueError, match="every template's index once"):
+        VirtualWindowDataset(tpl, vcfg, groups={"a": [0, 1]})
+
+
+def export_events(folder, paths=(1,)):
+    (folder / "event_statistics.json").write_text(json.dumps(
+        {"paths": [{"path": p, "tau_s": 0.024, "sources": [SOURCE] * 6} for p in paths]}))
+    (folder / "export_summary.json").write_text(json.dumps(
+        {"trials": [{"path": p, "trial": 1, "labeledPixels": 30} for p in paths]}))
+
+
+def test_find_templates(tmp_path):
+    """The layout file of a trial's statistics file, and the event statistics of its path."""
+    reg, lay_root = tmp_path / "reg", tmp_path / "lay"
+    lay, stats, image = registered(reg / "motion_correction", "E1T1DMD1")
+    exp = tmp_path / "exp" / "f0_export"
+    fn = write_trial(exp / "Path1" / "trial_001.h5", image, baselineFile="E1T1DMD1_BASELINE-80Hz.h5")
+    found, report = find_statistics([fn], [reg])
+    assert not report
+    # no event statistics: a template without activity; the layout file sits beside the statistics file
+    tpl, report = find_templates(found, [reg])
+    assert not report and tpl[str(fn)] == (str(lay), str(stats), None, 0)
+    export_events(exp)
+    tpl, report = find_templates(found, [reg])
+    ev = tpl[str(fn)][2]
+    assert not report and len(ev.size_q) == 6 and abs(ev.density - 0.2) < 1e-9
+    assert find_templates(found, [reg], events=False)[0][str(fn)][2] is None
+    # a path that the statistics do not hold: reported once, no activity
+    two = write_trial(exp / "Path2" / "trial_001.h5", image, baselineFile="E1T1DMD1_BASELINE-80Hz.h5", path=2.0)
+    both, _ = find_statistics([fn, two], [reg])
+    tpl, report = find_templates(both, [reg])
+    assert tpl[str(two)][2] is None and tpl[str(fn)][2] is not None
+    assert len(report) == 1 and "path 2: no event statistics" in report[0]
+    # layout files elsewhere: a second copy leaves the choice open unless one is beside the statistics file
+    lay_root.mkdir()
+    other = lay_root / lay.name
+    other.write_bytes(lay.read_bytes())
+    assert find_templates(found, [reg, lay_root])[0][str(fn)][0] == str(lay)
+    lay.unlink()
+    assert find_templates(found, [reg, lay_root])[0][str(fn)][0] == str(other)
+    (lay_root / "again").mkdir()
+    (lay_root / "again" / lay.name).write_bytes(other.read_bytes())
+    tpl, report = find_templates(found, [lay_root])
+    assert not tpl and "2 layout files for E1T1DMD1_REGSTATS-80Hz.h5" in report[0]
+    (lay_root / "again" / lay.name).unlink()
+    # a layout of another grid is not this trial's
+    with h5py.File(other, "r+") as f:
+        f.attrs["window_rows"] = int(f.attrs["window_rows"]) + 1
+    tpl, report = find_templates(found, [lay_root])
+    assert not tpl and "no layout file for E1T1DMD1_REGSTATS-80Hz.h5" in report[0]
+
+
+SESSIONS = ["111111_2025-01-01_10-00-00", "111111_2025-01-01_10-00-00", "222222_2025-02-02_11-00-00",
+            "333333_2025-03-03_12-00-00"]
+GFP = "847983_2025-04-04_13-00-00"
+
+
+def test_train_on_kinds(tmp_path, capsys):
+    """A run on masked sensor windows, GFP recordings with injected events and virtual trials, with the maps:
+    the kinds' shares, the validation sets, the record; trials without statistics are left out."""
+    data, reg, lays = tmp_path / "data", tmp_path / "reg", tmp_path / "lay"
+    for k, token in enumerate(SESSIONS):
+        stem = f"E1T{k + 1}DMD1"
+        lay, _, image = registered(reg / f"giantreg_{token}_300s" / "motion_correction", stem, seed=k)
+        (lays / f"f0layout_{token}_300s").mkdir(parents=True, exist_ok=True)
+        lay.rename(lays / f"f0layout_{token}_300s" / lay.name)
+        exp = data / f"f0v3_{token}" / "f0_export"
+        write_trial(exp / "Path1" / f"trial_{k + 1:03d}.h5", image, seed=k, label=token,
+                    baselineFile=f"{stem}_BASELINE-80Hz.h5")
+        if k != 2:  # the third session has no event statistics: its virtual trials have no activity
+            export_events(exp)
+    # a sensor trial without a statistics file
+    write_trial(data / f"f0v3_{SESSIONS[0]}" / "f0_export" / "Path1" / "trial_009.h5", image, seed=9,
+                label=SESSIONS[0], baselineFile="E1T9DMD1_BASELINE-80Hz.h5")
+    # the GFP recording: five trials, the injected events known
+    for t in range(1, 6):
+        _, _, image = registered(reg / f"giantreg_{GFP}_inj" / "motion_correction", f"E1T{t}DMD1", seed=10 + t)
+        write_trial(tmp_path / "gfp" / f"f0inj_{GFP}" / "f0_export" / "Path1" / f"trial_{t:03d}.h5", image,
+                    seed=20 + t, label=GFP, kind="gfp_injected", originalTrial=t)
+    out = tmp_path / "out"
+    args = ["--shares", "real=0.25,gfp=0.25,virtual=0.5", "--regstats", str(reg), "--layouts", str(lays),
+            "--gfp_root", str(tmp_path / "gfp"), "--activity_mask", "--val_sessions", SESSIONS[3], "--steps", "3",
+            "--batch", "4", "--width", "4", "--temporal_dilations", "1,2", "--spatial_dilations", "1,1", "--gap", "2",
+            "--window_reach", "6", "--out_frames", "16", "--out_px", "8", "--workers", "0", "--val_windows", "4",
+            "--val_every", "3", "--log_every", "1", "--real_edge_s", "0.5"]
+    main(["train", str(data), "--out", str(out)] + args)
+    log = capsys.readouterr().out
+    assert "registration's statistics files for 9 of 10 trials; the other 1 are left out" in log
+    assert "no maps: " in log and "trial_009.h5: no statistics file (stem E1T9DMD1)" in log
+    assert "virtual trials: templates for 3 of 3 training trials and 1 of 1 validation trials; 1 without event" in log
+    assert "training windows: real 3, gfp 3, virtual 6 (every session alike)" in log
+    assert "training on the kinds real 0.25, gfp 0.25, virtual 0.5, selecting on real_balanced" in log
+    assert "; real " in log and " gfp " in log and " virtual " in log  # the kinds' losses in the step lines
+    cfg = json.loads((out / "config.json").read_text())
+    kinds = cfg["kinds"]
+    assert kinds["shares"] == {"real": 0.25, "gfp": 0.25, "virtual": 0.5} and kinds["session_shares"] == "equal"
+    assert len(kinds["gfp_train"]) == 3 and len(kinds["gfp_val"]) == 2 and len(kinds["templates"]) == 4
+    assert len(cfg["regstats"]) == 9 and len(cfg["train_files"]) == 3 and len(cfg["val_files"]) == 1
+    assert sum(t[2] for t in kinds["templates"].values()) == 3  # with event statistics
+    rows = list(csv.DictReader(open(out / "metrics.csv")))
+    assert [r["step"] for r in rows] == ["0", "3"]
+    for name in ("real", "sim", "gfp", "virtual", "tr"):
+        assert all(np.isfinite(float(r[f"{name}_mse_net"])) for r in rows), name
+    assert (out / "best.pt").exists()
+    # sessions by their trials; the virtual kind alone, selected on its own validation set
+    out2 = tmp_path / "out2"
+    main(["train", str(data), "--out", str(out2), "--session_shares", "trials"] + args[:1] + ["virtual=1"] + args[2:])
+    log = capsys.readouterr().out
+    assert "training windows: virtual 12 (sessions by their trials)" in log and "selecting on virtual_balanced" in log
+    # refusals
+    with pytest.raises(SystemExit, match="no such kind sim"):
+        main(["train", str(data), "--out", str(tmp_path / "o3"), "--shares", "real=1,sim=1"] + args[2:])
+    with pytest.raises(SystemExit, match="--shares virtual: virtual trials are rendered from"):
+        main(["train", str(data), "--out", str(tmp_path / "o4"), "--shares", "virtual=1"] + args[6:])
+    with pytest.raises(SystemExit, match="no training trial has a layout file"):
+        main(["train", str(data), "--out", str(tmp_path / "o5")] + args[:4] + ["--layouts", str(tmp_path / "gfp")]
+             + args[6:])
+    with pytest.raises(SystemExit, match="--shares gfp: no GFP recording"):
+        main(["train", str(data), "--out", str(tmp_path / "o6")] + args[:6] + args[8:])
+    with pytest.raises(SystemExit, match="--subtract_frac does not apply"):
+        main(["train", str(data), "--out", str(tmp_path / "o7"), "--subtract_frac", "0.5"] + args)
