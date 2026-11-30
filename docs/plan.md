@@ -3401,7 +3401,7 @@ A recording and its copy with injected events (GIAnT-Python's injection tool, wi
 | sizes 2, 4, 8 | 2-8 | 94 | 3.6 | +0.19 [+0.09, +0.29] | +0.00% / +0.01% | 1.07 |
 
 - By the sources' injected activity against their baseline: small +1.00 at 0-0.5% (23), +0.95 at 0.5-1% (20), +0.84 at 1-2% (30), +0.78 at 2-4% (31); sizes 2, 4, 8 +1.02 at 0-0.5% (5), +0.94 at 1-2% (3), +0.59 at 2-4% (7), +0.27 at 4-8% (15), +0.06 at > 8% (64).
-- The recording has much brighter sources than the GFP control (up to 550 raw units against 60), and there the sizes 2 to 8 are absorbed as well.
+- Small events are absorbed here as on the GFP control (+0.87 against +0.84). The sizes 2 to 8 are close to neutral where they are large against the baseline (+0.06 above 8%, 64 sources) and absorbed at the few brightest sources, where they are under 2% of it (8 of 94 sources); the recording has sources several times brighter than any of the GFP control.
 - Making these copies needed a fix in the injection tool: on this recording it stopped with three seeds in a row because one or two of the 60 sources it had placed had no data at their peak pixel in the stretch the sizes are calibrated on. From GIAnT-Python#84 (dev 72664df, the mode's default now) it moves such a source instead; the small copy above was made with it.
 
 ### `tools/quiet_calibration.py`
