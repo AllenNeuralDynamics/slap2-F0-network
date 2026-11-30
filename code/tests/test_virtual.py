@@ -4,7 +4,8 @@ import numpy as np
 import pytest
 
 from slap2_f0.rawsim import FrameEngine, PhotonModel
-from slap2_f0.virtual import SceneConfig, Source, draw_scene, event_course, render, tissue_rate
+from slap2_f0.virtual import (EventConfig, EventStats, SceneConfig, Source, draw_scene, draw_sources,
+                              event_course, labeled_pixels, labeled_threshold, render, tissue_rate)
 from test_rawsim import make_layout
 
 
@@ -182,3 +183,180 @@ def test_draw_scene_and_tissue_rate():
     assert abs(np.nanmean(out["quiet"]) / np.nanmean(out["truth"]) - 1) < 0.05
     still = draw_scene(eng, tissue, SceneConfig(), 80.0, rng)
     assert still["residual"] is None
+
+
+def stats_record(n=40, seed=0):
+    """One path of an event_statistics.json: sources of two kinds, one
+    listed as unavailable and one without events."""
+    rng = np.random.default_rng(seed)
+    sources = []
+    for i in range(n):
+        big = i % 2 == 0
+        q = np.array([0.5, 0.7, 1.0, 1.5, 2.5]) * (3.0 if big else 1.0)
+        sources.append({"rc": [10.0 + i, 20.0], "width": 1.3 if big else 1.5, "snr": 8.0, "kineticScore": 1.0,
+                        "events": 100, "ratePerMin": 120.0 if big else 30.0,
+                        "sizeRaw": None, "sizeDff": {f"q{int(100 * v)}": float(x) for v, x in zip(
+                            (0.1, 0.25, 0.5, 0.75, 0.9), q * rng.uniform(0.95, 1.05))} | {"mean": float(q.mean())},
+                        "f0Median": 100.0})
+    sources.append({"rc": [0.0, 0.0], "width": 1.4, "snr": 3.0, "kineticScore": 1.0, "events": None,
+                    "ratePerMin": None, "sizeRaw": None, "sizeDff": None, "unavailable": "no noise estimate"})
+    sources.append({"rc": [1.0, 1.0], "width": 1.4, "snr": 3.0, "kineticScore": 1.0, "events": 0,
+                    "ratePerMin": 0.0, "sizeRaw": None, "sizeDff": None})
+    return {"path": 1, "analyzeHz": 200.0, "tau_s": 0.024, "tau2_s": 0.15, "sources": sources, "keptMinutes": 2.0,
+            "synchronyFrames": 2, "synchrony": {"observed": 0.2, "expected": 0.1, "events": 4000}}
+
+
+def test_event_stats(tmp_path):
+    """The statistics of a path: unavailable sources left out, the density
+    from the export summary, sizes drawn within each source's quantiles."""
+    import json
+
+    record = stats_record()
+    stats = EventStats.from_record(record, labeled_pixels=4100)
+    assert stats.width.size == 41 and stats.rate_hz.max() == 2.0 and stats.rate_hz.min() == 0.0
+    assert stats.decay_s == 0.024 and abs(stats.density - 0.01) < 1e-9 and stats.sync == (0.2, 0.1)
+    assert np.isnan(stats.size_q[-1]).all() and np.isfinite(stats.size_q[:-1]).all()
+    assert np.isnan(EventStats.from_record(record).density)
+    rng = np.random.default_rng(1)
+    x = stats.sizes(0, 200_000, rng)  # a big source: quantiles 1.5, 2.1, 3, 4.5, 7.5 within 5%
+    got = np.quantile(x, [0.1, 0.25, 0.5, 0.75, 0.9])
+    np.testing.assert_allclose(got, stats.size_q[0], rtol=0.02)
+    assert x.min() >= 0.1 * stats.size_q[0, 0] * 0.999 and x.max() <= 10 * stats.size_q[0, -1] * 1.001
+    assert stats.sizes(41 - 1, 5, rng).max() == 0  # the source without events
+    # from the files of an export
+    with open(tmp_path / "event_statistics.json", "w") as f:
+        json.dump({"label": "x", "paths": [dict(record, path=2), record]}, f)
+    with open(tmp_path / "export_summary.json", "w") as f:
+        json.dump({"trials": [{"path": 1, "labeledPixels": 4000}, {"path": 1, "labeledPixels": 4200},
+                              {"path": 2, "labeledPixels": 9000}]}, f)
+    read = EventStats.from_json(tmp_path / "event_statistics.json", 1)
+    assert read.width.size == 41 and abs(read.density - 41 / 4100) < 1e-9
+    assert abs(EventStats.from_json(tmp_path / "event_statistics.json", 2).density - 41 / 9000) < 1e-9
+    with pytest.raises(ValueError, match="path 3"):
+        EventStats.from_json(tmp_path / "event_statistics.json", 3)
+    (tmp_path / "export_summary.json").unlink()
+    assert np.isnan(EventStats.from_json(tmp_path / "event_statistics.json", 1).density)
+
+
+def test_draw_sources():
+    """Sources sit on labeled tissue at the statistics' density, with their
+    recording's widths, rates and sizes; a synchronous trial adds shared
+    onsets; the sources render."""
+    layout = moving_layout(n_frames=200)
+    layout["attrs"]["n_cycles"] = 2600
+    layout["attrs"]["total_lines"] = (2 + 2600) * 7
+    model = simple_model()
+    eng = FrameEngine(layout, (3, 17, 3, 21), upstream=model.reach)
+    r0, r1, c0, c1 = eng.tissue_area()
+    tissue = np.full((r1 - r0, c1 - c0), 0.02)
+    tissue[:, : (c1 - c0) // 2] = 0.4  # the left half is labeled
+    lab = labeled_pixels(tissue)
+    assert lab[:, : (c1 - c0) // 2 - 1].all() and not lab[:, (c1 - c0) // 2 + 1:].any()
+    stats = EventStats.from_record(stats_record(), labeled_pixels=41 / 0.05)  # one source per 20 labeled pixels
+    line_s = 1e-3
+    seconds = eng.n_cycles * eng.p * line_s  # 18 s
+    rng = np.random.default_rng(2)
+    cfg = EventConfig(density_factor=(1.0, 1.0), rate_factor=(1.0, 1.0), size_factor=(1.0, 1.0))
+    counts, rates, sizes, widths = [], [], [], []
+    for _ in range(30):
+        act = draw_sources(eng, tissue, (r0, c0), stats, cfg, line_s, rng)
+        counts.append(len(act["sources"]))
+        pos = act["position"] - np.array([r0, c0])
+        assert (pos[:, 1] < (c1 - c0) // 2 + 0.5).all()  # on the labeled half
+        assert np.allclose(act["brightness"][pos[:, 1] < (c1 - c0) // 2 - 2], 0.4)
+        ev = act["events"]
+        assert act["shared"].size == 0 and ev[:, 1].min() >= -0.24 and ev[:, 1].max() <= seconds
+        per = np.bincount(ev[:, 0].astype(int), minlength=counts[-1]) / (seconds + 0.24)
+        rates.append(per)
+        widths.append(act["width"])
+        sizes.append(np.array([np.median(ev[ev[:, 0] == i, 2]) if (ev[:, 0] == i).any() else np.nan
+                               for i in range(counts[-1])]))
+    assert abs(np.mean(counts) / (0.05 * lab.sum()) - 1) < 0.15
+    rates, sizes, widths = np.concatenate(rates), np.concatenate(sizes), np.concatenate(widths)
+    big = widths == 1.3
+    assert set(np.unique(widths)) <= {1.3, 1.4, 1.5}
+    assert abs(rates[big].mean() / 2.0 - 1) < 0.1 and abs(rates[widths == 1.5].mean() / 0.5 - 1) < 0.15
+    assert abs(np.nanmedian(sizes[big]) / 3.0 - 1) < 0.1 and abs(np.nanmedian(sizes[widths == 1.5]) / 1.0 - 1) < 0.15
+    # a source: its footprint peaks at its centre with the tissue's brightness; its course holds its events
+    i = int(np.argmax(act["width"] == 1.3))
+    src = act["sources"][i]
+    peak = np.unravel_index(np.argmax(src.footprint), src.footprint.shape)
+    np.testing.assert_allclose(np.array(src.origin) + peak, act["position"][i], atol=0.51)
+    assert abs(src.footprint.max() / act["brightness"][i] - 1) < 0.1
+    mine = act["events"][act["events"][:, 0] == i]
+    assert src.course.shape == (eng.n_cycles * eng.p,) and src.course.max() > 0.9 * mine[:, 2].max()
+    out = render(eng, model, tissue[None], (r0, c0), sources=act["sources"], rng=rng)
+    assert np.nanmax(out["activity"]) > 0 and np.nanmean(out["movie"]) > np.nanmean(out["quiet"])
+    # the factors and the density where the statistics do not give one
+    more = draw_sources(eng, tissue, (r0, c0), EventStats.from_record(stats_record()),
+                        EventConfig(density=0.2, density_factor=(1.0, 1.0)), line_s, rng)
+    assert abs(len(more["sources"]) / (0.2 * lab.sum()) - 1) < 0.3
+    # where the sources sit: in proportion to the brightness, or anywhere on the labeled tissue alike
+    two = np.full((r1 - r0, c1 - c0), 0.02)
+    two[:, :6], two[:, 6:10] = 0.9, 0.3
+    dense = EventStats.from_record(stats_record(), labeled_pixels=41 / 2.0)
+    share = {}
+    for power in (1.0, 0.0):
+        act = draw_sources(eng, two, (r0, c0), dense, EventConfig(density_factor=(1.0, 1.0), brightness_power=power),
+                           line_s, rng)
+        col = act["position"][:, 1] - c0
+        share[power] = (col < 5.5).sum() / max(((col > 5.5) & (col < 9.5)).sum(), 1)
+    assert share[1.0] > 2.5 * share[0.0] and 0.9 < share[0.0] < 2.4  # 6 columns against 4: 4.5 and 1.5
+    # a synchronous trial: shared onsets that a share of the sources joins
+    sync = EventConfig(density_factor=(1.0, 1.0), rate_factor=(1.0, 1.0), sync_prob=1.0, sync_rate_hz=(1.0, 1.0),
+                       sync_share=(0.8, 0.8), sync_jitter_s=0.001)
+    act = draw_sources(eng, tissue, (r0, c0), stats, sync, line_s, rng)
+    shared, ev = act["shared"], act["events"]
+    assert abs(shared.size / (seconds + 0.24) - 1) < 0.5
+    near = np.abs(ev[:, 1][:, None] - shared[None, :]).min(1) < 0.005
+    joined = near.sum() / (shared.size * len(act["sources"]))
+    assert 0.7 < joined < 1.0  # 0.8, plus the events that fall there by chance
+    # nothing to draw: no sources in the statistics, or no labeled tissue
+    none = EventStats(np.zeros(0), np.zeros(0), np.zeros((0, 5)))
+    assert draw_sources(eng, tissue, (r0, c0), none, cfg, line_s, rng)["sources"] == []
+    flat = draw_sources(eng, np.full_like(tissue, 0.1), (r0, c0), stats, cfg, line_s, rng)
+    assert flat["sources"] == [] and flat["events"].shape == (0, 3)
+
+
+def test_labels_belong_to_the_whole_field():
+    """A window inside bright tissue has no pixel above three times its own
+    25th percentile; with the whole field's threshold it is labeled and gets
+    sources at the recording's density. A source's events scale with the
+    tissue at its centre, between pixels."""
+    layout = moving_layout(n_frames=60)
+    eng = FrameEngine(layout, (3, 17, 3, 21))
+    r0, r1, c0, c1 = eng.tissue_area()
+    field = np.full((60, 80), 0.02)  # the whole field: a bright band, not imaged in a corner
+    field[20:40] = 0.5
+    field[:5, :5] = np.nan
+    limit = labeled_threshold(field)
+    assert abs(limit - 0.06) < 1e-9
+    # a pixel that was not imaged is not labeled, whatever its neighbours are; an image without values has none
+    hole = np.full((9, 9), 0.5)
+    hole[4, 4] = np.nan
+    lab = labeled_pixels(hole, threshold=limit)
+    assert not lab[4, 4] and lab.sum() == 80
+    blank = np.full((6, 6), np.nan)
+    assert np.isnan(labeled_threshold(blank)) and not labeled_pixels(blank).any()
+    assert not labeled_pixels(blank, threshold=limit).any()
+    assert labeled_pixels(np.nan_to_num(field)).sum() == labeled_pixels(np.nan_to_num(field), threshold=limit).sum()
+    window = np.full((r1 - r0, c1 - c0), 0.5)  # a window wholly inside the band
+    assert not labeled_pixels(window).any() and labeled_pixels(window, threshold=limit).all()
+    stats = EventStats.from_record(stats_record(), labeled_pixels=41 / 0.05)
+    cfg = EventConfig(density_factor=(1.0, 1.0))
+    rng = np.random.default_rng(4)
+    assert draw_sources(eng, window, (r0, c0), stats, cfg, 1e-3, rng)["sources"] == []
+    mask = labeled_pixels(window, threshold=limit)
+    counts = [len(draw_sources(eng, window, (r0, c0), stats, cfg, 1e-3, rng, labeled=mask)["sources"])
+              for _ in range(20)]
+    assert abs(np.mean(counts) / (0.05 * window.size) - 1) < 0.2
+    with pytest.raises(ValueError, match="labeled mask"):
+        draw_sources(eng, window, (r0, c0), stats, cfg, 1e-3, rng, labeled=np.ones((2, 2), bool))
+    # brightness at the centre: a ramp, where the 3 x 3 mean at the rounded pixel would differ
+    ramp = np.tile(np.linspace(0.1, 1.0, c1 - c0), (r1 - r0, 1))
+    act = draw_sources(eng, ramp, (r0, c0), stats, cfg, 1e-3, rng, labeled=np.ones(ramp.shape, bool))
+    x = act["position"][:, 1] - c0
+    inside = (x > 0) & (x < c1 - c0 - 1)
+    step = 0.9 / (c1 - c0 - 1)
+    np.testing.assert_allclose(act["brightness"][inside], 0.1 + step * x[inside], rtol=1e-9)
+    assert inside.sum() > 5 and act["brightness"].min() >= 0.1 - 1e-12

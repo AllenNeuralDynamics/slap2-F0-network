@@ -8,7 +8,9 @@ The scene is described on the registered grid, in photon events per sample:
   (the tissue's brightness times its drift: bleaching, a global fluctuation,
   smooth regional ones);
 * **sources**, each a small footprint with a course of its own (the sum of
-  its events' kinetics);
+  its events' kinetics); ``draw_sources`` places them on labeled tissue and
+  takes their widths, rates and event sizes from a recording's event
+  statistics (``EventStats``), with shared onsets in synchronous trials;
 * a **residual motion** of the scene beyond the registration's.
 
 Every raw sample sees the scene at its own line: at the tissue position its
@@ -256,3 +258,284 @@ def draw_scene(engine: FrameEngine, tissue: np.ndarray, cfg: SceneConfig, frame_
         taus_m = np.exp(rng.uniform(*np.log(cfg.motion_tau_s), 2)) * frame_hz
         residual = _ou(n, taus_m, rng.uniform(*cfg.motion_sd_px, 2), rng).T
     return {"images": np.stack(images), "courses": courses, "residual": residual, "drift": drift}
+
+
+QUANTILES = (0.1, 0.25, 0.5, 0.75, 0.9)
+"""The quantiles of event sizes that GIAnT-Python's event statistics hold."""
+
+
+@dataclass
+class EventStats:
+    """What the sources of a recording do: one path of GIAnT-Python's
+    ``event_statistics.json`` (``giant export-f0 --event-stats``).
+
+    The statistics describe events above SILo's detection limit (6 noise
+    SDs); smaller events are not counted there and are not drawn here.
+
+    width : ``(sources,)`` footprint width in pixels (the SD of a Gaussian).
+    rate_hz : ``(sources,)`` events per second of kept time.
+    size_q : ``(sources, 5)`` the ``QUANTILES`` of each source's event sizes
+        as dF/F (NaN for a source without events).
+    decay_s : SILo's decay time constant.
+    density : sources per labeled pixel (NaN if not known).
+    sync : share of events with another source's onset within two 200 Hz
+        frames, observed and as expected for independent sources.
+    """
+
+    width: np.ndarray
+    rate_hz: np.ndarray
+    size_q: np.ndarray
+    decay_s: float = 0.024
+    density: float = float("nan")
+    sync: tuple = (float("nan"), float("nan"))
+
+    @classmethod
+    def from_record(cls, record: dict, labeled_pixels: Optional[float] = None) -> "EventStats":
+        """From one path's record; sources without a rate (listed as
+        unavailable) are left out. ``labeled_pixels``: the path's valid
+        labeled pixels, for the density."""
+        rows = [s for s in record.get("sources", []) if s.get("ratePerMin") is not None]
+        sizes = np.full((len(rows), len(QUANTILES)), np.nan)
+        for i, s in enumerate(rows):
+            q = s.get("sizeDff")
+            if q:
+                sizes[i] = [q[f"q{int(round(100 * v))}"] for v in QUANTILES]
+        decay = float(record.get("tau_s") or 0.024)
+        sync = record.get("synchrony") or {}
+        return cls(
+            width=np.array([s["width"] for s in rows], dtype=np.float64),
+            rate_hz=np.array([s["ratePerMin"] for s in rows], dtype=np.float64) / 60.0,
+            size_q=sizes,
+            decay_s=decay if np.isfinite(decay) and decay > 0 else 0.024,
+            density=len(rows) / labeled_pixels if labeled_pixels else float("nan"),
+            sync=(float(sync.get("observed", np.nan)), float(sync.get("expected", np.nan))),
+        )
+
+    @classmethod
+    def from_json(cls, stats_file, path: int = 1, summary_file=None) -> "EventStats":
+        """One path (one-based) of an ``event_statistics.json``. The density
+        needs the export's ``export_summary.json`` (default: next to the
+        statistics file), whose trial records count the labeled pixels."""
+        import json
+        from pathlib import Path
+
+        stats_file = Path(stats_file)
+        with open(stats_file) as f:
+            records = [p for p in json.load(f)["paths"] if int(p.get("path", 0)) == path]
+        if not records:
+            raise ValueError(f"{stats_file} has no path {path}")
+        summary_file = stats_file.with_name("export_summary.json") if summary_file is None else Path(summary_file)
+        labeled = None
+        if summary_file.exists():
+            with open(summary_file) as f:
+                counts = [t.get("labeledPixels") for t in json.load(f).get("trials", [])
+                          if int(t.get("path", 0)) == path and t.get("labeledPixels")]
+            labeled = float(np.median(counts)) if counts else None
+        return cls.from_record(records[0], labeled)
+
+    def sizes(self, source: int, n: int, rng: np.random.Generator) -> np.ndarray:
+        """``n`` event sizes (dF/F) of one source: its quantiles
+        interpolated in the logarithm, the tails continued with the slope of
+        the outermost pair of quantiles (down to a tenth of the lowest and
+        up to ten times the highest)."""
+        q = self.size_q[source]
+        if not np.isfinite(q).all() or (q <= 0).any():
+            return np.zeros(n)
+        p = np.asarray(QUANTILES)
+        lq = np.log(q)
+        lo = lq[0] - (lq[1] - lq[0]) / (p[1] - p[0]) * p[0]
+        hi = lq[-1] + (lq[-1] - lq[-2]) / (p[-1] - p[-2]) * (1 - p[-1])
+        lo, hi = max(lo, lq[0] - np.log(10)), min(hi, lq[-1] + np.log(10))
+        return np.exp(np.interp(rng.random(n), np.concatenate([[0.0], p, [1.0]]), np.concatenate([[lo], lq, [hi]])))
+
+
+@dataclass
+class EventConfig:
+    """How the activity of a virtual trial is drawn from a recording's
+    event statistics.
+
+    Each source takes the width, rate and sizes of one of the recording's
+    sources, picked at random. Its events are a Poisson process at that
+    rate, with the kinetics of ``event_course``. A size is a dF/F: an event
+    of size ``d`` adds, at its peak, ``d`` times the tissue's brightness at
+    the source's centre, with the source's footprint as its shape. Where
+    the sources sit is weighted by the 3 x 3 mean of the tissue; the
+    brightness that scales a source's events is the tissue's at its centre.
+
+    In a synchronous trial (probability ``sync_prob``) there are also
+    shared onsets, a Poisson process of its own; at each, a share of the
+    sources has an event, within ``sync_jitter_s`` of it. Sensor recordings
+    have such activity (a stimulus, or bursts across a dendrite), and it is
+    what a baseline estimate from neighbouring pixels of the same frame
+    cannot tell from a change of the baseline.
+    """
+
+    density: float = 0.007  # sources per labeled pixel where the statistics do not say (847983 with injected events)
+    density_factor: tuple = (0.5, 1.5)  # per trial, uniform
+    rate_factor: tuple = (0.5, 2.0)  # per trial, log-uniform
+    size_factor: tuple = (0.5, 1.5)  # per trial, uniform
+    rise_s: float = 0.002
+    max_width: float = 3.0  # footprint widths are limited to this (pixels)
+    sync_prob: float = 0.0
+    sync_rate_hz: tuple = (0.2, 2.0)  # shared onsets, log-uniform per trial
+    sync_share: tuple = (0.3, 1.0)  # share of the sources at each shared onset, uniform per trial
+    sync_jitter_s: float = 0.002  # SD of a source's delay at a shared onset
+    # labeled: above this times the 25th percentile of the smoothed tissue. Used only where draw_sources is
+    # not given the recording's labeled pixels (see there: the percentile belongs to the whole field)
+    labeled_factor: float = 3.0
+    # where on the labeled tissue the sources sit: with a probability proportional to the brightness to this
+    # power (0: anywhere on it alike). The statistics give how many sources there are per labeled pixel, not
+    # where; detected sources need signal, so brighter tissue is the default guess
+    brightness_power: float = 1.0
+
+
+def _median3(image: np.ndarray) -> np.ndarray:
+    """3 x 3 median of an image (edges repeated; NaN pixels are left out of
+    the median, and a pixel whose nine are all NaN stays NaN)."""
+    image = np.asarray(image, dtype=np.float64)
+    p = np.pad(image, 1, mode="edge")
+    stack = np.stack([p[a:a + image.shape[0], b:b + image.shape[1]] for a in range(3) for b in range(3)])
+    if np.isfinite(stack).all():
+        return np.median(stack, 0)
+    out = np.full(image.shape, np.nan)
+    some = np.isfinite(stack).any(0)
+    out[some] = np.nanmedian(stack[:, some], 0)
+    return out
+
+
+def labeled_threshold(image: np.ndarray, factor: float = 3.0) -> float:
+    """The brightness above which a pixel counts as labeled, as the exporter
+    sets it: ``factor`` times the 25th percentile of the 3 x 3
+    median-filtered image, over the pixels that have a value. It is a
+    property of the whole field of view: take it from the recording's whole
+    image (NaN where not imaged), not from a window of it. NaN for an image
+    without a value (nothing is labeled then)."""
+    smooth = _median3(image)
+    values = smooth[np.isfinite(smooth)]
+    return float(factor * np.percentile(values, 25)) if values.size else float("nan")
+
+
+def labeled_pixels(tissue: np.ndarray, factor: float = 3.0, threshold: Optional[float] = None) -> np.ndarray:
+    """The labeled pixels of a tissue image: its 3 x 3 median above
+    ``threshold`` (default: ``labeled_threshold`` of this image, which is
+    right only for a whole field of view). A pixel without a value is not
+    labeled, whatever its neighbours are."""
+    tissue = np.asarray(tissue, dtype=np.float64)
+    smooth = _median3(tissue)
+    limit = labeled_threshold(tissue, factor) if threshold is None else threshold
+    with np.errstate(invalid="ignore"):
+        return (smooth > limit) & np.isfinite(tissue)
+
+
+def _at(image: np.ndarray, y: float, x: float) -> float:
+    """The image at a position between pixels (bilinear; held at the
+    border)."""
+    h, w = image.shape
+    y, x = min(max(y, 0.0), h - 1.0), min(max(x, 0.0), w - 1.0)
+    y0, x0 = min(int(y), max(h - 2, 0)), min(int(x), max(w - 2, 0))
+    y1, x1 = min(y0 + 1, h - 1), min(x0 + 1, w - 1)
+    fy, fx = y - y0, x - x0
+    top = image[y0, x0] * (1 - fx) + image[y0, x1] * fx
+    bottom = image[y1, x0] * (1 - fx) + image[y1, x1] * fx
+    return float(top * (1 - fy) + bottom * fy)
+
+
+def draw_sources(engine: FrameEngine, tissue: np.ndarray, origin: Sequence[int], stats: EventStats, cfg: EventConfig,
+                 line_period_s: float, rng: np.random.Generator, labeled: Optional[np.ndarray] = None) -> dict:
+    """The activity of one virtual trial.
+
+    Parameters
+    ----------
+    engine : FrameEngine
+    tissue : ndarray
+        ``(rows, cols)`` photon events per sample on the registered grid,
+        covering ``engine.tissue_area()``.
+    origin : (row, col)
+        The registered-grid position of ``tissue[0, 0]``.
+    stats : EventStats
+    cfg : EventConfig
+    line_period_s : float
+        Seconds per line (the layout file's ``line_period_s``).
+    rng : numpy.random.Generator
+    labeled : ndarray of bool, optional
+        ``(rows, cols)`` the recording's labeled pixels on the tissue's
+        grid: ``labeled_pixels(tissue, threshold=...)`` with the whole
+        field's ``labeled_threshold``. The default takes the threshold from
+        ``tissue`` itself, which is right only if it is the whole field: a
+        window inside bright tissue has no pixel above three times its own
+        25th percentile, and would get no sources.
+
+    Returns
+    -------
+    dict
+        ``sources``: list of ``Source`` for ``render``; ``position``
+        ``(sources, 2)`` each source's centre on the registered grid;
+        ``width`` and ``brightness`` ``(sources,)``: its footprint's width
+        and the tissue's photon events per sample at its centre
+        (interpolated between pixels);
+        ``events``: ``(events, 3)`` source, onset (seconds from the first
+        line of the samples' cycles) and size (dF/F) of every event;
+        ``shared``: the shared onsets (empty unless the trial is
+        synchronous).
+    """
+    tissue = np.asarray(tissue, dtype=np.float64)
+    n_lines = engine.n_cycles * engine.p
+    seconds = n_lines * line_period_s
+    lead = 10 * stats.decay_s  # events from before the first line leave their tails
+    out = {"sources": [], "position": np.zeros((0, 2)), "width": np.zeros(0), "brightness": np.zeros(0),
+           "events": np.zeros((0, 3)), "shared": np.zeros(0)}
+    if stats.width.size == 0:
+        return out
+    if labeled is None:
+        labeled = labeled_pixels(tissue, cfg.labeled_factor)
+    labeled = np.asarray(labeled, dtype=bool)
+    if labeled.shape != tissue.shape:
+        raise ValueError(f"the labeled mask is {labeled.shape}, the tissue {tissue.shape}")
+    rows, cols = np.nonzero(labeled)
+    density = stats.density if np.isfinite(stats.density) else cfg.density
+    n = int(rng.poisson(density * rng.uniform(*cfg.density_factor) * rows.size))
+    if n == 0:
+        return out
+    smooth = _box3(tissue)
+    weight = np.maximum(smooth[rows, cols], 0.0) ** cfg.brightness_power
+    if not np.isfinite(weight).all() or weight.sum() <= 0:
+        weight = np.ones(rows.size)
+    pick = rng.choice(rows.size, n, p=weight / weight.sum())
+    centre = np.stack([rows[pick], cols[pick]], 1) + rng.uniform(-0.5, 0.5, (n, 2))
+    like = rng.integers(0, stats.width.size, n)  # the recording's source each one takes after
+    width = np.clip(stats.width[like], 0.5, cfg.max_width)
+    rate = stats.rate_hz[like] * np.exp(rng.uniform(*np.log(cfg.rate_factor)))
+    size_factor = rng.uniform(*cfg.size_factor)
+    shared = np.zeros(0)
+    share = 0.0
+    if rng.random() < cfg.sync_prob:
+        hz = np.exp(rng.uniform(*np.log(cfg.sync_rate_hz)))
+        shared = np.sort(rng.uniform(-lead, seconds, rng.poisson(hz * (seconds + lead))))
+        share = rng.uniform(*cfg.sync_share)
+    out["shared"] = shared
+    sources, events, bright = [], [], np.zeros(n)
+    for i in range(n):
+        onsets = rng.uniform(-lead, seconds, rng.poisson(rate[i] * (seconds + lead)))
+        if shared.size:
+            joins = shared[rng.random(shared.size) < share]
+            onsets = np.concatenate([onsets, joins + rng.normal(0, cfg.sync_jitter_s, joins.size)])
+        sizes = stats.sizes(int(like[i]), onsets.size, rng) * size_factor
+        onsets, sizes = onsets[sizes > 0], sizes[sizes > 0]
+        half = int(np.ceil(3 * width[i]))
+        r_int, c_int = int(np.round(centre[i, 0])), int(np.round(centre[i, 1]))
+        yy, xx = np.mgrid[-half:half + 1, -half:half + 1]
+        shape = np.exp(-((yy - (centre[i, 0] - r_int)) ** 2 + (xx - (centre[i, 1] - c_int)) ** 2) / (2 * width[i] ** 2))
+        bright[i] = max(_at(tissue, centre[i, 0], centre[i, 1]), 0.0)  # as the samples see the tissue there
+        course = event_course(n_lines, line_period_s, onsets, sizes, cfg.rise_s, stats.decay_s)
+        sources.append(Source((shape * bright[i]).astype(np.float32),
+                              (origin[0] + r_int - half, origin[1] + c_int - half), course))
+        events.append(np.stack([np.full(onsets.size, i, dtype=np.float64), onsets, sizes], 1))
+    out.update(sources=sources, position=centre + np.asarray(origin, dtype=np.float64)[None, :], width=width,
+               brightness=bright, events=np.concatenate(events) if events else np.zeros((0, 3)))
+    return out
+
+
+def _box3(image: np.ndarray) -> np.ndarray:
+    """3 x 3 mean of an image (edges repeated)."""
+    p = np.pad(image, 1, mode="edge")
+    return sum(p[a:a + image.shape[0], b:b + image.shape[1]] for a in range(3) for b in range(3)) / 9.0
