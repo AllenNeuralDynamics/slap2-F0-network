@@ -22,6 +22,10 @@ STUB = textwrap.dedent('''
     args = p.parse_args(a[1:])
     assert args.device == "cpu" and Path(args.datadr, "rec.dat").is_file()
     stems = sorted(f.name[:-len("_ALIGNMENTDATA.h5")] for f in Path(args.moco).glob("*_ALIGNMENTDATA.h5"))
+    import os
+    if os.environ.get("STUB_MODE") == "crash":  # one layout written, then killed
+        Path(args.out, stems[0] + "_F0LAYOUT.h5").write_bytes(b"layout")
+        sys.exit(137)
     bad = [s for s in stems if s.endswith("DMD2")]
     for s in stems:
         if s not in bad:
@@ -88,3 +92,24 @@ def test_named_sessions(tmp_path, monkeypatch):
     assert lr.main([str(data), str(out), "--sessions", "sessB"]) == 0
     assert (out / "sessB").is_dir() and not (out / "sessA").exists()
     assert lr.main([str(data), str(out), "--sessions", "sessX"]) == 1  # not registered here
+
+
+def test_stale_layouts_and_abnormal_exits(tmp_path, monkeypatch):
+    """Layouts left from an earlier run do not count as written, and a crash after one layout fails the session
+    (exit 1 is accepted only with GIAnT's summary and failed trials)."""
+    data, out = tmp_path / "data", tmp_path / "out"
+    _registered(data, "giantreg_b_300s", "sessB", ["E1T1DMD2"])  # its only trial-path fails in the stub
+    stale = out / "sessB" / "sessB" / "motion_correction"
+    stale.mkdir(parents=True)
+    (stale / "E1T9DMD1_F0LAYOUT.h5").write_bytes(b"old")  # not registered now
+    stub = tmp_path / "stub.py"
+    stub.write_text(STUB)
+    monkeypatch.setattr(lr, "GIANT", [sys.executable, str(stub)])
+    assert lr.main([str(data), str(out)]) == 1
+    rep = json.loads((out / "sessB" / "sessB" / "layout_report.json").read_text())
+    assert rep["written"] == 0 and rep["missing"] == ["E1T1DMD2"] and "error" not in rep  # per-trial failure
+    _registered(data, "giantreg_c_300s", "sessC", ["E1T1DMD1", "E1T2DMD1"])
+    monkeypatch.setenv("STUB_MODE", "crash")
+    assert lr.main([str(data), str(out), "--sessions", "sessC"]) == 1
+    rep = json.loads((out / "sessC" / "sessC" / "layout_report.json").read_text())
+    assert rep["written"] == 1 and rep["exit_code"] == 137 and "abnormally" in rep["error"]

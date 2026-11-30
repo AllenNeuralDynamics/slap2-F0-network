@@ -78,12 +78,19 @@ def run_session(name: str, folder: Path, data: Path, out: Path, threads: int, gi
             log.flush()
             proc = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, env=env)
         text = (dest / "layout.log").read_text(errors="replace")
-        written = sorted(p.name[: -len("_F0LAYOUT.h5")] for p in moco_out.glob("*_F0LAYOUT.h5"))
+        # only the layouts of the trial-paths registered now (files left from an earlier run do not count)
+        on_disk = {p.name[: -len("_F0LAYOUT.h5")] for p in moco_out.glob("*_F0LAYOUT.h5")}
+        written = sorted(on_disk & set(registered))
         rep.update(written=len(written), exit_code=proc.returncode, failed=failures(text),
-                   missing=sorted(set(registered) - set(written)))
+                   missing=sorted(set(registered) - on_disk))
         summary = re.findall(r"giant export-f0-layout: (\d+) of (\d+) trials written or kept", text)
         if summary:
             rep["giant_written"], rep["giant_requested"] = (int(x) for x in summary[-1])
+        # exit 1 with GIAnT's summary and its list of failed trials is per-trial failure; anything else (a crash,
+        # an out-of-memory kill, exit 1 without them) fails the session whatever it wrote before
+        per_trial = proc.returncode == 1 and bool(summary) and bool(rep["failed"])
+        if proc.returncode != 0 and not per_trial:
+            rep["error"] = f"giant export-f0-layout ended abnormally (exit {proc.returncode}); see layout.log"
     rep["seconds"] = round(time.time() - t0, 1)
     rep["records"] = stage_records(folder, data)
     (dest / "layout_report.json").write_text(json.dumps(rep, indent=1))
