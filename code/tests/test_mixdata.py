@@ -281,8 +281,10 @@ def test_train_on_kinds(tmp_path, capsys):
     with h5py.File(data / f"f0v3_{SESSIONS[0]}" / "f0_export" / "Path1" / "trial_001.h5", "r") as f:
         image = np.zeros((20, 24))
         image[BOX[0]:BOX[1], BOX[2]:BOX[3]] = f["mean_image"][0]
-    write_trial(data / f"f0v3_{SESSIONS[0]}" / "f0_export" / "Path1" / "trial_009.h5", image, seed=9,
-                label=SESSIONS[0], baselineFile="E1T9DMD1_BASELINE-80Hz.h5")
+    extra = write_trial(data / f"f0v3_{SESSIONS[0]}" / "f0_export" / "Path1" / "trial_009.h5", image, seed=9,
+                        label=SESSIONS[0], baselineFile="E1T9DMD1_BASELINE-80Hz.h5")
+    with h5py.File(extra, "r+") as f:  # and without an activity mask: it is left out before the masks are checked
+        del f["mask/activity"]
     out = tmp_path / "out"
     args = ["--shares", "real=0.25,gfp=0.25,virtual=0.5", "--regstats", str(reg), "--layouts", str(lays),
             "--gfp_root", str(gfp), "--activity_mask", "--val_sessions", SESSIONS[3], "--steps", "3",
@@ -295,7 +297,7 @@ def test_train_on_kinds(tmp_path, capsys):
     assert "training windows: real 3, gfp 3, virtual 6 (every session alike)" in log
     assert "training on the kinds real 0.25, gfp 0.25, virtual 0.5, selecting on real_balanced" in log
     assert "; real " in log and " gfp " in log and " virtual " in log  # the kinds' losses in the step lines
-    assert "activity masks: 4 training files" in log  # the real kind is trained with its masks
+    assert "activity masks: 3 training files" in log  # the real kind is trained with its masks: the kept trials'
     cfg = json.loads((out / "config.json").read_text())
     kinds = cfg["kinds"]
     assert kinds["shares"] == {"real": 0.25, "gfp": 0.25, "virtual": 0.5} and kinds["session_shares"] == "equal"
@@ -340,13 +342,23 @@ def test_kinds_without_sensor_validation(tmp_path, capsys):
     assert "training windows: gfp 8" in log
     rows = list(csv.DictReader(open(tmp_path / "out" / "metrics.csv")))
     assert all(np.isfinite(float(r["gfp_mse_net"])) and np.isfinite(float(r["tr_mse_net"])) for r in rows)
-    with pytest.raises(SystemExit, match="no trial files under"):  # the other kinds need sensor trials
-        main(["train", str(gfp), "--out", str(tmp_path / "o2"), "--shares", "gfp=1,real=1"] + run)
     # one sensor trial: nothing to validate on
     main(["train", str(data), "--out", str(tmp_path / "out3"), "--shares", "virtual=1", "--regstats", str(reg),
           "--layouts", str(lays)] + run)
     log = capsys.readouterr().out
     assert "1 train, 0 validation" in log and "selecting on tr_balanced" in log
+    with pytest.raises(SystemExit, match="no trial files under"):  # the other kinds need sensor trials
+        main(["train", str(gfp), "--out", str(tmp_path / "o2"), "--shares", "gfp=1,real=1"] + run)
+    # sensor trials under the root that all drop out (no unlabeled pixel: no noise statistics) do not stop it
+    only = data / f"f0v3_{SESSIONS[0]}" / "f0_export" / "Path1" / "trial_001.h5"
+    with h5py.File(only, "r+") as f:
+        f["mask/labeled"][...] = 1
+    main(["train", str(data), "--out", str(tmp_path / "out4"), "--shares", "gfp=1", "--gfp_root", str(gfp)] + run)
+    log = capsys.readouterr().out
+    assert "left out 1 trial file(s) without finite noise statistics" in log and "training windows: gfp 8" in log
+    with pytest.raises(SystemExit, match="no training files left"):
+        main(["train", str(data), "--out", str(tmp_path / "o5"), "--shares", "gfp=1,real=1", "--gfp_root", str(gfp)]
+             + run)
 
 
 def test_real_kind_keeps_the_training_options(tmp_path, monkeypatch):

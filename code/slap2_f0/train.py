@@ -997,8 +997,6 @@ def train(args) -> None:
                          sim_event_weight=args.sim_event_weight, edge_frac=args.edge_frac,
                          activity_mask=args.activity_mask and ("real" in shares if shares is not None
                                                                else args.data != "sim"))
-    if wcfg_train.activity_mask:  # validation keeps movie - activity, so its scores compare across runs
-        print(check_activity_masks(train_files), flush=True)
     device = torch.device(args.device if args.device != "auto" else ("cuda" if torch.cuda.is_available() else "cpu"))
     amp_dtype = None
     if device.type == "cuda" and not args.no_amp:
@@ -1016,7 +1014,7 @@ def train(args) -> None:
         val_files = [f for f in val_files if str(f) not in bad]
         files = train_files + val_files
         secs = seconds_by_session(train_files)
-        if not train_files:
+        if not train_files and not sensorless:  # the GFP kind alone does not need them
             raise SystemExit("no training files left")
     found, kd = None, None
     if shares is not None or getattr(args, "regstats", ""):
@@ -1024,6 +1022,10 @@ def train(args) -> None:
         train_files, val_files, found = kd["train_files"], kd["val_files"], kd["found"]
         files = train_files + val_files
         secs = seconds_by_session(train_files)
+    # on the trials that are kept: one left out above (no statistics file, no noise statistics) needs no mask.
+    # Validation keeps movie - activity, so its scores compare across runs
+    if wcfg_train.activity_mask:
+        print(check_activity_masks(train_files), flush=True)
 
     model = SlabBlindSpotNet(mcfg).to(device)
     if args.init:
