@@ -4,8 +4,9 @@ context in use, and the region output."""
 import pytest
 import torch
 
-from slap2_f0.model import (N_STATS, STATS_REACH, ModelConfig, Modulation, SlabBlindSpotNet, StatsEncoder,
-                            make_stats)
+from slap2_f0.model import STATS_REACH
+from slap2_f0.model import (N_STATS, ModelConfig, Modulation, SlabBlindSpotNet, StatsEncoder, make_stats,
+                            normalised_channels, pooled_features, pooled_frames)
 from slap2_f0.train import load_compatible
 
 KW = dict(gap=2, width=6, temporal_dilations=[1, 2, 4], spatial_dilations=[1, 2, 1], window_reach=6, full_res_blocks=1,
@@ -193,6 +194,193 @@ def test_window_halo_covers_the_encoder(box):
     assert torch.allclose(a[0], b[0], atol=tol) and torch.allclose(a[1], b[1], atol=tol)
 
 
+def test_normalised_channels():
+    """The same numbers at a dim and a bright pixel: an excess of two photon-noise SDs reads 2 at both; no data
+    reads 0."""
+    gs, vf = 0.5, torch.tensor([1.0, 4.0])  # variance factors of the two pixels
+    mi = torch.tensor([0.2, 8.0])
+    sd = torch.sqrt(gs * mi * vf)
+    x = torch.zeros(1, 5, 3, 1, 2)
+    x[0, 0, 0] = mi + 2 * sd  # frame 0: two SDs above the mean image
+    x[0, 0, 1] = 0.5 * mi  # frame 1: half the mean image
+    x[0, 1, :2] = 1  # frame 2 has no data
+    x[0, 2] = mi
+    x[0, 3] = torch.log(vf)
+    c = normalised_channels(x, torch.tensor([gs]))
+    assert c.shape == (1, 2, 3, 1, 2)
+    assert torch.allclose(c[0, 1, 0, 0], torch.tensor([2.0, 2.0]), atol=1e-5)
+    assert torch.allclose(c[0, 0, 1, 0], torch.tensor([-0.5, -0.5]), atol=1e-6)
+    assert c[0, :, 2].abs().sum() == 0
+    x[0, 0, 0, 0, 0], x[0, 2, :, 0, 0] = 5.0, 0.0  # a pixel without a mean image: floored, clamped
+    assert normalised_channels(x, torch.tensor([gs]))[0, 0, 0, 0, 0] == 20
+
+
+@pytest.mark.parametrize("which", [0, 1])  # mu, var
+@pytest.mark.parametrize("box", [False, True])
+def test_normalised_channels_in_the_model(box, which):
+    """A model without the channels warm-starts one with them exactly; with the first layers' new columns in
+    use the output changes and the blind spot holds; with the encoder too."""
+    torch.manual_seed(11)
+    kw = dict(KW, **(BOX if box else {}))
+    old = SlabBlindSpotNet(ModelConfig(**kw)).double().eval()
+    activate(old)
+    new = SlabBlindSpotNet(ModelConfig(**kw, norm_channels=True, stats_width=8)).double().eval()
+    msg = load_compatible(new, old.state_dict(), old.cfg)
+    assert "past.inp.weight" in msg and "future.inp.weight" in msg
+    x, stats = inputs(T=36, H=17, W=18)
+    scale, gain = torch.tensor([2.0], dtype=torch.float64), torch.tensor([3.0], dtype=torch.float64)
+    a, b = old(x, scale, gain), new(x, scale, gain, stats=stats)
+    assert torch.allclose(a[which], b[which], atol=1e-12)
+    activate(new)
+    for branch in [new.past, new.future] + list(new.hp_views or []):
+        torch.nn.init.normal_(branch.inp.weight[:, 5:], std=0.3)
+    c = new(x, scale, gain, stats=stats)
+    ref = SlabBlindSpotNet(ModelConfig(**kw, norm_channels=True, stats_width=8)).double().eval()
+    ref.load_state_dict(new.state_dict())
+    for branch in [ref.past, ref.future] + list(ref.hp_views or []):
+        torch.nn.init.zeros_(branch.inp.weight[:, 5:])
+    assert (c[which] - ref(x, scale, gain, stats=stats)[which]).abs().max() > 1e-4  # the channels are read
+    region = (slice(10, 26), slice(4, 13), slice(3, 14))
+    part = new(x, scale, gain, region, stats=stats)[which]
+    assert torch.allclose(c[which][(slice(None),) + region], part, atol=1e-10)
+    xg = x.clone().requires_grad_(True)
+    t0, r0, c0 = 18, 8, 9
+    new(xg, scale, gain, stats=stats)[which][0, t0, r0, c0].backward()
+    g = xg.grad[0, :2].abs().sum(0)
+    gap = new.cfg.gap
+    if box:
+        rho = new.cfg.box_radius
+        assert torch.count_nonzero(g[t0 - gap: t0 + gap + 1, r0 - rho: r0 + rho + 1, c0 - rho: c0 + rho + 1]) == 0
+        assert g[t0, r0 + rho + 1, c0] > 0
+    else:
+        assert torch.count_nonzero(g[t0 - gap: t0 + gap + 1]) == 0
+    assert g[t0 - gap - 1, r0, c0] > 0 and g[t0 + gap + 1, r0, c0] > 0
+
+
+def test_weighted_pooling_matches_brute_force():
+    """Weights of 1 give the unweighted features once per weighting; other weights give sum(w (movie - mean
+    image)) / sum(w mean image) over the square minus the box."""
+    torch.manual_seed(2)
+    x, _ = inputs(T=12, H=11, W=13)
+    radius, scales = 1, [3, 0]
+    plain = pooled_features(x, 2, 9, radius, scales)
+    ones = pooled_features(x, 2, 9, radius, scales, weights=torch.ones(1, 3, 11, 13, dtype=torch.float64))
+    assert ones.shape == (1, 3 * 4, 7, 11, 13)
+    for k in range(3):
+        assert torch.allclose(ones[:, 4 * k: 4 * k + 4], plain)
+    w = torch.rand(1, 2, 11, 13, dtype=torch.float64) + 0.1
+    got = pooled_features(x, 2, 9, radius, scales, weights=w)
+    t, r, c = 5, 6, 4
+    m, v, mi = x[0, 0].float(), x[0, 1].float(), x[0, 2].float()
+    for k in range(2):
+        wk = w[0, k].float()
+        for j, half in enumerate((3, 99)):
+            rr = slice(max(r - half, 0), r + half + 1)
+            cc = slice(max(c - half, 0), c + half + 1)
+            keep = torch.ones(11, 13)
+            keep[r - radius: r + radius + 1, c - radius: c + radius + 1] = 0  # the box
+            num = (keep * wk * v[t] * (m[t] - mi[t]))[rr, cc].sum()
+            den = (keep * wk * v[t] * mi[t].clamp_min(0))[rr, cc].sum()
+            assert abs(got[0, 4 * k + 2 * j, t - 2, r, c] - (num / den).clamp(-1, 1)) < 1e-5, (k, j)
+
+
+@pytest.mark.parametrize("which", [0, 1])  # mu, var
+def test_weighted_pooling_in_the_model(which):
+    """A box model without the weighted pooling warm-starts one with it exactly; in use, the output reads the
+    weighted features and the blind spot holds; it needs the box and the encoder."""
+    torch.manual_seed(13)
+    kw = dict(KW, **BOX)
+    old = SlabBlindSpotNet(ModelConfig(**kw, stats_width=8)).double().eval()
+    activate(old)
+    new = SlabBlindSpotNet(ModelConfig(**kw, stats_width=8, pool_weights=3)).double().eval()
+    msg = load_compatible(new, old.state_dict(), old.cfg)
+    assert "fuse.0.weight" in msg and new.cfg.n_pool_weighted == 12
+    x, stats = inputs(T=36, H=17, W=18)
+    a, b = old(x, stats=stats), new(x, stats=stats)
+    assert torch.allclose(a[which], b[which], atol=1e-12)
+    cols = slice(new.fuse[0].weight.shape[1] - 12, None)  # the weighted features' fusion columns
+    torch.nn.init.normal_(new.fuse[0].weight[:, cols], std=0.5)
+    c = new(x, stats=stats)
+    assert (c[which] - b[which]).abs().max() > 1e-5  # the weighted features are read
+    torch.nn.init.normal_(new.pool_w.weight, std=1.0)
+    d = new(x, stats=stats)
+    assert (d[which] - c[which]).abs().max() > 1e-6  # and the weights matter
+    region = (slice(10, 26), slice(4, 13), slice(3, 14))
+    # the pooled features are computed in single precision: the two agree to that, not to double precision
+    assert torch.allclose(d[which][(slice(None),) + region], new(x, region=region, stats=stats)[which], atol=1e-5)
+    xg = x.clone().requires_grad_(True)
+    t0, r0, c0 = 18, 8, 9
+    new(xg, stats=stats)[which][0, t0, r0, c0].backward()
+    g = xg.grad[0, :2].abs().sum(0)
+    gap, rho = new.cfg.gap, new.cfg.box_radius
+    assert torch.count_nonzero(g[t0 - gap: t0 + gap + 1, r0 - rho: r0 + rho + 1, c0 - rho: c0 + rho + 1]) == 0
+    assert g[t0, r0 + rho + 1, c0] > 0
+    for bad in (dict(KW, stats_width=8, pool_weights=2), dict(kw, pool_weights=2)):
+        with pytest.raises(ValueError, match="pool_weights needs"):
+            SlabBlindSpotNet(ModelConfig(**bad))
+
+
+def test_pooled_frames_match_the_pooled_features():
+    """Every frame's pooled deviation is the single-frame feature of that frame, unweighted and weighted, and
+    does not depend on how the frames are chunked."""
+    torch.manual_seed(4)
+    x, _ = inputs(T=14, H=11, W=13)
+    w = torch.rand(1, 2, 11, 13, dtype=torch.float64) + 0.1
+    radius, scales = 1, [3, 0]
+    every = pooled_frames(x, radius, scales, w, chunk=5)
+    assert every.shape == (1, 3 * 2, 14, 11, 13)
+    assert torch.allclose(every, pooled_frames(x, radius, scales, w, chunk=100))
+    plain = pooled_features(x, 0, 14, radius, scales)  # per scale: the single frame, the 8-frame mean
+    weighted = pooled_features(x, 0, 14, radius, scales, weights=w)
+    for j in range(2):
+        assert torch.allclose(every[:, j], plain[:, 2 * j], atol=1e-6)
+        for k in range(2):
+            assert torch.allclose(every[:, 2 * (k + 1) + j], weighted[:, 4 * k + 2 * j], atol=1e-6)
+    assert torch.allclose(pooled_frames(x, radius, scales)[:, 1], plain[:, 2], atol=1e-6)
+
+
+@pytest.mark.parametrize("which", [0, 1])  # mu, var
+@pytest.mark.parametrize("weights", [0, 2])
+def test_same_frame_estimate_in_the_temporal_branches(which, weights):
+    """A box model without the pooled inputs warm-starts one with them exactly; in use the output reads them
+    and the blind spot holds (gap and box); they need the box model."""
+    torch.manual_seed(17)
+    kw = dict(KW, **BOX, stats_width=8, pool_weights=weights, norm_channels=True)
+    old = SlabBlindSpotNet(ModelConfig(**kw)).double().eval()
+    activate(old)
+    new = SlabBlindSpotNet(ModelConfig(**kw, pool_to_arms=True, arm_scales=[3, 0])).double().eval()
+    msg = load_compatible(new, old.state_dict(), old.cfg)
+    n = (1 + weights) * 2
+    assert "past.inp.weight" in msg and new.past.inp.weight.shape[1] == 7 + n
+    assert all(v.inp.weight.shape[1] == 7 for v in new.hp_views)  # the half-plane branches do not get them
+    x, stats = inputs(T=36, H=17, W=18)
+    a, b = old(x, stats=stats), new(x, stats=stats)
+    assert torch.allclose(a[which], b[which], atol=1e-12)
+    for branch in (new.past, new.future):
+        torch.nn.init.normal_(branch.inp.weight[:, 7:], std=1.0)
+    if weights:
+        torch.nn.init.normal_(new.pool_w.weight, std=1.0)
+        cols = slice(new.fuse[0].weight.shape[1] - new.cfg.n_pool_weighted, None)
+        torch.nn.init.normal_(new.fuse[0].weight[:, cols], std=0.5)
+    c = new(x, stats=stats)
+    assert (c[which] - b[which]).abs().max() > 1e-5
+    region = (slice(10, 26), slice(4, 13), slice(3, 14))
+    assert torch.allclose(c[which][(slice(None),) + region], new(x, region=region, stats=stats)[which], atol=1e-5)
+    xg = x.clone().requires_grad_(True)
+    t0, r0, c0 = 18, 8, 9
+    new(xg, stats=stats)[which][0, t0, r0, c0].backward()
+    g = xg.grad[0, :2].abs().sum(0)
+    gap, rho = new.cfg.gap, new.cfg.box_radius
+    assert torch.count_nonzero(g[t0 - gap: t0 + gap + 1, r0 - rho: r0 + rho + 1, c0 - rho: c0 + rho + 1]) == 0
+    assert g[t0, r0 + rho + 1, c0] > 0 and g[t0 - gap - 1, r0, c0] > 0 and g[t0 + gap + 1, r0, c0] > 0
+    if weights and which == 0:  # the weights learn through the fusion's features
+        new.zero_grad()
+        new(x, stats=stats)[0].sum().backward()
+        assert new.pool_w.weight.grad.abs().sum() > 0
+    with pytest.raises(ValueError, match="pool_to_arms needs the box model"):
+        SlabBlindSpotNet(ModelConfig(**KW, pool_to_arms=True))
+
+
 def test_training_with_the_encoder(tmp_path, capsys):
     """A run with the statistics encoder on kinds with the maps; a checkpoint without the encoder starts one
     with it at the same validation scores; without the maps the encoder is refused; the probe runs with it."""
@@ -207,10 +395,10 @@ def test_training_with_the_encoder(tmp_path, capsys):
            "--branch_mlp", "1"] + MODEL
     main(["train", str(data), "--out", str(tmp_path / "plain"), "--steps", "2"] + run)
     capsys.readouterr()
-    main(["train", str(data), "--out", str(tmp_path / "enc"), "--steps", "2", "--stats_width", "8", "--init",
-          str(tmp_path / "plain" / "last.pt")] + run)
+    main(["train", str(data), "--out", str(tmp_path / "enc"), "--steps", "2", "--stats_width", "8",
+          "--norm_channels", "--init", str(tmp_path / "plain" / "last.pt")] + run)
     log = capsys.readouterr().out
-    assert "1 widened (fuse.0.weight)" in log and " new" in log
+    assert "3 widened (past.inp.weight, future.inp.weight, fuse.0.weight)" in log and " new" in log
     last = list(csv.DictReader(open(tmp_path / "plain" / "metrics.csv")))[-1]
     first = list(csv.DictReader(open(tmp_path / "enc" / "metrics.csv")))[0]
     # the same model at the start, on the recorded windows: their loss regions are the same pixels with the wider
@@ -219,10 +407,25 @@ def test_training_with_the_encoder(tmp_path, capsys):
         assert abs(float(first[k]) / float(last[k]) - 1) < 1e-4, k
     rows = list(csv.DictReader(open(tmp_path / "enc" / "metrics.csv")))
     assert len(rows) == 2 and all(float(r["real_mse_net"]) > 0 for r in rows)
+    # the box model with every option, warm-started from one without them: the same scores at the start
+    box = ["--box_radius", "2", "--hp_width", "4", "--hp_temporal_dilations", "1,2", "--hp_spatial_dilations", "1,1",
+           "--pool_scales", "3,0"]
+    main(["train", str(data), "--out", str(tmp_path / "box"), "--steps", "2"] + run + box)
+    capsys.readouterr()
+    main(["train", str(data), "--out", str(tmp_path / "all"), "--steps", "2", "--stats_width", "8", "--norm_channels",
+          "--pool_weights", "2", "--pool_to_arms", "--init", str(tmp_path / "box" / "last.pt")] + run + box)
+    log = capsys.readouterr().out  # the first layers of all branches and the fusion have new columns
+    assert " widened (past.inp.weight, future.inp.weight, hp_views.0.inp.weight" in log and "fuse.0.weight)" in log
+    last = list(csv.DictReader(open(tmp_path / "box" / "metrics.csv")))[-1]
+    rows = list(csv.DictReader(open(tmp_path / "all" / "metrics.csv")))
+    for k in ("real_mse_net", "gfp_mse_net", "real_loss"):
+        assert abs(float(rows[0][k]) / float(last[k]) - 1) < 1e-4, k
+    assert len(rows) == 2 and all(float(r["virtual_mse_net"]) > 0 for r in rows)
     with pytest.raises(SystemExit, match="--stats_width: the statistics encoder reads the trials' maps"):
         main(["train", str(data), "--out", str(tmp_path / "o3"), "--steps", "1", "--stats_width", "8"] + MODEL)
     main(["probe", "--out", str(tmp_path / "probe"), "--batches", "1", "--widths", "4", "--full_res_list", "1",
           "--max_dilations", "2", "--box_radii", "2", "--hp_width", "4", "--out_frames", "8", "--out_px", "8",
-          "--fuse_blocks", "1", "--branch_mlp", "1", "--stats_width", "8"])
+          "--fuse_blocks", "1", "--branch_mlp", "1", "--stats_width", "8", "--norm_channels", "--pool_weights", "2",
+          "--pool_to_arms"])
     row = list(csv.DictReader(open(tmp_path / "probe" / "probe.csv")))[0]
     assert row["status"] == "ok" and row["stats_width"] == "8"

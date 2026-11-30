@@ -3271,3 +3271,36 @@ First of the model changes of the next version (`ModelConfig.stats_width`, `slap
 - *Memory.* The modulation runs inside the checkpointed block, so its temporaries are recomputed, not stored. `slap2-f0 probe --stats_width 24 --fuse_blocks 4 --branch_mlp 1` measures the deep model with it; not yet measured at the training window.
 
 **Use**: the windows need the maps (`--regstats`); the old simulator's validation windows have none (flags 0). `slap2-f0 evaluate`, `predict` and the streaming engine do not pass the maps yet, so a model with the encoder cannot be run through them: `evaluate` and `predict` stop when the model asks for the maps, and the streaming engine refuses the checkpoint in `check_supported`.
+
+## Next version, model: normalised movie channels (2026-11-29)
+
+Second model option (`ModelConfig.norm_channels`, `slap2-f0 train --norm_channels`; off by default). Every branch's first layer also reads two channels computed inside the model (`model.normalised_channels`) from the inputs it already has: the movie's deviation from the mean image as a fraction of the mean image, and the same deviation in units of the photon noise of a frame value at that pixel, sqrt(gain x mean image x variance factor). Both are 0 where there is no data and clamped to +-20; the mean image is floored at 0.01 of the trial scale. They are functions of the frame itself and of whole-trial maps, so the blind spot is as before, and the first layers' new columns start at zero (`load_compatible`), so a checkpoint without them warm-starts exactly. They need no maps from registration.
+
+**The inputs on recorded data** (GFP 847983, three real windows of the injected copy's export and three windows of virtual trials from the same trials; 718 x 96 x 96):
+
+| channel | real | virtual |
+|---|---|---|
+| asinh `slow_rel`: median, 1st to 99th percentile | 0.05, -0.45 to 0.80 | 0.05, -0.47 to 0.90 |
+| asinh `fast_rel` | -0.01, -0.22 to 0.41 | 0.00, -0.21 to 0.37 |
+| asinh `fast_skew_rel` | -0.07, -1.6 to 2.7 | -0.06, -1.6 to 2.5 |
+| log `var_ph` / (gain x mean image) | 0.07, -0.18 to 0.34 | 0.00, -0.18 to 0.22 |
+| log mean image / scale | -0.10, -2.6 to 2.3 | 0.17, -2.6 to 2.4 |
+| deviation / photon SD: SD over all samples | 1.04 | 1.01 |
+| deviation / mean image: SD; 99.9th percentile; share at the clamp | 1.5; 17.7; 0.07% | 1.4; 15.6; 0.05% |
+
+The encoder's inputs are of order 1 and read alike on both kinds, and the deviation in photon-noise units has unit variance on both: the gain and the variance factor describe a frame value's noise at every brightness of this recording. The fractional deviation has long tails at dim pixels, which is what the second channel is for.
+
+## Next version, model: weighted same-frame pooling and the same-frame estimate in the temporal branches (2026-11-29)
+
+Third and fourth model options, both for the box model and both off by default.
+
+**Weighted same-frame pooling** (`ModelConfig.pool_weights` = K, `--pool_weights K`; needs the statistics encoder). The pooled same-frame features weigh every valid surround pixel alike. With K weightings, a 1 x 1 layer on each surround pixel's context gives it K positive weights (softplus, started at 1), and each weighting adds its own set of pooled features, sum(w (movie - mean image)) / sum(w mean image) over the square minus the box (`pooled_features(weights=...)`, integral images as before). The network can then pool over the surround's quiet pixels only, so that neighbours that fire together do not read as a brightness change. At the start the weighted features equal the unweighted ones and their fusion columns are zero.
+
+**Same-frame estimate in the temporal branches** (`ModelConfig.pool_to_arms`, `arm_scales` default 16 px and the whole window; `--pool_to_arms`). The single-frame pooled deviation of every frame of the window (`pooled_frames`: unweighted, and with each weighting) becomes an input of the past and the future branch. A context frame's deviation can then be read against what its surround did in that frame: a local event stands out, a shared brightness change does not.
+- A pooled value at a frame depends on that frame only, so the past branch still sees only frames before the gap. The half-plane branches do not get these channels: a neighbour's surround holds the pixel itself in the output frame.
+- The weightings enter these inputs as they are (no gradient through them); the weights learn through the fusion's weighted features. This keeps the pooled movies of all frames out of the backward pass.
+- The first layers' new columns start at zero.
+
+**Checked** (`code/tests/test_model_stats.py`): the weighted features against a brute-force sum; every frame's pooled value against the single-frame feature; exact warm start for each option; the blind spot (gap and box) with every option in use; region against full output (to single precision, in which the pooled features are computed); a training run on three kinds with the box model and every option, warm-started from a box model without them at the same scores on the recorded windows.
+
+**Not yet**: memory and time at the training window with all options (`slap2-f0 probe --box_radii 4 --branch_mlp 1 --fuse_blocks 4 --stats_width 24 --norm_channels --pool_weights 4 --pool_to_arms`, on the GPU capsule); the streaming engine refuses checkpoints with any of the options, and `predict` runs only those without the encoder; the three shared modes (SVD) are not part of the model.
