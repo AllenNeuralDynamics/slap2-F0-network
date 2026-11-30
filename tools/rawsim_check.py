@@ -24,8 +24,11 @@ have (kept for comparison).
 
 A recording of a label without activity (GFP) differs from the simulation by what is not photon noise: drift
 within 65 frames, motion the registration left, and whatever the pulse model misses. Results are medians over
-pixels, in groups by the noise-free simulation's mean (the same pixels for both movies). Frames without data
-keep their places: a running-mean window that holds one is left out, and so is a lag pair without it.
+pixels, in groups by the noise-free simulation's mean (the same pixels for both movies). A group's mean, and its
+variance per unit mean, are ratios of sums over its pixels: the two movies' means differ in dim pixels (the tissue
+image is the recording's mean, which registration has smoothed, and the simulation smooths it again), so the
+medians of the variance are not to be compared without them. Frames without data keep their places: a
+running-mean window that holds one is left out, and so is a lag pair without it.
 """
 
 from __future__ import annotations
@@ -166,6 +169,7 @@ def simulate(layout, movie, channel, box, static=False, seed=0):
     info = {"slots": int(eng.slots.size), "photon_slots": int(eng.photon_slots.size),
             "raw_pixels": int(eng.pixel_row.size), "samples": int(samples.size),
             "pulses_per_sample": float(rate.mean()), "p_split": model.p_split, "mean_pulse": model.own + model.spill,
+            "background_per_sample": model.background_rate, "background_mean": model.background_mean,
             "seconds": seconds}
     return real, sim, clean, eng.moved, info
 
@@ -197,7 +201,8 @@ def main(argv=None):
     sec = info["seconds"]
     print(f"box {box}: {info['pixels']} pixels, {info['frames']} frames, {info['slots']} slots of "
           f"{info['raw_pixels']} raw pixels, {info['samples'] / 1e6:.1f} M samples; p_split {info['p_split']:.3f}, "
-          f"mean pulse {info['mean_pulse']:.1f}")
+          f"mean pulse {info['mean_pulse']:.1f}, background {1e6 * info['background_per_sample']:.0f} events per "
+          f"million samples ({info['background_mean']:.3f} raw units per sample)")
     print(f"time: set-up {sec['setup']:.2f} s, expected samples and rates {sec['samples']:.2f} s, "
           f"draw {sec['draw']:.2f} s, frames {sec['frames']:.2f} s")
     keys = ["zeros", "var", "skew"] + [f"lag {k}" for k in range(1, LAGS + 1)] + ["row", "col"]
@@ -209,8 +214,14 @@ def main(argv=None):
         g = {"pulses_per_frame_value": [lo, hi if np.isfinite(hi) else None], "pixels": int(sel.sum()),
              "mean_real": float(s_real["mean"][sel].sum() / ref[sel].sum()),
              "mean_sim": float(s_sim["mean"][sel].sum() / ref[sel].sum())}
+        # over the pixels whose variance could be measured in both movies (NaN if in none)
+        has = sel & np.isfinite(s_real["var"]) & np.isfinite(s_sim["var"])
+        per_real = s_real["var"][has].sum() / s_real["mean"][has].sum() if has.any() else float("nan")
+        per_sim = s_sim["var"][has].sum() / s_sim["mean"][has].sum() if has.any() else float("nan")
+        g["var_per_mean"] = {"recorded": float(per_real), "simulated": float(per_sim)}
         print(f"\nnoise-free mean {lo}-{hi} pulse heights: {g['pixels']} pixels; mean over it: recorded "
-              f"{g['mean_real']:.4f}, simulated {g['mean_sim']:.4f}")
+              f"{g['mean_real']:.4f}, simulated {g['mean_sim']:.4f}; variance per unit mean: recorded "
+              f"{per_real:.2f}, simulated {per_sim:.2f} ({per_sim / per_real:.3f})")
         print(f"  {'':8s} {'recorded':>10s} {'simulated':>10s} {'sim/rec':>9s}")
         for k in keys:
             a, b = float(np.nanmedian(s_real[k][sel])), float(np.nanmedian(s_sim[k][sel]))

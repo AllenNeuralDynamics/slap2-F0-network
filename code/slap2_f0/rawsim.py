@@ -32,7 +32,7 @@ from typing import Optional, Sequence, Tuple, Union
 import h5py
 import numpy as np
 
-LAYOUT_VERSION = 2  # slots/next links neighbouring pixels only
+LAYOUT_VERSION = 3  # slots/next links neighbouring pixels only; photon/burst_*, strata_* and level_*
 
 
 def read_layout(path: Union[str, Path]) -> dict:
@@ -74,12 +74,13 @@ class FrameEngine:
         selected here.
     upstream : int
         How many slots before the window's own, along each run of samples
-        that share pulses, are simulated too (default 1). A slot's samples
-        hold parts of the pulses of the slot before it, so that slot needs
-        photons of its own even when the window's frames do not use it; 1
-        is enough for a draw from given rates, and ``PhotonModel.rates``,
-        which solves along the run, is accurate to ``(spill / own) **
-        upstream`` (4 leaves about 1%).
+        that share pulses, are simulated too (default 3). A slot's samples
+        hold parts of the events of the slots before it, so those slots need
+        photons of their own even when the window's frames do not use them.
+        An event of the layout file's library spans up to four samples, so
+        3 is enough for a draw from given rates (``PhotonModel.reach`` for a
+        given model); ``PhotonModel.rates``, which solves along the run, is
+        accurate to about ``(spill / own) ** upstream`` (4 leaves about 1%).
 
     Attributes
     ----------
@@ -116,7 +117,7 @@ class FrameEngine:
     """
 
     def __init__(self, layout: dict, box: Optional[Sequence[int]] = None,
-                 frames: Optional[Sequence[int]] = None, upstream: int = 1):
+                 frames: Optional[Sequence[int]] = None, upstream: int = 3):
         at = layout["attrs"]
         self.upstream = int(upstream)
         self.p = int(at["lines_per_cycle"])
@@ -421,141 +422,387 @@ class FrameEngine:
         return self.register(self.pixel_sums(samples))
 
 
-class PhotonModel:
-    """Raw samples of Poisson photons, with a recording's measured pulses.
-
-    A raw sample is the summed height of the photon pulses that arrived in
-    it. A pulse falls into one sample or, with probability ``p_split``, is
-    split between its sample and the next one on the line, the earlier
-    sample getting the fraction ``u``. Heights of unsplit and of split
-    pulses and ``u`` are drawn from the histograms that GIAnT-Python measures
-    on dim, isolated pairs of consecutive samples (the layout file's
-    ``photon/`` group). They count the pulses that arrived in the pair's
-    earlier slot, so the share of split pulses among them is ``p_split``.
-
-    Parameters
-    ----------
-    height_single, height_split : array_like
-        Histograms of pulse heights, bin ``i`` holding the height ``i + 1``
-        (raw units).
-    split_fraction : array_like
-        Histogram of ``u`` over equal bins of (0, 1).
-
-    Attributes
-    ----------
-    p_split : float
-    own, spill : float
-        Mean raw units per photon that stay in the photon's sample and that
-        go to the next one; ``own + spill`` is the mean pulse height.
-    var_own, var_spill, cov_next : float
-        Per photon of a sample: the second moment of what stays in it, of
-        what it passes on, and their product's mean (the covariance of
-        consecutive samples per photon of the earlier one).
-    """
+class _Bursts:
+    """A library of bursts: examples by length, how often each length
+    occurs, and the moments that follow."""
 
     TABLE = 1 << 16
 
-    def __init__(self, height_single, height_split, split_fraction):
+    def __init__(self, bursts, counts):
+        counts = np.asarray(counts, dtype=np.float64)[: len(bursts)]
+        keep = [n for n in range(len(bursts)) if counts[n] > 0 and len(bursts[n]) > 0]
+        if not keep:
+            raise ValueError("no pulses were measured")
+        size = keep[-1] + 1
+        self.bursts = [np.asarray(bursts[n], dtype=np.float32).reshape(-1, n + 1) for n in range(size)]
+        share = np.where(np.isin(np.arange(size), keep), counts[:size], 0.0)
+        self.share = share / share.sum()
+        length = np.searchsorted(np.cumsum(self.share), (np.arange(self.TABLE) + 0.5) / self.TABLE)
+        self._length = length.clip(0, size - 1).astype(np.int64)
+        self.mean_parts = np.zeros(size)
+        self.moments = np.zeros((size, size))
+        for n in keep:
+            b = self.bursts[n].astype(np.float64)
+            self.mean_parts[: n + 1] += self.share[n] * b.mean(0)
+            self.moments[: n + 1, : n + 1] += self.share[n] * (b.T @ b) / b.shape[0]
+
+    def before(self, slot_next: np.ndarray) -> list:
+        """For each slot, the slots 1, 2, ... samples before it along the
+        scan (-1: none), as far as a burst reaches."""
+        nxt = np.asarray(slot_next, dtype=np.int64)
+        prev = np.full(nxt.size, -1, dtype=np.int64)
+        has = nxt >= 0
+        prev[nxt[has]] = np.flatnonzero(has)
+        out = []
+        for _ in range(self.mean_parts.size - 1):
+            last = out[-1] if out else np.arange(nxt.size)
+            out.append(np.where(last >= 0, prev[np.maximum(last, 0)], -1))
+        return out
+
+    def expected(self, rate: np.ndarray, slot_next: np.ndarray) -> np.ndarray:
+        """Expected samples for event rates ``(slots, ...)``."""
+        rate = np.asarray(rate)
+        out = self.mean_parts[0] * rate
+        for k, before in enumerate(self.before(slot_next), start=1):
+            has = before >= 0
+            out[has] += self.mean_parts[k] * rate[before[has]]
+        return out
+
+    def deposit(self, idx, n_cycles, slot_next, rng, where, what) -> None:
+        """Add the samples of one burst per entry of ``idx`` (flat indices
+        ``slot * n_cycles + cycle`` of the samples in which the events
+        start) to the lists ``where`` (flat indices) and ``what``."""
+        r = rng.integers(0, self.TABLE, size=(2, idx.size), dtype=np.uint16)
+        length = self._length[r[0]]
+        nxt = np.asarray(slot_next, dtype=np.int64)
+        for n, examples in enumerate(self.bursts):
+            sel = np.flatnonzero(length == n)
+            if sel.size == 0:
+                continue
+            parts = examples[(r[1][sel].astype(np.int64) * examples.shape[0]) >> 16]
+            slot, cyc = idx[sel] // n_cycles, idx[sel] % n_cycles
+            for k in range(n + 1):
+                ok = slot >= 0
+                where.append(slot[ok] * n_cycles + cyc[ok])
+                what.append(parts[ok, k])
+                slot = np.where(ok, nxt[np.maximum(slot, 0)], -1)
+
+
+_ONE_SAMPLE_CELLS = 41  # the cells of one-sample bursts come first (GIAnT-Python's burst_cells)
+
+
+def split_events(mean, free, bursts, one_sample=None,
+                 min_free: float = 2e4) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """Photon events and background events from the counts of bursts by
+    brightness stratum (the layout file's ``photon/strata_*``).
+
+    The rate of each type of burst (cell) per sample is fitted over the
+    strata as a constant, a term proportional to the stratum's mean sample
+    and, with four or more strata, one proportional to its square (unrelated
+    events that touch). The proportional term is the photon events: it does
+    not depend on what else the recording holds. The constant is events
+    whose rate does not follow brightness. A constant share of photon-like
+    events cannot be told from tissue that is brighter everywhere, so the
+    constant is taken to be zero at the peak of the one-sample photon
+    events, and background is kept only in the cells where it is more than
+    twice its standard error (from the counts).
+
+    Parameters
+    ----------
+    mean, free : array_like
+        ``(strata,)`` mean sample of each stratum and its samples in which
+        a burst could have started.
+    bursts : array_like
+        ``(strata, cells)`` bursts counted.
+    one_sample : array_like of int, optional
+        The cells of one-sample bursts, among which the photon peak is
+        looked for (default: the first 41, GIAnT-Python's ``burst_cells``).
+    min_free : float
+        Strata with fewer samples are not used.
+
+    Returns
+    -------
+    photon, background : ndarray
+        ``(cells,)`` photon events per sample and per raw unit of mean
+        sample, and background events per sample; None with fewer than
+        three usable strata, or if their means do not differ enough to fit
+        a constant and a proportional term.
+    """
+    mean = np.asarray(mean, dtype=np.float64)
+    free = np.asarray(free, dtype=np.float64)
+    use = (free >= min_free) & np.isfinite(mean)
+    if use.sum() < 3:
+        return None
+    m, w = mean[use], free[use]
+    counts = np.asarray(bursts, dtype=np.float64)[use]
+    rate = counts / w[:, None]
+    # weighted least squares; the square only where the strata's means can tell it from the other terms
+    root = np.sqrt(w)
+    for terms in (3, 2) if use.sum() >= 4 else (2,):
+        design = np.stack([m**p for p in range(terms)], 1)
+        if np.linalg.matrix_rank(design * root[:, None]) == terms:
+            break
+    else:
+        return None  # strata of one brightness: nothing to regress on
+    solve = np.linalg.pinv(design * root[:, None]) * root  # (terms, strata)
+    coef = solve @ rate
+    var = np.maximum(counts, 1.0) / w[:, None] ** 2  # of each rate
+    icpt, slope = coef[0], coef[1]
+    one = np.arange(_ONE_SAMPLE_CELLS) if one_sample is None else np.unique(np.asarray(one_sample, dtype=np.int64))
+    peak = int(np.argmax(slope[one]))
+    sel = one[max(peak - 1, 0):peak + 2]  # the peak cell and the ones beside it
+    shift = -icpt[sel].sum() / max(slope[sel].sum(), 1e-30)
+    back = icpt + shift * slope
+    comb = solve[0] + shift * solve[1]  # the background as a combination of the strata's rates
+    se = np.sqrt((comb[:, None] ** 2 * var).sum(0))
+    back = np.where(back > 2 * se, back, 0.0)
+    return np.maximum(slope, 0.0), back
+
+
+class PhotonModel:
+    """Raw samples of Poisson photon events and of a detector background,
+    with a recording's measured bursts.
+
+    The acquisition records an event of the detector as a burst of one to a
+    few consecutive non-zero samples: one pulse, alone or on the boundary of
+    two samples, or pulses that follow each other. GIAnT-Python keeps whole
+    bursts from dim stretches of a recording, by length (the layout file's
+    ``photon/burst_*``). An event of the model starts in its sample, has a
+    length drawn from how often each length occurred, and deposits the
+    samples of a burst drawn from the examples of that length into its
+    sample and the ones after it along the scan (``slot_next``). Parts that
+    would go to a slot that is not there are lost, as at the end of a run of
+    samples.
+
+    Two kinds of events are drawn. Photon events occur at the rates the
+    caller gives. Background events occur at one rate in every sample,
+    whatever its brightness; they are smaller (on 847983: 1 300 per million
+    samples, mostly 60-110 raw units, against 145 for a mean photon event)
+    and make up a sixth of the events of the dimmest samples. Bursts taken
+    from dim samples are a mixture of the two; :meth:`from_layout` separates
+    them from how the rate of each type of burst changes with brightness
+    (:func:`split_events`). With both, a sample's variance per unit mean
+    rises from 125 raw units at the dimmest samples to 133 where photon
+    events dominate, as measured.
+
+    How an event is divided between consecutive samples sets the covariance
+    of neighbouring samples and so part of a registered pixel's noise (24
+    raw units per unit mean for photon events, of which the 5% of events
+    that span three samples carry a fifth).
+
+    The acquisition zeroes events below half a photon count (about 50 raw
+    units; a count is about 105), which makes dim samples photon counts.
+    The events of the model add up, which holds while few samples are
+    occupied. Where more than a tenth are, the recordings have more
+    variance and covariance than that: at 0.5 events per sample, 3% more
+    variance, 17% more covariance with the next sample, and covariance up
+    to five samples on. The model does not follow that.
+
+    Parameters
+    ----------
+    bursts : sequence of ndarray
+        ``bursts[n - 1]``: ``(examples, n)`` samples of the photon bursts of
+        ``n`` samples, in scan order.
+    counts : array_like
+        How often each length occurred.
+    background : tuple, optional
+        ``(rate, bursts, counts)``: background events per sample, and their
+        bursts as for the photon events.
+
+    Attributes
+    ----------
+    share : ndarray
+        Probability of each length of a photon event.
+    mean_parts : ndarray
+        Mean raw units a photon event leaves in its own sample and in each
+        one after it.
+    moments : ndarray
+        ``moments[k, l]``: mean product of what a photon event leaves ``k``
+        and ``l`` samples after its own.
+    p_split, own, spill : float
+        Probability that a photon event is longer than one sample;
+        ``mean_parts[0]`` and the sum of the rest (``own + spill`` is the
+        mean event).
+    var_own, var_spill, cov_next : float
+        ``moments[0, 0]``, the sum of the other diagonal terms, and the sum
+        of the terms one off the diagonal: with the same rate in all slots
+        and no background, a sample's variance is rate x (``var_own +
+        var_spill``) and its covariance with the next sample rate x
+        ``cov_next``.
+    background_rate : float
+        Background events per sample (0 without).
+    background_mean : float
+        Mean raw units per sample that the background adds inside a run.
+    reach : int
+        How many slots before a slot its samples can hold parts of events
+        from: the longest burst of either kind, less one. A draw for a
+        window needs that many slots before it along each run
+        (``FrameEngine``'s ``upstream``).
+    """
+
+    def __init__(self, bursts, counts, background=None):
+        self.photon = _Bursts(bursts, counts)
+        self.background = None
+        self.background_rate = 0.0
+        if background is not None and background[0] > 0:
+            self.background_rate = float(background[0])
+            self.background = _Bursts(background[1], background[2])
+        self.bursts = self.photon.bursts
+        self.share = self.photon.share
+        self.mean_parts = self.photon.mean_parts
+        self.moments = self.photon.moments
+        self.p_split = float(1 - self.share[0])
+        self.own = float(self.mean_parts[0])
+        self.spill = float(self.mean_parts[1:].sum())
+        self.var_own = float(self.moments[0, 0])
+        self.var_spill = float(np.trace(self.moments) - self.moments[0, 0])
+        self.cov_next = float(np.trace(self.moments, 1))
+        self.background_mean = 0.0
+        self.reach = len(self.photon.bursts) - 1
+        if self.background is not None:
+            self.background_mean = self.background_rate * float(self.background.mean_parts.sum())
+            self.reach = max(self.reach, len(self.background.bursts) - 1)
+
+    @classmethod
+    def from_histograms(cls, height_single, height_split, split_fraction, split_joint=None,
+                        examples: int = 16384) -> "PhotonModel":
+        """A model of events of one or two samples from histograms of their
+        heights and of the earlier sample's share of a split event (the
+        layout file's ``photon/height_single``, ``height_split``,
+        ``split_fraction`` and, for height and share together,
+        ``split_joint``). Bin ``i`` of a height histogram holds the height
+        ``i + 1``; the joint histogram has equal height bins over the same
+        range. The examples are evenly spaced quantiles."""
         hs = np.asarray(height_single, dtype=np.float64)
         hp = np.asarray(height_split, dtype=np.float64)
         fr = np.asarray(split_fraction, dtype=np.float64)
         if hs.sum() <= 0:
             raise ValueError("no pulses were measured")
-        n1, n2 = hs.sum(), hp.sum()
-        self.p_split = float(n2 / (n1 + n2))
-        if n2 <= 0 or fr.sum() <= 0:
-            hp, fr, self.p_split = hs, np.ones(1), 0.0
-        q = (np.arange(self.TABLE) + 0.5) / self.TABLE
-        heights = np.arange(1, hs.size + 1, dtype=np.float32)
-        self._single = heights[np.searchsorted(np.cumsum(hs) / n1, q).clip(0, hs.size - 1)]
-        self._split = heights[np.searchsorted(np.cumsum(hp) / hp.sum(), q).clip(0, hp.size - 1)]
-        # u: the quantile's bin, and linearly within it
-        cdf = np.concatenate([[0.0], np.cumsum(fr) / fr.sum()])
-        b = np.searchsorted(cdf, q, side="right").clip(1, fr.size) - 1
-        width = np.maximum(cdf[b + 1] - cdf[b], 1e-12)
-        self._frac = ((b + (q - cdf[b]) / width) / fr.size).astype(np.float32)
-        self._p16 = int(round(self.p_split * self.TABLE))
-        e1, e2 = float(self._single.mean()), float(self._split.mean())
-        m1, m2 = float((self._single**2).mean()), float((self._split**2).mean())
-        u = self._frac.astype(np.float64)
-        p = self.p_split
-        self.own = (1 - p) * e1 + p * e2 * float(u.mean())
-        self.spill = p * e2 * float((1 - u).mean())
-        self.var_own = (1 - p) * m1 + p * m2 * float((u**2).mean())
-        self.var_spill = p * m2 * float(((1 - u) ** 2).mean())
-        self.cov_next = p * m2 * float((u * (1 - u)).mean())
+        q = (np.arange(examples) + 0.5) / examples
+        single = 1.0 + np.searchsorted(np.cumsum(hs) / hs.sum(), q).clip(0, hs.size - 1)
+        joint = None if split_joint is None else np.asarray(split_joint, dtype=np.float64)
+        if joint is None or joint.sum() <= 0:
+            joint = np.outer(hp, fr)  # height and share independent
+        if joint.sum() <= 0:
+            return cls([single[:, None]], [1.0])
+        n_h, n_f = joint.shape
+        width = hp.size / n_h
+        cdf = np.concatenate([[0.0], np.cumsum(joint.ravel()) / joint.sum()])
+        cell = np.searchsorted(cdf[1:], q).clip(0, joint.size - 1)
+        # the place within the cell runs through it as the quantile does
+        within = (q - cdf[cell]) / np.maximum(cdf[cell + 1] - cdf[cell], 1e-12)
+        height = (cell // n_f) * width + (width + 1) / 2
+        share = ((cell % n_f) + within) / n_f
+        split = np.stack([height * share, height * (1 - share)], 1)
+        return cls([single[:, None], split], [hs.sum(), hp.sum()])
 
     @classmethod
     def from_layout(cls, layout: dict, channel: int = 0) -> "PhotonModel":
-        """The model of one channel of a layout file."""
-        return cls(layout["photon/height_single"][channel], layout["photon/height_split"][channel],
-                   layout["photon/split_fraction"][channel])
+        """The model of one channel of a layout file: photon and background
+        events from its burst library and its counts by brightness stratum;
+        without counts (or with fewer than three strata), the library as
+        photon events; without a library, its histograms."""
+        counts = layout.get("photon/burst_counts")
+        if counts is None or np.asarray(counts)[channel].sum() <= 0:
+            joint = layout.get("photon/split_joint")
+            return cls.from_histograms(layout["photon/height_single"][channel],
+                                       layout["photon/height_split"][channel],
+                                       layout["photon/split_fraction"][channel],
+                                       None if joint is None else joint[channel])
+        kept = np.asarray(layout["photon/burst_examples"])[channel]
+        bursts = [np.asarray(layout[f"photon/burst_{n + 1}"])[channel][: kept[n]] for n in range(kept.size)]
+        split = None
+        if "photon/strata_bursts" in layout:
+            cells = [np.asarray(layout[f"photon/burst_cell_{n + 1}"])[channel][: kept[n]] for n in range(kept.size)]
+            if cells[0].size:
+                split = split_events(layout["photon/strata_mean"][channel], layout["photon/strata_free"][channel],
+                                     layout["photon/strata_bursts"][channel], cells[0])
+        if split is None:
+            return cls(bursts, np.asarray(counts)[channel][: kept.size])
+        parts = []
+        for cell_rate in split:
+            libs, totals = [], []
+            for ex, cell in zip(bursts, cells):
+                held = np.bincount(cell, minlength=cell_rate.size)
+                weight = cell_rate[cell] / np.maximum(held[cell], 1)  # each example's events per sample
+                totals.append(weight.sum())
+                if weight.sum() > 0:
+                    q = (np.arange(ex.shape[0]) + 0.5) / ex.shape[0]
+                    pick = np.searchsorted(np.cumsum(weight) / weight.sum(), q).clip(0, ex.shape[0] - 1)
+                    libs.append(ex[pick])
+                else:
+                    libs.append(ex[:0])
+            parts.append((libs, np.asarray(totals)))
+        (photon, p_counts), (back, b_counts) = parts
+        if p_counts.sum() <= 0:
+            return cls(bursts, np.asarray(counts)[channel][: kept.size])
+        return cls(photon, p_counts, (float(b_counts.sum()), back, b_counts) if b_counts.sum() > 0 else None)
 
-    @staticmethod
-    def _previous(slot_next: np.ndarray) -> np.ndarray:
-        """The slot sampled right before each (-1: none)."""
-        nxt = np.asarray(slot_next, dtype=np.int64)
-        prev = np.full(nxt.size, -1, dtype=np.int64)
-        has = nxt >= 0
-        prev[nxt[has]] = np.flatnonzero(has)
-        return prev
+    def _background(self, slot_next: np.ndarray) -> np.ndarray:
+        """Expected background ``(slots,)``."""
+        n = np.asarray(slot_next).size
+        if self.background is None:
+            return np.zeros(n)
+        return self.background.expected(np.full(n, self.background_rate), slot_next)
 
     def expected(self, rate: np.ndarray, slot_next: np.ndarray) -> np.ndarray:
-        """Expected samples for photon rates ``(slots, ...)`` per sample: each
-        slot's own part, plus what the slot before it passes on."""
+        """Expected samples for photon event rates ``(slots, ...)`` per
+        sample: what each slot's own events leave in it, what the events of
+        the slots before it pass on, and the background."""
         rate = np.asarray(rate)
-        prev = self._previous(slot_next)
-        out = self.own * rate
-        has = prev >= 0
-        out[has] += self.spill * rate[prev[has]]
+        out = self.photon.expected(rate, slot_next)
+        if self.background is not None:
+            out += self._background(slot_next).reshape((-1,) + (1,) * (rate.ndim - 1))
         return out
 
     def rates(self, mean: np.ndarray, slot_next: np.ndarray) -> np.ndarray:
-        """Photon rates whose expected samples are ``mean`` ``(slots, ...)``,
-        solved along each line from its first slot; a negative rate is set
-        to 0 (the expectation then exceeds ``mean`` there)."""
+        """Photon event rates whose expected samples are ``mean`` ``(slots,
+        ...)``, solved along each run from its first slot; a negative rate
+        is set to 0 (the expectation then exceeds ``mean`` there, as it does
+        wherever ``mean`` is below the background)."""
         mean = np.asarray(mean, dtype=np.float64)
+        if self.background is not None:
+            mean = mean - self._background(slot_next).reshape((-1,) + (1,) * (mean.ndim - 1))
         nxt = np.asarray(slot_next, dtype=np.int64)
-        prev = self._previous(nxt)
+        before = self.photon.before(nxt)
         rate = np.zeros_like(mean)
-        cur = np.flatnonzero(prev < 0)
-        first = True
+        cur = np.flatnonzero(before[0] < 0) if before else np.arange(nxt.size)
         while cur.size:
-            passed = 0.0 if first else self.spill * rate[prev[cur]]
-            rate[cur] = np.maximum(mean[cur] - passed, 0.0) / self.own
+            passed = np.zeros_like(mean[cur])
+            for k, b in enumerate(before, start=1):
+                has = b[cur] >= 0
+                passed[has] += self.mean_parts[k] * rate[b[cur][has]]
+            rate[cur] = np.maximum(mean[cur] - passed, 0.0) / self.mean_parts[0]
+            if not before:
+                break
             cur = nxt[cur]
             cur = cur[cur >= 0]
-            first = False
         return rate
 
     def draw(self, rate: np.ndarray, slot_next: np.ndarray, rng: np.random.Generator) -> np.ndarray:
-        """Samples ``(slots, cycles)`` float32 of Poisson photons at ``rate``
-        photons per sample.
+        """Samples ``(slots, cycles)`` float32 of Poisson photon events at
+        ``rate`` events per sample, and of the background.
 
-        A pulse of a slot without a next slot (-1) is split like any other
-        and the part that would go on is lost. This is what the recordings
-        show at the end of a run of sharing samples, where the scan jumps or
-        the line ends: with the slot before them at zero, the samples of
-        run-end slots average 95.5 (847983) and 97.1 (780125) raw units, as
-        the own parts of the pulses of slots inside a run do (96.2, 97.1),
-        not the 118.6 and 118.9 of pulses that were not split. A slot whose
-        next is not simulated loses that part in the same way; give the
-        model the engine's ``photon_slots`` and ``photon_next``, which
-        include the slots before the window's, so that nothing is missing
-        on the way in."""
+        The parts of an event that would go to a slot without a next (-1)
+        are lost. This is what the recordings show at the end of a run of
+        sharing samples, where the scan jumps or the line ends: with the
+        slot before them at zero, the samples of run-end slots average 95.5
+        (847983) and 97.1 (780125) raw units, as the own parts of the events
+        of slots inside a run do (96.2, 97.1), not the 118.6 and 118.9 of
+        events that stayed in one sample. A slot whose next is not simulated
+        loses those parts in the same way; give the model the engine's
+        ``photon_slots`` and ``photon_next``, which include the slots before
+        the window's (``reach`` of them are needed), so that nothing is
+        missing on the way in."""
         rate = np.asarray(rate)
         n_slots, n_cycles = rate.shape
         counts = rng.poisson(rate)
         flat = np.flatnonzero(counts)
-        idx = np.repeat(flat, counts.ravel()[flat])  # one entry per pulse
-        r = rng.integers(0, self.TABLE, size=(3, idx.size), dtype=np.uint16)
-        split = r[0] < self._p16
-        height = np.where(split, self._split[r[1]], self._single[r[1]])
-        u = self._frac[r[2]]
-        out = np.bincount(idx, weights=np.where(split, height * u, height), minlength=rate.size)
-        moved = idx[split]
-        nxt = np.asarray(slot_next, dtype=np.int64)[moved // n_cycles]
-        ok = nxt >= 0
-        out += np.bincount(nxt[ok] * n_cycles + moved[ok] % n_cycles,
-                           weights=(height[split] * (1 - u[split]))[ok], minlength=rate.size)
+        idx = np.repeat(flat, counts.ravel()[flat])  # one entry per event
+        where, what = [np.zeros(0, dtype=np.int64)], [np.zeros(0, dtype=np.float32)]
+        self.photon.deposit(idx, n_cycles, slot_next, rng, where, what)
+        if self.background is not None:
+            n_back = rng.poisson(self.background_rate * rate.size)
+            self.background.deposit(rng.integers(0, rate.size, n_back), n_cycles, slot_next, rng, where, what)
+        out = np.bincount(np.concatenate(where), weights=np.concatenate(what), minlength=rate.size)
         return out.reshape(n_slots, n_cycles).astype(np.float32)

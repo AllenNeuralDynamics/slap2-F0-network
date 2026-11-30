@@ -37,7 +37,7 @@ def make_layout(seed=0, p=7, n_cycles=60, win=(14, 18), margin=3, n_frames=40, h
     motion[9] = [0.5, 0.0]
     motion[12] = np.nan  # a frame without data
     return {
-        "attrs": dict(layout_version=2, lines_per_cycle=p, kernel_dt_lines=dt, reach_lines=reach, margin=margin,
+        "attrs": dict(layout_version=3, lines_per_cycle=p, kernel_dt_lines=dt, reach_lines=reach, margin=margin,
                       cycle0=cycle0, n_cycles=n_cycles, total_lines=(cycle0 + n_cycles) * p,
                       window_rows=win[0], window_cols=win[1], compensated=False),
         "frames/lines": lines, "frames/motion": motion,
@@ -182,7 +182,7 @@ def test_photon_model_moments():
     from slap2_f0.rawsim import PhotonModel
 
     rng = np.random.default_rng(0)
-    model = PhotonModel(*pulse_histograms(rng))
+    model = PhotonModel.from_histograms(*pulse_histograms(rng))
     assert abs(model.p_split - 0.5) < 0.01
     assert abs(model.own + model.spill - (0.5 * 120 + 0.5 * 150)) < 2.0
     # a line of 6 slots at different rates, many cycles
@@ -191,13 +191,14 @@ def test_photon_model_moments():
     x = model.draw(rate, nxt, rng).astype(np.float64)
     assert x.shape == rate.shape and x.min() >= 0
     want = model.expected(rate[:, 0], nxt)
-    np.testing.assert_allclose(x.mean(1), want, rtol=0.02)
+    np.testing.assert_allclose(x.mean(1), want, rtol=0.02, atol=0.1)  # the dimmest slot: 2% is 1.5 s.e.
     # variance: the pulses of the slot itself and the parts passed on to it
     var = model.var_own * rate[:, 0]
     var[1:] += model.var_spill * rate[:-1, 0]
     np.testing.assert_allclose(x.var(1), var, rtol=0.06)  # the dimmest slot has 7 500 pulses
     cov = [np.cov(x[i], x[i + 1])[0, 1] for i in range(5)]
-    np.testing.assert_allclose(cov, model.cov_next * rate[:-1, 0], rtol=0.06)
+    se = x.std(1)[:-1] * x.std(1)[1:] / np.sqrt(x.shape[1])  # of a covariance of two samples
+    assert np.all(np.abs(cov - model.cov_next * rate[:-1, 0]) < 0.03 * np.abs(cov) + 3 * se)
     assert abs(np.cov(x[0], x[2])[0, 1]) < 4 * x[0].std() * x[2].std() / np.sqrt(x.shape[1])
     # zeros: no photon of its own, and no part passed on
     zero = np.exp(-rate[:, 0])
@@ -214,7 +215,7 @@ def test_photon_model_without_split_pulses_and_from_layout():
 
     hs = np.zeros(1024)
     hs[99] = 10  # every pulse 100 raw units
-    model = PhotonModel(hs, np.zeros(1024), np.zeros(20))
+    model = PhotonModel.from_histograms(hs, np.zeros(1024), np.zeros(20))
     assert model.p_split == 0.0 and model.own == 100.0 and model.spill == 0.0
     rng = np.random.default_rng(3)
     x = model.draw(np.full((4, 1000), 0.3), np.array([1, 2, 3, -1]), rng)
@@ -223,7 +224,7 @@ def test_photon_model_without_split_pulses_and_from_layout():
               "photon/split_fraction": np.zeros((2, 20))}
     assert PhotonModel.from_layout(layout, 1).own == 100.0
     with pytest.raises(ValueError, match="no pulses"):
-        PhotonModel(np.zeros(1024), hs, np.ones(20))
+        PhotonModel.from_histograms(np.zeros(1024), hs, np.ones(20))
 
 
 def test_tissue_stays_in_place_on_the_registered_grid():
@@ -271,7 +272,7 @@ def row_layout(n_frames=30):
     rng = np.random.default_rng(11)
     lines = np.ceil(2 * p + reach + 1 + 8.6 * np.arange(n_frames)).astype(np.int64)
     return {
-        "attrs": dict(layout_version=2, lines_per_cycle=p, kernel_dt_lines=dt, reach_lines=reach, margin=2,
+        "attrs": dict(layout_version=3, lines_per_cycle=p, kernel_dt_lines=dt, reach_lines=reach, margin=2,
                       cycle0=2, n_cycles=40, total_lines=42 * p, window_rows=12, window_cols=20, compensated=False),
         "frames/lines": lines, "frames/motion": np.cumsum(rng.normal(0, 0.1, (n_frames, 2)), 0),
         "slots/line": line.astype(np.int32), "slots/pos": pos.astype(np.int32),
@@ -315,7 +316,7 @@ def test_photon_slots_include_the_slots_before_the_window():
     hs[99] = 1
     hp = np.zeros(1024)
     hp[99] = 1
-    model = PhotonModel(hs, hp, np.ones(20))  # every pulse 100 high, half of them split
+    model = PhotonModel.from_histograms(hs, hp, np.ones(20))  # every pulse 100 high, half of them split
     rng = np.random.default_rng(5)
     means = {}
     for depth in (0, 1):
@@ -326,6 +327,17 @@ def test_photon_slots_include_the_slots_before_the_window():
         means[depth] = (x[first].mean(), x[~first & (eng.pixel_col[eng.slot_pixel] < eng.pixel_col.max())].mean())
     assert means[0][0] < 0.85 * means[0][1]  # without the slot before: a quarter of the charge is missing
     assert abs(means[1][0] / means[1][1] - 1) < 0.03
+    # events of three samples reach two slots on: the window needs two slots before it (the model's reach), and
+    # the engine's default covers the layout library's longest burst of four
+    long = PhotonModel([np.zeros((0, 1)), np.zeros((0, 2)), np.full((8, 3), 50.0)], [0, 0, 1])
+    assert long.reach == 2 and model.reach == 1 and FrameEngine(layout, box).upstream == 3
+    for depth in (1, long.reach):
+        eng = FrameEngine(layout, box, upstream=depth)
+        x = long.draw(np.full((eng.photon_slots.size, 4000), 0.5), eng.photon_next, rng)[: eng.slots.size]
+        first = eng.pixel_col[eng.slot_pixel] == eng.pixel_col.min()
+        means[depth] = (x[first].mean(), x[~first & (eng.pixel_col[eng.slot_pixel] < eng.pixel_col.max() - 1)].mean())
+    assert means[1][0] < 0.72 * means[1][1]  # one slot before: a third of the charge is missing
+    assert abs(means[2][0] / means[2][1] - 1) < 0.03
 
 
 def test_frame_selection_does_not_change_the_samples():
@@ -396,3 +408,252 @@ def test_check_tool_keeps_frame_gaps_out_of_its_statistics(tmp_path):
     squeezed = movie[valid]
     wrong = (squeezed[1:] * squeezed[:-1]).mean() / (squeezed**2).mean()
     assert wrong > -0.999
+
+
+def test_split_events_keep_their_height_and_fraction_together():
+    """Split events that are two pulses (twice the height, near one half)
+    carry most of the covariance of consecutive samples; drawn from the
+    joint histogram it is kept, drawn independently it is lost."""
+    from slap2_f0.rawsim import PhotonModel
+
+    rng = np.random.default_rng(8)
+    n = 600_000
+    heights = np.clip(np.round(rng.normal(110, 12, n)), 1, 1024).astype(int)
+    kind = rng.random(n)
+    unsplit = kind < 0.5
+    one = (kind >= 0.5) & (kind < 0.85)  # one pulse on the boundary: any fraction
+    two = kind >= 0.85  # two pulses: twice the height, a fraction near one half
+    total = np.where(two, np.clip(heights + np.round(rng.normal(110, 12, n)).astype(int), 1, 1024), heights)
+    u = np.where(two, np.clip(rng.normal(0.5, 0.05, n), 0.01, 0.99), rng.random(n))
+    split = one | two
+    hs = np.bincount(total[unsplit] - 1, minlength=1024)
+    hp = np.bincount(total[split] - 1, minlength=1024)
+    fb = np.minimum((u[split] * 20).astype(int), 19)
+    fr = np.bincount(fb, minlength=20)
+    joint = np.zeros((64, 20), dtype=np.int64)
+    np.add.at(joint, ((total[split] - 1) // 16, fb), 1)
+    truth = (total[split] ** 2 * u[split] * (1 - u[split])).sum() / n  # per event
+    both = PhotonModel.from_histograms(hs, hp, fr, joint)
+    apart = PhotonModel.from_histograms(hs, hp, fr)
+    assert abs(both.p_split - 0.5) < 0.01 and both.p_split == apart.p_split
+    assert abs(both.cov_next / truth - 1) < 0.03
+    assert apart.cov_next < 0.9 * truth
+    assert abs((both.own + both.spill) / (apart.own + apart.spill) - 1) < 0.01
+    nxt = np.array([1, 2, 3, -1])
+    rate = np.full((4, 200_000), 0.3)
+    for model in (both, apart):
+        x = model.draw(rate, nxt, rng).astype(np.float64)
+        cov = np.mean([np.cov(x[i], x[i + 1])[0, 1] for i in range(3)])
+        assert abs(cov / (model.cov_next * 0.3) - 1) < 0.05
+        assert abs(x[1].mean() / (0.3 * (model.own + model.spill)) - 1) < 0.02
+        assert abs(x[1].var() / (0.3 * (model.var_own + model.var_spill)) - 1) < 0.03
+
+
+def burst_layout(rng):
+    """The photon group of a layout file with events of one to three
+    samples: single pulses, pulses on a boundary, and two pulses with parts
+    in three samples."""
+    n = 4000
+    one = np.round(rng.normal(110, 10, (n, 1)))
+    u = rng.random(n)
+    total = np.round(rng.normal(115, 10, n))
+    two = np.stack([total * u, total * (1 - u)], 1)
+    v = rng.random((n, 2))
+    three = np.stack([110 * v[:, 0], np.full(n, 125.0), 110 * v[:, 1]], 1)
+    pad = np.zeros((1, 8192, 4), dtype=np.int16)
+    out = {"photon/burst_counts": np.array([[5000, 4500, 500, 0, 3]]),
+           "photon/burst_examples": np.array([[n, n, n, 0]]), "photon/burst_4": pad}
+    for k, b in enumerate((one, two, three), start=1):
+        full = np.zeros((1, 8192, k), dtype=np.int16)
+        full[0, :n] = np.round(b)
+        out[f"photon/burst_{k}"] = full
+    return out
+
+
+def test_bursts_of_three_samples():
+    """Events drawn from a burst library: mean, variance and the covariance
+    of samples one and two apart follow from the library's moments, and
+    ``rates`` undoes ``expected``."""
+    from slap2_f0.rawsim import PhotonModel
+
+    rng = np.random.default_rng(12)
+    model = PhotonModel.from_layout(burst_layout(rng))
+    np.testing.assert_allclose(model.share, [0.5, 0.45, 0.05])
+    assert model.mean_parts.shape == (3,) and model.moments.shape == (3, 3)
+    assert abs(model.p_split - 0.5) < 1e-9 and abs(model.own + model.spill - model.mean_parts.sum()) < 1e-9
+    assert abs(model.mean_parts.sum() - (0.5 * 110 + 0.45 * 115 + 0.05 * 235)) < 2
+    nxt = np.array([1, 2, 3, 4, 5, -1])
+    level = np.array([0.05, 0.4, 1.5, 0.2, 3.0, 0.7])
+    rate = np.repeat(level[:, None], 200_000, 1)
+    x = model.draw(rate, nxt, rng).astype(np.float64)
+    want = model.expected(level, nxt)
+    np.testing.assert_allclose(x.mean(1), want, rtol=0.02)
+    m = model.moments
+    var = m[0, 0] * level
+    var[1:] += m[1, 1] * level[:-1]
+    var[2:] += m[2, 2] * level[:-2]
+    np.testing.assert_allclose(x.var(1), var, rtol=0.05)
+    lag1 = m[0, 1] * level[:-1]
+    lag1[1:] += m[1, 2] * level[:-2]
+    got1 = [np.cov(x[i], x[i + 1])[0, 1] for i in range(5)]
+    np.testing.assert_allclose(got1, lag1, rtol=0.08)
+    lag2 = m[0, 2] * level[:-2]
+    got2 = [np.cov(x[i], x[i + 2])[0, 1] for i in range(4)]
+    np.testing.assert_allclose(got2, lag2, rtol=0.25, atol=3 * x[0].std() * x[2].std() / np.sqrt(x.shape[1]))
+    assert np.isclose(model.cov_next, m[0, 1] + m[1, 2]) and np.isclose(model.var_spill, m[1, 1] + m[2, 2])
+    np.testing.assert_allclose(model.rates(want, nxt), level, rtol=1e-9)
+    # the last slots lose what would go beyond the run
+    assert x[5].mean() < 1.01 * want[5] and model.expected(level, np.full(6, -1))[3] == model.mean_parts[0] * level[3]
+    # a library without bursts
+    empty = {k: np.zeros_like(v) for k, v in burst_layout(rng).items()}
+    with pytest.raises(KeyError):
+        PhotonModel.from_layout(empty)
+    with pytest.raises(ValueError, match="no pulses"):
+        PhotonModel([np.zeros((0, 1))], [0])
+
+
+def cells_of(parts):
+    """GIAnT-Python's burst_cells for bursts of one or two samples."""
+    total = parts.sum(1)
+    if parts.shape[1] == 1:
+        return np.minimum((total // 10).astype(int), 40)
+    share = np.minimum((parts.min(1) / total * 6).astype(int), 2)
+    return 41 + np.minimum((total // 20).astype(int), 30) * 3 + share
+
+
+def strata_layout(rng, nu=0.0012, strata=7):
+    """The photon group of a layout file whose dim bursts are photon events
+    (one sample of about 110, or two that share about 140) and background
+    events at ``nu`` per sample (one sample of 60 to 90); the counts by
+    stratum hold both, without noise."""
+    n = 4000
+    p_one = np.round(rng.normal(110, 6, (n, 1)))
+    total = np.round(rng.normal(140, 8, n))
+    u = rng.uniform(0.05, 0.95, n)
+    p_two = np.round(np.stack([total * u, total * (1 - u)], 1))
+    b_one = np.round(rng.uniform(60, 90, (n, 1)))
+    share = np.array([0.55, 0.45])  # of the photon events
+    e_p = share[0] * p_one.mean() + share[1] * p_two.sum(1).mean()
+    mean = np.array([0.9, 1.2, 1.7, 2.4, 3.4, 4.8, 6.9])[:strata]
+    lam = (mean - nu * b_one.mean()) / e_p
+    free = np.full(mean.size, 2e6)
+    cell_p = np.zeros(162)
+    np.add.at(cell_p, cells_of(p_one), share[0] / n)
+    np.add.at(cell_p, cells_of(p_two), share[1] / n)
+    cell_b = np.zeros(162)
+    np.add.at(cell_b, cells_of(b_one), 1 / n)
+    counts = free[:, None] * (nu * cell_b[None] + lam[:, None] * cell_p[None])
+    # the library: the events of the dim strata, a third of the one-sample ones background
+    one = np.concatenate([p_one, b_one[: n // 2]])
+    rng.shuffle(one)
+    out = {"photon/burst_counts": np.array([[one.shape[0], n, 0, 0, 0]]),
+           "photon/burst_examples": np.array([[one.shape[0], n, 0, 0]]),
+           "photon/strata_mean": mean[None], "photon/strata_free": free[None], "photon/strata_bursts": counts[None]}
+    for k, b in enumerate((one, p_two, np.zeros((0, 3)), np.zeros((0, 4))), start=1):
+        full = np.zeros((1, 8192, k), dtype=np.int16)
+        full[0, : b.shape[0]] = b
+        cell = np.zeros((1, 8192), dtype=np.int16)
+        if b.shape[0]:
+            cell[0, : b.shape[0]] = cells_of(b) if k < 3 else 0
+        out[f"photon/burst_{k}"], out[f"photon/burst_cell_{k}"] = full, cell
+    return out, {"e_p": e_p, "share": share, "e_b": b_one.mean(), "nu": nu,
+                 "sq_p": share[0] * (p_one**2).mean() + share[1] * (p_two**2).sum(1).mean(),
+                 "sq_b": (b_one**2).mean()}
+
+
+def test_photon_and_background_events_are_separated():
+    """From the counts by stratum, the model takes the events whose rate
+    follows brightness as photon events and the rest as a background at one
+    rate; its samples have the mean and the variance of both."""
+    from slap2_f0.rawsim import PhotonModel, split_events
+
+    rng = np.random.default_rng(21)
+    layout, truth = strata_layout(rng)
+    model = PhotonModel.from_layout(layout)
+    np.testing.assert_allclose(model.share, truth["share"], atol=0.01)
+    assert abs((model.own + model.spill) / truth["e_p"] - 1) < 0.01
+    assert abs(model.background_rate / truth["nu"] - 1) < 0.03
+    assert abs(model.background_mean / (truth["nu"] * truth["e_b"]) - 1) < 0.03
+    assert model.background.share.tolist() == [1.0] and model.background.bursts[0].max() <= 90
+    assert (model.bursts[0] < 90).mean() < 0.01  # hardly a background event among the photon ones
+    photon, back = split_events(layout["photon/strata_mean"][0], layout["photon/strata_free"][0],
+                                layout["photon/strata_bursts"][0])
+    assert back[:6].sum() == 0 and back[9:].sum() == 0 and abs(back.sum() / truth["nu"] - 1) < 0.03
+    assert abs(photon.sum() * truth["e_p"] - 1) < 0.02  # events per raw unit of mean
+    # samples of a run: mean and variance of both kinds
+    nxt = np.array([1, 2, 3, 4, 5, -1])
+    level = np.array([0.0, 0.01, 0.05, 0.2, 0.02, 0.4])
+    x = model.draw(np.repeat(level[:, None], 400_000, 1), nxt, rng).astype(np.float64)
+    want = model.expected(level, nxt)
+    assert abs(want[0] / (truth["nu"] * truth["e_b"]) - 1) < 0.04  # a slot without photons: the background
+    np.testing.assert_allclose(x.mean(1), want, rtol=0.03, atol=0.02)
+    m, mb = model.moments, model.background.moments
+    var = m[0, 0] * level + model.background_rate * mb[0, 0]
+    var[1:] += m[1, 1] * level[:-1]
+    np.testing.assert_allclose(x.var(1), var, rtol=0.05, atol=1.0)
+    assert abs((m[0, 0] + m[1, 1]) / truth["sq_p"] - 1) < 0.01 and abs(mb[0, 0] / truth["sq_b"] - 1) < 0.03
+    # per unit mean, the variance rises with brightness towards the photon events' own
+    per_mean = var / want
+    assert per_mean[1] < per_mean[2] < per_mean[3] < truth["sq_p"] / truth["e_p"] * 1.05
+    np.testing.assert_allclose(model.rates(want, nxt), level, rtol=1e-9, atol=1e-12)
+    np.testing.assert_allclose(model.rates(np.full((6, 2), 0.01), nxt), 0.0)  # below the background
+    # too few strata: the library as it is
+    few, _ = strata_layout(rng, strata=2)
+    plain = PhotonModel.from_layout(few)
+    assert plain.background is None and plain.background_rate == 0.0 and plain.bursts[0].min() < 90
+    assert split_events(few["photon/strata_mean"][0], few["photon/strata_free"][0],
+                        few["photon/strata_bursts"][0]) is None
+    # strata of one brightness cannot tell the two kinds apart either
+    flat = dict(layout)
+    flat["photon/strata_mean"] = np.full_like(layout["photon/strata_mean"], 2.0)
+    assert split_events(flat["photon/strata_mean"][0], flat["photon/strata_free"][0],
+                        flat["photon/strata_bursts"][0]) is None
+    assert PhotonModel.from_layout(flat).background is None
+    # two brightnesses among four strata: a constant and a proportional term, without the square
+    two = np.array([[1.0, 1.0, 3.0, 3.0]])
+    counts = layout["photon/strata_bursts"][:, :4]
+    fit = split_events(two[0], layout["photon/strata_free"][0, :4], counts[0])
+    assert fit is not None and np.isfinite(fit[0]).all() and np.isfinite(fit[1]).all()
+
+
+def test_background_bursts_of_several_samples():
+    """A background whose events span four samples, longer than the photon
+    events: its charge is passed along the run and cut off at the run's
+    ends; mean, variance and covariance up to three samples apart follow
+    from the burst, and ``rates`` undoes ``expected``."""
+    from slap2_f0.rawsim import PhotonModel
+
+    rng = np.random.default_rng(31)
+    parts = np.array([20.0, 30.0, 40.0, 50.0])
+    nu = 0.05
+    empty = [np.zeros((0, k)) for k in (1, 2, 3)]
+    model = PhotonModel([np.full((4, 1), 100.0)], [1], (nu, empty + [np.tile(parts, (4, 1))], [0, 0, 0, 1]))
+    assert model.reach == 3 and model.background.share.tolist() == [0, 0, 0, 1]
+    assert abs(model.background_mean - nu * parts.sum()) < 1e-12
+    nxt = np.array([1, 2, 3, 4, 5, 6, -1])  # one run of seven slots
+    level = np.array([0.0, 0.1, 0.0, 0.3, 0.0, 0.0, 0.2])
+    want = model.expected(level, nxt)
+    # a slot holds the parts of the events of the slots before it, as far as the run reaches back
+    held = nu * np.cumsum(parts)[np.minimum(np.arange(7), 3)]
+    np.testing.assert_allclose(want, 100 * level + held)
+    np.testing.assert_allclose(model.rates(want, nxt), level, atol=1e-12)
+    np.testing.assert_allclose(model.rates(np.repeat(want[:, None], 3, 1), nxt), np.repeat(level[:, None], 3, 1),
+                               atol=1e-12)
+    x = model.draw(np.repeat(level[:, None], 500_000, 1), nxt, rng).astype(np.float64)
+    np.testing.assert_allclose(x.mean(1), want, rtol=0.03)
+    # what goes beyond the run's last slot is lost: three events in four are cut short there
+    assert abs(x.sum(0).mean() - (100 * level.sum() + held.sum())) < 0.02 * held.sum()
+    assert held.sum() < 0.75 * 7 * nu * parts.sum()
+    var = 100.0**2 * level + nu * np.cumsum(parts**2)[np.minimum(np.arange(7), 3)]
+    np.testing.assert_allclose(x.var(1), var, rtol=0.04)
+    for lag in (1, 2, 3):
+        # events that started up to 3 - lag slots before the earlier sample hold both
+        pairs = np.cumsum(parts[:-lag] * parts[lag:])
+        cov = nu * pairs[np.minimum(np.arange(7 - lag), pairs.size - 1)]
+        got = np.array([np.cov(x[i], x[i + lag])[0, 1] for i in range(7 - lag)])
+        se = x.std(1)[:-lag] * x.std(1)[lag:] / np.sqrt(x.shape[1])
+        assert np.all(np.abs(got - cov) < 0.04 * cov + 3 * se), (lag, got, cov)
+    assert abs(np.cov(x[0], x[4])[0, 1]) < 4 * x[0].std() * x[4].std() / np.sqrt(x.shape[1])
+    # a run of one slot: only the first part of a background event is recorded
+    alone = model.draw(np.zeros((1, 400_000)), np.array([-1]), rng)
+    assert set(np.unique(alone)) <= {0.0, 20.0, 40.0, 60.0} and abs(alone.mean() / (nu * 20) - 1) < 0.03

@@ -3069,9 +3069,48 @@ First part of the next version's simulator (decision of 2026-11-27: simulate raw
   Lags 3-8 agree within 0.005.
 
 **What is still off**
-- Variance and the row-neighbour correlation are 6-13% low at brighter pixels and the variance 8% high at the dimmest. The recording's gain rises with brightness (variance per mean of a raw sample from 105 at the dimmest slots to 138 at the brightest, in its registration statistics), and so does the covariance of consecutive samples (17 to 29 per unit mean); the pulse model has one height distribution and one split probability at every brightness. The cause is not understood: sample values start at 1 raw unit with a flat distribution, so there is no digitizer threshold at small values. A calibration against the statistics file's gain curves is the practical next step.
+- Variance and the row-neighbour correlation are 6-13% low at brighter pixels and the variance 8% high at the dimmest. The recording's gain rises with brightness (variance per mean of a raw sample from 105 at the dimmest slots to 138 at the brightest, in its registration statistics), and so does the covariance of consecutive samples (17 to 29 per unit mean); the pulse model has one height distribution and one split probability at every brightness. The cause is found in the next section: the threshold acts on whole events, and dim samples hold a second kind of event.
 - The simulated mean image is slightly smoother than the recording's (dim pixels 9% brighter): the mean image is interpolated twice more on the way.
 
 **Cost** (one CPU process, 19 million samples for that window): set-up 0.4 s, draw 0.6 s, frames 1.0 s. Expected samples and exact rates take 4 s, most of it the solve along the lines, which the simulator will replace by rate = brightness / mean pulse height.
 
 **Next:** the virtual trial inside `simulate.py` (baseline, drift, residual motion and events as rates per sample; baseline and events as separate draws), the maps of a virtual trial with registration's definitions, the synchronous-activity kind, and the layout files of the exported sessions.
+
+## Raw-sample simulation: the pulse model calibrated (2026-11-29)
+
+The acquisition deconvolves the detector's events and zeroes those below half a photon count. Dim samples are therefore photon counts, and the pulse model is now built from what the recordings show there (`PhotonModel`, `split_events`; layout version 3 of `giant export-f0-layout`).
+
+**Events are bursts.** An event is one to four consecutive non-zero samples (shares 0.46, 0.49, 0.042, 0.008 at the dimmest samples of 847983). The threshold acts on the whole event: no isolated event has a total below about 50 raw units (a count is about 105), while a part of an event can be as small as 1. The 4% of events that span three samples carry a fifth of the covariance of consecutive samples, so the model draws whole measured bursts: a library of them reproduces the covariance measured directly at dim samples (23.6 against 23.3 per unit mean), where histograms of pairs gave 18-19.
+
+**Dim samples hold a second kind of event.** Its rate does not depend on brightness: 900-1 400 per million samples in either channel of 847983 and 780125, mean about 100 raw units, mostly 60-110 in total. It is a sixth of the events of the dimmest samples and a hundredth at 10 raw units per sample, which is why the variance per unit mean rises from 125 at the dimmest samples to 133 where photon events dominate. The exporter counts the isolated bursts of dim chains by brightness stratum and by type (length, total, split); `split_events` fits each type's rate as a constant plus a term proportional to the stratum's mean (plus one in its square for unrelated events that touch). The proportional term is the photon library (mean event 145, variance per unit mean 133, covariance with the next sample 24.2), the constant the background. A constant share of photon-like events cannot be told from brighter tissue, so the constant is set to zero at the one-sample photon peak. `PhotonModel` draws photon events at the rates it is given and background events at their own rate in every sample; `expected` and `rates` include the background.
+
+**The rise with brightness is not brain motion.** Measured against a second observation of the same pixels 6.6 ms later, the variance per unit mean at the brightest level is 136.5; against the next cycle (28 ms) 137.7; up to 226 ms later 138.6.
+
+**Raw samples, recorded against simulated** (847983, trial 1, path 1; per unit mean, by the mean sample of a chain of slots; the recorded moments against the next visit of the same pixels):
+
+| mean sample (raw units) | 1.8 | 3.7 | 7.2 | 13 | 22 | 41 | 77 |
+|---|---|---|---|---|---|---|---|
+| share of zeros, recorded | 0.980 | 0.960 | 0.926 | 0.875 | 0.801 | 0.663 | 0.463 |
+| simulated | 0.980 | 0.960 | 0.926 | 0.874 | 0.800 | 0.659 | 0.453 |
+| variance, recorded | 128.8 | 132.6 | 132.5 | 133.3 | 133.7 | 134.7 | 136.3 |
+| simulated | 129.9 | 130.6 | 131.2 | 132.3 | 132.5 | 132.7 | 133.0 |
+| covariance with the next sample, recorded | 22.8 | 23.7 | 24.3 | 25.3 | 26.5 | 27.9 | 28.4 |
+| simulated | 22.6 | 23.1 | 23.1 | 23.9 | 24.3 | 24.2 | 24.6 |
+| two samples on, recorded | 2.6 | 2.8 | 3.3 | 3.5 | 4.0 | 4.4 | 5.0 |
+| simulated | 2.8 | 2.8 | 2.9 | 2.9 | 3.0 | 3.0 | 2.8 |
+
+**Registered frames** (the GFP comparison above, same window; `tools/rawsim_check.py` now also reports the variance per unit mean of each group as a ratio of sums, because the two movies' means differ in dim pixels and medians of the variance are then not comparable):
+
+| brightness group (noise-free mean, pulse heights) | 0-0.1 | 0.1-0.3 | 0.3-1 |
+|---|---|---|---|
+| variance per unit mean, simulated over recorded | 1.01 | 0.98 | 0.96 |
+| correlation with the next pixel along a row, recorded | 0.392 | 0.409 | 0.420 |
+| simulated | 0.386 | 0.393 | 0.399 |
+| along a column, recorded | 0.229 | 0.239 | 0.245 |
+| simulated | 0.228 | 0.234 | 0.235 |
+
+Dim pixels without a brighter neighbour are at 0.99-1.00; those beside a pixel three times brighter at 1.02-1.03 (the simulation's tissue is the recording's mean image, which registration has smoothed). A simulation made from a simulation's mean image has the first one's variance per unit mean within 0.6%, so the test adds no bias of its own to that quantity.
+
+**What is still off.** Where more than a tenth of the samples are occupied, the recordings have more variance and covariance than events that add up: at 77 raw units per sample (0.5 events) 2.4% more variance, 14% more covariance with the next sample, and covariance that reaches five samples on. 780125 shows the same. In frames this is 4% of the variance of the brightest pixels and a row correlation 5% low there. Most pixels of iGluSnFR recordings are below 15 raw units per sample, where raw samples and frames agree within 1-2%. One candidate was tried and not adopted: charge after each event that is recorded only where the sample holds other charge fits the extra covariance one to three samples on, but lowers the variance per unit mean at the brightest level where the recording's rises. The exporter keeps the measurement per trial (`photon/level_*`).
+
+**Cost** is unchanged: the background adds one event per thousand samples.
