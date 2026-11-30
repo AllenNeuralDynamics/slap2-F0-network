@@ -92,7 +92,12 @@ all trial files alike, so a session's share of the windows is its share of
 the trials (its minutes). With ``groups`` (session -> its trial files) the
 session is drawn first, every session alike or by ``group_weights``, and
 then one of its trials: each session then has a fixed share of the windows
-whatever its length (``SessionShares``).
+whatever its length (``SessionShares``). An item's session is drawn once: a
+crop that is refused (too little loss weight) is drawn again within the
+session, so that the shares hold for the windows returned and not for the
+attempts, which would thin out sessions with much masked activity. Only a
+session that gives no window in ``SESSION_TRIES`` attempts is given up for
+another.
 
 Every item also carries ``noisy`` (movie - activity, for the noise head), the
 whole-trial variance map and the trial's gain (``stats``), and the support and
@@ -118,6 +123,8 @@ from .trialmaps import MAPS
 
 GFP_INJECTED = "gfp_injected"
 """The ``kind`` attribute of a GFP recording with injected events."""
+SESSION_TRIES = 25
+"""Crops tried within an item's session before another session is drawn (``groups``)."""
 
 
 @dataclass
@@ -163,11 +170,18 @@ class SessionShares:
         self.shares = w / w.sum()
         self._cum = np.cumsum(self.shares)
 
+    def draw_group(self, rng: np.random.Generator) -> int:
+        """The index of a group, by the shares."""
+        return min(int(np.searchsorted(self._cum, rng.random(), side="right")), len(self.names) - 1)
+
+    def draw_member(self, group: int, rng: np.random.Generator):
+        """One of a group's members."""
+        m = self.members[group]
+        return m[int(rng.integers(len(m)))]
+
     def draw(self, rng: np.random.Generator):
         """A member: the group by its share, then one of its members."""
-        g = min(int(np.searchsorted(self._cum, rng.random(), side="right")), len(self.names) - 1)
-        m = self.members[g]
-        return m[int(rng.integers(len(m)))]
+        return self.draw_member(self.draw_group(rng), rng)
 
 
 def _crop(a: np.ndarray, r0: int, nr: int, c0: int, nc: int, fill=np.nan) -> np.ndarray:
@@ -262,8 +276,14 @@ class WindowDataset(Dataset):
               slice(c.s_reach, c.s_reach + c.out_px))
         use_sim = self.sim is not None and (self.sim_frac >= 1 or rng.random() < self.sim_frac)
         use_sub = not use_sim and self.subtract_frac > 0 and rng.random() < self.subtract_frac
-        for _ in range(50):
-            fn = self.files[rng.integers(len(self.files))] if self._shares is None else self._shares.draw(rng)
+        group = None if self._shares is None else self._shares.draw_group(rng)  # the item's session, drawn once
+        for attempt in range(50):
+            if self._shares is None:
+                fn = self.files[rng.integers(len(self.files))]
+            else:
+                if attempt and attempt % SESSION_TRIES == 0:  # no usable window in this session: another
+                    group = self._shares.draw_group(rng)
+                fn = self._shares.draw_member(group, rng)
             tr, st = self._trial(fn), self.stats[fn]
             # a GFP recording with injected events: movie - activity is the recording itself
             exact = not use_sim and tr.attrs.get("kind") == GFP_INJECTED

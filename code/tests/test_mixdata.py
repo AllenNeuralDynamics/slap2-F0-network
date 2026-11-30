@@ -168,6 +168,16 @@ def test_window_datasets_by_session(tmp_path):
     assert abs(share_b(groups=groups, group_weights={"a": 1, "b": 9}) - 0.9) < 0.06
     with pytest.raises(ValueError, match="every trial file once"):
         WindowDataset(files, cfg, stats, groups={"a": files[:3]})
+    # a session most of whose crops are refused keeps its share: an item's session is drawn once. Session b is
+    # masked in its first 120 of 160 frames, so about a quarter of its crops have half of their loss left
+    with h5py.File(files[3], "r+") as f:
+        f["mask/activity"][:120] = 1
+    masked = WindowConfig(out_frames=16, out_px=8, t_reach=2, s_reach=1, real_edge_s=0.0, activity_mask=True,
+                          min_valid_fraction=0.5)
+    ds = WindowDataset(files, masked, stats, length=200, seed=4, groups=groups)
+    items = [ds[i] for i in range(200)]
+    assert all(it["weight"].numpy()[2:18, 1:9, 1:9].mean() >= 0.5 for it in items)
+    assert abs(np.mean([abs(it["scale"].item() - scale_b) < 1e-3 for it in items]) - 0.5) < 0.09
     # virtual trials: templates of two sessions, three of one and one of the other
     tpl = [registered(tmp_path / "v", f"E1T{k}DMD1", seed=k)[:2] for k in range(1, 5)]
     vcfg = WindowConfig(out_frames=16, out_px=4, t_reach=2, s_reach=1)
@@ -214,6 +224,10 @@ def test_find_templates(tmp_path):
     other = lay_root / lay.name
     other.write_bytes(lay.read_bytes())
     assert find_templates(found, [reg, lay_root])[0][str(fn)][0] == str(lay)
+    # the file beside the statistics file counts whether the roots hold it or not
+    (tmp_path / "empty").mkdir()
+    assert find_templates(found, [lay_root])[0][str(fn)][0] == str(lay)
+    assert find_templates(found, [tmp_path / "empty"])[0][str(fn)][0] == str(lay)
     lay.unlink()
     assert find_templates(found, [reg, lay_root])[0][str(fn)][0] == str(other)
     (lay_root / "again").mkdir()
@@ -233,11 +247,11 @@ SESSIONS = ["111111_2025-01-01_10-00-00", "111111_2025-01-01_10-00-00", "222222_
 GFP = "847983_2025-04-04_13-00-00"
 
 
-def test_train_on_kinds(tmp_path, capsys):
-    """A run on masked sensor windows, GFP recordings with injected events and virtual trials, with the maps:
-    the kinds' shares, the validation sets, the record; trials without statistics are left out."""
+def make_data(tmp_path, sessions=SESSIONS, gfp=True):
+    """Exports of sensor sessions (one trial each, the first session two) with their registrations' statistics
+    and layout files, and a GFP recording with injected events."""
     data, reg, lays = tmp_path / "data", tmp_path / "reg", tmp_path / "lay"
-    for k, token in enumerate(SESSIONS):
+    for k, token in enumerate(sessions):
         stem = f"E1T{k + 1}DMD1"
         lay, _, image = registered(reg / f"giantreg_{token}_300s" / "motion_correction", stem, seed=k)
         (lays / f"f0layout_{token}_300s").mkdir(parents=True, exist_ok=True)
@@ -247,20 +261,32 @@ def test_train_on_kinds(tmp_path, capsys):
                     baselineFile=f"{stem}_BASELINE-80Hz.h5")
         if k != 2:  # the third session has no event statistics: its virtual trials have no activity
             export_events(exp)
-    # a sensor trial without a statistics file
-    write_trial(data / f"f0v3_{SESSIONS[0]}" / "f0_export" / "Path1" / "trial_009.h5", image, seed=9,
-                label=SESSIONS[0], baselineFile="E1T9DMD1_BASELINE-80Hz.h5")
-    # the GFP recording: five trials, the injected events known
-    for t in range(1, 6):
+    for t in range(1, 6 if gfp else 1):  # the GFP recording: five trials, the injected events known
         _, _, image = registered(reg / f"giantreg_{GFP}_inj" / "motion_correction", f"E1T{t}DMD1", seed=10 + t)
         write_trial(tmp_path / "gfp" / f"f0inj_{GFP}" / "f0_export" / "Path1" / f"trial_{t:03d}.h5", image,
                     seed=20 + t, label=GFP, kind="gfp_injected", originalTrial=t)
+    return data, reg, lays, tmp_path / "gfp"
+
+
+MODEL = ["--batch", "4", "--width", "4", "--temporal_dilations", "1,2", "--spatial_dilations", "1,1", "--gap", "2",
+         "--window_reach", "6", "--out_frames", "16", "--out_px", "8", "--workers", "0", "--val_windows", "4",
+         "--log_every", "1", "--real_edge_s", "0.5"]
+
+
+def test_train_on_kinds(tmp_path, capsys):
+    """A run on masked sensor windows, GFP recordings with injected events and virtual trials, with the maps:
+    the kinds' shares, the validation sets, the record; trials without statistics are left out."""
+    data, reg, lays, gfp = make_data(tmp_path)
+    # a sensor trial without a statistics file
+    with h5py.File(data / f"f0v3_{SESSIONS[0]}" / "f0_export" / "Path1" / "trial_001.h5", "r") as f:
+        image = np.zeros((20, 24))
+        image[BOX[0]:BOX[1], BOX[2]:BOX[3]] = f["mean_image"][0]
+    write_trial(data / f"f0v3_{SESSIONS[0]}" / "f0_export" / "Path1" / "trial_009.h5", image, seed=9,
+                label=SESSIONS[0], baselineFile="E1T9DMD1_BASELINE-80Hz.h5")
     out = tmp_path / "out"
     args = ["--shares", "real=0.25,gfp=0.25,virtual=0.5", "--regstats", str(reg), "--layouts", str(lays),
-            "--gfp_root", str(tmp_path / "gfp"), "--activity_mask", "--val_sessions", SESSIONS[3], "--steps", "3",
-            "--batch", "4", "--width", "4", "--temporal_dilations", "1,2", "--spatial_dilations", "1,1", "--gap", "2",
-            "--window_reach", "6", "--out_frames", "16", "--out_px", "8", "--workers", "0", "--val_windows", "4",
-            "--val_every", "3", "--log_every", "1", "--real_edge_s", "0.5"]
+            "--gfp_root", str(gfp), "--activity_mask", "--val_sessions", SESSIONS[3], "--steps", "3",
+            "--val_every", "3"] + MODEL
     main(["train", str(data), "--out", str(out)] + args)
     log = capsys.readouterr().out
     assert "registration's statistics files for 9 of 10 trials; the other 1 are left out" in log
@@ -269,6 +295,7 @@ def test_train_on_kinds(tmp_path, capsys):
     assert "training windows: real 3, gfp 3, virtual 6 (every session alike)" in log
     assert "training on the kinds real 0.25, gfp 0.25, virtual 0.5, selecting on real_balanced" in log
     assert "; real " in log and " gfp " in log and " virtual " in log  # the kinds' losses in the step lines
+    assert "activity masks: 4 training files" in log  # the real kind is trained with its masks
     cfg = json.loads((out / "config.json").read_text())
     kinds = cfg["kinds"]
     assert kinds["shares"] == {"real": 0.25, "gfp": 0.25, "virtual": 0.5} and kinds["session_shares"] == "equal"
@@ -280,20 +307,71 @@ def test_train_on_kinds(tmp_path, capsys):
     for name in ("real", "sim", "gfp", "virtual", "tr"):
         assert all(np.isfinite(float(r[f"{name}_mse_net"])) for r in rows), name
     assert (out / "best.pt").exists()
-    # sessions by their trials; the virtual kind alone, selected on its own validation set
-    out2 = tmp_path / "out2"
-    main(["train", str(data), "--out", str(out2), "--session_shares", "trials"] + args[:1] + ["virtual=1"] + args[2:])
+    # sessions by their trials; the virtual kind alone, selected on its own validation set; a named set
+    main(["train", str(data), "--out", str(tmp_path / "out2"), "--session_shares", "trials", "--select_on", "gfp"]
+         + args[:1] + ["virtual=0.5,gfp=0.5"] + args[2:])
     log = capsys.readouterr().out
-    assert "training windows: virtual 12 (sessions by their trials)" in log and "selecting on virtual_balanced" in log
+    assert "training windows: virtual 6, gfp 6 (sessions by their trials)" in log and "selecting on gfp_balanced" in log
+    main(["train", str(data), "--out", str(tmp_path / "out3")] + args[:1] + ["virtual=1"] + args[2:])
+    assert "selecting on virtual_balanced" in capsys.readouterr().out
     # refusals
     with pytest.raises(SystemExit, match="no such kind sim"):
         main(["train", str(data), "--out", str(tmp_path / "o3"), "--shares", "real=1,sim=1"] + args[2:])
     with pytest.raises(SystemExit, match="--shares virtual: virtual trials are rendered from"):
         main(["train", str(data), "--out", str(tmp_path / "o4"), "--shares", "virtual=1"] + args[6:])
     with pytest.raises(SystemExit, match="no training trial has a layout file"):
-        main(["train", str(data), "--out", str(tmp_path / "o5")] + args[:4] + ["--layouts", str(tmp_path / "gfp")]
-             + args[6:])
+        main(["train", str(data), "--out", str(tmp_path / "o5")] + args[:4] + ["--layouts", str(gfp)] + args[6:])
     with pytest.raises(SystemExit, match="--shares gfp: no GFP recording"):
         main(["train", str(data), "--out", str(tmp_path / "o6")] + args[:6] + args[8:])
+    with pytest.raises(SystemExit, match="--shares gfp: no GFP recording"):  # --exclude keeps a GFP session out too
+        main(["train", str(data), "--out", str(tmp_path / "o8"), "--exclude", GFP] + args)
     with pytest.raises(SystemExit, match="--subtract_frac does not apply"):
         main(["train", str(data), "--out", str(tmp_path / "o7"), "--subtract_frac", "0.5"] + args)
+
+
+def test_kinds_without_sensor_validation(tmp_path, capsys):
+    """The GFP kind alone needs no sensor trials and is selected on its held-out trials; the virtual kind
+    without a validation session is selected on the training windows."""
+    data, reg, lays, gfp = make_data(tmp_path, sessions=SESSIONS[:1])
+    run = ["--steps", "2", "--val_every", "2"] + MODEL
+    main(["train", str(gfp), "--out", str(tmp_path / "out"), "--shares", "gfp=1"] + run)
+    log = capsys.readouterr().out
+    assert "split no sensor trials: 0 train, 0 validation" in log and "selecting on gfp_balanced" in log
+    assert "training windows: gfp 8" in log
+    rows = list(csv.DictReader(open(tmp_path / "out" / "metrics.csv")))
+    assert all(np.isfinite(float(r["gfp_mse_net"])) and np.isfinite(float(r["tr_mse_net"])) for r in rows)
+    with pytest.raises(SystemExit, match="no trial files under"):  # the other kinds need sensor trials
+        main(["train", str(gfp), "--out", str(tmp_path / "o2"), "--shares", "gfp=1,real=1"] + run)
+    # one sensor trial: nothing to validate on
+    main(["train", str(data), "--out", str(tmp_path / "out3"), "--shares", "virtual=1", "--regstats", str(reg),
+          "--layouts", str(lays)] + run)
+    log = capsys.readouterr().out
+    assert "1 train, 0 validation" in log and "selecting on tr_balanced" in log
+
+
+def test_real_kind_keeps_the_training_options(tmp_path, monkeypatch):
+    """With --shares the real kind's training windows have the activity mask and --subtract_frac, as without
+    it; the validation windows and the GFP kind have neither."""
+    from slap2_f0 import train
+
+    data, reg, lays, gfp = make_data(tmp_path)
+    made = []
+    real_dataset = train.WindowDataset
+
+    def spy(files, cfg, stats, **kw):
+        made.append((cfg, kw))
+        return real_dataset(files, cfg, stats, **kw)
+
+    monkeypatch.setattr(train, "WindowDataset", spy)
+    run = ["--gfp_root", str(gfp), "--val_sessions", SESSIONS[3], "--steps", "2", "--val_every", "2"] + MODEL
+    n_train = 2 * 4
+    main(["train", str(data), "--out", str(tmp_path / "out"), "--shares", "real=0.5,gfp=0.5", "--activity_mask"] + run)
+    train_sets = [(c, k) for c, k in made if k["length"] == n_train]
+    assert len(train_sets) == 2 and all(c.activity_mask for c, _ in train_sets)  # the GFP kind ignores it (data)
+    assert not any(c.activity_mask for c, k in made if k["length"] != n_train)
+    made.clear()
+    main(["train", str(data), "--out", str(tmp_path / "out2"), "--shares", "real=0.5,gfp=0.5", "--subtract_frac", "1"]
+         + run)
+    train_sets = [k for _, k in made if k["length"] == n_train]
+    assert sorted(k.get("subtract_frac", 0.0) for k in train_sets) == [0.0, 1.0]  # the real kind only
+    assert all(k.get("subtract_frac", 0.0) == 0.0 for _, k in made if k["length"] != n_train)

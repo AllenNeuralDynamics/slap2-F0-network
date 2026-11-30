@@ -89,8 +89,9 @@ from .stats import load_stats
 from .trialmaps import MAPS
 from .virtualdata import VirtualWindowDataset, find_templates
 
-KINDS = ("real", "gfp", "virtual")
-"""The kinds of training windows that ``--shares`` knows."""
+KINDS = ("real", "virtual", "gfp")
+"""The kinds of training windows that ``--shares`` knows, in the order in
+which their validation sets are taken for the checkpoint's choice."""
 ITEM_KEYS = ("movie", "mean_image", "varfac", "var_map", "mean_act", "scale", "gain", "target", "noisy", "weight",
              "support", "labeled")
 """The fields of a training window (``data.WindowDataset``)."""
@@ -961,12 +962,18 @@ def train(args) -> None:
         files = [f for f in files if str(f) not in gfp_orig]
     if args.exclude:
         skip = set(args.exclude.split(","))
-        groups = session_groups(files)
-        print("excluded from training: " + ", ".join(f"{s} ({len(groups[s])} trials)" for s in sorted(skip & set(groups))))
+        groups, gfp_groups = session_groups(files), session_groups(gfp_files)
+        print("excluded from training: " + ", ".join(f"{s} ({len(g[s])} trials)" for g in (groups, gfp_groups)
+                                                      for s in sorted(skip & set(g))))
         files = [f for s, fl in groups.items() if s not in skip for f in fl]
-    if not files:
+        gfp_files = [f for s, fl in gfp_groups.items() if s not in skip for f in fl]
+    # the real and the virtual kind need sensor trials; the GFP kind alone does not
+    sensorless = shares is not None and not ({"real", "virtual"} & set(shares))
+    if not files and not sensorless:
         raise SystemExit(f"no trial files under {args.root}")
-    if args.val_sessions or args.train_sessions:
+    if not files:
+        train_files, val_files, how = [], [], "no sensor trials"
+    elif args.val_sessions or args.train_sessions:
         if not args.val_sessions:
             raise SystemExit("--train_sessions needs --val_sessions")
         train_files, val_files, how = explicit_split(session_groups(files), args.val_sessions, args.train_sessions)
@@ -988,7 +995,8 @@ def train(args) -> None:
     # event masking only in training windows, so validation metrics stay comparable across runs
     wcfg_train = replace(wcfg, event_mask=args.event_mask, event_margin=args.event_margin,
                          sim_event_weight=args.sim_event_weight, edge_frac=args.edge_frac,
-                         activity_mask=args.activity_mask and args.data != "sim")
+                         activity_mask=args.activity_mask and ("real" in shares if shares is not None
+                                                               else args.data != "sim"))
     if wcfg_train.activity_mask:  # validation keeps movie - activity, so its scores compare across runs
         print(check_activity_masks(train_files), flush=True)
     device = torch.device(args.device if args.device != "auto" else ("cuda" if torch.cuda.is_available() else "cpu"))
@@ -1073,12 +1081,14 @@ def train(args) -> None:
                                         per_trial=per_trial, flip=flip,
                                         groups=by_session(range(len(have)), have) if equal else None)
 
-        def kind_parts(fl, gfp, cfg, seed, n, flip):
-            """The datasets of the kinds of --shares."""
+        def kind_parts(fl, gfp, cfg, seed, n, flip, train):
+            """The datasets of the kinds of --shares (``train``: the training windows, whose real kind has
+            --subtract_frac as without --shares)."""
             parts = {}
             for k, (members, off) in {"real": (fl, 0), "gfp": (gfp, 1)}.items():
                 if k in shares:
                     parts[k] = WindowDataset(members, cfg, stats, length=n, seed=seed + off, flip=flip,
+                                             subtract_frac=args.subtract_frac if train and k == "real" else 0.0,
                                              max_open=getattr(args, "max_open", 32), regstats=found,
                                              groups=by_session([str(f) for f in members], members) if equal else None)
             if "virtual" in shares:
@@ -1087,12 +1097,12 @@ def train(args) -> None:
 
         keys = ITEM_KEYS + (MAPS if found is not None else ())
 
-        def mixed(seed, n, cfg, flip):
-            return DataLoader(MixedWindows(kind_parts(train_files, kd["gfp_train"], cfg, seed, n, flip), shares, n,
-                                           batch=args.batch, lanes=max(args.workers, 1), keys=keys),
+        def mixed(seed, n, cfg, flip, train=False):
+            parts = kind_parts(train_files, kd["gfp_train"], cfg, seed, n, flip, train)
+            return DataLoader(MixedWindows(parts, shares, n, batch=args.batch, lanes=max(args.workers, 1), keys=keys),
                               batch_size=args.batch, persistent_workers=False, **kw)
 
-        dl = mixed(args.seed, n_items, wcfg_train, "none" if args.no_flip else args.flip)
+        dl = mixed(args.seed, n_items, wcfg_train, "none" if args.no_flip else args.flip, train=True)
         print("training windows: " + ", ".join(f"{k} {v}" for k, v in dl.dataset.counts().items())
               + f" ({'every session alike' if equal else 'sessions by their trials'})", flush=True)
     # validation sets: one loader per validation mouse (session), --val_windows
@@ -1127,9 +1137,13 @@ def train(args) -> None:
                      for g, ds in vsets.items() if ds is not None}
             if vsets:
                 evals["virtual"] = vsets
-        default_on = "real" if "real" in shares else next(k for k in ("virtual", "gfp", "real") if k in evals)
+        # the first validation set of a trained kind; without any, the training windows
+        default_on = next((k for k in KINDS if k in shares and k in evals), "tr")
     region = loss_region(wcfg)
-    sel_kinds = parse_select_on(args.select_on or default_on) if val_files else {"tr": 1.0}
+    if shares is None:
+        sel_kinds = parse_select_on(args.select_on or default_on) if val_files else {"tr": 1.0}
+    else:  # the GFP and virtual sets do not depend on the sensor trials' split
+        sel_kinds = parse_select_on(args.select_on or default_on)
     missing = [k for k in sel_kinds if k not in evals]
     if missing:
         raise SystemExit(f"--select_on {','.join(missing)}: no such validation set ({', '.join(evals)})")

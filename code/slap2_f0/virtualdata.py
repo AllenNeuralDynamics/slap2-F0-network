@@ -103,9 +103,11 @@ def find_templates(found: dict, roots: Iterable, events: bool = True) -> tuple:
 
     The layout file has the statistics file's stem (``<stem>_F0LAYOUT.h5``)
     and must be of the same registered trial (grid, frames, alignment
-    file). Of several such files the ones in the statistics file's folder
-    come first, then the ones under a folder with its session token; a
-    trial with more than one left has none. The event statistics are the
+    file). The candidates are the files under ``roots`` and the one beside
+    the statistics file, whether it lies under ``roots`` or not. Of several
+    the one in the statistics file's folder comes first, then the ones
+    under a folder with its session token; a trial with more than one left
+    has none. The event statistics are the
     export's ``event_statistics.json`` (two folders above the trial file,
     with ``export_summary.json``) for the trial's path (its ``path``
     attribute, or its folder's name: ``Path2``).
@@ -134,9 +136,14 @@ def find_templates(found: dict, roots: Iterable, events: bool = True) -> tuple:
     for fn, rec in found.items():
         stats_file = Path(rec["file"])
         m = STATS_NAME.match(stats_file.name)
-        cands = [p for p in index.get(m["stem"], []) if _same_trial(p, stats_file)] if m else []
+        pool = {}  # by resolved path: a file reached through two roots, or beside the statistics file, counts once
+        if m:
+            beside = stats_file.with_name(f"{m['stem']}_F0LAYOUT.h5")
+            for p in index.get(m["stem"], []) + ([beside] if beside.exists() else []):
+                pool.setdefault(p.resolve(), p)
+        cands = [p for p in pool.values() if _same_trial(p, stats_file)]
         token = SESSION.search(stats_file.as_posix()) or SESSION.search(Path(fn).as_posix())
-        for nearer in ([p for p in cands if p.parent == stats_file.parent],
+        for nearer in ([p for p in cands if p.resolve().parent == stats_file.resolve().parent],
                        [p for p in cands if token and token.group(0) in p.as_posix()]):
             if nearer:
                 cands = nearer
