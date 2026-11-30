@@ -47,8 +47,42 @@ def make_layout(seed=0, p=7, n_cycles=60, win=(14, 18), margin=3, n_frames=40, h
     }
 
 
+def compensate(layout, seed=11):
+    """The layout as a registration that undid the online correction would give it: offsets that switch every
+    15-40 lines, each frame's own offset (the kernel-weighted mean of its lines', rounded), every slot's raster
+    position, and every window pixel listed (a moved sample can land on any)."""
+    rng = np.random.default_rng(seed)
+    at = dict(layout["attrs"], layout_version=4, compensated=True)
+    p, dt, reach = at["lines_per_cycle"], at["kernel_dt_lines"], at["reach_lines"]
+    n = at["n_cycles"] * p
+    x, y = np.zeros(n, dtype=np.int64), np.zeros(n, dtype=np.int64)
+    a = 0
+    while a < n:
+        b = a + int(rng.integers(15, 41))
+        x[a:b], y[a:b] = rng.integers(-1, 3), rng.integers(-1, 2)
+        a = b
+    first = at["cycle0"] * p + 1  # the line of the offsets' first entry
+    ref = np.zeros((layout["frames/lines"].size, 2), dtype=np.int64)
+    for f, t in enumerate(layout["frames/lines"]):
+        ln = np.arange(max(first, t - reach), min(first + n - 1, t + reach) + 1)
+        wgt = np.exp(-np.abs(t - ln) / dt)
+        mean = np.array([wgt @ x[ln - first], wgt @ y[ln - first]]) / wgt.sum()
+        ref[f] = np.sign(mean) * np.floor(np.abs(mean) + 0.5)
+    h, w = at["window_rows"], at["window_cols"]
+    rows, cols = layout["pixels/row"].astype(np.int64), layout["pixels/col"].astype(np.int64)
+    pix = layout["slots/pixel"].astype(np.int64)
+    grid_r, grid_c = np.mgrid[0:h, 0:w]
+    out = dict(layout, attrs=at)
+    out.update({"lines/x": x.astype(np.int16), "lines/y_eff": y.astype(np.int16), "frames/ref_xy": ref.astype(np.int16),
+                "slots/row": rows[pix].astype(np.int32), "slots/col": cols[pix].astype(np.int32),
+                "slots/pixel": (rows[pix] * w + cols[pix]).astype(np.int32),
+                "pixels/row": grid_r.ravel().astype(np.int32), "pixels/col": grid_c.ravel().astype(np.int32)})
+    return out
+
+
 def direct_frames(layout, samples, box=None):
-    """The definition, one frame and pixel at a time (all samples valid)."""
+    """The definition, one frame and pixel at a time (all samples valid). With online compensation every
+    sample is moved by its line's offset less the frame's own, and left out beyond the window."""
     at = layout["attrs"]
     p, dt, reach, m = at["lines_per_cycle"], at["kernel_dt_lines"], at["reach_lines"], at["margin"]
     h, w = at["window_rows"], at["window_cols"]
@@ -56,16 +90,26 @@ def direct_frames(layout, samples, box=None):
     lines, motion = layout["frames/lines"], layout["frames/motion"]
     cyc = at["cycle0"] + np.arange(at["n_cycles"])
     g_line = cyc[None, :] * p + layout["slots/line"][:, None].astype(np.int64)
-    flat = layout["pixels/row"].astype(np.int64) * w + layout["pixels/col"]
+    pix = layout["slots/pixel"].astype(np.int64)
+    slot_r = np.broadcast_to(layout["pixels/row"].astype(np.int64)[pix][:, None], g_line.shape)
+    slot_c = np.broadcast_to(layout["pixels/col"].astype(np.int64)[pix][:, None], g_line.shape)
+    comp = bool(at.get("compensated", False))
     out = np.full((lines.size, r1 - r0, c1 - c0), np.nan)
     for f, t in enumerate(lines):
         if not np.isfinite(motion[f]).all():
             continue
         d = np.abs(t - g_line)
         wgt = np.where((d <= reach) & (g_line >= 1) & (g_line <= at["total_lines"]), np.exp(-d / dt), 0.0)
+        rows, cols = slot_r, slot_c
+        if comp:
+            at_line = g_line - 1 - at["cycle0"] * p
+            rows = slot_r + layout["lines/y_eff"][at_line] - layout["frames/ref_xy"][f, 1]
+            cols = slot_c + layout["lines/x"][at_line] - layout["frames/ref_xy"][f, 0]
+        on = (rows >= 0) & (rows < h) & (cols >= 0) & (cols < w)
+        dest = np.where(on, rows * w + cols, 0).ravel()
         num, den = np.zeros(h * w), np.zeros(h * w)
-        np.add.at(num, flat[layout["slots/pixel"]], (wgt * samples).sum(1))
-        np.add.at(den, flat[layout["slots/pixel"]], wgt.sum(1))
+        np.add.at(num, dest, np.where(on, wgt * samples, 0.0).ravel())
+        np.add.at(den, dest, np.where(on, wgt, 0.0).ravel())
         raw = np.where(den > 0, num / np.where(den > 0, den, 1), np.nan).reshape(h, w)
         fresh = den.reshape(h, w)
         for i in range(r0, r1):
@@ -97,6 +141,95 @@ def test_frames_match_the_definition():
     assert np.array_equal(np.isnan(got), np.isnan(want))
     assert np.isnan(got[12]).all() and np.isfinite(got[5]).any() and np.isfinite(want).mean() > 0.2
     np.testing.assert_allclose(got, want, rtol=2e-5, atol=1e-3, equal_nan=True)
+
+
+@pytest.mark.parametrize("box", [None, (4, 13, 6, 17), (0, 6, 0, 8), (10, 20, 12, 24)])
+def test_compensated_frames_match_the_definition(box):
+    """With online compensation every sample lands on its slot's pixel moved by its line's offset less the
+    frame's own: the whole frame and windows of it; ignoring the offsets gives other frames."""
+    layout = compensate(make_layout(seed=4))
+    rng = np.random.default_rng(3)
+    samples = rng.poisson(3.0, (layout["slots/line"].size, layout["attrs"]["n_cycles"])).astype(np.float64) * 11
+    want = direct_frames(layout, samples, box)
+    eng = FrameEngine(layout, box)
+    assert eng.compensated and (box is not None or eng.slots.size == samples.shape[0])
+    got = eng.frames(samples[eng.slots])
+    assert got.shape == want.shape
+    assert np.array_equal(np.isnan(got), np.isnan(want)) and np.isfinite(want).mean() > 0.1
+    np.testing.assert_allclose(got, want, rtol=2e-5, atol=1e-3, equal_nan=True)
+    # the offsets matter: most frames' reach spans a switch
+    ref = layout["frames/ref_xy"].astype(np.int64)
+    assert np.unique(ref, axis=0).shape[0] > 3
+    plain = dict(layout, attrs=dict(layout["attrs"], compensated=False))
+    other = direct_frames(plain, samples, box)
+    both = np.isfinite(other) & np.isfinite(want)
+    assert np.abs(other - want)[both].max() > 5
+    # a selection of frames; linear in the samples
+    if box is not None:
+        some = np.arange(5, 25)
+        sub_eng = FrameEngine(layout, box, some)
+        np.testing.assert_allclose(sub_eng.frames(samples[sub_eng.slots]), want[some], rtol=2e-5, atol=1e-3,
+                                   equal_nan=True)
+        # a slot outside the window whose samples land in it is among the window's slots
+        assert (eng.slot_pixel < 0).any() or eng.slots.size == samples.shape[0]
+
+
+def test_compensated_tissue_stays_in_place():
+    """With online compensation the brain's motion in the DMD's coordinates is the frame's shift plus the
+    frame's own offset; a sample's line saw it less the line's offset. Samples of a tissue plane taken there
+    and formed into frames give the plane back, also in frames whose reach spans a switch of the correction."""
+    base = make_layout(seed=7, holes=0.0, n_frames=60, n_cycles=90)
+    layout = compensate(base, seed=5)
+    # a smooth motion of the brain in the DMD's coordinates; each frame's shift is that less its own offset
+    t = np.arange(60)
+    absolute = np.stack([0.8 * np.sin(t / 9.0), 0.6 * np.cos(t / 7.0)], 1)
+    ref_rc = layout["frames/ref_xy"].astype(np.float64)[:, ::-1]
+    layout["frames/motion"] = absolute - ref_rc
+    box = (7, 12, 8, 15)
+    eng = FrameEngine(layout, box)
+    line = eng.line_motion()
+    off = np.stack([layout["lines/y_eff"], layout["lines/x"]], 1).astype(np.float64)
+    smooth = line + off  # the brain's own motion: no steps
+    assert np.abs(np.diff(smooth, axis=0)).max() < 0.05 and np.abs(np.diff(line, axis=0)).max() >= 1
+    at = layout["frames/lines"] - (layout["attrs"]["cycle0"] * eng.p + 1)
+    np.testing.assert_allclose(smooth[at], absolute, atol=1e-9)
+    r0, r1, c0, c1 = eng.tissue_area()
+    assert r0 <= box[0] and r1 >= box[1] and c0 <= box[2] and c1 >= box[3]
+
+    def error(engine, image_of, motion=None):
+        a0, a1, b0, b1 = engine.tissue_area()
+        image = image_of(*np.mgrid[a0:a1, b0:b1]).astype(np.float32)
+        frames = engine.frames(engine.tissue_samples(image, (a0, b0), motion))[5:-5]
+        assert np.isfinite(frames).all()
+        return np.abs(frames - image[box[0] - a0: box[1] - a0, box[2] - b0: box[3] - b0][None])
+
+    def plane(yy, xx):
+        return 50 + 3.0 * yy + 2.0 * xx
+
+    def texture(yy, xx):
+        return 50 + 40 * np.sin(1.7 * yy + 0.3) * np.cos(2.3 * xx)
+
+    def held(lay):  # the frames' shifts interpolated over the lines: a motion without the correction's steps
+        return np.stack([np.interp(np.arange(line.shape[0]), at, lay["frames/motion"][:, a]) for a in range(2)], 1)
+
+    # what remains is the motion's change within a frame's kernel, as on the same raster without compensation
+    err = error(eng, plane)
+    plain = dict(base)
+    plain["frames/motion"] = absolute
+    usual = error(FrameEngine(plain, box), plane)
+    assert np.median(err) < 1.2 * np.median(usual) and err.max() < 1.2 * usual.max() and np.median(usual) < 0.4
+    assert error(eng, plane, held(layout)).mean() > 1.5 * err.mean()
+    # a brain that does not move while the correction switches: every sample shows a whole pixel of the
+    # registered grid, and the frames give any image back exactly
+    still = dict(layout)
+    still["frames/motion"] = -ref_rc
+    eng0 = FrameEngine(still, box)
+    np.testing.assert_array_equal(eng0.line_motion(), -off)
+    assert error(eng0, texture).max() < 1e-3
+    assert error(eng0, texture, held(still)).mean() > 5
+    # extra motion of the brain per frame adds to the smooth part
+    more = eng.line_motion(np.full((60, 2), 0.25))
+    np.testing.assert_allclose(more - line, 0.25, atol=1e-9)
 
 
 @pytest.mark.parametrize("box", [(4, 13, 6, 17), (0, 6, 0, 8), (10, 20, 12, 24)])
@@ -154,14 +287,39 @@ def test_read_layout(tmp_path):
                 f[k] = v
     back = read_layout(path)
     assert back["attrs"]["lines_per_cycle"] == 7 and np.array_equal(back["slots/line"], layout["slots/line"])
+    # a version 3 file has no slot positions: they are its slots' pixels in its pixel list
+    assert np.array_equal(back["slots/row"], layout["pixels/row"][layout["slots/pixel"]])
+    assert np.array_equal(back["slots/col"], layout["pixels/col"][layout["slots/pixel"]])
     with h5py.File(path, "r+") as f:
         f.attrs["compensated"] = True
-    with pytest.raises(ValueError, match="compensation"):
+    with pytest.raises(ValueError, match="compensated registration in a version 3"):
         read_layout(path)
     with h5py.File(path, "r+") as f:
         f.attrs["layout_version"] = 0
     with pytest.raises(ValueError, match="version"):
         read_layout(path)
+    # version 4, a registration with online compensation: read with its offsets, and the engine forms its frames
+    comp = compensate(layout)
+    path4 = tmp_path / "E1T2DMD1_F0LAYOUT.h5"
+    with h5py.File(path4, "w") as f:
+        for k, v in comp["attrs"].items():
+            f.attrs[k] = v
+        for k, v in comp.items():
+            if k != "attrs":
+                f[k] = v
+    back = read_layout(path4)
+    assert back["attrs"]["compensated"] and back["attrs"]["layout_version"] == 4
+    assert np.array_equal(back["lines/x"], comp["lines/x"])
+    assert np.array_equal(back["frames/ref_xy"], comp["frames/ref_xy"])
+    rng = np.random.default_rng(0)
+    samples = rng.poisson(2.0, (comp["slots/line"].size, comp["attrs"]["n_cycles"])).astype(np.float32)
+    a, b = FrameEngine(back), FrameEngine(comp)
+    np.testing.assert_array_equal(a.frames(samples[a.slots]), b.frames(samples[b.slots]))
+    bad = dict(comp)
+    bad["lines/x"] = comp["lines/x"][:-3]
+    bad["lines/y_eff"] = comp["lines/y_eff"][:-3]
+    with pytest.raises(ValueError, match="line offsets"):
+        FrameEngine(bad)
 
 
 def pulse_histograms(rng, n=400_000, p=0.5, k=4.0, theta=30.0):
