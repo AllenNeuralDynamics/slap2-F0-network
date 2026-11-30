@@ -331,6 +331,14 @@ def test_labels_belong_to_the_whole_field():
     field[:5, :5] = np.nan
     limit = labeled_threshold(field)
     assert abs(limit - 0.06) < 1e-9
+    # a pixel that was not imaged is not labeled, whatever its neighbours are; an image without values has none
+    hole = np.full((9, 9), 0.5)
+    hole[4, 4] = np.nan
+    lab = labeled_pixels(hole, threshold=limit)
+    assert not lab[4, 4] and lab.sum() == 80
+    blank = np.full((6, 6), np.nan)
+    assert np.isnan(labeled_threshold(blank)) and not labeled_pixels(blank).any()
+    assert not labeled_pixels(blank, threshold=limit).any()
     assert labeled_pixels(np.nan_to_num(field)).sum() == labeled_pixels(np.nan_to_num(field), threshold=limit).sum()
     window = np.full((r1 - r0, c1 - c0), 0.5)  # a window wholly inside the band
     assert not labeled_pixels(window).any() and labeled_pixels(window, threshold=limit).all()
