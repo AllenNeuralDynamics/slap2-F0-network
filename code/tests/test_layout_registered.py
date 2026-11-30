@@ -18,9 +18,9 @@ STUB = textwrap.dedent('''
     assert a[0] == "export-f0-layout"
     p = argparse.ArgumentParser()
     p.add_argument("table"); p.add_argument("--datadr"); p.add_argument("--moco"); p.add_argument("--out")
-    p.add_argument("--device")
+    p.add_argument("--device"); p.add_argument("--overwrite", action="store_true")
     args = p.parse_args(a[1:])
-    assert args.device == "cpu" and Path(args.datadr, "rec.dat").is_file()
+    assert args.device == "cpu" and args.overwrite and Path(args.datadr, "rec.dat").is_file()
     stems = sorted(f.name[:-len("_ALIGNMENTDATA.h5")] for f in Path(args.moco).glob("*_ALIGNMENTDATA.h5"))
     import os
     if os.environ.get("STUB_MODE") == "crash":  # one layout written, then killed

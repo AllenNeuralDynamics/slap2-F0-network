@@ -71,8 +71,9 @@ def run_session(name: str, folder: Path, data: Path, out: Path, threads: int, gi
         env = dict(os.environ)
         for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
             env[var] = str(threads)
+        # --overwrite: GIAnT keeps existing layout files otherwise, whatever their version or registration
         cmd = giant + ["export-f0-layout", str(folder / "trial_table.h5"), "--datadr", str(raw), "--moco", str(moco),
-                       "--out", str(moco_out), "--device", "cpu"]
+                       "--out", str(moco_out), "--device", "cpu", "--overwrite"]
         with open(dest / "layout.log", "w") as log:
             log.write(" ".join(cmd) + "\n")
             log.flush()
