@@ -167,20 +167,31 @@ def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, e
         cols)`` float32 in raw units, NaN where the registered movie has no
         data and beyond the grid; ``maps``: the trial's maps
         (``trialmaps.trial_maps``) on the box; ``support``, ``labeled``,
-        ``valid`` ``(rows, cols)`` bool; ``varfac`` ``(rows, cols)``;
-        ``sources``: how many sources were drawn.
+        ``valid`` ``(rows, cols)`` bool; ``varfac`` and ``mean_act`` ``(rows,
+        cols)``: the variance factor and the mean of the activity over the
+        frames with data; ``sources``: how many sources were drawn. A box
+        beyond the grid, or one that holds no raster pixel (an unimaged
+        margin), gives NaN movies and maps.
     """
     shape = tp.mean.shape
     inner = (max(box[0], 0), min(box[1], shape[0]), max(box[2], 0), min(box[3], shape[1]))
     size = (box[1] - box[0], box[3] - box[2])
     out = {"sources": 0, "labeled": _crop(tp.labeled, box, False), "valid": _crop(tp.valid, box, False),
            "varfac": _crop(tp.varfac, box), "support": np.zeros(size, dtype=bool)}
-    empty = np.full((tp.n_frames,) + size, np.nan, dtype=np.float32)
-    if inner[0] >= inner[1] or inner[2] >= inner[3]:
-        out.update({k: empty.copy() for k in ("movie", "quiet", "truth", "activity")})
+
+    def nothing():
+        """The result of a box without data."""
+        blank = np.full((tp.n_frames,) + size, np.nan, dtype=np.float32)
+        out.update({k: blank.copy() for k in ("movie", "quiet", "truth", "activity")})
         out["maps"] = {k: np.full(size, np.nan) for k in MAPS + ("mean", "var")}
+        out["mean_act"] = np.full(size, np.nan)
         return out
+
+    if inner[0] >= inner[1] or inner[2] >= inner[3]:
+        return nothing()
     eng = FrameEngine(tp.layout, inner, upstream=tp.model.reach)
+    if eng.slots.size == 0:  # on the grid, but no raster pixel shows there
+        return nothing()
     area = eng.tissue_area()
     pad = max(0, -area[0], -area[2], area[1] - shape[0], area[3] - shape[1])
     grid = np.pad(tp.tissue, pad, mode="edge")  # motion can show tissue just beyond the grid: its edge, held
@@ -207,16 +218,26 @@ def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, e
                  keep_samples=True)
     geometry = {k: _crop(v, inner) for k, v in tp.geometry.items()}
     maps = trial_maps(got["movie"], geometry, gain_curves(got["samples"], eng.photon_next))
-    place = (slice(None), slice(inner[0] - box[0], inner[1] - box[0]), slice(inner[2] - box[2], inner[3] - box[2]))
-    for k in ("movie", "quiet", "truth", "activity"):
-        full = empty.copy()
-        full[place] = got[k]
-        out[k] = full
-    out["maps"] = {}
-    for k in MAPS + ("mean", "var"):
-        full = np.full(size, np.nan)
-        full[place[1:]] = maps[k]
-        out["maps"][k] = full
+    has = np.isfinite(got["movie"])  # the mean of the activity over the frames with data, once per trial
+    count = has.sum(0)
+    mean_act = np.where(has, got["activity"], 0).sum(0, dtype=np.float64) / np.maximum(count, 1)
+    maps["mean_act"] = np.where(count > 0, mean_act, np.nan)
+    keys = MAPS + ("mean", "var", "mean_act")
+    if tuple(inner) == tuple(int(v) for v in box):  # the render is the box: nothing to pad
+        out.update({k: got[k] for k in ("movie", "quiet", "truth", "activity")})
+        out["maps"] = {k: maps[k] for k in keys}
+    else:
+        place = (slice(None), slice(inner[0] - box[0], inner[1] - box[0]), slice(inner[2] - box[2], inner[3] - box[2]))
+        for k in ("movie", "quiet", "truth", "activity"):
+            full = np.full((tp.n_frames,) + size, np.nan, dtype=np.float32)
+            full[place] = got[k]
+            out[k] = full
+        out["maps"] = {}
+        for k in keys:
+            full = np.full(size, np.nan)
+            full[place[1:]] = maps[k]
+            out["maps"][k] = full
+    out["mean_act"] = out["maps"].pop("mean_act")
     return out
 
 
@@ -319,10 +340,7 @@ class VirtualWindowDataset(Dataset):
             sd = np.sqrt(np.maximum(tp.gain * np.nan_to_num(mean_image), 1e-6))
             ev = _dilate_time(activity > 0.5 * sd[None], c.event_margin)
             weight *= np.where(ev, np.float32(c.sim_event_weight), np.float32(1.0))
-        has = np.isfinite(trial["movie"])  # the mean of the activity over the trial's frames with data
-        count = has.sum(0)
-        mean_act = np.where(has, trial["activity"], 0).sum(0, dtype=np.float64) / np.maximum(count, 1)
-        mean_act = np.where((count > 0) & np.isfinite(mean_image), mean_act, np.nan)
+        mean_act = np.where(np.isfinite(mean_image), trial["mean_act"], np.nan)
         planes = {"mean_image": mean_image, "var_map": maps["var"], "varfac": trial["varfac"], "mean_act": mean_act,
                   "support": trial["support"], "labeled": trial["labeled"] & trial["valid"]}
         planes.update({k: maps[k] for k in MAPS})

@@ -116,9 +116,16 @@ def test_virtual_trial_at_a_window(tmp_path):
     for k in MAPS:
         assert np.isfinite(trial["maps"][k][whole]).all(), k
     assert np.isnan(trial["maps"]["mean"][:3]).all() and np.allclose(trial["varfac"][inside], 1.0)
-    # wholly beyond the grid: nothing but NaN
-    none = virtual_trial(plain, (40, 46, 0, 6), SceneConfig(), EventConfig(), rng)
-    assert np.isnan(none["movie"]).all() and np.isnan(none["maps"]["mean"]).all() and none["movie"].shape[0] == N_FRAMES
+    # wholly beyond the grid, or on its unimaged margin where no raster pixel shows: nothing but NaN
+    for where in ((40, 46, 0, 6), (0, 2, 0, 2)):
+        none = virtual_trial(plain, where, SceneConfig(), EventConfig(), rng)
+        assert np.isnan(none["movie"]).all() and np.isnan(none["maps"]["mean"]).all()
+        assert none["movie"].shape[0] == N_FRAMES and np.isnan(none["mean_act"]).all() and none["sources"] == 0
+    # a box inside the grid: the render itself, without padding
+    exact = virtual_trial(plain, (4, 14, 4, 16), SceneConfig(), EventConfig(), np.random.default_rng(5))
+    assert np.isfinite(exact["movie"]).any() and exact["movie"].dtype == np.float32
+    assert exact["movie"].shape == (N_FRAMES, 10, 12) and np.nanmax(np.abs(exact["mean_act"])) == 0
+    assert exact["mean_act"].shape == (10, 12) and set(exact["maps"]) == set(MAPS) | {"mean", "var"}
     # with event statistics: sources on the labeled part, their footprints, their activity
     active = VirtualTemplate.load(lay, stats, events=events_record())
     trial = virtual_trial(active, (2, 16, 2, 22), SceneConfig(), EventConfig(density_factor=(1.0, 1.0)), rng)
@@ -126,6 +133,12 @@ def test_virtual_trial_at_a_window(tmp_path):
     assert np.nanmax(trial["activity"]) > 0
     surplus = np.nanmean(trial["movie"] - trial["quiet"], 0)
     assert np.nanmean(surplus[trial["support"]]) > 5 * abs(np.nanmean(surplus[~trial["support"] & trial["valid"]]))
+    # the mean of the activity over the frames with data, once per trial
+    has = np.isfinite(trial["movie"])
+    want = np.where(has, trial["activity"], 0).sum(0) / np.maximum(has.sum(0), 1)
+    seen = has.any(0)
+    np.testing.assert_allclose(trial["mean_act"][seen], want[seen], rtol=1e-5, atol=1e-7)
+    assert np.isnan(trial["mean_act"][~seen]).all() and np.nanmax(trial["mean_act"]) > 0
 
 
 def reference_keys():
