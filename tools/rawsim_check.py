@@ -214,8 +214,10 @@ def main(argv=None):
         g = {"pulses_per_frame_value": [lo, hi if np.isfinite(hi) else None], "pixels": int(sel.sum()),
              "mean_real": float(s_real["mean"][sel].sum() / ref[sel].sum()),
              "mean_sim": float(s_sim["mean"][sel].sum() / ref[sel].sum())}
-        per_real = np.nansum(s_real["var"][sel]) / s_real["mean"][sel].sum()
-        per_sim = np.nansum(s_sim["var"][sel]) / s_sim["mean"][sel].sum()
+        # over the pixels whose variance could be measured in both movies (NaN if in none)
+        has = sel & np.isfinite(s_real["var"]) & np.isfinite(s_sim["var"])
+        per_real = s_real["var"][has].sum() / s_real["mean"][has].sum() if has.any() else float("nan")
+        per_sim = s_sim["var"][has].sum() / s_sim["mean"][has].sum() if has.any() else float("nan")
         g["var_per_mean"] = {"recorded": float(per_real), "simulated": float(per_sim)}
         print(f"\nnoise-free mean {lo}-{hi} pulse heights: {g['pixels']} pixels; mean over it: recorded "
               f"{g['mean_real']:.4f}, simulated {g['mean_sim']:.4f}; variance per unit mean: recorded "

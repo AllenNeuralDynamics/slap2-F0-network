@@ -74,12 +74,13 @@ class FrameEngine:
         selected here.
     upstream : int
         How many slots before the window's own, along each run of samples
-        that share pulses, are simulated too (default 1). A slot's samples
-        hold parts of the pulses of the slot before it, so that slot needs
-        photons of its own even when the window's frames do not use it; 1
-        is enough for a draw from given rates, and ``PhotonModel.rates``,
-        which solves along the run, is accurate to ``(spill / own) **
-        upstream`` (4 leaves about 1%).
+        that share pulses, are simulated too (default 3). A slot's samples
+        hold parts of the events of the slots before it, so those slots need
+        photons of their own even when the window's frames do not use them.
+        An event of the layout file's library spans up to four samples, so
+        3 is enough for a draw from given rates (``PhotonModel.reach`` for a
+        given model); ``PhotonModel.rates``, which solves along the run, is
+        accurate to about ``(spill / own) ** upstream`` (4 leaves about 1%).
 
     Attributes
     ----------
@@ -116,7 +117,7 @@ class FrameEngine:
     """
 
     def __init__(self, layout: dict, box: Optional[Sequence[int]] = None,
-                 frames: Optional[Sequence[int]] = None, upstream: int = 1):
+                 frames: Optional[Sequence[int]] = None, upstream: int = 3):
         at = layout["attrs"]
         self.upstream = int(upstream)
         self.p = int(at["lines_per_cycle"])
@@ -490,7 +491,8 @@ class _Bursts:
 _ONE_SAMPLE_CELLS = 41  # the cells of one-sample bursts come first (GIAnT-Python's burst_cells)
 
 
-def split_events(mean, free, bursts, min_free: float = 2e4) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+def split_events(mean, free, bursts, one_sample=None,
+                 min_free: float = 2e4) -> Optional[Tuple[np.ndarray, np.ndarray]]:
     """Photon events and background events from the counts of bursts by
     brightness stratum (the layout file's ``photon/strata_*``).
 
@@ -512,6 +514,9 @@ def split_events(mean, free, bursts, min_free: float = 2e4) -> Optional[Tuple[np
         a burst could have started.
     bursts : array_like
         ``(strata, cells)`` bursts counted.
+    one_sample : array_like of int, optional
+        The cells of one-sample bursts, among which the photon peak is
+        looked for (default: the first 41, GIAnT-Python's ``burst_cells``).
     min_free : float
         Strata with fewer samples are not used.
 
@@ -520,7 +525,8 @@ def split_events(mean, free, bursts, min_free: float = 2e4) -> Optional[Tuple[np
     photon, background : ndarray
         ``(cells,)`` photon events per sample and per raw unit of mean
         sample, and background events per sample; None with fewer than
-        three usable strata.
+        three usable strata, or if their means do not differ enough to fit
+        a constant and a proportional term.
     """
     mean = np.asarray(mean, dtype=np.float64)
     free = np.asarray(free, dtype=np.float64)
@@ -530,15 +536,21 @@ def split_events(mean, free, bursts, min_free: float = 2e4) -> Optional[Tuple[np
     m, w = mean[use], free[use]
     counts = np.asarray(bursts, dtype=np.float64)[use]
     rate = counts / w[:, None]
-    design = np.stack([m**p for p in range(3 if use.sum() >= 4 else 2)], 1)
-    # weighted least squares, and the coefficients' covariance from the counts
-    solve = np.linalg.solve(design.T @ (w[:, None] * design), design.T * w)  # (terms, strata)
+    # weighted least squares; the square only where the strata's means can tell it from the other terms
+    root = np.sqrt(w)
+    for terms in (3, 2) if use.sum() >= 4 else (2,):
+        design = np.stack([m**p for p in range(terms)], 1)
+        if np.linalg.matrix_rank(design * root[:, None]) == terms:
+            break
+    else:
+        return None  # strata of one brightness: nothing to regress on
+    solve = np.linalg.pinv(design * root[:, None]) * root  # (terms, strata)
     coef = solve @ rate
     var = np.maximum(counts, 1.0) / w[:, None] ** 2  # of each rate
     icpt, slope = coef[0], coef[1]
-    one = np.arange(_ONE_SAMPLE_CELLS)
+    one = np.arange(_ONE_SAMPLE_CELLS) if one_sample is None else np.unique(np.asarray(one_sample, dtype=np.int64))
     peak = int(np.argmax(slope[one]))
-    sel = one[max(peak - 1, 0):peak + 2]
+    sel = one[max(peak - 1, 0):peak + 2]  # the peak cell and the ones beside it
     shift = -icpt[sel].sum() / max(slope[sel].sum(), 1e-30)
     back = icpt + shift * slope
     comb = solve[0] + shift * solve[1]  # the background as a combination of the strata's rates
@@ -621,6 +633,11 @@ class PhotonModel:
         Background events per sample (0 without).
     background_mean : float
         Mean raw units per sample that the background adds inside a run.
+    reach : int
+        How many slots before a slot its samples can hold parts of events
+        from: the longest burst of either kind, less one. A draw for a
+        window needs that many slots before it along each run
+        (``FrameEngine``'s ``upstream``).
     """
 
     def __init__(self, bursts, counts, background=None):
@@ -641,8 +658,10 @@ class PhotonModel:
         self.var_spill = float(np.trace(self.moments) - self.moments[0, 0])
         self.cov_next = float(np.trace(self.moments, 1))
         self.background_mean = 0.0
+        self.reach = len(self.photon.bursts) - 1
         if self.background is not None:
             self.background_mean = self.background_rate * float(self.background.mean_parts.sum())
+            self.reach = max(self.reach, len(self.background.bursts) - 1)
 
     @classmethod
     def from_histograms(cls, height_single, height_split, split_fraction, split_joint=None,
@@ -694,11 +713,12 @@ class PhotonModel:
         bursts = [np.asarray(layout[f"photon/burst_{n + 1}"])[channel][: kept[n]] for n in range(kept.size)]
         split = None
         if "photon/strata_bursts" in layout:
-            split = split_events(layout["photon/strata_mean"][channel], layout["photon/strata_free"][channel],
-                                 layout["photon/strata_bursts"][channel])
+            cells = [np.asarray(layout[f"photon/burst_cell_{n + 1}"])[channel][: kept[n]] for n in range(kept.size)]
+            if cells[0].size:
+                split = split_events(layout["photon/strata_mean"][channel], layout["photon/strata_free"][channel],
+                                     layout["photon/strata_bursts"][channel], cells[0])
         if split is None:
             return cls(bursts, np.asarray(counts)[channel][: kept.size])
-        cells = [np.asarray(layout[f"photon/burst_cell_{n + 1}"])[channel][: kept[n]] for n in range(kept.size)]
         parts = []
         for cell_rate in split:
             libs, totals = [], []
@@ -772,7 +792,8 @@ class PhotonModel:
         events that stayed in one sample. A slot whose next is not simulated
         loses those parts in the same way; give the model the engine's
         ``photon_slots`` and ``photon_next``, which include the slots before
-        the window's, so that nothing is missing on the way in."""
+        the window's (``reach`` of them are needed), so that nothing is
+        missing on the way in."""
         rate = np.asarray(rate)
         n_slots, n_cycles = rate.shape
         counts = rng.poisson(rate)

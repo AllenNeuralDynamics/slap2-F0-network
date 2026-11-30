@@ -327,6 +327,17 @@ def test_photon_slots_include_the_slots_before_the_window():
         means[depth] = (x[first].mean(), x[~first & (eng.pixel_col[eng.slot_pixel] < eng.pixel_col.max())].mean())
     assert means[0][0] < 0.85 * means[0][1]  # without the slot before: a quarter of the charge is missing
     assert abs(means[1][0] / means[1][1] - 1) < 0.03
+    # events of three samples reach two slots on: the window needs two slots before it (the model's reach), and
+    # the engine's default covers the layout library's longest burst of four
+    long = PhotonModel([np.zeros((0, 1)), np.zeros((0, 2)), np.full((8, 3), 50.0)], [0, 0, 1])
+    assert long.reach == 2 and model.reach == 1 and FrameEngine(layout, box).upstream == 3
+    for depth in (1, long.reach):
+        eng = FrameEngine(layout, box, upstream=depth)
+        x = long.draw(np.full((eng.photon_slots.size, 4000), 0.5), eng.photon_next, rng)[: eng.slots.size]
+        first = eng.pixel_col[eng.slot_pixel] == eng.pixel_col.min()
+        means[depth] = (x[first].mean(), x[~first & (eng.pixel_col[eng.slot_pixel] < eng.pixel_col.max() - 1)].mean())
+    assert means[1][0] < 0.72 * means[1][1]  # one slot before: a third of the charge is missing
+    assert abs(means[2][0] / means[2][1] - 1) < 0.03
 
 
 def test_frame_selection_does_not_change_the_samples():
@@ -592,3 +603,14 @@ def test_photon_and_background_events_are_separated():
     assert plain.background is None and plain.background_rate == 0.0 and plain.bursts[0].min() < 90
     assert split_events(few["photon/strata_mean"][0], few["photon/strata_free"][0],
                         few["photon/strata_bursts"][0]) is None
+    # strata of one brightness cannot tell the two kinds apart either
+    flat = dict(layout)
+    flat["photon/strata_mean"] = np.full_like(layout["photon/strata_mean"], 2.0)
+    assert split_events(flat["photon/strata_mean"][0], flat["photon/strata_free"][0],
+                        flat["photon/strata_bursts"][0]) is None
+    assert PhotonModel.from_layout(flat).background is None
+    # two brightnesses among four strata: a constant and a proportional term, without the square
+    two = np.array([[1.0, 1.0, 3.0, 3.0]])
+    counts = layout["photon/strata_bursts"][:, :4]
+    fit = split_events(two[0], layout["photon/strata_free"][0, :4], counts[0])
+    assert fit is not None and np.isfinite(fit[0]).all() and np.isfinite(fit[1]).all()
