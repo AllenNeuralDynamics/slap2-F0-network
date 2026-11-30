@@ -1336,7 +1336,17 @@ def evaluate_checkpoints(args) -> None:
     each window's error sums (see ``evaluate``). With --regstats the windows
     carry their trials' maps, which a checkpoint with a statistics encoder
     needs; trials without a statistics file are left out (the windows of
-    the older simulator carry no maps: flags 0)."""
+    the older simulator carry no maps: flags 0).
+
+    With --activity_mask the real windows are scored on their quiet samples:
+    the target is the movie itself and the samples of the export's
+    ``mask/activity`` (where a source may be active) have no weight, as in
+    masked training (``data``). No fitted activity enters the target then,
+    so on a held-out recording the calibration scores say whether the
+    baseline and the noise are right where nothing happens: ``z_mean`` (the
+    mean of (movie - baseline) / predicted SD; 0), ``z_var`` (1), and
+    ``bias_net`` against ``mean_target`` per pixel class. The MSE scores
+    are then against the noisy movie, where photon noise dominates."""
     files = quality_files(list_trials(args.root), args)
     if not files:
         raise SystemExit(f"no trial files under {args.root}")
@@ -1366,6 +1376,13 @@ def evaluate_checkpoints(args) -> None:
         if not files:
             raise SystemExit("no trial has a statistics file under --regstats")
         groups = session_groups(files)
+    # the masks are read by real windows only: simulated kinds are scored whether the exports have them or not.
+    # GFP recordings with injected events have none and need none (their target is exact, data.WindowDataset)
+    if getattr(args, "activity_mask", False) and any(_base_kind(k) == "real" for k in args.kinds.split(",")):
+        exact = gfp_original_trials(files)
+        print(check_activity_masks([f for f in files if str(f) not in exact]).replace("training files", "files")
+              + (f"; {len(exact)} files of GFP recordings with injected events need none" if exact else ""),
+              flush=True)
     excess_report(groups, stats, out / "excess.csv")
     rows = []
     specs = []
@@ -1396,6 +1413,8 @@ def evaluate_checkpoints(args) -> None:
         wcfg = WindowConfig(**ck["window"])  # checkpoints from before real_edge_s get its default (2 s)
         if args.real_edge_s is not None:
             wcfg = replace(wcfg, real_edge_s=args.real_edge_s)
+        if getattr(args, "activity_mask", False):  # real windows on their quiet samples
+            wcfg = replace(wcfg, activity_mask=True)
         wu = getattr(args, "w_unfitted", 1.0)
         if wu >= 0:  # the same pixels for every checkpoint, whatever it trained with
             wcfg = replace(wcfg, w_unfitted=wu)
@@ -1547,6 +1566,10 @@ def add_eval_arguments(p) -> None:
                    help="comma-separated folders with registration's statistics files (<stem>_REGSTATS-80Hz.h5): the "
                         "windows carry their trials' maps (needed by checkpoints with a statistics encoder); trials "
                         "without a file are left out")
+    p.add_argument("--activity_mask", action="store_true",
+                   help="score the real windows on their quiet samples: the movie as target, no weight in the "
+                        "export's mask/activity (z_mean, z_var and bias_net are then the calibration where no "
+                        "source is active)")
     add_quality_arguments(p)
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--device", default="auto")

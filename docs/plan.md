@@ -3315,3 +3315,21 @@ A checkpoint with the statistics encoder needs its windows' maps wherever it run
 - `slap2-f0 predict-registered` (the path of `giant silo --f0-ckpt` and of the staged Code Ocean runs): the statistics file lies beside each registered movie (`<stem>_REGSTATS-80Hz.h5`), on the trial's own grid, so no pairing is needed; a movie without one stops the run before any work, as does the stream engine.
 
 **Not yet**: the streaming engine (`--fast`), which refuses these checkpoints, so inference with the encoder runs at the tile engine's speed.
+
+## Next version, evaluation: recordings scored on their quiet samples (2026-11-29)
+
+`slap2-f0 evaluate --activity_mask` scores the real windows as masked training weighs them: the target is the movie itself, and the samples of the export's `mask/activity` (where a source may be active) have no weight. No fitted activity enters the target, so on a held-out recording the calibration scores say whether the baseline and the noise are right where nothing happens: `z_mean` (mean of (movie - baseline) / predicted SD; 0 expected), `z_var` (1 expected) and `bias_net` against `mean_target`, per pixel class (footprint support in its quiet frames, labeled pixels outside footprints, background). This is the second of the indirect tests on held-out mice ("calibration on quiet samples"); the split by brightness and by the time since the last masked event is not in it yet. The mask's own bias is known from the GFP check (the truncation of the samples that stay).
+
+## Next version, model: what the options cost (2026-11-29)
+
+`slap2-f0 probe --batches 1 --widths 32 --full_res_list 2 --max_dilations 16 --box_radii 4 --hp_width 24 --out_frames 64 --out_px 32 --branch_mlp 1 --fuse_blocks 4 [options]` on an 8 GB GPU: the deep box model on a reduced window (206 frames, loss region 64 x 32 x 32; the training window needs the 48 GB card).
+
+| model | window px | peak GPU memory | s per step |
+|---|---|---|---|
+| deep | 76 | 2.30 GB | 1.18 |
+| + `--stats_width 24` | 84 | 2.89 GB | 1.58 |
+| + `--norm_channels` | 84 | 2.91 GB | 1.59 |
+| + `--pool_weights 4` | 84 | 2.92 GB | 1.65 |
+| + `--pool_to_arms` | 84 | 2.98 GB | 1.67 |
+
+The encoder's halo makes this window 22% larger in area, and that is most of its cost: beyond the area the encoder adds 3% memory and 10% time, the other three options together 3% memory and 6% time. Scaled to the training window (96 -> 104 px a side, 17% more area), every option together comes to about 21 GB of the 44.4 GB card and about 1.36 times the deep model's step time (9.8 h for a run that took 7.2 h); the encoder alone to about 1.29 times. The loader's virtual renders grow with the window as well. Not yet measured at the training window itself.
