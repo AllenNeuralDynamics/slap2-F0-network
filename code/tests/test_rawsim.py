@@ -614,3 +614,46 @@ def test_photon_and_background_events_are_separated():
     counts = layout["photon/strata_bursts"][:, :4]
     fit = split_events(two[0], layout["photon/strata_free"][0, :4], counts[0])
     assert fit is not None and np.isfinite(fit[0]).all() and np.isfinite(fit[1]).all()
+
+
+def test_background_bursts_of_several_samples():
+    """A background whose events span four samples, longer than the photon
+    events: its charge is passed along the run and cut off at the run's
+    ends; mean, variance and covariance up to three samples apart follow
+    from the burst, and ``rates`` undoes ``expected``."""
+    from slap2_f0.rawsim import PhotonModel
+
+    rng = np.random.default_rng(31)
+    parts = np.array([20.0, 30.0, 40.0, 50.0])
+    nu = 0.05
+    empty = [np.zeros((0, k)) for k in (1, 2, 3)]
+    model = PhotonModel([np.full((4, 1), 100.0)], [1], (nu, empty + [np.tile(parts, (4, 1))], [0, 0, 0, 1]))
+    assert model.reach == 3 and model.background.share.tolist() == [0, 0, 0, 1]
+    assert abs(model.background_mean - nu * parts.sum()) < 1e-12
+    nxt = np.array([1, 2, 3, 4, 5, 6, -1])  # one run of seven slots
+    level = np.array([0.0, 0.1, 0.0, 0.3, 0.0, 0.0, 0.2])
+    want = model.expected(level, nxt)
+    # a slot holds the parts of the events of the slots before it, as far as the run reaches back
+    held = nu * np.cumsum(parts)[np.minimum(np.arange(7), 3)]
+    np.testing.assert_allclose(want, 100 * level + held)
+    np.testing.assert_allclose(model.rates(want, nxt), level, atol=1e-12)
+    np.testing.assert_allclose(model.rates(np.repeat(want[:, None], 3, 1), nxt), np.repeat(level[:, None], 3, 1),
+                               atol=1e-12)
+    x = model.draw(np.repeat(level[:, None], 500_000, 1), nxt, rng).astype(np.float64)
+    np.testing.assert_allclose(x.mean(1), want, rtol=0.03)
+    # what goes beyond the run's last slot is lost: three events in four are cut short there
+    assert abs(x.sum(0).mean() - (100 * level.sum() + held.sum())) < 0.02 * held.sum()
+    assert held.sum() < 0.75 * 7 * nu * parts.sum()
+    var = 100.0**2 * level + nu * np.cumsum(parts**2)[np.minimum(np.arange(7), 3)]
+    np.testing.assert_allclose(x.var(1), var, rtol=0.04)
+    for lag in (1, 2, 3):
+        # events that started up to 3 - lag slots before the earlier sample hold both
+        pairs = np.cumsum(parts[:-lag] * parts[lag:])
+        cov = nu * pairs[np.minimum(np.arange(7 - lag), pairs.size - 1)]
+        got = np.array([np.cov(x[i], x[i + lag])[0, 1] for i in range(7 - lag)])
+        se = x.std(1)[:-lag] * x.std(1)[lag:] / np.sqrt(x.shape[1])
+        assert np.all(np.abs(got - cov) < 0.04 * cov + 3 * se), (lag, got, cov)
+    assert abs(np.cov(x[0], x[4])[0, 1]) < 4 * x[0].std() * x[4].std() / np.sqrt(x.shape[1])
+    # a run of one slot: only the first part of a background event is recorded
+    alone = model.draw(np.zeros((1, 400_000)), np.array([-1]), rng)
+    assert set(np.unique(alone)) <= {0.0, 20.0, 40.0, 60.0} and abs(alone.mean() / (nu * 20) - 1) < 0.03
