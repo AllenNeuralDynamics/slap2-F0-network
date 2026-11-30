@@ -3432,7 +3432,7 @@ All future exports register with online compensation (`giant register --compensa
 
 The training data of the kind `gfp`. A GFP recording has no activity, so events injected into a copy of its raw samples are known exactly: the copy's movie less the injected activity is the true event-free movie, under the recording's own noise, motion and sampling. The injected events can be redrawn without limit; the recording under them stays two fields of one mouse (847983, seven trials of 28 s on each path). `code/gfp_copies.py`, `code/tests/test_gfp_copies.py`; nothing has been run on Code Ocean.
 
-**What the mode does**, for every GFP recording attached to the capsule:
+**What the mode does**, for every GFP recording named with `--datasets` (they must be named: events go into each, and a capsule holds sensor recordings too):
 1. the original: trial table, registration with online compensation (as all exports from now on), registration's statistics files and the raster layouts;
 2. each copy: events injected into a copy of the raw data (GIAnT-Python's injection tool), the copy registered the same way, its registration recorded in the truth file (`injection compare`), and the trial files written (`giant export-f0-injected --expected`: movie, drawn and expected injected activity, footprint supports, kind `gfp_injected`).
 
