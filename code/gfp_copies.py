@@ -26,7 +26,8 @@ Outputs::
 The registered movies and alignment files of ``--keep_movie_trials`` (default 4,5: the trials held out of
 training) are kept for the original and every copy, so that ``tools/injection_invariance.py --inj OUT/<session>
 --copy <copy> --orig orig`` runs on them; the other movies and alignment files (0.1-0.2 GB each) and the copies'
-raw data are deleted as each copy is finished. The work is done in
+raw data are deleted as each copy is finished. Every trial is injected in every copy (the loader holds trials out),
+so a copy's trials are the original's. The work is done in
 ``--scratch`` and only these files are moved to OUT, so the trial tables' own folders (``datadr``, ``savedr``) are
 those of the run, not of the asset. A folder ``OUT/<session>/<copy>`` (or ``orig``) of an earlier run is replaced by
 the copy made now.
@@ -175,17 +176,29 @@ def run_original(name: str, raw: Path, work: Path, device: str, max_duration_s: 
     trim = ["--max-duration-s", str(max_duration_s)] if max_duration_s else []
     ok = _run(GIANT + ["trial-table", raw, "--save-dir", work] + trim, log, steps, "trial_table")
     ok = ok and _run(GIANT + ["register", table, "--compensate-online", "--device", device], log, steps, "register")
-    if ok:  # a trial-path whose layout fails is reported by the command and does not stop the copies
-        _run(GIANT + ["export-f0-layout", table, "--device", "cpu"], log, steps, "layout")
     rep.update(steps=steps, registered=len(_stems(work / "motion_correction")))
     if not ok or not rep["registered"]:
         rep["error"] = f"the original was not registered (step {steps[-1]['step']}, exit {steps[-1]['exit_code']})"
+        return rep
+    done = _run(GIANT + ["export-f0-layout", table, "--device", "cpu"], log, steps, "layout")
+    text = log.read_text(errors="replace").rsplit("export-f0-layout ", 1)[-1]  # after the command's own line
+    summary = re.findall(r"giant export-f0-layout: (\d+) of (\d+) trials written or kept", text)
+    rep["layout_failed"] = [{"file": Path(f).name, "error": e.strip()}
+                            for f, e in re.findall(r"^\s*failed: (.+?): (.*)$", text, re.M)]
+    rep["layouts"] = len(list((work / "motion_correction").glob("*_F0LAYOUT.h5")))
+    # exit 1 with the command's summary and its list of failed trials is a per-trial report; anything else (a
+    # crash, a kill, exit 1 without them) is not, whatever was written before
+    per_trial = steps[-1]["exit_code"] == 1 and bool(summary) and bool(rep["layout_failed"])
+    if (not done and not per_trial) or rep["layouts"] == 0:
+        rep["error"] = f"the original's layouts were not written (exit {steps[-1]['exit_code']}); see orig.log"
     return rep
 
 
 def run_copy(label: str, settings: dict, seed: int, orig: Path, work: Path, dest: Path, device: str,
-             trials: str, keep_trials: set, giant_ref: str) -> dict:
-    """One copy: inject, register, compare, export; its files moved to ``dest`` and the rest deleted."""
+             keep_trials: set, giant_ref: str) -> dict:
+    """One copy: inject, register, compare, export; its files moved to ``dest`` and the rest deleted. Every
+    trial of the original is injected, so the copy's trials are the original's (a selection would renumber
+    them, and the kept trials and the invariance tool go by the trial number)."""
     t0 = time.time()
     for old in (work, dest):  # this run makes the copy anew: nothing of an earlier one is counted or kept
         if old.exists():
@@ -195,10 +208,9 @@ def run_copy(label: str, settings: dict, seed: int, orig: Path, work: Path, dest
     log, steps = dest / "copy.log", []
     rep = {"copy": label, "settings": {k: (list(v) if isinstance(v, tuple) else v) for k, v in settings.items()},
            "seed": int(settings.get("seed", seed))}
-    pick = ["--trials"] + trials.split(",") if trials else []
     stages = (
         ("inject", INJECTION + ["inject", orig / "trial_table.h5", work, "--device", device]
-         + inject_args(settings, seed) + pick),
+         + inject_args(settings, seed)),
         ("register", GIANT + ["register", work / "trial_table.h5", "--compensate-online", "--device", device]),
         ("compare", INJECTION + ["compare", work]),
         ("export", GIANT + ["export-f0-injected", work, dest / "f0_export", "--expected", "--label", label,
@@ -209,9 +221,10 @@ def run_copy(label: str, settings: dict, seed: int, orig: Path, work: Path, dest
             continue
         if step == "export" and steps[-1]["exit_code"] == 1:
             # the command exits 1 when it skipped a trial (one without valid pixels, say) and wrote the others:
-            # a per-trial report, unless it said nothing of any trial
+            # a per-trial report only if it accounted for every registered trial-path (one that died on a later
+            # trial did not)
             written, rep["skipped"] = export_trials(log.read_text(errors="replace"))
-            if written and rep["skipped"]:
+            if written and rep["skipped"] and written + len(rep["skipped"]) == len(_stems(work / "motion_correction")):
                 continue
         rep["error"] = f"{step} failed (exit {steps[-1]['exit_code']}); see copy.log"
         break
@@ -239,25 +252,24 @@ def run_session(name: str, raw: Path, out: Path, scratch: Path, copies: dict, se
     if work.exists():
         shutil.rmtree(work)
     rep = {"session": name, "copies": []}
+    dest = out / name / "orig"
+    if dest.exists():  # this run makes the original anew
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True)
     rep["orig"] = run_original(name, raw, work / "orig", args.device, args.max_duration_s)
-    (out / name).mkdir(parents=True, exist_ok=True)
     if "error" not in rep["orig"]:
         for label, settings in copies.items():
             one = run_copy(label, settings, seeds[label], work / "orig", work / label, out / name / label, args.device,
-                           args.trials, keep, env_info.get("giant_python_commit", ""))
+                           keep, env_info.get("giant_python_commit", ""))
             rep["copies"].append(one)
             why = f" ({one['error']})" if one.get("error") else ""
             left = f", {len(one['skipped'])} trial(s) skipped" if one.get("skipped") else ""
             print(f"{name} {label}: {one['trial_files']} trial files{left}, {one['seconds']:.0f} s{why}", flush=True)
         # the original's files last: the copies read its registration where it was made
-        dest = out / name / "orig"
-        if dest.exists():
-            shutil.rmtree(dest)
-        dest.mkdir(parents=True, exist_ok=True)
-        for small in ("trial_table.h5", "orig.log"):
-            if (work / "orig" / small).is_file():
-                shutil.copy2(work / "orig" / small, dest / small)
+        shutil.copy2(work / "orig" / "trial_table.h5", dest / "trial_table.h5")
         rep["orig"]["files"] = publish_moco(work / "orig" / "motion_correction", dest / "motion_correction", keep)
+    if (work / "orig" / "orig.log").is_file():  # in every case: after a failure it is all there is to go by
+        shutil.copy2(work / "orig" / "orig.log", dest / "orig.log")
     shutil.rmtree(work, ignore_errors=True)
     rep["seconds"] = round(time.time() - t0, 1)
     record = {"kind": "gfp_copies", "format": STAGE_FORMAT, "session": name,
@@ -279,7 +291,6 @@ def main(argv=None) -> int:
                                                   "they must be named: events are injected into each")
     p.add_argument("--copies", default="all", help="copies to make, comma-separated (default: all of the list)")
     p.add_argument("--spec", default="", help="JSON file {label: settings} in place of the built-in list")
-    p.add_argument("--trials", default="", help="one-based trials to inject, comma-separated (default: all)")
     p.add_argument("--keep_movie_trials", default="4,5", help="trials whose registered movies are kept")
     p.add_argument("--max_duration_s", type=float, default=0, help="use only the recording's first seconds")
     p.add_argument("--seed", type=int, default=20261130, help="the first copy's seed; each copy has its own")

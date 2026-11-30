@@ -38,12 +38,23 @@ STUB = textwrap.dedent('''
         assert a[1] == "--compensate-online" and a[2:] == ["--device", "cpu"]
         if os.environ.get("STUB_FAIL_REGISTER") == folder.name:
             sys.exit(4)
-        picked = folder / "trials.json"
-        moco_files(folder, json.loads(picked.read_text()) if picked.is_file() else TRIALS)
+        moco_files(folder, TRIALS)
     elif tool == "giant" and cmd == "export-f0-layout":
         assert a[1:] == ["--device", "cpu"]
-        for f in Path(a[0]).parent.glob("motion_correction/*_ALIGNMENTDATA.h5"):
-            f.with_name(f.name.replace("_ALIGNMENTDATA.h5", "_F0LAYOUT.h5")).write_bytes(b"x")
+        files = sorted(Path(a[0]).parent.glob("motion_correction/*_ALIGNMENTDATA.h5"))
+        how = os.environ.get("STUB_LAYOUT", "")
+        bad = [f for f in files if how == "partial" and "DMD2" in f.name]
+        for f in files:
+            if f not in bad:
+                f.with_name(f.name.replace("_ALIGNMENTDATA.h5", "_F0LAYOUT.h5")).write_bytes(b"x")
+                if how == "crash":  # killed after its first layout
+                    sys.exit(137)
+        if how == "silent":  # exit 1 without the command's summary
+            sys.exit(1)
+        print(f"giant export-f0-layout: {len(files) - len(bad)} of {len(files)} trials written or kept.")
+        for f in bad:
+            print(f"  failed: {f.with_name(f.name.replace('_ALIGNMENTDATA.h5', '_F0LAYOUT.h5'))}: ValueError('x')")
+        sys.exit(1 if bad else 0)
     elif tool == "injection" and cmd == "inject":
         table, out = Path(a[0]), Path(a[1])
         assert table.is_file() and (table.parent / "motion_correction").is_dir()  # the original, registered
@@ -52,8 +63,7 @@ STUB = textwrap.dedent('''
             sys.exit(3)
         (out / "raw").mkdir(parents=True)
         (out / "raw" / "rec.dat").write_bytes(b"x" * 1000)
-        trials = [int(t) for t in a[a.index("--trials") + 1:]] if "--trials" in a else list(TRIALS)
-        (out / "trials.json").write_text(json.dumps(trials))
+        assert "--trials" not in a  # every trial: a selection would renumber the copy's trials
         (out / "trial_table.h5").write_text("copy")
         (out / "injection_truth.h5").write_text(json.dumps({"args": a[2:]}))
     elif tool == "injection" and cmd == "compare":
@@ -63,8 +73,11 @@ STUB = textwrap.dedent('''
         copy, out = Path(a[0]), Path(a[1])
         assert "--expected" in a and json.loads((copy / "injection_truth.h5").read_text())["compared"]
         label, skip, crash = a[a.index("--label") + 1], os.environ.get("STUB_SKIP_TRIAL"), os.environ.get("STUB_CRASH")
+        dies_at = os.environ.get("STUB_DIES_AT_TRIAL")  # an uncaught error on this trial, after the ones before
         for f in sorted((copy / "motion_correction").glob("*_ALIGNMENTDATA.h5")):
             t, k = f.name.split("T")[1].split("DMD")[0], f.name.split("DMD")[1][0]
+            if t == dies_at:
+                sys.exit(1)
             if t == skip:  # as the command reports a trial it cannot export, exiting 1 at the end
                 print(f"[export-f0-injected] {label} path {k} trial {t} (original {t}): no valid pixels")
                 continue
@@ -118,9 +131,11 @@ def test_copies_of_a_recording(stubbed):
     for tail in ("_REGISTERED_DOWNSAMPLED-80Hz.h5", "_ALIGNMENTDATA.h5"):  # the held-out trials' only
         assert [f for f in moco if f.endswith(tail)] == [f"E1T{t}DMD{k}{tail}" for t in (4, 5) for k in (1, 2)]
     assert (sess / "orig" / "trial_table.h5").is_file()
+    assert "export-f0-layout" in (sess / "orig" / "orig.log").read_text()
     summary = json.loads((out / "summary.json").read_text())
     rep = summary["sessions"][0]
     assert [s["step"] for s in rep["orig"]["steps"]] == ["trial_table", "register", "layout"]
+    assert rep["orig"]["layouts"] == 10 and rep["orig"]["layout_failed"] == []
     assert rep["orig"]["files"] == {"statistics": 10, "layouts": 10, "alignment_kept": 4, "movies_kept": 4}
     # each copy: its trial files, truth, trial table, small registration files and the kept trials' movies
     for label, place in (("base", 0), ("dense", 5)):
@@ -150,20 +165,20 @@ def test_copies_of_a_recording(stubbed):
     assert record["kept_movie_trials"] == [4, 5] and record["giant_python_ref"] == "a673714"
 
 
-def test_a_failed_copy_and_the_trials(stubbed, monkeypatch, capsys):
+def test_a_failed_copy(stubbed, monkeypatch, capsys):
     data, out, scratch = stubbed
     monkeypatch.setenv("STUB_FAIL_COPY", "small")
     rc = run(data, out, "--copies", "small,busy", "--device", "cpu", "--scratch", str(scratch),
-             "--trials", "1,2,3", "--keep_movie_trials", "2")
+             "--keep_movie_trials", "2")
     assert rc == 1  # one copy failed; the other is made
     sess = out / "gfp_2026-02-24"
     small = json.loads((sess / "small" / "copy.json").read_text())
     assert small["error"].startswith("inject failed (exit 3)") and small["trial_files"] == 0
     assert "placement failed" in (sess / "small" / "copy.log").read_text()
     busy = json.loads((sess / "busy" / "copy.json").read_text())
-    assert "error" not in busy and busy["trial_files"] == 6 and busy["seed"] == 20261130 + 2
+    assert "error" not in busy and busy["trial_files"] == 10 and busy["seed"] == 20261130 + 2
     given = json.loads((sess / "busy" / "injection_truth.h5").read_text())["args"]
-    assert given[given.index("--trials") + 1:] == ["1", "2", "3"] and "--rate-hz 3.0" in " ".join(given)
+    assert "--trials" not in given and "--rate-hz 3.0" in " ".join(given)
     assert [f for f in _names(sess / "busy" / "motion_correction") if "_REGISTERED_" in f] == [
         "E1T2DMD1_REGISTERED_DOWNSAMPLED-80Hz.h5", "E1T2DMD2_REGISTERED_DOWNSAMPLED-80Hz.h5"]
     assert json.loads((sess / "stage_asset.json").read_text())["copies"] == ["busy"]
@@ -191,7 +206,22 @@ def test_the_original_must_register_and_the_choices(stubbed, monkeypatch, capsys
     assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 1
     rep = json.loads((out / "summary.json").read_text())["sessions"][0]
     assert "not registered" in rep["orig"]["error"] and rep["copies"] == []
+    # what the failed step printed stays in the results, though the work folder is gone
+    assert _names(out / "gfp_2026-02-24" / "orig") == ["orig.log"] and not list(scratch.iterdir())
+    assert "register" in (out / "gfp_2026-02-24" / "orig" / "orig.log").read_text()
     monkeypatch.delenv("STUB_FAIL_REGISTER")
+    # layouts: a crash or an exit without the command's report fails the original; reported trial-paths do not
+    for how in ("crash", "silent"):
+        monkeypatch.setenv("STUB_LAYOUT", how)
+        assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 1
+        rep = json.loads((out / "summary.json").read_text())["sessions"][0]
+        assert "layouts were not written" in rep["orig"]["error"] and rep["copies"] == []
+    monkeypatch.setenv("STUB_LAYOUT", "partial")
+    assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 0
+    rep = json.loads((out / "summary.json").read_text())["sessions"][0]
+    assert rep["orig"]["layouts"] == 5 and len(rep["orig"]["layout_failed"]) == 5 and "error" not in rep["orig"]
+    assert rep["orig"]["layout_failed"][0] == {"file": "E1T1DMD2_F0LAYOUT.h5", "error": "ValueError('x')"}
+    monkeypatch.delenv("STUB_LAYOUT")
     # a copy that is not in the list; a recording that is not attached
     assert run(data, out, "--copies", "base,nope", "--device", "cpu") == 1
     assert "no copy named nope" in capsys.readouterr().out
@@ -243,6 +273,14 @@ def test_a_skipped_trial_does_not_fail_the_copy(stubbed, monkeypatch, capsys):
         assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 1
         info = json.loads((out / "gfp_2026-02-24" / "base" / "copy.json").read_text())
         assert info["error"].startswith(f"export failed (exit {code})") and info["trial_files"] == 1
+    # a skipped trial and then an uncaught error on a later one: exit 1 as well, but not every trial-path is
+    # accounted for
+    monkeypatch.delenv("STUB_CRASH")
+    monkeypatch.setenv("STUB_SKIP_TRIAL", "2")
+    monkeypatch.setenv("STUB_DIES_AT_TRIAL", "4")
+    assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 1
+    info = json.loads((out / "gfp_2026-02-24" / "base" / "copy.json").read_text())
+    assert info["error"].startswith("export failed (exit 1)") and info["trial_files"] == 4 and len(info["skipped"]) == 2
     assert gc.export_trials("$ x export-f0-injected a b\n[export-f0-injected] c path 1 trial 3 (original 3): 10 "
                             "frames\n$ y export-f0-injected a b\n[export-f0-injected] c path 2 trial 1 (original "
                             "1): frames differ\n") == (0, [{"path": 2, "trial": 1, "reason": "frames differ"}])

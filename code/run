@@ -114,13 +114,13 @@
 #   ./run --mode gfp_copies --datasets <GFP recording>[,...]
 #         [--giant_python_ref a673714]
 #         [--copies all] [--gfp_spec /root/capsule/data/<asset>/copies.json]
-#         [--inject_trials ""] [--keep_movie_trials 4,5] [--gfp_seed 20261130]
+#         [--keep_movie_trials 4,5] [--gfp_seed 20261130]
 #   copies: names from the list in code/gfp_copies.py (base, sparse, busy,
 #   small, large, dense, dense_busy, small_busy), or of gfp_spec.
-#   inject_trials: trials to inject (default all; the loader holds trials
-#   out by --gfp_holdout). keep_movie_trials: trials whose registered movies
-#   and alignment files stay in the results, for
-#   tools/injection_invariance.py. Results in results/gfp_copies/<session>
+#   Every trial is injected (the loader holds trials out by --gfp_holdout).
+#   keep_movie_trials: trials whose registered movies and alignment files
+#   stay in the results, for tools/injection_invariance.py. Results in
+#   results/gfp_copies/<session>
 #   (see code/gfp_copies.py), one data asset per recording. The whole
 #   recording is used; max_duration_s does not apply. datasets must name
 #   the GFP recordings (events go into each one named).
@@ -158,7 +158,6 @@ layout_jobs=0  # layout: sessions side by side (0: CPUs // layout_threads)
 layout_threads=8  # layout: threads per session
 copies=all  # gfp_copies: which copies to make
 gfp_spec=""  # gfp_copies: a JSON file {label: settings} in place of the built-in list
-inject_trials=""  # gfp_copies: trials to inject (default all)
 keep_movie_trials=4,5  # gfp_copies: trials whose registered movies are kept
 gfp_seed=20261130  # gfp_copies: the first copy's seed
 
@@ -169,7 +168,7 @@ while [[ $# -gt 0 ]]; do
         *) shift; continue ;;
     esac
     case $name in
-        mode|giant_ref|max_duration_s|datasets|n_workers|export_workers|channels|keep_giant_outputs|compensate_online|save_tif|peak_method|wmf_peakth|stats|disk_gb|train_args|finetune_args|eval_args|predict_args|giant_python_ref|ckpt|keep_registered|ckpt_label|trial_paths|out_frames|asset_ids|f0_args|layout_jobs|layout_threads|copies|gfp_spec|inject_trials|keep_movie_trials|gfp_seed) printf -v "$name" '%s' "$value" ;;
+        mode|giant_ref|max_duration_s|datasets|n_workers|export_workers|channels|keep_giant_outputs|compensate_online|save_tif|peak_method|wmf_peakth|stats|disk_gb|train_args|finetune_args|eval_args|predict_args|giant_python_ref|ckpt|keep_registered|ckpt_label|trial_paths|out_frames|asset_ids|f0_args|layout_jobs|layout_threads|copies|gfp_spec|keep_movie_trials|gfp_seed) printf -v "$name" '%s' "$value" ;;
         *) echo "Ignoring unknown parameter --$name" ;;
     esac
 done
@@ -298,7 +297,7 @@ elif [[ "$mode" == "register" || "$mode" == "predict_registered" || "$mode" == "
         # the whole recording: max_duration_s (the export mode's limit) is not applied
         PYTHONPATH="$pypath" python3 -u "$CODE/gfp_copies.py" \
             "$DATA" "$RESULTS/gfp_copies" --datasets "$datasets" --copies "$copies" --spec "$gfp_spec" \
-            --trials "$inject_trials" --keep_movie_trials "$keep_movie_trials" --seed "$gfp_seed" \
+            --keep_movie_trials "$keep_movie_trials" --seed "$gfp_seed" \
             --scratch "$SCRATCH/gfp_copies" 2>&1 | tee "$RESULTS/logs/gfp_copies.log"
         status="${PIPESTATUS[0]}"
     elif [[ "$mode" == "register" ]]; then
