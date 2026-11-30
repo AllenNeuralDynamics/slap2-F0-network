@@ -126,7 +126,7 @@ def tissue_rate(image: np.ndarray, model: PhotonModel) -> np.ndarray:
 
 def render(engine: FrameEngine, model: PhotonModel, images: np.ndarray, origin: Sequence[int], courses=None,
            sources: Sequence[Source] = (), residual: Optional[np.ndarray] = None,
-           rng: Optional[np.random.Generator] = None) -> dict:
+           rng: Optional[np.random.Generator] = None, keep_samples: bool = False) -> dict:
     """The movies of one virtual trial.
 
     Parameters
@@ -153,6 +153,9 @@ def render(engine: FrameEngine, model: PhotonModel, images: np.ndarray, origin: 
         registration's motion where the samples look, while the frames are
         formed with the registration's motion alone.
     rng : numpy.random.Generator, optional
+    keep_samples : bool
+        Also return the raw samples of all photons, which the trial's
+        summary maps need (``trialmaps.gain_curves``).
 
     Returns
     -------
@@ -161,7 +164,9 @@ def render(engine: FrameEngine, model: PhotonModel, images: np.ndarray, origin: 
         cols)`` float32 in raw units (module docstring), NaN where the
         registered movie has no data; ``moved``: ``(frames,)`` bool, the
         frames with data; ``events_per_sample``: the baseline's and the
-        sources' mean photon events per sample.
+        sources' mean photon events per sample; with ``keep_samples``,
+        ``samples``: ``(photon slots, cycles)`` float32, the movie's raw
+        samples (``engine.photon_next`` pairs them).
     """
     rng = np.random.default_rng() if rng is None else rng
     motion = engine.line_motion(residual)
@@ -185,6 +190,8 @@ def render(engine: FrameEngine, model: PhotonModel, images: np.ndarray, origin: 
         out["movie"] = out["quiet"].copy()
         out["activity"] = np.where(np.isfinite(out["quiet"]), np.float32(0), np.float32(np.nan))
     out["events_per_sample"] = tuple(per_sample)
+    if keep_samples:
+        out["samples"] = samples
     return out
 
 

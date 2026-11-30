@@ -115,6 +115,10 @@ def test_render_gives_the_four_movies():
     np.testing.assert_array_equal(plain["movie"], plain["quiet"])
     assert np.nanmax(np.abs(plain["activity"])) == 0
     assert out["events_per_sample"][1] > 0 and plain["events_per_sample"][1] == 0
+    assert "samples" not in out
+    kept = render(eng, model, tissue[None], (r0, c0), [ramp], [src], rng=np.random.default_rng(3), keep_samples=True)
+    assert kept["samples"].shape == (eng.photon_slots.size, eng.n_cycles)
+    np.testing.assert_array_equal(eng.frames(kept["samples"]), out["movie"])  # the movie's own samples
     # truth: the expected samples of the baseline, background included, falling with the ramp
     rate = np.maximum(eng.tissue_series(tissue[None], (r0, c0), [ramp]), 0)
     np.testing.assert_allclose(out["truth"], eng.frames(model.expected(rate, eng.photon_next).astype(np.float32)),
