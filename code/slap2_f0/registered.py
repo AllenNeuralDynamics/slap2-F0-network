@@ -456,7 +456,8 @@ def run(args: argparse.Namespace) -> None:
 
 def add_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("moco_dir", help="GIAnT motion_correction folder")
-    p.add_argument("--ckpt", required=True)
+    p.add_argument("--ckpt", required=True,
+                   help="checkpoint file, or a released checkpoint by name (s7_ft, s6_ft: downloaded once, checked)")
     p.add_argument("--out", required=True)
     p.add_argument("--files", default="", help="comma-separated substrings of the movie names to include")
     p.add_argument("--channel", type=int, default=1, help="activity channel, 1-based (SiLo's activityChannel)")

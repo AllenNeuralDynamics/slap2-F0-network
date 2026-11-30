@@ -1,4 +1,4 @@
-"""Command line: ``slap2-f0 inspect|train|evaluate|predict|predict-registered|view|probe|bench|ceiling|simcheck|stats ...``."""
+"""Command line: ``slap2-f0 inspect|train|evaluate|predict|predict-registered|checkpoint|view|probe|bench|ceiling|simcheck|stats ...``."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import numpy as np
 
 from . import average as average_mod
 from . import ceiling as ceiling_mod
+from . import checkpoints as checkpoints_mod
 from . import gpu_bench as bench_mod
 from . import predict as predict_mod
 from . import registered as registered_mod
@@ -55,6 +56,10 @@ def main(argv=None) -> None:
                         help="network baselines for GIAnT's registered 80 Hz movies (*_BASELINE-80Hz.h5 for SiLo)")
     registered_mod.add_arguments(pg)
     pg.set_defaults(func=registered_mod.run)
+    pk = sub.add_parser("checkpoint", help="download a released checkpoint (s7_ft, s6_ft) once, check it, "
+                                           "and print its local path")
+    checkpoints_mod.add_arguments(pk)
+    pk.set_defaults(func=checkpoints_mod.run)
     pv = sub.add_parser("view", help="browser viewer of the training data (movie, GIAnT fit, target) or of "
                                       "predict output (baselines and residuals), frame by frame")
     view_mod.add_arguments(pv)
