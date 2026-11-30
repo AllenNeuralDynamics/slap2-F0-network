@@ -1376,9 +1376,13 @@ def evaluate_checkpoints(args) -> None:
         if not files:
             raise SystemExit("no trial has a statistics file under --regstats")
         groups = session_groups(files)
-    # the masks are read by real windows only: simulated kinds are scored whether the exports have them or not
+    # the masks are read by real windows only: simulated kinds are scored whether the exports have them or not.
+    # GFP recordings with injected events have none and need none (their target is exact, data.WindowDataset)
     if getattr(args, "activity_mask", False) and any(_base_kind(k) == "real" for k in args.kinds.split(",")):
-        print(check_activity_masks(files).replace("training files", "files"), flush=True)
+        exact = gfp_original_trials(files)
+        print(check_activity_masks([f for f in files if str(f) not in exact]).replace("training files", "files")
+              + (f"; {len(exact)} files of GFP recordings with injected events need none" if exact else ""),
+              flush=True)
     excess_report(groups, stats, out / "excess.csv")
     rows = []
     specs = []

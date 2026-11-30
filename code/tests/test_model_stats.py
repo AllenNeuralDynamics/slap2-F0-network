@@ -578,7 +578,7 @@ def test_training_with_the_encoder(tmp_path, capsys):
     import csv
 
     from slap2_f0.cli import main
-    from test_mixdata import MODEL, SESSIONS, make_data
+    from test_mixdata import GFP, MODEL, SESSIONS, make_data
 
     data, reg, lays, gfp = make_data(tmp_path)
     run = ["--shares", "real=0.5,virtual=0.25,gfp=0.25", "--regstats", str(reg), "--layouts", str(lays),
@@ -659,6 +659,14 @@ def test_training_with_the_encoder(tmp_path, capsys):
           "--pool_to_arms"])
     row = list(csv.DictReader(open(tmp_path / "probe" / "probe.csv")))[0]
     assert row["status"] == "ok" and row["stats_width"] == "8"
+    # GFP recordings with injected events have no masks and need none: scored with the sensor sessions
+    main(["evaluate", str(tmp_path), "--ckpt", f"enc={tmp_path / 'enc' / 'last.pt'}", "--out", str(tmp_path / "mixed"),
+          "--windows", "2", "--workers", "0", "--kinds", "real", "--regstats", str(reg), "--batch", "2",
+          "--real_edge_s", "0.5", "--activity_mask"])
+    log = capsys.readouterr().out
+    assert "activity masks: 4 files" in log and "5 files of GFP recordings with injected events need none" in log
+    sessions = {r["session"] for r in csv.DictReader(open(tmp_path / "mixed" / "eval.csv"))}
+    assert sessions == set(SESSIONS) | {GFP}
     # the masks are read by real windows only: without one, the simulated kinds are still scored
     with h5py.File(data / f"f0v3_{SESSIONS[0]}" / "f0_export" / "Path1" / "trial_001.h5", "r+") as f:
         del f["mask/activity"]
