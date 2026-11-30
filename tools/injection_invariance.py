@@ -34,11 +34,12 @@ no injected signal whatever the two widths.
 The truth file gives the sources' positions on the copy's grid and on the grid of the registration of the
 original that the injection was planned on. ORIG may be another registration of the original recording (one made
 with the copy's settings, say). Both registrations move the same raster, so the copy's grid lies against the
-original's by the difference of their frames' shifts; where that differs from the file's by more than GRID_TOL,
-the positions on the original's grid are taken as the copy's less the measured shift, and the trial's line says
-so. Windows placed by the file's positions on a registration they do not belong to sit a fraction of a pixel
-off the sources, which on a recording with fine structure moves a window's mean by several per cent: more than
-the injected activity.
+original's by the difference of their frames' shifts, and the sources' positions on the original's grid are the
+copy's less that shift. For the registration the injection was planned on this is the file's own shift; where it
+differs from the file's (by more than GRID_TOL), the trial's line says that ORIG is another registration.
+Alignment files without the motion leave only the file's positions. Windows placed by the file's positions on a
+registration they do not belong to sit a fraction of a pixel off the sources, which on a recording with fine
+structure moves a window's mean by several per cent: more than the injected activity.
 
 Intervals are 95% bootstrap intervals over sources (a source in a trial is one unit). The first and last 2 s of
 a trial and frames discarded for motion in either registration are left out; a frame counts for a window only
@@ -69,10 +70,10 @@ CONTROL_GAP = 2.0
 columns, either side)."""
 MIN_FRAMES = 0.8
 """Share of the kept frames in which a window must be observed whole."""
-GRID_TOL = 0.1
-"""The largest difference (px, along the rows or the columns) between the copy's grid shift in the truth file
-and the one the two registrations' motion shows at which the file's positions on the original's grid are
-used."""
+GRID_TOL = 0.01
+"""The difference (px, along the rows or the columns) between the copy's grid shift in the truth file and the
+one the two registrations' motion shows above which the original is taken to be another registration than the
+one the file's positions are on (for that one the two agree to 0.001 px)."""
 SIZE_BINS = (0.0, 0.5, 1.0, 2.0, 4.0, 8.0, np.inf)
 """Edges of the classes of a source's injected activity (% of the original) for the leak by size."""
 MIN_BIN = 3
@@ -367,11 +368,10 @@ def run(models: list, inj: Path, copy: str, orig: str, trials=None, epoch: str =
                 continue
             seen = measured_shift(inj / orig, inj / copy, stem)
             placed[stem], note = "file", ""
-            if seen is not None and np.abs(seen - cs).max() > GRID_TOL:
-                # the file's positions on the original's grid are those of another registration of it
-                note = (f"; the truth file's positions are not on this registration of the original (it gives the "
-                        f"copy's grid as shifted by ({cs[0]:+.2f}, {cs[1]:+.2f}) px): the copy's positions less "
-                        f"the shift that the two registrations' motion shows are used")
+            if seen is not None:  # the two registrations' own motion places the original's windows
+                if np.abs(seen - cs).max() > GRID_TOL:
+                    note = (f"; the truth file's positions are on another registration of the original (it gives "
+                            f"the copy's grid as shifted by ({cs[0]:+.2f}, {cs[1]:+.2f}) px)")
                 pos_o, cs, placed[stem] = pos_c - seen, seen, "motion"
             shifts[stem] = [float(v) for v in cs]
             so, sc = grid_shape(files[models[0][0], orig]), grid_shape(files[models[0][0], copy])

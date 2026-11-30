@@ -3344,20 +3344,42 @@ A recording and its copy with injected events (GIAnT-Python's injection tool, wi
 
 - **Windows on each grid.** The copy's registration re-anchors by up to about a pixel, so pixel-by-pixel differences work only on trials where the two registrations coincide (`tools/gfp_check.py` refuses the others). Here the movie, the baseline and the predicted variance are averaged over a Gaussian window (the injected footprint's width, 1.33 px) centred on each source's position on each registration's own grid, from the truth file; nothing is resampled.
 - **Scores.** *Leak*: the baseline's change over the injected activity, summed over sources (0 = none; negative = the baseline of the copy is lower). *Following*: the within-source slope of the baseline's change on the injected activity, 8-frame means. *Noise*: the copy's predicted variance over the original's in the frames with events and in quiet frames, beside what a variance that grows with the events' photons would give (files with `sd`). *Controls*: the same windows 12 px from the sources, where nothing is injected: what the two registrations' difference and the noise leave. With `--truth` (a recording without activity) both baselines against the original movie, at the sources and at the controls. 95% bootstrap intervals over sources.
-- **Checked on a synthetic recording** with grids shifted by (0.4, -0.7) and (-1.3, 1.0) px: a leak of 0.20, a following of 0.10, a baseline 3% low and both kinds of noise estimate are recovered (leak within 0.03, following within 0.01).
+- **Which registration of the original.** The truth file's positions on the original's grid are those of the registration the injection was planned on. Given another registration of the original, windows placed by them sit a fraction of a pixel off the sources, and on a recording with fine structure that moves a window's mean by several per cent, more than the injected activity: 780125 scored that way showed controls off by up to 5% and a leak of 0.63, and even 0.04 px left 0.27% at one trial-path's controls. Both registrations move the same raster, so the copy's grid lies against the original's by the difference of their frames' shifts (the median over frames). The tool places the original's windows at the copy's positions less that shift whenever the alignment files hold the motion. For the registration the injection was planned on this is the file's own shift to 0.001 px (GFP 847983, all ten trial-paths); where the two differ by more than 0.01 px the trial's line says that the original is another registration. `positions` in the report says which was used (`motion`, or `file` without the motion).
+- **Leak by size.** The pooled leak hides a dependence on the events' size, so the leak is also given over the sources in fixed classes of their injected activity (% of the original: 0-0.5, 0.5-1, 1-2, 2-4, 4-8, above 8), with the number of sources in each; the classes compare across recordings, the thirds do not.
+- **Checked on a synthetic recording** with grids shifted by (0.4, -0.7) and (-1.3, 1.0) px: a leak of 0.20, a following of 0.10, a baseline 3% low and both kinds of noise estimate are recovered (leak within 0.03, following within 0.01); also with a truth file whose positions belong to another registration of the original, which without the motion in the alignment files gives a wrong leak.
 
-**GFP 847983, all five trials, both paths** (546 source-trials, 4.7% injected; baselines of 2026-11-26):
+**GFP 847983, all five trials, both paths** (546 source-trials, 4.7% injected; s6_ft with the noise SD, computed 2026-11-29; the others' baselines of 2026-11-26):
 
 | | s6_ft | s4_deep2 | s4_ctrl |
 |---|---|---|---|
 | leak | -0.107 [-0.141, -0.071] | -0.319 [-0.359, -0.276] | -0.325 [-0.366, -0.282] |
 | following | +0.004 | +0.003 | +0.003 |
-| baseline below the truth at the sources, original / copy | 2.2% / 2.8% | 2.8% / 4.3% | 2.9% / 4.5% |
-| baseline below the truth at the controls, original / copy | 2.5% / 2.5% | 3.0% / 3.0% | 3.1% / 3.1% |
+| baseline below the truth at the sources, original / copy | 2.2% / 2.7% | 2.8% / 4.3% | 2.9% / 4.5% |
+| baseline below the truth at the controls, original / copy | 2.5% / 2.5% | 3.1% / 3.0% | 3.1% / 3.1% |
+| predicted variance, copy / original, event frames (photons would give 1.96) | 1.17 | | |
+| predicted variance, copy / original, quiet frames | 1.16 | | |
 
 - These agree with the single-trial check of 2026-11-26 (all models 2-4% low; the baseline of the copy lower by 11-33% of the injected activity, not higher).
-- **Held-out trials 4 and 5 alone** (218 source-trials): s6_ft leak -0.096 [-0.147, -0.040], baseline 2.2% low at the sources and 2.5% at the controls. These are the trials a network trained on trials 1-3 and 6-7 is scored on.
-- **The grid shift.** On the seven trial-paths whose registrations coincide the controls show 0.00-0.04% of the baseline as injected; on the three shifted by 1.1-1.4 px, 0.10-0.19%, against 4-6% injected at the sources. The leak of a shifted trial-path is therefore good to about 0.03; pooled over trial-paths the control residual is 0.02%.
+- **Held-out trials 4 and 5 alone** (218 source-trials): s6_ft leak -0.096 [-0.147, -0.040], baseline 2.2% low at the sources and 2.5% at the controls, variance ratios 1.17 and 1.16. These are the trials a network trained on trials 1-3 and 6-7 is scored on.
+- **The grid shift.** On the seven trial-paths whose registrations coincide the controls show 0.00-0.03% of the baseline as injected; on the three shifted by 1.3-1.6 px, 0.10-0.14%, against 3.8-6.2% injected at the sources. Pooled over trial-paths the control residual is 0.02%.
+- **The noise estimate** does not follow the events frame by frame (1.17 in the frames with events, where the photons double), but it is 16% higher over the whole trial at a source with injected events: it reads the events as spread. A variance target without events should bring both ratios to 1.
+
+**Sensor recording 780125, five trials, both paths** (371 source-trials; injected with the GFP copy's settings: six size classes from 0.25 to 8 at 1 Hz, 24 ms decay; registered without online compensation; s6_ft): pooled leak +0.40 [+0.34, +0.46]; controls 0.01% injected and 0.01% baseline change; following +0.003; variance ratios 1.02 and 1.02 (photons 1.19). The leak differs by path: 0.69-0.73 on each of path 1's five trials, where the events are 0.4-0.7% of the baseline, and 0.00-0.10 on path 2's, where they are 4-5.5%.
+
+**The leak falls with the events' size relative to the baseline, on both recordings:**
+
+| injected activity, % of the original | 0-0.5 | 0.5-1 | 1-2 | 2-4 | 4-8 | above 8 |
+|---|---|---|---|---|---|---|
+| 780125, s6_ft (sources) | +1.00 (79) | +0.91 (21) | +0.86 (34) | +0.73 (44) | +0.23 (83) | -0.16 (110) |
+| GFP 847983, s6_ft (sources) | | +0.83 (6) | +0.59 (39) | +0.22 (121) | -0.24 (203) | -0.27 (175) |
+| GFP 847983, s4_deep2 | | +0.80 | +0.53 | +0.07 | -0.50 | -0.50 |
+| GFP 847983, s4_ctrl | | +0.80 | +0.51 | +0.05 | -0.51 | -0.49 |
+
+- Activity that adds less than about 2% to a source's mean is taken into the baseline almost whole; above 4-8% the baseline of the copy is lower than the original's (by 16-27% of the injected activity for s6_ft, 50% for the S4 models). A pooled leak near zero is the sum of the two.
+- The size here is the events' mean over the trial at the source (1 Hz, 24 ms decay: a mean of 1% is events that average about 40% of the baseline at their peak, before the frames' smoothing). Every source gets the same events, so the small classes are the bright sources, not rare events.
+- The two recordings differ in the 2-8% classes (780125 +0.73 and +0.23; GFP +0.22 and -0.24). Whether that is the sensor's own activity, the brightness, or the registration (780125 was not compensated) is not known from one recording of each.
+- The held-out GFP trials 4 and 5 alone show the same course for s6_ft (+0.78, +0.54, +0.26, -0.23, -0.27 from 0.5-1% up; 4, 15, 48, 82 and 68 sources).
+- This is the indirect test for the next version's arms on held-out mice: the leak by size class, the controls as the check on the placement.
 
 ### `tools/quiet_calibration.py`
 

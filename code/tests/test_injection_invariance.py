@@ -99,7 +99,10 @@ def test_scores_are_recovered_on_shifted_grids(tmp_path, shift):
     out = tool.run([("m", root)], inj_dir, "copy", "orig", truth=True, dmds=(1,), log=lambda *a: None)
     got = out["models"]["m"]["pooled"]
     assert got["sources"] == 6 and got["controls"] >= 8
-    assert out["copy_shift_rc"]["E1T1DMD1"] == list(map(float, shift)) and out["positions"]["E1T1DMD1"] == "file"
+    lines = []
+    assert tool.run([("m", root)], inj_dir, "copy", "orig", dmds=(1,), log=lines.append)["positions"] == {
+        "E1T1DMD1": "motion"} and "another registration" not in lines[0]  # the file's own registration
+    assert np.abs(np.array(out["copy_shift_rc"]["E1T1DMD1"]) - shift).max() < 0.005
     assert abs(got["leak"] - LEAK) < 0.03 and abs(got["following"] - FOLLOW) < 0.01
     lo, hi = out["models"]["m"]["interval"]["leak"]
     assert lo < got["leak"] < hi and hi - lo < 0.2
@@ -138,14 +141,15 @@ def test_positions_on_another_registration_of_the_original(tmp_path, shift):
     inj_dir, root, _ = make(tmp_path / "a", shift, said=said)
     out = tool.run([("m", root)], inj_dir, "copy", "orig", truth=True, dmds=(1,), log=lines.append)
     got = out["models"]["m"]["pooled"]
-    assert out["positions"]["E1T1DMD1"] == "motion" and "not on this registration" in lines[0]
+    assert out["positions"]["E1T1DMD1"] == "motion" and "another registration" in lines[0]
     assert np.abs(np.array(out["copy_shift_rc"]["E1T1DMD1"]) - shift).max() < 0.01
     assert got["sources"] == 6 and abs(got["leak"] - LEAK) < 0.03 and abs(got["following"] - FOLLOW) < 0.01
     assert abs(got["control injected %"]) < 0.1 and abs(got["bias at sources, original %"] - 100 * LOW) < 0.1
-    # the same file read against the registration it was planned on: its own positions
+    # the same file read against the registration it was planned on: nothing to say
+    lines = []
     inj_dir, root, _ = make(tmp_path / "b", said, said=said)
-    ours = tool.run([("m", root)], inj_dir, "copy", "orig", truth=True, dmds=(1,), log=lambda *a: None)
-    assert ours["positions"]["E1T1DMD1"] == "file" and abs(ours["models"]["m"]["pooled"]["leak"] - LEAK) < 0.03
+    ours = tool.run([("m", root)], inj_dir, "copy", "orig", truth=True, dmds=(1,), log=lines.append)
+    assert "another registration" not in lines[0] and abs(ours["models"]["m"]["pooled"]["leak"] - LEAK) < 0.03
     # alignment files without the motion: nothing to check the file against
     inj_dir, root, _ = make(tmp_path / "c", shift, said=said, motion=False)
     blind = tool.run([("m", root)], inj_dir, "copy", "orig", truth=True, dmds=(1,), log=lambda *a: None)
