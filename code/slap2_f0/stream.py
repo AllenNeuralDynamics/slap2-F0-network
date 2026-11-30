@@ -104,10 +104,17 @@ def check_supported(cfg, wcfg) -> None:
     - half-plane branches reaching further in time than the window (their
       inputs would then be clipped at the window's edge, as the streams do not);
     - a statistics encoder (``stats_width``): the streams do not carry the
-      trial's maps yet."""
+      trial's maps yet;
+    - the normalised movie channels, the weighted pooling and the pooled
+      inputs of the temporal branches (``norm_channels``, ``pool_weights``,
+      ``pool_to_arms``): the streams do not compute them yet."""
     if getattr(cfg, "stats_width", 0):
         raise ValueError("the stream engine does not pass the trial's maps yet: a checkpoint with a statistics "
                          "encoder (stats_width) cannot be streamed")
+    later = [k for k in ("norm_channels", "pool_weights", "pool_to_arms") if getattr(cfg, k, 0)]
+    if later:
+        raise ValueError(f"the stream engine does not compute {', '.join(later)} yet: this checkpoint cannot be "
+                         "streamed")
     if cfg.varfac_norm != "trial":
         raise ValueError("the stream engine needs a checkpoint with varfac_norm 'trial' (after v6)")
     if cfg.spatial_factor > 2:

@@ -75,6 +75,39 @@ encoder's reach, rounded up to a whole number of half-resolution cells
 (``ModelConfig.stats_halo``), so that the cells group the same pixels as in
 a window without the encoder.
 
+**Normalised movie channels** (``norm_channels``): every branch also gets the
+movie's deviation from the mean image as a fraction of the mean image, and
+in units of the photon noise of a frame value at that pixel (gain x mean
+image x the pixel's variance factor), so that its first layer sees the
+same numbers at a dim and at a bright pixel. Both are functions of the
+frame itself and of whole-trial maps; the first layers' new columns start
+at 0.
+
+**Weighted same-frame pooling** (``pool_weights`` = K, box model with a
+statistics encoder): K more sets of the pooled same-frame features, in
+which every surround pixel counts with a positive weight that a 1 x 1 layer
+makes from its context, sum(w (movie - mean image)) / sum(w mean image).
+The network can then pool over the surround's quiet pixels only, so that
+synchronous activity of neighbours does not read as a brightness change.
+The weights start near 1 (the unweighted features), each weighting with
+its own small random layer: K identical weightings would receive identical
+gradients and stay copies of one another. The fusion's new columns start
+at 0, so the output of a loaded checkpoint is unchanged.
+
+**Same-frame estimate in the temporal branches** (``pool_to_arms``, box
+model): the pooled same-frame deviation of every frame of the window
+(``pooled_frames``: the surround of each pixel at ``arm_scales``,
+unweighted and with each of the ``pool_weights`` weightings) is an input
+of the past and the future branch. A context frame's deviation can then be
+read against what its surround did in that frame: a local event stands
+out, a shared brightness change does not. A pooled value at a frame
+depends on that frame only, so the past branch still sees frames before the
+gap only; the half-plane branches do not get these channels (a neighbour's
+surround holds the pixel itself in the output frame). The weightings are
+taken as they are (no gradient through these inputs; the weights learn
+through the fusion's weighted features), and the first layers' new columns
+start at 0.
+
 Outputs, in units of the trial scale (see ``io.TrialFile.scale``):
     mu      baseline = base * exp(correction), where base = mean image +
             mix * (window mean - mean image); correction and mix start at 0,
@@ -101,6 +134,7 @@ N_INPUTS = 5  # movie, valid flag, mean image, variance factor, log variance rat
 N_FEATS = 6  # output-frame features for the fusion layers (SlabBlindSpotNet._features)
 N_EDGE = 6  # edge features (edge_features)
 N_STATS = 10  # channels of the statistics encoder's input (make_stats)
+SOFTPLUS_ONE = math.log(math.e - 1)  # softplus(SOFTPLUS_ONE) = 1: where the pooling weights start
 STATS_REACH = 3  # pixels of maps around a pixel that its context reads (StatsEncoder)
 
 
@@ -185,6 +219,42 @@ class ModelConfig:
     # 0 = none. The model then needs ``stats`` (``make_stats``) with every input
     stats_width: int = 0
     n_stats: int = N_STATS
+    # every branch also reads the movie's deviation from the mean image as a fraction of it and in photon-noise
+    # units (``normalised_channels``); the first layers' new columns start at 0 when a checkpoint is loaded
+    norm_channels: bool = False
+    # weighted same-frame pooling: this many weightings of the surround, each from the statistics encoder's
+    # context (box model with stats_width > 0); 0 = none
+    pool_weights: int = 0
+    # the same-frame estimate of every frame as input of the past and future branches (box model): the pooled
+    # deviation at arm_scales (half-widths, 0 = the whole window), unweighted and with each weighting
+    pool_to_arms: bool = False
+    arm_scales: list[int] = field(default_factory=lambda: [16, 0])
+
+    @property
+    def n_pool_weighted(self) -> int:
+        return self.n_pool * self.pool_weights
+
+    @property
+    def n_arm_pool(self) -> int:
+        """Pooled same-frame channels of the past and future branches."""
+        return (1 + self.pool_weights) * len(self.arm_scales) if self.pool_to_arms else 0
+
+    @property
+    def branch_inputs(self) -> int:
+        """Input channels of the half-plane branches' first layers; the past
+        and future branches have ``n_arm_pool`` more."""
+        return self.n_inputs + (2 if self.norm_channels else 0)
+
+    def branch_input_parts(self, temporal: bool) -> list[tuple[str, int]]:
+        """The input channels of a branch's first layer, in order: (name,
+        count), counts of 0 for parts the model does not have; ``temporal``:
+        the past and future branches (else a half-plane branch).
+        ``train.load_compatible`` matches a checkpoint's columns to a model
+        with more parts by these names, so an option added later does not
+        shift the columns of one the checkpoint already has."""
+        n = len(self.arm_scales) if self.pool_to_arms and temporal else 0
+        return [("inputs", self.n_inputs), ("normalised", 2 if self.norm_channels else 0),
+                ("pooled", n), ("pooled_weighted", n * self.pool_weights)]
 
     @property
     def spatial_factor(self) -> int:
@@ -267,7 +337,8 @@ class ModelConfig:
         box = self.box
         return [("past", self.width), ("future", self.width), ("window", N_FEATS),
                 ("half_planes", 4 * self.hp_width if box else 0), ("pooled", self.n_pool),
-                ("motion", self.n_motion), ("edge", self.n_edge), ("stats", self.stats_width)]
+                ("motion", self.n_motion), ("edge", self.n_edge), ("stats", self.stats_width),
+                ("pooled_weighted", self.n_pool_weighted)]
 
 
 def _residual(x: torch.Tensor, alpha: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
@@ -410,7 +481,7 @@ class CausalBranch(nn.Module):
         super().__init__()
         self.cfg = cfg
         w, s_dils, f = cfg.width, cfg.spatial_dilations, cfg.spatial_factor
-        self.inp = nn.Conv3d(cfg.n_inputs, w, 1)
+        self.inp = nn.Conv3d(cfg.branch_inputs + cfg.n_arm_pool, w, 1)
         blocks = [CausalBlock(w, d, s_dils[min(i, len(s_dils) - 1)], cfg.spatial_kernel,
                               _pointwise(w, cfg, cfg.branch_mlp))
                   for i, d in enumerate(cfg.temporal_dilations)]
@@ -483,7 +554,7 @@ class HalfPlaneBranch(nn.Module):
         super().__init__()
         self.cfg = cfg
         w = cfg.hp_width
-        self.inp = nn.Conv3d(cfg.n_inputs, w, 1)
+        self.inp = nn.Conv3d(cfg.branch_inputs, w, 1)
         blocks = [HalfPlaneBlock(w, td, sd, _pointwise(w, cfg, cfg.branch_mlp))
                   for td, sd in zip(cfg.hp_temporal_dilations, cfg.hp_spatial_dilations)]
         nf = min(cfg.hp_full_res_blocks, len(blocks))
@@ -523,16 +594,27 @@ def _box_sums(a: torch.Tensor, half: int) -> torch.Tensor:
     return I[:, r1][:, :, c1] - I[:, r0][:, :, c1] - I[:, r1][:, :, c0] + I[:, r0][:, :, c0]
 
 
-def pooled_features(x: torch.Tensor, t0: int, t1: int, radius: int, scales: list[int]) -> torch.Tensor:
+def pooled_features(x: torch.Tensor, t0: int, t1: int, radius: int, scales: list[int],
+                    weights: torch.Tensor | None = None) -> torch.Tensor:
     """Same-frame fractional deviation of the movie from the mean image over
     squares around each pixel minus its box (|dr|, |dc| <= radius), for frames
     t0..t1-1: (B, 2 * len(scales), t1 - t0, H, W), the single frame and the
-    mean of frames t-3..t+4, each clamped to +-1. x as from ``make_inputs``."""
-    B, _, T, H, W = x.shape
+    mean of frames t-3..t+4, each clamped to +-1. x as from ``make_inputs``.
+    With ``weights`` (B, K, H, W), positive and constant in time, every
+    surround pixel counts with its weight, sum(w (movie - mean image)) /
+    sum(w mean image), once per weighting: (B, K * 2 * len(scales), t1 - t0,
+    H, W), the weightings one after the other."""
+    B0, _, T, H, W = x.shape
     a, b = max(0, t0 - 3), min(T, t1 + 4)
     m, v, mi = x[:, 0, a:b].float(), x[:, 1, a:b].float(), x[:, 2, a:b].float()
-    num = (v * (m - mi)).reshape(-1, H, W)
-    den = (v * mi.clamp_min(0)).reshape(-1, H, W)
+    num, den = v * (m - mi), v * mi.clamp_min(0)
+    K = 1
+    if weights is not None:
+        K = weights.shape[1]
+        w = weights.float()[:, :, None]  # (B, K, 1, H, W)
+        num, den = num[:, None] * w, den[:, None] * w
+    B = B0 * K
+    num, den = num.reshape(-1, H, W), den.reshape(-1, H, W)
     bn, bd = _box_sums(num, radius), _box_sums(den, radius)
     out = []
     for s in scales:
@@ -547,7 +629,38 @@ def pooled_features(x: torch.Tensor, t0: int, t1: int, radius: int, scales: list
         n8, d8 = cn[:, hi] - cn[:, lo], cd[:, hi] - cd[:, lo]
         r8 = torch.where(d8 > 1e-6, n8 / d8.clamp_min(1e-6), torch.zeros_like(n8))
         out += [r1[:, t0 - a: t1 - a].clamp(-1, 1), r8.clamp(-1, 1)]
-    return torch.stack(out, 1)
+    return torch.stack(out, 1).reshape(B0, K * len(out), t1 - t0, H, W)
+
+
+def pooled_frames(x: torch.Tensor, radius: int, scales: list[int], weights: torch.Tensor | None = None,
+                  chunk: int = 128) -> torch.Tensor:
+    """The single-frame pooled deviation of ``pooled_features`` for every
+    frame of the window: (B, (1 + K) * len(scales), T, H, W), the unweighted
+    one first, then the K weightings of ``weights`` (B, K, H, W), each at
+    every scale; clamped to +-1, 0 where the surround has no data. Frames
+    are done ``chunk`` at a time (memory)."""
+    B, _, T, H, W = x.shape
+    w = None
+    if weights is not None:
+        w = torch.cat([torch.ones_like(weights[:, :1]), weights], 1).float()[:, :, None]  # (B, 1 + K, 1, H, W)
+    out = []
+    for a in range(0, T, chunk):
+        b = min(T, a + chunk)
+        m, v, mi = x[:, 0, a:b].float(), x[:, 1, a:b].float(), x[:, 2, a:b].float()
+        num, den = (v * (m - mi))[:, None], (v * mi.clamp_min(0))[:, None]  # (B, 1, frames, H, W)
+        if w is not None:
+            num, den = num * w, den * w
+        n = num.shape[1]
+        num, den = num.reshape(-1, H, W), den.reshape(-1, H, W)
+        bn, bd = _box_sums(num, radius), _box_sums(den, radius)
+        parts = []
+        for sc in scales:
+            half = sc if sc > 0 else max(H, W)
+            sn, sd = _box_sums(num, half) - bn, _box_sums(den, half) - bd
+            r = torch.where(sd > 1e-6, sn / sd.clamp_min(1e-6), torch.zeros_like(sn)).clamp(-1, 1)
+            parts.append(r.view(B, n, b - a, H, W))
+        out.append(torch.stack(parts, 2).reshape(B, n * len(scales), b - a, H, W))
+    return torch.cat(out, 2)
 
 
 def mean_image_derivs(mi: torch.Tensor) -> torch.Tensor:
@@ -711,6 +824,20 @@ class SlabBlindSpotNet(nn.Module):
         sw = self.cfg.stats_width
         self.stats = StatsEncoder(self.cfg.n_stats, sw) if sw else None
         self.fuse_mod = Modulation(sw, w, self.cfg.fuse_blocks) if sw and self.cfg.fuse_blocks else None
+        # weighted same-frame pooling (pool_weights): the surround pixels' weights from their context, 1 at the start
+        if self.cfg.pool_to_arms and not self.cfg.box:
+            raise ValueError("pool_to_arms needs the box model (box_radius >= 0): the pooled surround leaves "
+                             "the box out")
+        self.pool_w = None
+        if self.cfg.pool_weights:
+            if not (self.cfg.box and sw):
+                raise ValueError("pool_weights needs the box model (box_radius >= 0) and the statistics encoder "
+                                 "(stats_width > 0)")
+            self.pool_w = nn.Conv2d(sw, self.cfg.pool_weights, 1)
+            # small and different per weighting (weights within a few percent of 1): from equal layers the
+            # weightings would get equal gradients and never part
+            nn.init.normal_(self.pool_w.weight, std=0.05 / math.sqrt(sw))
+            nn.init.zeros_(self.pool_w.bias)
         self.head_mu = nn.Conv3d(w, 1, 1)
         self.head_mix = nn.Conv3d(w, 1, 1)
         self.head_var = nn.Conv3d(w, 1, 1)
@@ -786,29 +913,44 @@ class SlabBlindSpotNet(nn.Module):
             if stats is None:
                 raise ValueError("this model reads the trial's maps (stats_width): pass stats (make_stats)")
             ctx = self.stats(stats.to(self.stats.inp.weight.dtype))
-        hp = self.past(x, ctx)
+        xb = x  # what the branches read
+        if self.cfg.norm_channels:
+            xb = torch.cat([x, normalised_channels(x, g / s).to(x.dtype)], 1)
+        wk = None  # the weightings of the same-frame pooling: the surround pixels' weights from their context
+        if self.pool_w is not None:
+            wk = F.softplus(self.pool_w(ctx).float() + SOFTPLUS_ONE)
+        xa = xb  # what the past and future branches read
+        if self.cfg.pool_to_arms:
+            with torch.no_grad():  # the weightings as they are: they learn through the fusion's features
+                pooled = pooled_frames(x, self.cfg.box_radius, self.cfg.arm_scales, wk)
+            xa = torch.cat([xb, pooled.to(x.dtype)], 1)
+        hp = self.past(xa, ctx)
         if sel is not None:  # crop each branch as soon as it is done (memory)
             hp = hp[sel]
-        hf = self.future(x.flip(2), ctx)
+        hf = self.future(xa.flip(2), ctx)
+        del xa
         if sel is not None:  # crop in flipped time, then flip only the cropped part
             ta, tb, _ = region[0].indices(T)
             hf = hf[(slice(None), slice(None), slice(T - tb, T - ta)) + tuple(region[1:])]
         hf = hf.flip(2)
         wm, wv, n = blind_window_stats(x[:, 0], x[:, 1], self.cfg.gap, self.cfg.window_reach)
-        extra = []
+        extra, pooled_w = [], None
         if self.cfg.box:  # box blind spot: same-frame context outside the box
             t0 = 0 if region is None or region[0].start is None else region[0].start
             t1 = T if region is None or region[0].stop is None else region[0].stop
             R = self.cfg.hp_temporal_reach
             a, b = max(0, t0 - R), min(T, t1 + R)
-            hh = self._half_planes(x[:, :, a:b], ctx)[:, :, t0 - a: t1 - a]
+            hh = self._half_planes(xb[:, :, a:b], ctx)[:, :, t0 - a: t1 - a]
             pf = pooled_features(x, t0, t1, self.cfg.box_radius, self.cfg.pool_scales)
             extra = [hh, pf]
             if self.cfg.motion_features:  # order: ModelConfig.fusion_inputs
                 extra.append(motion_features(x, t0, t1, self.cfg.box_radius, self.cfg.pool_scales))
+            if wk is not None:  # the surround weighted by its pixels' statistics
+                pooled_w = pooled_features(x, t0, t1, self.cfg.box_radius, self.cfg.pool_scales, weights=wk)
             if region is not None:
                 sp = (slice(None), slice(None), slice(None)) + tuple(region[1:])
                 extra = [e[sp] for e in extra]
+                pooled_w = None if pooled_w is None else pooled_w[sp]
             extra = [e.to(hh.dtype) for e in extra]
         edge = gates = None
         if self.cfg.edge_features:
@@ -823,7 +965,7 @@ class SlabBlindSpotNet(nn.Module):
             if ctx is not None:
                 ctx = ctx[(slice(None), slice(None)) + tuple(region[1:])]
         return {"hp": hp, "hf": hf, "wm": wm, "wv": wv, "n": n, "extra": extra, "edge": edge, "gates": gates,
-                "x": x, "s": s, "g": g, "ctx": ctx}
+                "x": x, "s": s, "g": g, "ctx": ctx, "pooled_w": pooled_w}
 
     def head(self, p: dict, aux: bool = False):
         """mu and var (and with aux the window mean, base and mix) from ``parts``."""
@@ -833,6 +975,8 @@ class SlabBlindSpotNet(nn.Module):
         edge = [] if p.get("edge") is None else [p["edge"]]
         ctx = p.get("ctx")  # the statistics encoder's context at the region's pixels, the same at every frame
         tail = [] if ctx is None else [ctx.unsqueeze(2).expand(-1, -1, hp.shape[2], -1, -1)]
+        if p.get("pooled_w") is not None:
+            tail.append(p["pooled_w"])
         # in the order of ModelConfig.fusion_inputs (load_compatible matches columns by it)
         h = self.fuse(torch.cat([hp, hf, feats] + [e.to(hp.dtype) for e in extra + edge + tail], 1))
         for i, b in enumerate(self.fuse_more or ()):
@@ -903,6 +1047,23 @@ def make_inputs(movie: torch.Tensor, mean_image: torch.Tensor, varfac: torch.Ten
         ratio = var_map / (g.view(-1, 1, 1) * mean_image.clamp_min(1e-3))
         vr = torch.nan_to_num(torch.log(ratio.clamp_min(1e-3)), nan=0.0).clamp(-3, 5)
     return torch.stack([m, valid.float()] + [a.unsqueeze(1).expand(-1, T, -1, -1) for a in (mi, vf, vr)], 1)
+
+
+def normalised_channels(x: torch.Tensor, gs: torch.Tensor) -> torch.Tensor:
+    """Two movie channels that read alike at a dim and a bright pixel, from
+    the inputs ``x`` (``make_inputs``) and the gain in scale units ``gs``
+    (B,): the deviation of the movie from the mean image as a fraction of
+    the mean image, and in units of the photon noise of a frame value at
+    the pixel, sqrt(gs x mean image x variance factor). (B, 2, T, H, W), 0
+    where there is no data, clamped to +-20. The deviation is from the mean
+    image itself, so a frame at its mean reads 0 at any brightness; only
+    the denominators floor the mean image, at 0.01 of the trial scale,
+    below which the fraction says little."""
+    m, v, mi = x[:, 0].float(), x[:, 1].float(), x[:, 2].float()
+    dev = v * (m - mi)
+    floor = mi.clamp_min(1e-2)
+    sd = torch.sqrt(gs.float().view(-1, 1, 1, 1).clamp_min(1e-6) * floor * torch.exp(x[:, 3].float()))
+    return torch.stack([(dev / floor).clamp(-20, 20), (dev / sd).clamp(-20, 20)], 1)
 
 
 def make_stats(mean_image: torch.Tensor, scale: torch.Tensor, gain: torch.Tensor, slow_rel: torch.Tensor,

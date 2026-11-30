@@ -753,6 +753,9 @@ def _model_config(args) -> ModelConfig:
     mcfg.fuse_blocks = getattr(args, "fuse_blocks", 0)
     mcfg.pointwise_init = getattr(args, "pointwise_init", "rezero")
     mcfg.stats_width = getattr(args, "stats_width", 0)
+    mcfg.norm_channels = getattr(args, "norm_channels", False)
+    mcfg.pool_weights = getattr(args, "pool_weights", 0)
+    mcfg.pool_to_arms = getattr(args, "pool_to_arms", False)
     if args.hp_temporal_dilations:
         mcfg.hp_temporal_dilations = [int(d) for d in args.hp_temporal_dilations.split(",")]
     if args.hp_spatial_dilations:
@@ -789,13 +792,13 @@ def adapt_varfac_input(state: dict, width: int) -> dict:
     return state
 
 
-def fusion_columns(src: ModelConfig, dst: ModelConfig) -> list[tuple[slice, slice]]:
-    """(source columns, target columns) of the first fusion layer for each input
-    part (``ModelConfig.fusion_inputs``) the source has; the target must have
-    each with the same size."""
-    def offsets(cfg):  # name -> (first column, count)
+def part_columns(src: list[tuple[str, int]], dst: list[tuple[str, int]], what: str) -> list[tuple[slice, slice]]:
+    """(source columns, target columns) of a layer whose input is made of
+    named parts (name, count), for each part the source has; the target
+    must have each with the same size."""
+    def offsets(parts):  # name -> (first column, count)
         out, at = {}, 0
-        for name, n in cfg.fusion_inputs():
+        for name, n in parts:
             out[name], at = (at, n), at + n
         return out
 
@@ -806,9 +809,29 @@ def fusion_columns(src: ModelConfig, dst: ModelConfig) -> list[tuple[slice, slic
             continue
         b, m = d[name]
         if m != n:
-            raise SystemExit(f"checkpoint fusion input {name} ({n} channels) does not fit the model's ({m})")
+            raise SystemExit(f"checkpoint {what} input {name} ({n} channels) does not fit the model's ({m})")
         pairs.append((slice(a, a + n), slice(b, b + n)))
     return pairs
+
+
+def fusion_columns(src: ModelConfig, dst: ModelConfig) -> list[tuple[slice, slice]]:
+    """(source columns, target columns) of the first fusion layer for each input
+    part (``ModelConfig.fusion_inputs``) the source has; the target must have
+    each with the same size."""
+    return part_columns(src.fusion_inputs(), dst.fusion_inputs(), "fusion")
+
+
+def branch_columns(key: str, src: ModelConfig, dst: ModelConfig) -> list[tuple[slice, slice]] | None:
+    """As ``fusion_columns`` for the first layer of a branch (``key``: its
+    weight in the state: past, future, or a half-plane trunk); None for
+    other tensors."""
+    if key in ("past.inp.weight", "future.inp.weight"):
+        temporal = True
+    elif key == "hp.inp.weight" or (key.startswith("hp_views.") and key.endswith(".inp.weight")):
+        temporal = False
+    else:
+        return None
+    return part_columns(src.branch_input_parts(temporal), dst.branch_input_parts(temporal), "branch")
 
 
 def load_compatible(model: torch.nn.Module, state: dict, src_config: dict | ModelConfig) -> str:
@@ -820,7 +843,10 @@ def load_compatible(model: torch.nn.Module, state: dict, src_config: dict | Mode
     matched by input part (``ModelConfig.fusion_inputs``), whether it grew or
     not: a new part may sit before an old one (motion or box features added to
     a model with edge features), and a checkpoint part the model lacks is
-    refused even when the widths agree. Returns a summary."""
+    refused even when the widths agree. The branches' first layers likewise
+    (``ModelConfig.branch_input_parts``): the normalised channels added to a
+    checkpoint that already reads pooled inputs sit before them. Returns a
+    summary."""
     own = model.state_dict()
     copied, grown, new = 0, [], []
     state = dict(state)
@@ -838,8 +864,10 @@ def load_compatible(model: torch.nn.Module, state: dict, src_config: dict | Mode
             continue
         w = state[k]
         fits = w.dim() == v.dim() >= 2 and w.shape[0] == v.shape[0] and w.shape[2:] == v.shape[2:]
-        if k == "fuse.0.weight" and fits:  # by input part, also at equal width
-            pairs = fusion_columns(src_config, model.cfg)
+        pairs = fusion_columns(src_config, model.cfg) if k == "fuse.0.weight" and fits else None
+        if pairs is None and fits:
+            pairs = branch_columns(k, src_config, model.cfg)
+        if pairs is not None:  # by input part, also at equal width
             if sum(s.stop - s.start for s, _ in pairs) != w.shape[1]:
                 raise SystemExit(f"checkpoint tensor {k} {tuple(w.shape)} does not match its config")
             nv = torch.zeros_like(v)
@@ -1528,7 +1556,9 @@ def probe(args) -> None:
     for b, w, fr, md, br in grid:
         dil = [2 ** k for k in range(int(math.log2(md)) + 1)]
         mcfg = ModelConfig(width=w, full_res_blocks=fr, temporal_dilations=dil, box_radius=br, hp_width=args.hp_width,
-                           branch_mlp=args.branch_mlp, fuse_blocks=args.fuse_blocks, stats_width=args.stats_width)
+                           branch_mlp=args.branch_mlp, fuse_blocks=args.fuse_blocks, stats_width=args.stats_width,
+                           norm_channels=args.norm_channels, pool_weights=args.pool_weights,
+                           pool_to_arms=args.pool_to_arms)
         T = args.out_frames + 2 * (mcfg.gap + 1 + mcfg.temporal_reach)
         S = args.out_px + 2 * mcfg.spatial_reach
         region = (slice(T // 2 - args.out_frames // 2, T // 2 + args.out_frames // 2),
@@ -1591,6 +1621,9 @@ def add_probe_arguments(p) -> None:
     p.add_argument("--branch_mlp", type=int, default=0, help="pointwise blocks after every branch block (deep: 1)")
     p.add_argument("--fuse_blocks", type=int, default=0, help="pointwise blocks after the fusion (deep: 4)")
     p.add_argument("--stats_width", type=int, default=0, help="statistics encoder's context channels (0: none)")
+    p.add_argument("--norm_channels", action="store_true", help="the normalised movie channels in every branch")
+    p.add_argument("--pool_weights", type=int, default=0, help="weightings of the same-frame pooling (0: none)")
+    p.add_argument("--pool_to_arms", action="store_true", help="the pooled same-frame estimate in the temporal arms")
     p.add_argument("--hp_width", type=int, default=24)
     p.add_argument("--out_frames", type=int, default=64)
     p.add_argument("--out_px", type=int, default=32)
@@ -1761,6 +1794,16 @@ def add_arguments(p) -> None:
                    help="statistics encoder (ModelConfig.stats_width): channels of a per-pixel context made from "
                         "the trial's maps, which modulates every block of every branch and joins the fusion; "
                         "needs --regstats; starts out exactly as --init (0: none)")
+    p.add_argument("--pool_to_arms", action="store_true",
+                   help="the past and future branches also read the pooled same-frame deviation of every frame "
+                        "(ModelConfig.pool_to_arms; box model); starts out exactly as --init")
+    p.add_argument("--pool_weights", type=int, default=0,
+                   help="weighted same-frame pooling (ModelConfig.pool_weights): this many weightings of the "
+                        "surround, each from the statistics encoder's context (box model with --stats_width); "
+                        "starts out exactly as --init (0: none)")
+    p.add_argument("--norm_channels", action="store_true",
+                   help="every branch also reads the movie's deviation from the mean image as a fraction of it and "
+                        "in photon-noise units (ModelConfig.norm_channels); starts out exactly as --init")
     p.add_argument("--pointwise_init", choices=["rezero", "zero_out"], default="zero_out",
                    help="how --fuse_blocks/--branch_mlp blocks start: rezero (scale 0; their weights get no gradient "
                         "until the scale moves, and warm-started they stayed off in S4's deep arm) or zero_out "
