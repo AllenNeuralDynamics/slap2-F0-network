@@ -132,7 +132,8 @@ def read_maps(path: Union[str, Path], names: Sequence[str], channel: int = 0,
             r0, r1, c0, c1 = box
             a0, a1, b0, b1 = max(r0, 0), min(r1, full.shape[0]), max(c0, 0), min(c1, full.shape[1])
             part = np.full((r1 - r0, c1 - c0), np.nan)
-            part[a0 - r0:a1 - r0, b0 - c0:b1 - c0] = full[a0:a1, b0:b1]
+            if a0 < a1 and b0 < b1:  # a box wholly beyond the grid has nothing to copy
+                part[a0 - r0:a1 - r0, b0 - c0:b1 - c0] = full[a0:a1, b0:b1]
             out[name] = part
     return out
 

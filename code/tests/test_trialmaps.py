@@ -164,5 +164,9 @@ def test_normalised_maps_read_zero_under_photon_noise(tmp_path):
     part = read_maps(path, ["mean"], 0, (3, 7, -2, 4))["mean"]
     assert part.shape == (4, 6) and np.isnan(part[2:]).all() and np.isnan(part[:, :2]).all()
     np.testing.assert_array_equal(part[:2, 2:], (np.arange(35).reshape(5, 7) + 900)[3:5, 0:4])
+    # boxes wholly beyond the grid, on every side: nothing but NaN
+    for box in ((-8, -2, 0, 4), (0, 4, -9, -3), (5, 9, 0, 4), (0, 4, 7, 12), (-8, -2, -9, -3)):
+        beyond = read_maps(path, ["mean"], 0, box)["mean"]
+        assert beyond.shape == (box[1] - box[0], box[3] - box[2]) and np.isnan(beyond).all()
     with pytest.raises(KeyError):
         read_maps(path, ["nothing"])
