@@ -73,7 +73,7 @@ def make(tmp_path, shift, kappa=0.0, name="m", seed=0):
             f["baseline"] = baselines[ds].transpose(0, 2, 1).astype(np.float32)
             f["sd"] = np.sqrt(variances[ds]).transpose(0, 2, 1).astype(np.float32)
     with h5py.File(inj_dir / "copy" / "injection_truth.h5", "w") as f:
-        f.attrs["settings"] = json.dumps({"sigma_px": SIGMA})
+        f.attrs["settings"] = json.dumps({"sigma_px": SIGMA, "radius_sigmas": 4.0})
         g = f.create_group("path1")
         g["trials"] = np.array([1])
         d = g.create_group("trials_detail/T1")
@@ -161,5 +161,13 @@ def test_noise_that_follows_the_events_and_refusals(tmp_path):
     idx, w = tool.window((20.3, 30.6), SIGMA, (COLS, ROWS))
     r, c = idx % ROWS, idx // ROWS
     assert abs(w.sum() - 1) < 1e-12 and abs((w * r).sum() - 20.3) < 0.01 and abs((w * c).sum() - 30.6) < 0.01
-    ctl, of = tool.controls(np.array([[20.0, 20.0], [20.0, 32.0]]))
+    # controls: beyond the footprint's radius plus the window's reach from every source
+    clear = tool.clearance(4 * SIGMA, SIGMA)
+    assert clear == 4 * SIGMA + 4 + 0.5
+    ctl, of = tool.controls(np.array([[20.0, 20.0], [20.0, 32.0]]), clear)
     assert len(ctl) == 6 and sorted(of.tolist()) == [0, 0, 0, 1, 1, 1]  # the two between the sources are too near
+    assert np.allclose(np.abs(ctl - np.array([[20.0, 20.0], [20.0, 32.0]])[of]).max(1), clear + tool.CONTROL_GAP)
+    # a wider footprint and window move the controls out: none of them holds injected signal
+    wide = tool.clearance(4 * 4.0, 4.0)
+    far, _ = tool.controls(np.array([[40.0, 40.0]]), wide)
+    assert wide == 16 + 12 + 0.5 and np.hypot(*(far - 40.0).T).min() >= wide

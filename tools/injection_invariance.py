@@ -12,7 +12,8 @@ injected source the movie, the baseline and the predicted noise variance are ave
 (--sigma, default the injected footprint's) centred on the source's position on each registration's OWN grid;
 no image is resampled. With a window that wide the two averages are of the same patch of tissue to well below
 the injected signal; windows displaced from the sources (controls, where nothing is injected) measure what is
-left.
+left. A control keeps the injected footprint's radius plus the window's reach from every source, so that it holds
+no injected signal whatever the two widths.
 
   injected     mean of (copy - original) in a source's window: the injected activity, in % of the original
   leak         sum over sources of the baseline's change / sum of the injected activity: the share of the
@@ -52,27 +53,36 @@ import numpy as np
 from slap2_f0.registered import discard_frames
 
 EDGE_S, SMOOTH = 2.0, 8
-CONTROL_PX = 12.0
-"""How far a control window lies from its source (along the rows and along the columns, either side)."""
-CLEAR_PX = 9.0
-"""A control window keeps this distance from every source (footprints end at 4 sigma, 5.3 px by default)."""
+CONTROL_GAP = 2.0
+"""A control window lies this much further from its source than it must (px; along the rows and along the
+columns, either side)."""
 MIN_FRAMES = 0.8
 """Share of the kept frames in which a window must be observed whole."""
 
 
 def read_truth(copy_dir: Path, dmd: int) -> dict:
     """The injected sources of one path: its trials, each trial's source positions on the original's and on
-    the copy's registered grid (zero-based row, col), and the injected footprint's width (px)."""
+    the copy's registered grid (zero-based row, col), the injected footprint's width and the radius at which
+    it ends (px)."""
     with h5py.File(Path(copy_dir) / "injection_truth.h5", "r") as f:
         g = f[f"path{dmd}"]
         trials = [int(t) for t in g["trials"][:]]
-        sigma = float(json.loads(f.attrs["settings"]).get("sigma_px", 1.33)) if "settings" in f.attrs else 1.33
+        settings = json.loads(f.attrs["settings"]) if "settings" in f.attrs else {}
+        sigma = float(settings.get("sigma_px", 1.33))
+        radius = float(settings.get("radius_sigmas", 4.0)) * sigma
         pos = {}
         for n in trials:
             d = g[f"trials_detail/T{n}"]
             pos[n] = (np.asarray(d["positions_rc"][:], float), np.asarray(d["positions_copy_rc"][:], float),
                       np.asarray(d["copy_shift_rc"][:], float))
-    return {"trials": trials, "positions": pos, "sigma": sigma}
+    return {"trials": trials, "positions": pos, "sigma": sigma, "radius": radius}
+
+
+def clearance(radius: float, sigma: float) -> float:
+    """How far the centre of a control window must be from every source to hold no injected signal: the
+    footprint's radius plus the window's reach (3 sigma, rounded up as ``window`` does, and half a pixel for
+    its rounded centre)."""
+    return float(radius + np.ceil(3 * sigma) + 0.5)
 
 
 def window(pos_rc, sigma: float, shape: tuple):
@@ -90,14 +100,15 @@ def window(pos_rc, sigma: float, shape: tuple):
     return (cc[keep] * B + rr[keep]).astype(np.int64), (w[keep] / w[keep].sum())
 
 
-def controls(pos_rc: np.ndarray) -> np.ndarray:
-    """Positions displaced from the sources by CONTROL_PX along the rows and the columns, either side, that
-    keep CLEAR_PX from every source: (n, 2), and the index of each one's source."""
+def controls(pos_rc: np.ndarray, clear: float) -> np.ndarray:
+    """Positions displaced from the sources by ``clear`` + CONTROL_GAP along the rows and the columns, either
+    side, that keep ``clear`` (``clearance``) from every source: (n, 2), and the index of each one's source."""
     out, of = [], []
+    step = clear + CONTROL_GAP
     for k, p in enumerate(pos_rc):
-        for d in ((0.0, -CONTROL_PX), (0.0, CONTROL_PX), (-CONTROL_PX, 0.0), (CONTROL_PX, 0.0)):
+        for d in ((0.0, -step), (0.0, step), (-step, 0.0), (step, 0.0)):
             q = p + np.array(d)
-            if np.hypot(*(pos_rc - q).T).min() >= CLEAR_PX:
+            if np.hypot(*(pos_rc - q).T).min() >= clear:
                 out.append(q)
                 of.append(k)
     return np.array(out).reshape(-1, 2), np.array(of, int)
@@ -174,13 +185,14 @@ def smooth(x: np.ndarray, ok: np.ndarray, n: int = SMOOTH) -> np.ndarray:
     return np.where((c >= n / 2) & ok, s / np.maximum(c, 1), np.nan)
 
 
-def window_sets(pos_o: np.ndarray, pos_c: np.ndarray, sigma: float, shape_o: tuple, shape_c: tuple) -> dict:
+def window_sets(pos_o: np.ndarray, pos_c: np.ndarray, sigma: float, shape_o: tuple, shape_c: tuple,
+                clear: float) -> dict:
     """The windows of the sources and of their controls on both grids. Returns for each grid ("orig", "copy")
     the sorted flat indices of all pixels used and, per kind ("src", "ctl"), the windows as (columns into that
     index, weights), plus the index of each kept source and of each control's source. A window off either grid
     drops its source (or control) on both."""
     shift = pos_c - pos_o  # the same for every source: the copy's grid against the original's
-    ctl_o, ctl_of = controls(pos_o)
+    ctl_o, ctl_of = controls(pos_o, clear)
     ctl_c = ctl_o + shift[ctl_of] if len(ctl_o) else ctl_o
     sets = {"src": (pos_o, pos_c, np.arange(len(pos_o))), "ctl": (ctl_o, ctl_c, ctl_of)}
     raw = {}
@@ -302,7 +314,7 @@ def run(models: list, inj: Path, copy: str, orig: str, trials=None, epoch: str =
                 log(f"{stem}: left out, no baseline file {missing[0]}")
                 continue
             so, sc = grid_shape(files[models[0][0], orig]), grid_shape(files[models[0][0], copy])
-            ws = window_sets(pos_o, pos_c, s, so[1:], sc[1:])
+            ws = window_sets(pos_o, pos_c, s, so[1:], sc[1:], clearance(tr["radius"], s))
             mo, do, hz = movie_at(inj / orig, stem, ws["orig"]["idx"], cache)
             mc, dc, _ = movie_at(inj / copy, stem, ws["copy"]["idx"], cache)
             T = min(len(mo), len(mc), so[0], sc[0])

@@ -84,14 +84,13 @@ def at_pixels(ds, rows, cols, channel=None, chunk: int = 256) -> np.ndarray:
 
 
 def trial(pred_file: Path, export_root: Path, models, edge_s: float, acc: dict, log=print) -> bool:
-    """Add one trial's quiet samples to the sums of every model; False if the trial has no mask."""
+    """Add one trial's quiet samples to the sums of every model; False if the trial has no mask. One model's
+    predictions are in memory at a time, and none are read for a trial that is left out."""
     with h5py.File(pred_file, "r") as f:
         src = str(f.attrs["source"])
         hz, gain = float(f.attrs["frame_rate"]), float(f.attrs["gain"])
         rows, cols = f["rows"][:], f["cols"][:]
         names = [m for m in (models or list(f["baseline"])) if m in f["baseline"] and "sd" in f and m in f["sd"]]
-        mu = {m: f[f"baseline/{m}"][:].astype(np.float32) for m in names}
-        sd = {m: f[f"sd/{m}"][:].astype(np.float32) for m in names}
         discard = f["frame/discard"][:].astype(bool)
         mean = f["mean_image"][:][rows, cols]
         cls = np.where(f["mask/footprint_support"][:][rows, cols] > 0, 0,
@@ -121,9 +120,12 @@ def trial(pred_file: Path, export_root: Path, models, edge_s: float, acc: dict, 
     b_bin = np.clip(np.searchsorted(BRIGHT, photons, side="right") - 1, 0, len(BRIGHT) - 2)
     s_bin = np.where(dt < 0, len(SINCE) - 1, np.clip(np.searchsorted(SINCE, dt, side="right") - 1, 0, len(SINCE) - 2))
     for m in names:
-        var = sd[m].astype(np.float64) ** 2
-        ok = quiet & np.isfinite(mu[m]) & np.isfinite(var) & (var > 0)
-        res = movie - mu[m]
+        with h5py.File(pred_file, "r") as f:
+            mu = f[f"baseline/{m}"][:].astype(np.float32)
+            var = f[f"sd/{m}"][:].astype(np.float64) ** 2
+        ok = quiet & np.isfinite(mu) & np.isfinite(var) & (var > 0)
+        res = movie - mu
+        del mu
         a = acc.setdefault(m, {"all": empty(), "class": [empty() for _ in CLASSES],
                                "brightness": [empty() for _ in BRIGHT[:-1]],
                                "since": [empty() for _ in SINCE], "support since": [empty() for _ in SINCE]})
