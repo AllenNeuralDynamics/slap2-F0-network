@@ -358,7 +358,9 @@ class EventConfig:
     sources, picked at random. Its events are a Poisson process at that
     rate, with the kinetics of ``event_course``. A size is a dF/F: an event
     of size ``d`` adds, at its peak, ``d`` times the tissue's brightness at
-    the source's centre, with the source's footprint as its shape.
+    the source's centre, with the source's footprint as its shape. Where
+    the sources sit is weighted by the 3 x 3 mean of the tissue; the
+    brightness that scales a source's events is the tissue's at its centre.
 
     In a synchronous trial (probability ``sync_prob``) there are also
     shared onsets, a Poisson process of its own; at each, a share of the
@@ -378,25 +380,64 @@ class EventConfig:
     sync_rate_hz: tuple = (0.2, 2.0)  # shared onsets, log-uniform per trial
     sync_share: tuple = (0.3, 1.0)  # share of the sources at each shared onset, uniform per trial
     sync_jitter_s: float = 0.002  # SD of a source's delay at a shared onset
-    labeled_factor: float = 3.0  # labeled: above this times the 25th percentile of the smoothed tissue
+    # labeled: above this times the 25th percentile of the smoothed tissue. Used only where draw_sources is
+    # not given the recording's labeled pixels (see there: the percentile belongs to the whole field)
+    labeled_factor: float = 3.0
     # where on the labeled tissue the sources sit: with a probability proportional to the brightness to this
     # power (0: anywhere on it alike). The statistics give how many sources there are per labeled pixel, not
     # where; detected sources need signal, so brighter tissue is the default guess
     brightness_power: float = 1.0
 
 
-def labeled_pixels(tissue: np.ndarray, factor: float = 3.0) -> np.ndarray:
-    """The labeled pixels of a tissue image, as the exporter marks them: the
-    3 x 3 median-filtered image above ``factor`` times its 25th
-    percentile."""
-    from scipy.ndimage import median_filter
+def _median3(image: np.ndarray) -> np.ndarray:
+    """3 x 3 median of an image (edges repeated; NaN pixels are left out of
+    the median, and a pixel whose nine are all NaN stays NaN)."""
+    image = np.asarray(image, dtype=np.float64)
+    p = np.pad(image, 1, mode="edge")
+    stack = np.stack([p[a:a + image.shape[0], b:b + image.shape[1]] for a in range(3) for b in range(3)])
+    if np.isfinite(stack).all():
+        return np.median(stack, 0)
+    out = np.full(image.shape, np.nan)
+    some = np.isfinite(stack).any(0)
+    out[some] = np.nanmedian(stack[:, some], 0)
+    return out
 
-    smooth = median_filter(np.asarray(tissue, dtype=np.float64), size=3, mode="nearest")
-    return smooth > factor * np.percentile(smooth, 25)
+
+def labeled_threshold(image: np.ndarray, factor: float = 3.0) -> float:
+    """The brightness above which a pixel counts as labeled, as the exporter
+    sets it: ``factor`` times the 25th percentile of the 3 x 3
+    median-filtered image, over the pixels that have a value. It is a
+    property of the whole field of view: take it from the recording's whole
+    image (NaN where not imaged), not from a window of it."""
+    smooth = _median3(image)
+    return float(factor * np.percentile(smooth[np.isfinite(smooth)], 25))
+
+
+def labeled_pixels(tissue: np.ndarray, factor: float = 3.0, threshold: Optional[float] = None) -> np.ndarray:
+    """The labeled pixels of a tissue image: its 3 x 3 median above
+    ``threshold`` (default: ``labeled_threshold`` of this image, which is
+    right only for a whole field of view)."""
+    smooth = _median3(tissue)
+    limit = labeled_threshold(tissue, factor) if threshold is None else threshold
+    with np.errstate(invalid="ignore"):
+        return smooth > limit
+
+
+def _at(image: np.ndarray, y: float, x: float) -> float:
+    """The image at a position between pixels (bilinear; held at the
+    border)."""
+    h, w = image.shape
+    y, x = min(max(y, 0.0), h - 1.0), min(max(x, 0.0), w - 1.0)
+    y0, x0 = min(int(y), max(h - 2, 0)), min(int(x), max(w - 2, 0))
+    y1, x1 = min(y0 + 1, h - 1), min(x0 + 1, w - 1)
+    fy, fx = y - y0, x - x0
+    top = image[y0, x0] * (1 - fx) + image[y0, x1] * fx
+    bottom = image[y1, x0] * (1 - fx) + image[y1, x1] * fx
+    return float(top * (1 - fy) + bottom * fy)
 
 
 def draw_sources(engine: FrameEngine, tissue: np.ndarray, origin: Sequence[int], stats: EventStats, cfg: EventConfig,
-                 line_period_s: float, rng: np.random.Generator) -> dict:
+                 line_period_s: float, rng: np.random.Generator, labeled: Optional[np.ndarray] = None) -> dict:
     """The activity of one virtual trial.
 
     Parameters
@@ -412,6 +453,13 @@ def draw_sources(engine: FrameEngine, tissue: np.ndarray, origin: Sequence[int],
     line_period_s : float
         Seconds per line (the layout file's ``line_period_s``).
     rng : numpy.random.Generator
+    labeled : ndarray of bool, optional
+        ``(rows, cols)`` the recording's labeled pixels on the tissue's
+        grid: ``labeled_pixels(tissue, threshold=...)`` with the whole
+        field's ``labeled_threshold``. The default takes the threshold from
+        ``tissue`` itself, which is right only if it is the whole field: a
+        window inside bright tissue has no pixel above three times its own
+        25th percentile, and would get no sources.
 
     Returns
     -------
@@ -419,7 +467,8 @@ def draw_sources(engine: FrameEngine, tissue: np.ndarray, origin: Sequence[int],
         ``sources``: list of ``Source`` for ``render``; ``position``
         ``(sources, 2)`` each source's centre on the registered grid;
         ``width`` and ``brightness`` ``(sources,)``: its footprint's width
-        and the tissue's photon events per sample at its centre;
+        and the tissue's photon events per sample at its centre
+        (interpolated between pixels);
         ``events``: ``(events, 3)`` source, onset (seconds from the first
         line of the samples' cycles) and size (dF/F) of every event;
         ``shared``: the shared onsets (empty unless the trial is
@@ -433,7 +482,11 @@ def draw_sources(engine: FrameEngine, tissue: np.ndarray, origin: Sequence[int],
            "events": np.zeros((0, 3)), "shared": np.zeros(0)}
     if stats.width.size == 0:
         return out
-    labeled = labeled_pixels(tissue, cfg.labeled_factor)
+    if labeled is None:
+        labeled = labeled_pixels(tissue, cfg.labeled_factor)
+    labeled = np.asarray(labeled, dtype=bool)
+    if labeled.shape != tissue.shape:
+        raise ValueError(f"the labeled mask is {labeled.shape}, the tissue {tissue.shape}")
     rows, cols = np.nonzero(labeled)
     density = stats.density if np.isfinite(stats.density) else cfg.density
     n = int(rng.poisson(density * rng.uniform(*cfg.density_factor) * rows.size))
@@ -468,7 +521,7 @@ def draw_sources(engine: FrameEngine, tissue: np.ndarray, origin: Sequence[int],
         r_int, c_int = int(np.round(centre[i, 0])), int(np.round(centre[i, 1]))
         yy, xx = np.mgrid[-half:half + 1, -half:half + 1]
         shape = np.exp(-((yy - (centre[i, 0] - r_int)) ** 2 + (xx - (centre[i, 1] - c_int)) ** 2) / (2 * width[i] ** 2))
-        bright[i] = smooth[np.clip(r_int, 0, tissue.shape[0] - 1), np.clip(c_int, 0, tissue.shape[1] - 1)]
+        bright[i] = max(_at(tissue, centre[i, 0], centre[i, 1]), 0.0)  # as the samples see the tissue there
         course = event_course(n_lines, line_period_s, onsets, sizes, cfg.rise_s, stats.decay_s)
         sources.append(Source((shape * bright[i]).astype(np.float32),
                               (origin[0] + r_int - half, origin[1] + c_int - half), course))

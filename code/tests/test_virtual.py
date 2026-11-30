@@ -5,7 +5,7 @@ import pytest
 
 from slap2_f0.rawsim import FrameEngine, PhotonModel
 from slap2_f0.virtual import (EventConfig, EventStats, SceneConfig, Source, draw_scene, draw_sources,
-                              event_course, labeled_pixels, render, tissue_rate)
+                              event_course, labeled_pixels, labeled_threshold, render, tissue_rate)
 from test_rawsim import make_layout
 
 
@@ -316,3 +316,39 @@ def test_draw_sources():
     assert draw_sources(eng, tissue, (r0, c0), none, cfg, line_s, rng)["sources"] == []
     flat = draw_sources(eng, np.full_like(tissue, 0.1), (r0, c0), stats, cfg, line_s, rng)
     assert flat["sources"] == [] and flat["events"].shape == (0, 3)
+
+
+def test_labels_belong_to_the_whole_field():
+    """A window inside bright tissue has no pixel above three times its own
+    25th percentile; with the whole field's threshold it is labeled and gets
+    sources at the recording's density. A source's events scale with the
+    tissue at its centre, between pixels."""
+    layout = moving_layout(n_frames=60)
+    eng = FrameEngine(layout, (3, 17, 3, 21))
+    r0, r1, c0, c1 = eng.tissue_area()
+    field = np.full((60, 80), 0.02)  # the whole field: a bright band, not imaged in a corner
+    field[20:40] = 0.5
+    field[:5, :5] = np.nan
+    limit = labeled_threshold(field)
+    assert abs(limit - 0.06) < 1e-9
+    assert labeled_pixels(np.nan_to_num(field)).sum() == labeled_pixels(np.nan_to_num(field), threshold=limit).sum()
+    window = np.full((r1 - r0, c1 - c0), 0.5)  # a window wholly inside the band
+    assert not labeled_pixels(window).any() and labeled_pixels(window, threshold=limit).all()
+    stats = EventStats.from_record(stats_record(), labeled_pixels=41 / 0.05)
+    cfg = EventConfig(density_factor=(1.0, 1.0))
+    rng = np.random.default_rng(4)
+    assert draw_sources(eng, window, (r0, c0), stats, cfg, 1e-3, rng)["sources"] == []
+    mask = labeled_pixels(window, threshold=limit)
+    counts = [len(draw_sources(eng, window, (r0, c0), stats, cfg, 1e-3, rng, labeled=mask)["sources"])
+              for _ in range(20)]
+    assert abs(np.mean(counts) / (0.05 * window.size) - 1) < 0.2
+    with pytest.raises(ValueError, match="labeled mask"):
+        draw_sources(eng, window, (r0, c0), stats, cfg, 1e-3, rng, labeled=np.ones((2, 2), bool))
+    # brightness at the centre: a ramp, where the 3 x 3 mean at the rounded pixel would differ
+    ramp = np.tile(np.linspace(0.1, 1.0, c1 - c0), (r1 - r0, 1))
+    act = draw_sources(eng, ramp, (r0, c0), stats, cfg, 1e-3, rng, labeled=np.ones(ramp.shape, bool))
+    x = act["position"][:, 1] - c0
+    inside = (x > 0) & (x < c1 - c0 - 1)
+    step = 0.9 / (c1 - c0 - 1)
+    np.testing.assert_allclose(act["brightness"][inside], 0.1 + step * x[inside], rtol=1e-9)
+    assert inside.sum() > 5 and act["brightness"].min() >= 0.1 - 1e-12
