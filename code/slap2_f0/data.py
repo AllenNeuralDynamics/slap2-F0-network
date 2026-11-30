@@ -87,6 +87,13 @@ where a pixel has none. They describe the movie with its activity, so
 ``subtract_frac`` (residual inputs) cannot be combined with them, and the
 windows of the older simulator (``sim``) have none (NaN).
 
+Shares per session (``groups``): by default a window's trial is drawn from
+all trial files alike, so a session's share of the windows is its share of
+the trials (its minutes). With ``groups`` (session -> its trial files) the
+session is drawn first, every session alike or by ``group_weights``, and
+then one of its trials: each session then has a fixed share of the windows
+whatever its length (``SessionShares``).
+
 Every item also carries ``noisy`` (movie - activity, for the noise head), the
 whole-trial variance map and the trial's gain (``stats``), and the support and
 labeled masks for evaluation. ``flip`` flips windows at random: "rows"
@@ -134,6 +141,35 @@ class WindowConfig:
     activity_mask: bool = False
 
 
+class SessionShares:
+    """Draws a member (a trial file, a template) so that every group (a
+    session) has a fixed share of the draws, whatever its number of members.
+
+    Parameters
+    ----------
+    groups : dict
+        Group name -> its members. Empty groups are left out.
+    weights : dict, optional
+        Group name -> its share (any positive scale; a group without an
+        entry gets none). Default: every group alike.
+    """
+
+    def __init__(self, groups: dict, weights: dict | None = None):
+        self.names = [g for g, m in groups.items() if len(m)]
+        self.members = [list(groups[g]) for g in self.names]
+        w = np.array([1.0 if weights is None else float(weights.get(g, 0.0)) for g in self.names])
+        if not self.names or not np.isfinite(w).all() or (w < 0).any() or w.sum() <= 0:
+            raise ValueError("the groups need members and non-negative shares, one of them positive")
+        self.shares = w / w.sum()
+        self._cum = np.cumsum(self.shares)
+
+    def draw(self, rng: np.random.Generator):
+        """A member: the group by its share, then one of its members."""
+        g = min(int(np.searchsorted(self._cum, rng.random(), side="right")), len(self.names) - 1)
+        m = self.members[g]
+        return m[int(rng.integers(len(m)))]
+
+
 def _crop(a: np.ndarray, r0: int, nr: int, c0: int, nc: int, fill=np.nan) -> np.ndarray:
     out = np.full((nr, nc), fill, np.float32)
     R, C = a.shape
@@ -155,7 +191,8 @@ class WindowDataset(Dataset):
 
     def __init__(self, files, cfg: WindowConfig, stats: dict, length: int = 10000, seed: int = 0,
                  sim: SimConfig | None = None, flip: str | bool = "rows", sim_frac: float = 1.0,
-                 subtract_frac: float = 0.0, max_open: int = 32, regstats: dict | None = None):
+                 subtract_frac: float = 0.0, max_open: int = 32, regstats: dict | None = None,
+                 groups: dict | None = None, group_weights: dict | None = None):
         self.files = [str(f) for f in files]
         self.cfg = cfg
         self.stats = {str(k): v for k, v in stats.items()}
@@ -181,6 +218,11 @@ class WindowDataset(Dataset):
             if missing:
                 raise ValueError(f"{len(missing)} of {len(self.files)} trials have no statistics file, e.g. "
                                  f"{missing[0]}: leave them out or train without the maps")
+        self._shares = None  # sessions with fixed shares of the windows (module docstring)
+        if groups is not None:
+            self._shares = SessionShares({g: [str(f) for f in m] for g, m in groups.items()}, group_weights)
+            if sorted(f for m in self._shares.members for f in m) != sorted(self.files):
+                raise ValueError("groups must hold every trial file once")
         self._open: OrderedDict[str, TrialFile] = OrderedDict()
         self._tpl: dict[str, Template] = {}
         self._maps: dict[str, dict] = {}
@@ -221,7 +263,7 @@ class WindowDataset(Dataset):
         use_sim = self.sim is not None and (self.sim_frac >= 1 or rng.random() < self.sim_frac)
         use_sub = not use_sim and self.subtract_frac > 0 and rng.random() < self.subtract_frac
         for _ in range(50):
-            fn = self.files[rng.integers(len(self.files))]
+            fn = self.files[rng.integers(len(self.files))] if self._shares is None else self._shares.draw(rng)
             tr, st = self._trial(fn), self.stats[fn]
             # a GFP recording with injected events: movie - activity is the recording itself
             exact = not use_sim and tr.attrs.get("kind") == GFP_INJECTED

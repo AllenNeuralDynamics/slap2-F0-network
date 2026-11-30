@@ -52,7 +52,7 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from .data import WindowConfig, _dilate_time
+from .data import SessionShares, WindowConfig, _dilate_time
 from .rawsim import FrameEngine, PhotonModel, read_layout
 from .trialmaps import GEOMETRY, MAPS, gain_curves, read_maps, trial_maps
 from .virtual import (EventConfig, EventStats, SceneConfig, draw_scene, draw_sources, labeled_pixels, labeled_threshold,
@@ -248,8 +248,10 @@ class VirtualWindowDataset(Dataset):
     Parameters
     ----------
     templates : sequence
-        ``(layout file, statistics file)`` or ``(layout file, statistics
-        file, EventStats)`` per trial and path.
+        ``(layout file, statistics file)``, ``(layout file, statistics
+        file, EventStats)`` or ``(layout file, statistics file, EventStats
+        or None, channel)`` per trial and path (``find_templates``); without
+        its own channel a template has ``channel``.
     cfg : data.WindowConfig
         The window's size and reach, ``min_valid_fraction``,
         ``sim_event_weight``, ``event_margin``, ``edge_frac`` and
@@ -265,11 +267,18 @@ class VirtualWindowDataset(Dataset):
         "rows" (default), "both" or "none", as ``data.WindowDataset``.
     max_open : int
         Templates a worker keeps loaded (a few tens of MB each).
+    groups, group_weights : dict, optional
+        Session -> the indices of its templates, and the sessions' shares
+        (default: alike): a virtual trial's session is drawn first, then
+        one of its templates, so that each session has a fixed share of the
+        virtual trials (``data.SessionShares``). Without ``groups`` every
+        template is as likely as any other.
     """
 
     def __init__(self, templates, cfg: WindowConfig, length: int = 10000, seed: int = 0,
                  scene: Optional[SceneConfig] = None, events: Optional[EventConfig] = None, per_trial: int = 3,
-                 flip: str = "rows", max_open: int = 8, channel: int = 0):
+                 flip: str = "rows", max_open: int = 8, channel: int = 0, groups: Optional[dict] = None,
+                 group_weights: Optional[dict] = None):
         self.templates = [tuple(t) for t in templates]
         if not self.templates:
             raise ValueError("no templates")
@@ -279,6 +288,11 @@ class VirtualWindowDataset(Dataset):
         self.scene = scene or SceneConfig()
         self.events = events or EventConfig()
         self.per_trial, self.flip, self.max_open, self.channel = max(int(per_trial), 1), flip, int(max_open), channel
+        self._shares = None
+        if groups is not None:
+            self._shares = SessionShares({g: [int(i) for i in m] for g, m in groups.items()}, group_weights)
+            if sorted(i for m in self._shares.members for i in m) != list(range(len(self.templates))):
+                raise ValueError("groups must hold every template's index once")
         self._loaded: dict = {}
         self._last: tuple = (None, None)
 
@@ -288,7 +302,8 @@ class VirtualWindowDataset(Dataset):
     def _template(self, i: int) -> VirtualTemplate:
         if i not in self._loaded:
             t = self.templates[i]
-            self._loaded[i] = VirtualTemplate.load(t[0], t[1], self.channel, t[2] if len(t) > 2 else None)
+            self._loaded[i] = VirtualTemplate.load(t[0], t[1], int(t[3]) if len(t) > 3 else self.channel,
+                                                   t[2] if len(t) > 2 else None)
             while self.max_open > 0 and len(self._loaded) > self.max_open:
                 self._loaded.pop(next(iter(self._loaded)))
         return self._loaded[i]
@@ -300,7 +315,8 @@ class VirtualWindowDataset(Dataset):
         rng = np.random.default_rng((self.seed, group, 0))
         c = self.cfg
         ns = c.out_px + 2 * c.s_reach
-        tp = self._template(int(rng.integers(len(self.templates))))
+        tp = self._template(int(rng.integers(len(self.templates))) if self._shares is None
+                            else self._shares.draw(rng))
         rows, cols = np.nonzero(tp.valid)  # centred on a valid pixel, where the data are
         k = int(rng.integers(rows.size))
         r0, c0 = int(rows[k]) - ns // 2, int(cols[k]) - ns // 2
