@@ -1376,7 +1376,8 @@ def evaluate_checkpoints(args) -> None:
         if not files:
             raise SystemExit("no trial has a statistics file under --regstats")
         groups = session_groups(files)
-    if getattr(args, "activity_mask", False):
+    # the masks are read by real windows only: simulated kinds are scored whether the exports have them or not
+    if getattr(args, "activity_mask", False) and any(_base_kind(k) == "real" for k in args.kinds.split(",")):
         print(check_activity_masks(files).replace("training files", "files"), flush=True)
     excess_report(groups, stats, out / "excess.csv")
     rows = []

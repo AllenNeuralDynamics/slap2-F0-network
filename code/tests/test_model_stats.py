@@ -659,3 +659,13 @@ def test_training_with_the_encoder(tmp_path, capsys):
           "--pool_to_arms"])
     row = list(csv.DictReader(open(tmp_path / "probe" / "probe.csv")))[0]
     assert row["status"] == "ok" and row["stats_width"] == "8"
+    # the masks are read by real windows only: without one, the simulated kinds are still scored
+    with h5py.File(data / f"f0v3_{SESSIONS[0]}" / "f0_export" / "Path1" / "trial_001.h5", "r+") as f:
+        del f["mask/activity"]
+    common = ["evaluate", str(data), "--ckpt", f"enc={tmp_path / 'enc' / 'last.pt'}", "--windows", "2",
+              "--workers", "0", "--regstats", str(reg), "--batch", "2", "--activity_mask"]
+    main(common + ["--out", str(tmp_path / "simonly"), "--kinds", "sim"])
+    assert "activity masks:" not in capsys.readouterr().out
+    assert len(list(csv.DictReader(open(tmp_path / "simonly" / "eval.csv")))) == len(set(SESSIONS))
+    with pytest.raises(SystemExit, match="no mask/activity"):
+        main(common + ["--out", str(tmp_path / "realtoo"), "--kinds", "sim,real"])
