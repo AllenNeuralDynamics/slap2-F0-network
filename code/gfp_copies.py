@@ -11,7 +11,8 @@ under DATA (``<session>/slap2/dynamic_data/*.dat``):
 2. each copy (``COPIES``, or ``--spec``; ``--copies`` selects): events injected into a copy of the raw data
    (``python -m giant_python.simulation.injection inject``), the copy registered the same way, its registration
    recorded in the truth file (``injection compare``), and the trial files written (``giant export-f0-injected
-   --expected``).
+   --expected``). An injection that stops because a source it placed cannot be calibrated is tried again with
+   other sources (the seed plus 1000, up to three seeds; ``copy.json`` has the seed used).
 
 Outputs::
 
@@ -71,15 +72,28 @@ COPIES = {
     "dense": {"rate_hz": 1.0, "sizes": SIZES, "n_sources": 150, "min_separation_px": 3.0},
     "dense_busy": {"rate_hz": 3.0, "sizes": SIZES, "n_sources": 150, "min_separation_px": 3.0},
     "small_busy": {"rate_hz": 3.0, "sizes": (0.25, 0.5, 1.0), "n_sources": 60, "min_separation_px": 6.0},
+    "sync": {"rate_hz": 1.0, "sizes": SIZES, "n_sources": 60, "min_separation_px": 6.0, "sync_share": 0.5},
 }
 """The copies made by default: event rate per source, size classes (drawn with equal weights), sources per path
 and their smallest distance. ``base`` is the setting of the ground-truth set 847983_inj with other sources and
 events. ``small`` and ``small_busy`` hold only events that add little to a bright source's mean, which the present
 networks take into the baseline (docs/plan.md, the leak by size). Every copy has its own seed (``--seed`` plus
-its place in this list, or its ``seed``). Events of different sources are independent: the injection tool has no
-synchronous events."""
+its place in this list, or its ``seed``). Events of different sources are independent, except in ``sync``, where
+about half of every source's events come at onsets common to all sources of the path (``sync_share``, GIAnT-Python
+from #83): activity in many sources at once, which pooling over the pixels of a frame could take for a change of
+the baseline."""
 
-KEYS = {"rate_hz", "sizes", "class_weights", "n_sources", "min_separation_px", "tau_s", "sigma_px", "seed"}
+KEYS = {"rate_hz", "sizes", "class_weights", "n_sources", "min_separation_px", "tau_s", "sigma_px", "seed",
+        "sync_share"}
+
+SEED_TRIES = 3
+"""Seeds a copy's injection is tried with when a source cannot be calibrated."""
+SEED_STEP = 1000
+"""What each further try adds to the seed (far from the other copies' seeds, which differ by 1)."""
+UNCALIBRATED = "cannot be calibrated"
+"""In the injection tool's message when a source it placed has no data at its peak pixel in the stretch it
+calibrates sizes on (seen on a registration with online compensation, 1 of 60 sources): other sources, drawn
+with another seed, are then tried."""
 """What a copy's settings may hold (the injection tool's options of the same names)."""
 
 
@@ -99,7 +113,7 @@ def read_spec(path) -> dict:
 def inject_args(settings: dict, seed: int) -> list:
     """The injection tool's options for a copy's settings."""
     out = ["--seed", str(int(settings.get("seed", seed)))]
-    for key in ("rate_hz", "n_sources", "min_separation_px", "tau_s", "sigma_px"):
+    for key in ("rate_hz", "n_sources", "min_separation_px", "tau_s", "sigma_px", "sync_share"):
         if key in settings:
             out += ["--" + key.replace("_", "-"), str(settings[key])]
     for key in ("sizes", "class_weights"):
@@ -207,16 +221,26 @@ def run_copy(label: str, settings: dict, seed: int, orig: Path, work: Path, dest
     dest.mkdir(parents=True, exist_ok=True)
     log, steps = dest / "copy.log", []
     rep = {"copy": label, "settings": {k: (list(v) if isinstance(v, tuple) else v) for k, v in settings.items()},
-           "seed": int(settings.get("seed", seed))}
+           "seed": int(settings.get("seed", seed)), "seeds_tried": []}
+    for k in range(SEED_TRIES):  # the injection, again with other sources if one cannot be calibrated
+        rep["seed"] = int(settings.get("seed", seed)) + k * SEED_STEP
+        rep["seeds_tried"].append(rep["seed"])
+        if work.exists():
+            shutil.rmtree(work)
+        done = _run(INJECTION + ["inject", orig / "trial_table.h5", work, "--device", device]
+                    + inject_args(dict(settings, seed=rep["seed"]), seed), log, steps, "inject")
+        said = log.read_text(errors="replace").rsplit("\n$ ", 1)[-1]  # this try's output
+        if done or UNCALIBRATED not in said:
+            break
     stages = (
-        ("inject", INJECTION + ["inject", orig / "trial_table.h5", work, "--device", device]
-         + inject_args(settings, seed)),
         ("register", GIANT + ["register", work / "trial_table.h5", "--compensate-online", "--device", device]),
         ("compare", INJECTION + ["compare", work]),
         ("export", GIANT + ["export-f0-injected", work, dest / "f0_export", "--expected", "--label", label,
                             "--device", device] + (["--giant-ref", giant_ref] if giant_ref else [])),
     )
-    for step, cmd in stages:
+    if not done:
+        rep["error"] = f"inject failed (exit {steps[-1]['exit_code']}); see copy.log"
+    for step, cmd in stages if done else ():
         if _run(cmd, log, steps, step):
             continue
         if step == "export" and steps[-1]["exit_code"] == 1:

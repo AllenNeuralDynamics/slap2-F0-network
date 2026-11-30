@@ -112,11 +112,11 @@
 # with events and the injected activity, whose difference is the exact
 # event-free movie. GPU for the registrations; no MATLAB.
 #   ./run --mode gfp_copies --datasets <GFP recording>[,...]
-#         [--giant_python_ref a673714]
+#         [--giant_python_ref 6ce6cd3]
 #         [--copies all] [--gfp_spec /root/capsule/data/<asset>/copies.json]
 #         [--keep_movie_trials 4,5] [--gfp_seed 20261130]
 #   copies: names from the list in code/gfp_copies.py (base, sparse, busy,
-#   small, large, dense, dense_busy, small_busy), or of gfp_spec.
+#   small, large, dense, dense_busy, small_busy, sync), or of gfp_spec.
 #   Every trial is injected (the loader holds trials out by --gfp_holdout).
 #   keep_movie_trials: trials whose registered movies and alignment files
 #   stay in the results, for tools/injection_invariance.py. Results in
@@ -176,8 +176,10 @@ done
 if [[ -z "$giant_python_ref" ]]; then
     if [[ "$mode" == "predict_registered" ]]; then
         giant_python_ref=346c9dcad758cf18bf8acbb576547c1f1ad8315f  # dev with #41
-    elif [[ "$mode" == "layout" || "$mode" == "gfp_copies" ]]; then
+    elif [[ "$mode" == "layout" ]]; then
         giant_python_ref=a673714  # dev with #82: layout version 4 (online compensation)
+    elif [[ "$mode" == "gfp_copies" ]]; then
+        giant_python_ref=6ce6cd3  # dev with #83: events at common onsets (the sync copy)
     else
         giant_python_ref=slap2-trial-table
     fi

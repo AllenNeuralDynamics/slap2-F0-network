@@ -61,6 +61,11 @@ STUB = textwrap.dedent('''
         if os.environ.get("STUB_FAIL_COPY") == out.name:
             print("placement failed")
             sys.exit(3)
+        if a[a.index("--seed") + 1] in os.environ.get("STUB_UNCALIBRATED_SEEDS", "").split(","):
+            (out / "raw").mkdir(parents=True)  # what a try leaves behind is cleared before the next
+            print("ValueError: sources [43] have no data at their peak pixel, so their frame peaks cannot be "
+                  "calibrated; move them or use size_reference='tissue'")
+            sys.exit(1)
         (out / "raw").mkdir(parents=True)
         (out / "raw" / "rec.dat").write_bytes(b"x" * 1000)
         assert "--trials" not in a  # every trial: a selection would renumber the copy's trials
@@ -286,8 +291,40 @@ def test_a_skipped_trial_does_not_fail_the_copy(stubbed, monkeypatch, capsys):
                             "1): frames differ\n") == (0, [{"path": 2, "trial": 1, "reason": "frames differ"}])
 
 
+def test_an_injection_that_cannot_calibrate_a_source_is_tried_with_other_sources(stubbed, monkeypatch):
+    """The injection tool stops when a source it placed has no data at its peak pixel. The copy is then
+    injected with another seed (the seed plus 1000), up to three seeds; other failures are not retried."""
+    data, out, scratch = stubbed
+    monkeypatch.setenv("STUB_UNCALIBRATED_SEEDS", "20261130,20262130")
+    assert run(data, out, "--copies", "base,sparse", "--device", "cpu", "--scratch", str(scratch)) == 0
+    sess = out / "gfp_2026-02-24"
+    base = json.loads((sess / "base" / "copy.json").read_text())
+    assert base["seed"] == 20263130 and base["seeds_tried"] == [20261130, 20262130, 20263130]
+    assert [(s["step"], s["exit_code"]) for s in base["steps"]] == [
+        ("inject", 1), ("inject", 1), ("inject", 0), ("register", 0), ("compare", 0), ("export", 0)]
+    assert "--seed 20263130" in " ".join(json.loads((sess / "base" / "injection_truth.h5").read_text())["args"])
+    assert "error" not in base and base["trial_files"] == 10
+    sparse = json.loads((sess / "sparse" / "copy.json").read_text())  # the other copies keep their seeds
+    assert sparse["seed"] == 20261131 and sparse["seeds_tried"] == [20261131]
+    # three seeds without luck: the copy fails, with what the tool said in its log
+    monkeypatch.setenv("STUB_UNCALIBRATED_SEEDS", "20261130,20262130,20263130")
+    assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 1
+    base = json.loads((sess / "base" / "copy.json").read_text())
+    assert base["error"].startswith("inject failed (exit 1)") and len(base["seeds_tried"]) == 3
+    assert "cannot be calibrated" in (sess / "base" / "copy.log").read_text() and not list(scratch.iterdir())
+    # another failure of the injection is not retried
+    monkeypatch.delenv("STUB_UNCALIBRATED_SEEDS")
+    monkeypatch.setenv("STUB_FAIL_COPY", "base")
+    assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 1
+    base = json.loads((sess / "base" / "copy.json").read_text())
+    assert base["seeds_tried"] == [20261130] and base["error"].startswith("inject failed (exit 3)")
+
+
 def test_seeds_do_not_depend_on_what_is_made():
     """A copy's seed is its place in the whole list, so making some copies again gives the same events."""
     assert gc.inject_args(gc.COPIES["busy"], 5)[:2] == ["--seed", "5"]
     assert gc.inject_args({"seed": 9, "rate_hz": 2.0}, 5) == ["--seed", "9", "--rate-hz", "2.0"]
-    assert list(gc.COPIES) == ["base", "sparse", "busy", "small", "large", "dense", "dense_busy", "small_busy"]
+    assert list(gc.COPIES) == ["base", "sparse", "busy", "small", "large", "dense", "dense_busy", "small_busy",
+                               "sync"]
+    assert "--sync-share 0.5" in " ".join(gc.inject_args(gc.COPIES["sync"], 1))
+    assert "--sync-share" not in " ".join(gc.inject_args(gc.COPIES["base"], 1))
