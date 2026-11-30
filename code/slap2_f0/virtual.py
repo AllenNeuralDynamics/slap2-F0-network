@@ -408,19 +408,23 @@ def labeled_threshold(image: np.ndarray, factor: float = 3.0) -> float:
     sets it: ``factor`` times the 25th percentile of the 3 x 3
     median-filtered image, over the pixels that have a value. It is a
     property of the whole field of view: take it from the recording's whole
-    image (NaN where not imaged), not from a window of it."""
+    image (NaN where not imaged), not from a window of it. NaN for an image
+    without a value (nothing is labeled then)."""
     smooth = _median3(image)
-    return float(factor * np.percentile(smooth[np.isfinite(smooth)], 25))
+    values = smooth[np.isfinite(smooth)]
+    return float(factor * np.percentile(values, 25)) if values.size else float("nan")
 
 
 def labeled_pixels(tissue: np.ndarray, factor: float = 3.0, threshold: Optional[float] = None) -> np.ndarray:
     """The labeled pixels of a tissue image: its 3 x 3 median above
     ``threshold`` (default: ``labeled_threshold`` of this image, which is
-    right only for a whole field of view)."""
+    right only for a whole field of view). A pixel without a value is not
+    labeled, whatever its neighbours are."""
+    tissue = np.asarray(tissue, dtype=np.float64)
     smooth = _median3(tissue)
     limit = labeled_threshold(tissue, factor) if threshold is None else threshold
     with np.errstate(invalid="ignore"):
-        return smooth > limit
+        return (smooth > limit) & np.isfinite(tissue)
 
 
 def _at(image: np.ndarray, y: float, x: float) -> float:
