@@ -147,6 +147,8 @@ def test_unsupported_checkpoints_are_refused():
     from dataclasses import replace
     with pytest.raises(ValueError, match="even tile"):
         check_supported(model.cfg, replace(wcfg, out_px=7))
+    with pytest.raises(ValueError, match="statistics encoder"):  # the streams do not carry the maps yet
+        check_supported(ModelConfig(**{**asdict(model.cfg), "stats_width": 8}), wcfg)
     with pytest.raises(ValueError, match="window statistics"):
         check_supported(ModelConfig(**{**asdict(model.cfg), "window_reach": wcfg.t_reach}), wcfg)
 

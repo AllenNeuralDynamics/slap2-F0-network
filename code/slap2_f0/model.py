@@ -57,6 +57,24 @@ has data, and each side's mean), and the baseline's and noise's corrections
 get terms gated by the share of each side that is missing: near a trial edge
 one side is empty (``ModelConfig.edge_features``).
 
+**Statistics encoder** (``stats_width`` > 0): a small 2-D network over the
+trial's summary maps on the window's pixels (``make_stats``: how much each
+pixel varies beyond photon noise slowly and fast, the skewness of its fast
+part, its own sampling, its brightness) gives a context per pixel. After
+every block of every branch the features become ``h * (1 + gamma) + beta``,
+with gamma and beta from a 1 x 1 layer on the context; the context is also
+an input of the fusion and modulates its pointwise blocks. gamma and beta
+start at 0 and the fusion's new columns at 0, so a checkpoint without the
+encoder warm-starts exactly. The context is constant in time and made of
+whole-trial maps, like the mean image, so the blind spot is as before. In
+space the encoder reads the maps within ``STATS_REACH`` (3) px of a pixel
+(three 3 x 3 layers), and a branch mixes its modulated features over its
+own reach, so an output depends on maps up to the two together:
+``ModelConfig.spatial_reach``, the halo a window carries, includes the
+encoder's reach, rounded up to a whole number of half-resolution cells
+(``ModelConfig.stats_halo``), so that the cells group the same pixels as in
+a window without the encoder.
+
 Outputs, in units of the trial scale (see ``io.TrialFile.scale``):
     mu      baseline = base * exp(correction), where base = mean image +
             mix * (window mean - mean image); correction and mix start at 0,
@@ -82,6 +100,8 @@ import torch.utils.checkpoint
 N_INPUTS = 5  # movie, valid flag, mean image, variance factor, log variance ratio
 N_FEATS = 6  # output-frame features for the fusion layers (SlabBlindSpotNet._features)
 N_EDGE = 6  # edge features (edge_features)
+N_STATS = 10  # channels of the statistics encoder's input (make_stats)
+STATS_REACH = 3  # pixels of maps around a pixel that its context reads (StatsEncoder)
 
 
 @dataclass
@@ -161,6 +181,10 @@ class ModelConfig:
     # stayed near 0.001 in S4's deep arm, so the blocks never switched on; with
     # zero_out, W2 gets a gradient from the first step
     pointwise_init: str = "rezero"
+    # statistics encoder (see the module docstring): channels of the context made from the trial's maps;
+    # 0 = none. The model then needs ``stats`` (``make_stats``) with every input
+    stats_width: int = 0
+    n_stats: int = N_STATS
 
     @property
     def spatial_factor(self) -> int:
@@ -194,7 +218,10 @@ class ModelConfig:
     def spatial_reach(self) -> int:
         """Pixels of context on each side (an upper bound) that a window must
         carry around its output region; the pooled features use whatever the
-        window holds."""
+        window holds. With the statistics encoder the features that a branch
+        mixes over its reach are modulated by contexts that read the maps
+        ``STATS_REACH`` px further, so ``stats_halo`` is added: an output then
+        does not depend on the window's border."""
         if self.spatial_kernel == 1:
             reach = 0
         else:
@@ -204,7 +231,22 @@ class ModelConfig:
             for i in range(len(self.temporal_dilations)):
                 reach += k * s[min(i, len(s) - 1)] * (1 if i < self.full_res_blocks else self.spatial_factor)
             reach += self.spatial_factor - 1
-        return max(reach, self.hp_reach) if self.box else reach
+        reach = max(reach, self.hp_reach) if self.box else reach
+        return reach + self.stats_halo
+
+    @property
+    def stats_halo(self) -> int:
+        """Pixels that the statistics encoder adds to the halo: its reach,
+        rounded up to a multiple of the branches' downsampling (the slab
+        branches' ``spatial_factor``, the half-plane branches' 2). The
+        half-resolution cells start at the window's corner, so only a halo
+        that grows by whole cells leaves them on the same pixels: a
+        checkpoint without the encoder then gives the same outputs in the
+        wider window. 0 without the encoder."""
+        if not self.stats_width:
+            return 0
+        cell = math.lcm(self.spatial_factor, 2 if self.box else 1)
+        return -(-STATS_REACH // cell) * cell
 
     @property
     def n_pool(self) -> int:
@@ -225,7 +267,7 @@ class ModelConfig:
         box = self.box
         return [("past", self.width), ("future", self.width), ("window", N_FEATS),
                 ("half_planes", 4 * self.hp_width if box else 0), ("pooled", self.n_pool),
-                ("motion", self.n_motion), ("edge", self.n_edge)]
+                ("motion", self.n_motion), ("edge", self.n_edge), ("stats", self.stats_width)]
 
 
 def _residual(x: torch.Tensor, alpha: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
@@ -258,6 +300,69 @@ class PointwiseBlock(nn.Module):
 
 def _pointwise(width: int, cfg: "ModelConfig", n: int) -> nn.ModuleList:
     return nn.ModuleList([PointwiseBlock(width, cfg.mlp_hidden * width, cfg.pointwise_init) for _ in range(n)])
+
+
+class StatsEncoder(nn.Module):
+    """The context of each pixel from the trial's maps: (B, n, H, W) ->
+    (B, width, H, W). ``STATS_REACH`` 3 x 3 layers at full resolution,
+    residual after the first, so a context reads the maps within
+    ``STATS_REACH`` px. A wider encoder would widen every window's halo by
+    as much (``ModelConfig.spatial_reach``), and the branches spread the
+    modulated features over their own reach anyway. Zero padding at the
+    window's border, which the halo keeps away from the outputs."""
+
+    def __init__(self, n_in: int, width: int):
+        super().__init__()
+        self.inp = nn.Conv2d(n_in, width, 3, padding=1)
+        self.full = nn.ModuleList([nn.Conv2d(width, width, 3, padding=1) for _ in range(STATS_REACH - 1)])
+
+    def forward(self, s: torch.Tensor) -> torch.Tensor:
+        h = F.gelu(self.inp(s))
+        for conv in self.full:
+            h = h + F.gelu(conv(h))
+        return h
+
+
+class Modulation(nn.Module):
+    """``h * (1 + gamma) + beta`` after each of ``n`` blocks, gamma and beta
+    (per channel and pixel, constant in time) from a 1 x 1 layer on the
+    context. The layers start at zero: the identity."""
+
+    def __init__(self, ctx_width: int, width: int, n: int):
+        super().__init__()
+        self.layers = nn.ModuleList([nn.Conv2d(ctx_width, 2 * width, 1) for _ in range(n)])
+        for layer in self.layers:
+            nn.init.zeros_(layer.weight)
+            nn.init.zeros_(layer.bias)
+
+    def forward(self, i: int, h: torch.Tensor, ctx: torch.Tensor) -> torch.Tensor:  # h (B, C, T, H, W)
+        gamma, beta = self.layers[i](ctx).to(h.dtype).unsqueeze(2).chunk(2, 1)
+        if not torch.is_grad_enabled():
+            return h.mul_(1 + gamma).add_(beta)
+        return h * (1 + gamma) + beta
+
+
+def _pooled_ctx(ctx: torch.Tensor, f: int) -> torch.Tensor:
+    """The context on a grid coarser by ``f`` (the mean of each f x f block,
+    the border padded with zeros as the features are)."""
+    if f == 1:
+        return ctx
+    H, W = ctx.shape[2:]
+    return F.avg_pool2d(F.pad(ctx, (0, (-W) % f, 0, (-H) % f)), f)
+
+
+def _run_block(cfg: "ModelConfig", training: bool, block: nn.Module, h: torch.Tensor, mod=None, i: int = 0,
+               ctx=None) -> torch.Tensor:
+    """One block of a branch, then its modulation (if any); recomputed in the
+    backward pass instead of stored when checkpointing."""
+    if mod is None or ctx is None:
+        if cfg.checkpoint and training and h.requires_grad:
+            return torch.utils.checkpoint.checkpoint(block, h, use_reentrant=False)
+        return block(h)
+    if cfg.checkpoint and training and (h.requires_grad or ctx.requires_grad):
+        both = lambda a, c: mod(i, block(a), c)  # noqa: E731
+        return torch.utils.checkpoint.checkpoint(both, h, ctx, use_reentrant=False)
+    return mod(i, block(h), ctx)
 
 
 class CausalBlock(nn.Module):
@@ -314,23 +419,23 @@ class CausalBranch(nn.Module):
         self.low = nn.ModuleList(blocks[n_full:])
         self.down = nn.Conv3d(w, w, (1, f, f), stride=(1, f, f)) if len(self.low) else None
         self.shift = cfg.gap + 1
+        self.mod = Modulation(cfg.stats_width, w, len(blocks)) if cfg.stats_width else None
 
-    def _run(self, block: nn.Module, h: torch.Tensor) -> torch.Tensor:
-        if self.cfg.checkpoint and self.training and h.requires_grad:
-            return torch.utils.checkpoint.checkpoint(block, h, use_reentrant=False)
-        return block(h)
+    def _run(self, block: nn.Module, h: torch.Tensor, i: int = 0, ctx=None) -> torch.Tensor:
+        return _run_block(self.cfg, self.training, block, h, self.mod, i, ctx)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, ctx: torch.Tensor | None = None) -> torch.Tensor:
         h = self.inp(x)
-        for b in self.full:
-            h = self._run(b, h)
+        for i, b in enumerate(self.full):
+            h = self._run(b, h, i, ctx)
         if self.down is not None:
             T, H, W = h.shape[2:]
             f = self.cfg.spatial_factor
             hp = F.pad(h, (0, (-W) % f, 0, (-H) % f))
             low = self.down(hp)
-            for b in self.low:
-                low = self._run(b, low)
+            ctx_low = None if ctx is None else _pooled_ctx(ctx, f)
+            for i, b in enumerate(self.low, len(self.full)):
+                low = self._run(b, low, i, ctx_low)
             up = F.interpolate(low, size=(T, hp.shape[3], hp.shape[4]), mode="nearest")
             h = h + up[..., :H, :W]
         # shift forward in time: out[t] = h[t - shift]
@@ -386,21 +491,21 @@ class HalfPlaneBranch(nn.Module):
         self.low = nn.ModuleList(blocks[nf:])
         self.down = nn.Conv3d(w, w, (1, 2, 2), stride=(1, 2, 2)) if len(self.low) else None
         self.shift = cfg.box_radius + 1
+        self.mod = Modulation(cfg.stats_width, w, len(blocks)) if cfg.stats_width else None
 
-    def _run(self, block: nn.Module, h: torch.Tensor) -> torch.Tensor:
-        if self.cfg.checkpoint and self.training and h.requires_grad:
-            return torch.utils.checkpoint.checkpoint(block, h, use_reentrant=False)
-        return block(h)
+    def _run(self, block: nn.Module, h: torch.Tensor, i: int = 0, ctx=None) -> torch.Tensor:
+        return _run_block(self.cfg, self.training, block, h, self.mod, i, ctx)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, ctx: torch.Tensor | None = None) -> torch.Tensor:
         H, W = x.shape[3:]
         h = self.inp(x)
-        for b in self.full:
-            h = self._run(b, h)
+        for i, b in enumerate(self.full):
+            h = self._run(b, h, i, ctx)
         if self.down is not None:
             low = self.down(h)
-            for b in self.low:
-                low = self._run(b, low)
+            ctx_low = None if ctx is None else _pooled_ctx(ctx, 2)
+            for i, b in enumerate(self.low, len(self.full)):
+                low = self._run(b, low, i, ctx_low)
             up = F.interpolate(low, size=h.shape[2:], mode="nearest")
             h = h + F.pad(up, (0, 0, 1, 0))[..., :H, :]  # row r <- low row (r - 1) // 2
         return F.pad(h, (0, 0, self.shift, 0))[..., :H, :]  # out[r] = h[r - shift]
@@ -602,6 +707,10 @@ class SlabBlindSpotNet(nn.Module):
         self.fuse = nn.Sequential(nn.Conv3d(n_in, 2 * w, 1), nn.GELU(), nn.Conv3d(2 * w, w, 1), nn.GELU())
         # more pointwise layers after the fusion (fuse_blocks); None keeps checkpoints' keys
         self.fuse_more = _pointwise(w, self.cfg, self.cfg.fuse_blocks) if self.cfg.fuse_blocks else None
+        # statistics encoder (stats_width): the context of every pixel, and its modulation of the fusion blocks
+        sw = self.cfg.stats_width
+        self.stats = StatsEncoder(self.cfg.n_stats, sw) if sw else None
+        self.fuse_mod = Modulation(sw, w, self.cfg.fuse_blocks) if sw and self.cfg.fuse_blocks else None
         self.head_mu = nn.Conv3d(w, 1, 1)
         self.head_mix = nn.Conv3d(w, 1, 1)
         self.head_var = nn.Conv3d(w, 1, 1)
@@ -624,35 +733,42 @@ class SlabBlindSpotNet(nn.Module):
         f3 = n / (2 * self.cfg.window_reach)
         return torch.stack([f1.clamp(-3, 3), f2.clamp(-3, 5), f3, torch.log(mi), x[:, 4], x[:, 3]], 1)
 
-    def _half_planes(self, x: torch.Tensor) -> torch.Tensor:
+    def _half_planes(self, x: torch.Tensor, ctx: torch.Tensor | None = None) -> torch.Tensor:
         """The four half-plane views: (B, 4 * hp_width, T, H, W). The input is
         padded to even size, so the half-resolution grids of all rotations
-        line up (row pairs 2i, 2i + 1 in the window's own coordinates)."""
+        line up (row pairs 2i, 2i + 1 in the window's own coordinates). The
+        context (statistics encoder) is padded and rotated with the input."""
         H, W = x.shape[3:]
         xp = F.pad(x, (0, W % 2, 0, H % 2))
+        cp = None if ctx is None else F.pad(ctx, (0, W % 2, 0, H % 2))
+        rot = lambda k: None if cp is None else torch.rot90(cp, k, (2, 3))  # noqa: E731
         if self.hp_views is not None:  # one trunk per direction
-            outs = [torch.rot90(self.hp_views[k](torch.rot90(xp, k, (3, 4))), -k, (3, 4)) for k in range(4)]
+            outs = [torch.rot90(self.hp_views[k](torch.rot90(xp, k, (3, 4)), rot(k)), -k, (3, 4)) for k in range(4)]
         elif xp.shape[3] == xp.shape[4] and torch.is_grad_enabled():  # square: one batched pass over the rotations
             # (in inference one rotation at a time, below: a quarter of the memory)
-            h = self.hp(torch.cat([torch.rot90(xp, k, (3, 4)) for k in range(4)], 0))
+            h = self.hp(torch.cat([torch.rot90(xp, k, (3, 4)) for k in range(4)], 0),
+                        None if cp is None else torch.cat([rot(k) for k in range(4)], 0))
             outs = [torch.rot90(hk, -k, (3, 4)) for k, hk in enumerate(h.chunk(4, 0))]
         else:
-            outs = [torch.rot90(self.hp(torch.rot90(xp, k, (3, 4))), -k, (3, 4)) for k in range(4)]
+            outs = [torch.rot90(self.hp(torch.rot90(xp, k, (3, 4)), rot(k)), -k, (3, 4)) for k in range(4)]
         return torch.cat(outs, 1)[..., :H, :W]
 
     def forward(self, x: torch.Tensor, scale: torch.Tensor | None = None, gain: torch.Tensor | None = None,
-                region: tuple[slice, slice, slice] | None = None, aux: bool = False):
-        """x: (B, n_inputs, T, H, W) from ``make_inputs``; scale (B,) the trial
+                region: tuple[slice, slice, slice] | None = None, aux: bool = False,
+                stats: torch.Tensor | None = None):
+        """x: (B, n_inputs, T, H, W) from ``make_inputs``; stats: (B, n_stats,
+        H, W) from ``make_stats``, for a model with a statistics encoder
+        (``stats_width``) and ignored by one without; scale (B,) the trial
         scale the inputs were divided by; gain (B,) the trial's variance/mean
         ratio in counts; region (frames, rows, cols) limits the output to that
         part of the window (training needs only the loss region, and the
         pointwise layers then run only there). Returns mu and var, each (B, T',
         H', W'), in units of the trial scale, and with aux=True a dict with the
         window mean, the base and the mix."""
-        return self.head(self.parts(x, scale, gain, region), aux)
+        return self.head(self.parts(x, scale, gain, region, stats), aux)
 
     def parts(self, x: torch.Tensor, scale: torch.Tensor | None = None, gain: torch.Tensor | None = None,
-              region: tuple[slice, slice, slice] | None = None) -> dict:
+              region: tuple[slice, slice, slice] | None = None, stats: torch.Tensor | None = None) -> dict:
         """Everything the pointwise fusion layers get, on the region: the past
         and future branches (hp, hf), the window statistics (wm, wv, n), the
         same-frame context (extra: half-planes, pooled and motion features),
@@ -665,10 +781,15 @@ class SlabBlindSpotNet(nn.Module):
         g = torch.full((B,), 10.0, device=x.device) if gain is None else gain.to(x.device).float()
         T = x.shape[2]
         sel = None if region is None else (slice(None), slice(None)) + tuple(region)
-        hp = self.past(x)
+        ctx = None
+        if self.stats is not None:
+            if stats is None:
+                raise ValueError("this model reads the trial's maps (stats_width): pass stats (make_stats)")
+            ctx = self.stats(stats.to(self.stats.inp.weight.dtype))
+        hp = self.past(x, ctx)
         if sel is not None:  # crop each branch as soon as it is done (memory)
             hp = hp[sel]
-        hf = self.future(x.flip(2))
+        hf = self.future(x.flip(2), ctx)
         if sel is not None:  # crop in flipped time, then flip only the cropped part
             ta, tb, _ = region[0].indices(T)
             hf = hf[(slice(None), slice(None), slice(T - tb, T - ta)) + tuple(region[1:])]
@@ -680,7 +801,7 @@ class SlabBlindSpotNet(nn.Module):
             t1 = T if region is None or region[0].stop is None else region[0].stop
             R = self.cfg.hp_temporal_reach
             a, b = max(0, t0 - R), min(T, t1 + R)
-            hh = self._half_planes(x[:, :, a:b])[:, :, t0 - a: t1 - a]
+            hh = self._half_planes(x[:, :, a:b], ctx)[:, :, t0 - a: t1 - a]
             pf = pooled_features(x, t0, t1, self.cfg.box_radius, self.cfg.pool_scales)
             extra = [hh, pf]
             if self.cfg.motion_features:  # order: ModelConfig.fusion_inputs
@@ -699,8 +820,10 @@ class SlabBlindSpotNet(nn.Module):
         if region is not None:
             x = x[sel]
             wm, wv, n = (a[(slice(None),) + tuple(region)] for a in (wm, wv, n))
+            if ctx is not None:
+                ctx = ctx[(slice(None), slice(None)) + tuple(region[1:])]
         return {"hp": hp, "hf": hf, "wm": wm, "wv": wv, "n": n, "extra": extra, "edge": edge, "gates": gates,
-                "x": x, "s": s, "g": g}
+                "x": x, "s": s, "g": g, "ctx": ctx}
 
     def head(self, p: dict, aux: bool = False):
         """mu and var (and with aux the window mean, base and mix) from ``parts``."""
@@ -708,10 +831,14 @@ class SlabBlindSpotNet(nn.Module):
         gs = (g / s).view(-1, 1, 1, 1)  # gain in scale units: var = gs * mu
         feats = self._features(x.float(), wm, wv, n, gs).to(hp.dtype)
         edge = [] if p.get("edge") is None else [p["edge"]]
+        ctx = p.get("ctx")  # the statistics encoder's context at the region's pixels, the same at every frame
+        tail = [] if ctx is None else [ctx.unsqueeze(2).expand(-1, -1, hp.shape[2], -1, -1)]
         # in the order of ModelConfig.fusion_inputs (load_compatible matches columns by it)
-        h = self.fuse(torch.cat([hp, hf, feats] + [e.to(hp.dtype) for e in extra + edge], 1))
-        for b in self.fuse_more or ():
+        h = self.fuse(torch.cat([hp, hf, feats] + [e.to(hp.dtype) for e in extra + edge + tail], 1))
+        for i, b in enumerate(self.fuse_more or ()):
             h = b(h)
+            if self.fuse_mod is not None:
+                h = self.fuse_mod(i, h, ctx)
         mi = x[:, 2].float()
         wm = torch.where(n > 0, wm, mi)
         mix = torch.tanh(self.head_mix(h)[:, 0].float())
@@ -776,3 +903,36 @@ def make_inputs(movie: torch.Tensor, mean_image: torch.Tensor, varfac: torch.Ten
         ratio = var_map / (g.view(-1, 1, 1) * mean_image.clamp_min(1e-3))
         vr = torch.nan_to_num(torch.log(ratio.clamp_min(1e-3)), nan=0.0).clamp(-3, 5)
     return torch.stack([m, valid.float()] + [a.unsqueeze(1).expand(-1, T, -1, -1) for a in (mi, vf, vr)], 1)
+
+
+def make_stats(mean_image: torch.Tensor, scale: torch.Tensor, gain: torch.Tensor, slow_rel: torch.Tensor,
+               fast_rel: torch.Tensor, fast_skew_rel: torch.Tensor, var_ph: torch.Tensor) -> torch.Tensor:
+    """The statistics encoder's input from a batch of windows: (B, N_STATS,
+    H, W).
+
+    mean_image, the trial maps ``slow_rel``, ``fast_rel``, ``fast_skew_rel``
+    and ``var_ph`` (``trialmaps.MAPS``): (B, H, W), NaN where a pixel has
+    none; scale and gain (B,). Channels: asinh of the three normalised maps
+    (0 under photon noise at any brightness; the tails compressed, clamped
+    to +-8); log(var_ph / (gain x mean image)), the photon variance of a
+    frame value at this pixel against the trial's typical one (its own
+    sampling), clamped to +-3; log(mean image / scale), clamped to (-7, 5);
+    then a flag for each of the four maps (1 where the pixel has it) and a
+    flag for the pixel itself (it has a mean image). Missing values are 0.
+    """
+    inside = torch.isfinite(mean_image)
+    mi = torch.where(inside, mean_image, torch.ones_like(mean_image))
+    zero = torch.zeros_like(mi)
+
+    def squash(a):
+        ok = inside & torch.isfinite(a)
+        return torch.where(ok, torch.asinh(torch.where(ok, a, zero)).clamp(-8, 8), zero), ok
+
+    a, fa = squash(slow_rel)
+    b, fb = squash(fast_rel)
+    c, fc = squash(fast_skew_rel)
+    fd = inside & torch.isfinite(var_ph) & (var_ph > 0) & (mean_image > 0)
+    ratio = torch.where(fd, var_ph, torch.ones_like(mi)) / (gain.view(-1, 1, 1) * mi.clamp_min(1e-6)).clamp_min(1e-12)
+    d = torch.where(fd, torch.log(ratio.clamp_min(1e-12)).clamp(-3, 3), zero)
+    e = torch.where(inside, torch.log((mi / scale.view(-1, 1, 1)).clamp_min(1e-9)).clamp(-7, 5), zero)
+    return torch.stack([a, b, c, d, e] + [f.to(mi.dtype) for f in (fa, fb, fc, fd, inside)], 1)

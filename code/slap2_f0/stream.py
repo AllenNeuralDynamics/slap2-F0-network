@@ -102,7 +102,12 @@ def check_supported(cfg, wcfg) -> None:
     - window statistics or pooled features reaching beyond the window's
       temporal halo (the streams would see frames the tiles do not);
     - half-plane branches reaching further in time than the window (their
-      inputs would then be clipped at the window's edge, as the streams do not)."""
+      inputs would then be clipped at the window's edge, as the streams do not);
+    - a statistics encoder (``stats_width``): the streams do not carry the
+      trial's maps yet."""
+    if getattr(cfg, "stats_width", 0):
+        raise ValueError("the stream engine does not pass the trial's maps yet: a checkpoint with a statistics "
+                         "encoder (stats_width) cannot be streamed")
     if cfg.varfac_norm != "trial":
         raise ValueError("the stream engine needs a checkpoint with varfac_norm 'trial' (after v6)")
     if cfg.spatial_factor > 2:
