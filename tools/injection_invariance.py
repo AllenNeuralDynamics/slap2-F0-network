@@ -17,7 +17,9 @@ no injected signal whatever the two widths.
 
   injected     mean of (copy - original) in a source's window: the injected activity, in % of the original
   leak         sum over sources of the baseline's change / sum of the injected activity: the share of the
-               injected mean activity that appears in the baseline (0 = none)
+               injected mean activity that appears in the baseline (0 = none); also over the sources in
+               thirds by their injected activity, and in fixed classes of it (SIZE_BINS, % of the original,
+               with the number of sources in each), which compare across recordings
   following    within-source slope of the baseline's change on the injected activity, 8-frame means: the share
                of an event's time course that the baseline follows
   noise        the predicted variance of the copy over the original's, in the frames with events and in the
@@ -28,6 +30,16 @@ no injected signal whatever the two widths.
   bias         with --truth (a recording without activity, where the original movie is the truth): the
                original's and the copy's baseline against it, at the sources and at the controls; positive =
                baseline below the truth
+
+The truth file gives the sources' positions on the copy's grid and on the grid of the registration of the
+original that the injection was planned on. ORIG may be another registration of the original recording (one made
+with the copy's settings, say). Both registrations move the same raster, so the copy's grid lies against the
+original's by the difference of their frames' shifts, and the sources' positions on the original's grid are the
+copy's less that shift. For the registration the injection was planned on this is the file's own shift; where it
+differs from the file's (by more than GRID_TOL), the trial's line says that ORIG is another registration.
+Alignment files without the motion leave only the file's positions. Windows placed by the file's positions on a
+registration they do not belong to sit a fraction of a pixel off the sources, which on a recording with fine
+structure moves a window's mean by several per cent: more than the injected activity.
 
 Intervals are 95% bootstrap intervals over sources (a source in a trial is one unit). The first and last 2 s of
 a trial and frames discarded for motion in either registration are left out; a frame counts for a window only
@@ -58,6 +70,16 @@ CONTROL_GAP = 2.0
 columns, either side)."""
 MIN_FRAMES = 0.8
 """Share of the kept frames in which a window must be observed whole."""
+GRID_TOL = 0.01
+"""The difference (px, along the rows or the columns) between the copy's grid shift in the truth file and the
+one the two registrations' motion shows above which the original is taken to be another registration than the
+one the file's positions are on (for that one the two agree to 0.001 px)."""
+SIZE_BINS = (0.0, 0.5, 1.0, 2.0, 4.0, 8.0, np.inf)
+"""Edges of the classes of a source's injected activity (% of the original) for the leak by size."""
+MIN_BIN = 3
+"""Sources that a class needs to be reported."""
+MOTION_FRAMES = 20
+"""Frames with motion in both registrations that the measured shift needs."""
 
 
 def read_truth(copy_dir: Path, dmd: int) -> dict:
@@ -76,6 +98,32 @@ def read_truth(copy_dir: Path, dmd: int) -> dict:
             pos[n] = (np.asarray(d["positions_rc"][:], float), np.asarray(d["positions_copy_rc"][:], float),
                       np.asarray(d["copy_shift_rc"][:], float))
     return {"trials": trials, "positions": pos, "sigma": sigma, "radius": radius}
+
+
+def measured_shift(orig_dir: Path, copy_dir: Path, stem: str):
+    """The copy's registered grid against the original's, from the two registrations' motion: (row, col) px,
+    the median over the frames that both found motion for, of the original's shift less the copy's. Both
+    register the same raster, so a frame's content lies on the copy's grid where it lies on the original's plus
+    this. None where it cannot be told: an alignment file without the motion (older files), registered pages of
+    different shapes, or too few frames with motion in both."""
+    mot, shapes = [], []
+    for folder in (orig_dir, copy_dir):
+        moco = Path(folder) / "motion_correction"
+        with h5py.File(moco / f"{stem}_ALIGNMENTDATA.h5", "r") as f:
+            if "motionDSr" not in f or "motionDSc" not in f:
+                return None
+            mot.append(np.stack([np.asarray(f["motionDSr"], float).ravel(),
+                                 np.asarray(f["motionDSc"], float).ravel()], 1))
+        with h5py.File(moco / f"{stem}_REGISTERED_DOWNSAMPLED-80Hz.h5", "r") as f:
+            shapes.append(tuple(f["data"].shape[1:]))
+    if shapes[0] != shapes[1]:
+        return None
+    n = min(len(mot[0]), len(mot[1]))
+    d = mot[0][:n] - mot[1][:n]
+    ok = np.isfinite(d).all(1)
+    if ok.sum() < MOTION_FRAMES:
+        return None
+    return np.median(d[ok], 0)
 
 
 def clearance(radius: float, sigma: float) -> float:
@@ -263,6 +311,12 @@ def scores(src: dict, ctl: dict, truth: bool) -> dict:
         for name, part in zip(("leak, least active third", "leak, middle third", "leak, most active third"),
                               np.array_split(order, 3)):
             out[name] = ratio(src["db"][part], src["inj"][part])
+    for lo, hi in zip(SIZE_BINS[:-1], SIZE_BINS[1:]):
+        part = np.flatnonzero(ok & (100 * np.where(ok, rel, 0.0) >= lo) & (100 * np.where(ok, rel, 0.0) < hi))
+        if len(part) >= MIN_BIN:
+            label = f"injected {lo:g}-{hi:g}%" if np.isfinite(hi) else f"injected > {lo:g}%"
+            out[f"leak, {label}"] = ratio(src["db"][part], src["inj"][part])
+            out[f"sources, {label}"] = len(part)
     if "vc_ev" in src:
         out["noise, event frames"] = ratio(src["vc_ev"], src["vo_ev"])
         out["noise, event frames, photons"] = ratio(src["mc_ev"], src["mo_ev"])
@@ -299,20 +353,27 @@ def run(models: list, inj: Path, copy: str, orig: str, trials=None, epoch: str =
         truth: bool = False, cache: Path | None = None, dmds=(1, 2), log=print) -> dict:
     """The scores of every model (name, baseline root): pooled, and per path and trial."""
     res = {name: {"parts": {}, "src": [], "ctl": []} for name, _ in models}
-    shifts = {}
+    shifts, placed = {}, {}
     for dmd in dmds:
         tr = read_truth(inj / copy, dmd)
         s = sigma or tr["sigma"]
         for n in (tr["trials"] if trials is None else [t for t in trials if t in tr["trials"]]):
             stem = f"{epoch}T{n}DMD{dmd}"
             pos_o, pos_c, cs = tr["positions"][n]
-            shifts[stem] = [float(v) for v in cs]
             files = {(name, ds): Path(root) / ds / f"{stem}_BASELINE-80Hz.h5" for name, root in models
                      for ds in (copy, orig)}
             missing = [str(f) for f in files.values() if not f.exists()]
             if missing:
                 log(f"{stem}: left out, no baseline file {missing[0]}")
                 continue
+            seen = measured_shift(inj / orig, inj / copy, stem)
+            placed[stem], note = "file", ""
+            if seen is not None:  # the two registrations' own motion places the original's windows
+                if np.abs(seen - cs).max() > GRID_TOL:
+                    note = (f"; the truth file's positions are on another registration of the original (it gives "
+                            f"the copy's grid as shifted by ({cs[0]:+.2f}, {cs[1]:+.2f}) px)")
+                pos_o, cs, placed[stem] = pos_c - seen, seen, "motion"
+            shifts[stem] = [float(v) for v in cs]
             so, sc = grid_shape(files[models[0][0], orig]), grid_shape(files[models[0][0], copy])
             ws = window_sets(pos_o, pos_c, s, so[1:], sc[1:], clearance(tr["radius"], s))
             mo, do, hz = movie_at(inj / orig, stem, ws["orig"]["idx"], cache)
@@ -342,8 +403,8 @@ def run(models: list, inj: Path, copy: str, orig: str, trials=None, epoch: str =
                 res[name]["parts"][stem] = scores(part["src"], part["ctl"], truth)
             log(f"{stem}: {len(ws['source']['src'])} of {len(pos_o)} sources and {len(ws['source']['ctl'])} controls "
                 f"on both grids, {int(keep.sum())} of {T} frames kept, the copy's grid shifted by "
-                f"({cs[0]:+.2f}, {cs[1]:+.2f}) px")
-    out = {"copy": copy, "orig": orig, "copy_shift_rc": shifts, "models": {}}
+                f"({cs[0]:+.2f}, {cs[1]:+.2f}) px{note}")
+    out = {"copy": copy, "orig": orig, "copy_shift_rc": shifts, "positions": placed, "models": {}}
     for name, _ in models:
         if not res[name]["src"]:
             continue
@@ -368,7 +429,8 @@ def report(out: dict, log=print) -> None:
         for n in names:
             v = out["models"][n]["pooled"].get(k, float("nan"))
             ci = out["models"][n]["interval"].get(k)
-            cell = f"{v:.0f}" if k in ("sources", "controls") else ("-" if v != v else f"{v:+.3f}")
+            count = k == "controls" or k.startswith("sources")
+            cell = "-" if v != v else (f"{v:.0f}" if count else f"{v:+.3f}")
             cells.append((cell + (f" [{ci[0]:+.3f}, {ci[1]:+.3f}]" if ci else "")).rjust(26))
         log(f"{k:34s}" + "".join(cells))
 
