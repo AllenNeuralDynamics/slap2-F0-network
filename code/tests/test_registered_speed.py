@@ -102,3 +102,59 @@ def test_speed_options_write_the_same_baselines(tmp_path):
                 np.testing.assert_allclose(y[ok], x[ok], rtol=2 ** -10, atol=1e-6)
             keep = {k: v for k, v in a.attrs.items() if not k.startswith("seconds")}
             assert keep == {k: v for k, v in b.attrs.items() if not k.startswith("seconds")}
+
+
+def test_checkpoint_with_the_encoder_reads_the_statistics_files(tmp_path):
+    """predict-registered gives a checkpoint with a statistics encoder the maps of the statistics file beside
+    each registered movie: the baselines depend on them; a movie without the file, and the stream engine, stop
+    the run before any work."""
+    from slap2_f0.data import WindowConfig
+    from slap2_f0.model import ModelConfig, SlabBlindSpotNet
+    from slap2_f0.trialmaps import MAPS
+    from test_model_stats import activate
+
+    rng = np.random.default_rng(6)
+    T, R, C = 120, 24, 26
+    moco = tmp_path / "motion_correction"
+    moco.mkdir()
+
+    def write_maps(stem, seed):
+        g = np.random.default_rng(seed)
+        with h5py.File(moco / f"{stem}_REGSTATS-80Hz.h5", "w") as f:
+            for k in MAPS:  # the file holds (channels, cols, rows)
+                a = g.standard_normal((2, C, R)).astype(np.float32)
+                f.create_dataset(f"maps/{k}", data=np.abs(a) + 1 if k == "var_ph" else a)
+
+    for k, stem in enumerate(("E1T1DMD1", "E1T2DMD1")):
+        act = rng.poisson(5.0 + 5 * rng.random((R, C)), (T, R, C)).astype(np.float32)
+        act[:, :3, :4] = np.nan
+        _write_registered(moco, stem, act, np.full((T, R, C), 100, np.float32), "h5")
+        _alignment(moco / f"{stem}_ALIGNMENTDATA.h5", T, R, C, seed=k)
+        write_maps(stem, k)
+    torch.manual_seed(5)
+    cfg = ModelConfig(gap=2, width=4, temporal_dilations=[1, 2], spatial_dilations=[1, 1], full_res_blocks=1,
+                      window_reach=6, checkpoint=False, fuse_blocks=1, stats_width=6)
+    model = SlabBlindSpotNet(cfg).eval()
+    activate(model)
+    wcfg = WindowConfig(out_frames=16, out_px=8, t_reach=cfg.gap + 1 + cfg.temporal_reach, s_reach=cfg.spatial_reach)
+    ck = tmp_path / "ck.pt"
+    torch.save({"model": model.state_dict(), "config": asdict(cfg), "window": asdict(wcfg), "step": 3}, ck)
+    common = ["predict-registered", str(moco), "--ckpt", str(ck), "--device", "cpu", "--out_frames", "64"]
+    main(common + ["--out", str(tmp_path / "a")])
+    write_maps("E1T1DMD1", 99)  # other maps for the first trial only
+    main(common + ["--out", str(tmp_path / "b")])
+    got = {}
+    for d in ("a", "b"):
+        for stem in ("E1T1DMD1", "E1T2DMD1"):
+            with h5py.File(tmp_path / d / f"{stem}_BASELINE-80Hz.h5", "r") as f:
+                got[d, stem] = f["baseline"][()].astype(np.float32)
+    ok = np.isfinite(got["a", "E1T1DMD1"])
+    assert ok.mean() > 0.8
+    assert np.abs(got["a", "E1T1DMD1"] - got["b", "E1T1DMD1"])[ok].max() > 1e-2  # the maps are read
+    np.testing.assert_array_equal(got["a", "E1T2DMD1"], got["b", "E1T2DMD1"])
+    with pytest.raises(SystemExit, match="stream engine"):
+        main(common + ["--out", str(tmp_path / "c"), "--fast"])
+    (moco / "E1T2DMD1_REGSTATS-80Hz.h5").unlink()
+    with pytest.raises(SystemExit, match="1 of 2 registered movies have no <stem>_REGSTATS-80Hz.h5"):
+        main(common + ["--out", str(tmp_path / "d")])
+    assert not (tmp_path / "d").exists()

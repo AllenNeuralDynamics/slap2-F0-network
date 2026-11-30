@@ -59,9 +59,11 @@ import torch
 
 from .data import WindowConfig
 from .io import TrialFile, list_trials
-from .model import SlabBlindSpotNet, config_from_dict, make_inputs
+from .model import SlabBlindSpotNet, config_from_dict, make_inputs, make_stats
+from .regmaps import export_maps, find_statistics
 from .stats import load_stats
 from .train import averaged_checkpoint, silo_baseline
+from .trialmaps import MAPS
 
 FORMAT_VERSION = 1
 FRAME_RATE = 80.0  # exported trials are on an 80 Hz grid (see io.py)
@@ -180,12 +182,16 @@ def tile_frames(model: SlabBlindSpotNet, wcfg: WindowConfig, T: int, device: tor
 @torch.no_grad()
 def predict_trial(model: SlabBlindSpotNet, wcfg: WindowConfig, tr: TrialFile, st: dict, device: torch.device,
                   amp_dtype=None, out_frames: int = 0, out_px: int | None = None, batch: int = 1,
-                  rows: np.ndarray | None = None, cols: np.ndarray | None = None
+                  rows: np.ndarray | None = None, cols: np.ndarray | None = None, maps: dict | None = None
                   ) -> tuple[np.ndarray, np.ndarray]:
     """Baseline and noise variance of the whole trial at its valid pixels:
     (frame, N) float32 in counts and counts^2. out_frames 0 = as long as fits
     (``tile_frames``); a tile that runs out of GPU memory is split in two in
-    time (a batch of tiles is first split into single tiles)."""
+    time (a batch of tiles is first split into single tiles). ``maps``: the
+    trial's registration maps on its grid (``regmaps.export_maps``), which a
+    model with a statistics encoder reads."""
+    if model.cfg.stats_width and maps is None:
+        raise ValueError("this model reads the trial's maps (stats_width): pass maps (regmaps.export_maps)")
     if rows is None or cols is None:
         rows, cols = valid_index(tr)
     T, R, C = tr.n_frames, tr.n_rows, tr.n_cols
@@ -208,6 +214,12 @@ def predict_trial(model: SlabBlindSpotNet, wcfg: WindowConfig, tr: TrialFile, st
     var_p = np.full_like(mean_p, np.nan)
     var_p[pr0:pr0 + R, pc0:pc0 + C] = st["var_movie"]
     var_p = np.where(np.isfinite(mean_p), var_p, np.nan).astype(np.float32)
+    maps_p = None
+    if model.cfg.stats_width:  # the encoder's maps, padded like the mean image
+        maps_p = {}
+        for k in MAPS:
+            maps_p[k] = np.full_like(mean_p, np.nan)
+            maps_p[k][pr0:pr0 + R, pc0:pc0 + C] = np.where(tr.valid, maps[k], np.nan)
     pt0, pt1 = tR, tR + out_frames
     for r0, cs in tile_origins(index >= 0, op):  # one band of rows at a time: each compressed chunk is read about twice
         band = np.full((T + pt0 + pt1, ns, C + pc0 + pc1), np.nan, np.float32)
@@ -228,22 +240,26 @@ def predict_trial(model: SlabBlindSpotNet, wcfg: WindowConfig, tr: TrialFile, st
                 movie = np.stack([band[t0:t0 + nf + 2 * tR, :, c0:c0 + ns] for t0, _, c0 in chunk])
                 scale = torch.full((len(chunk),), float(s), device=device)
                 gain = torch.full((len(chunk),), float(st["gain"]), device=device)
-                x = make_inputs(torch.from_numpy(movie).to(device),
-                                torch.from_numpy(np.stack([sp(mean_p, c0) for *_, c0 in chunk])).to(device),
+                mean_t = torch.from_numpy(np.stack([sp(mean_p, c0) for *_, c0 in chunk])).to(device)
+                stats = None
+                if maps_p is not None:
+                    stats = make_stats(mean_t, scale, gain, *(
+                        torch.from_numpy(np.stack([sp(maps_p[k], c0) for *_, c0 in chunk])).to(device) for k in MAPS))
+                x = make_inputs(torch.from_numpy(movie).to(device), mean_t,
                                 torch.from_numpy(np.stack([sp(vf_p, c0) for *_, c0 in chunk])).to(device), scale,
                                 torch.from_numpy(np.stack([sp(var_p, c0) for *_, c0 in chunk])).to(device), gain,
                                 varfac_norm=model.cfg.varfac_norm)
                 del movie
                 region = (slice(tR, tR + nf), slice(sR, sR + op), slice(sR, sR + op))
                 with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
-                    mu, var = model(x, scale, gain, region)
+                    mu, var = model(x, scale, gain, region, stats=stats)
                 return (mu.float() * s).cpu().numpy(), (var.float() * s * s).cpu().numpy()
             except (torch.OutOfMemoryError, RuntimeError) as e:
                 if not _is_oom(e):
                     raise
             # retry outside the except block: the exception's traceback holds the
             # failed pass's tensors, so memory is only freed once it is gone
-            x = mu = var = None
+            x = mu = var = stats = None
             torch.cuda.empty_cache()
             if len(chunk) > 1:
                 h = len(chunk) // 2
@@ -363,6 +379,16 @@ def run(args: argparse.Namespace) -> None:
         models.append((name, path, model, wcfg, ck, amp_dtype))
         print(f"{name}: {path} (step {ck.get('step')}, box radius {model.cfg.box_radius}, "
               f"{next(model.parameters()).dtype}, autocast {amp_dtype})", flush=True)
+    found = {}  # the trials' statistics files, for checkpoints with a statistics encoder
+    if any(m[2].cfg.stats_width for m in models):
+        roots = [d.strip() for d in (getattr(args, "regstats", "") or "").split(",") if d.strip()]
+        if not roots:
+            raise SystemExit("a checkpoint with a statistics encoder reads the trials' maps: give --regstats")
+        found, lines = find_statistics(files, roots)
+        for line in lines[:5]:
+            print(f"no maps: {line}")
+        if lines:
+            raise SystemExit(f"{len(lines)} of {len(files)} trials have no statistics file under --regstats")
     for fn in files:
         rel = fn.relative_to(root)
         with TrialFile(fn) as tr:
@@ -396,8 +422,9 @@ def run(args: argparse.Namespace) -> None:
             names = list(f.attrs.get("models", []))
             for name, path, model, wcfg, ck, amp_dtype in models:
                 t1 = time.time()
+                maps = export_maps(found[str(fn)]) if model.cfg.stats_width else None
                 mu, var = predict_trial(model, wcfg, tr, st, device, amp_dtype, args.out_frames, args.out_px,
-                                        args.batch, rows, cols)
+                                        args.batch, rows, cols, maps)
                 _write(f, f"baseline/{name}", mu, checkpoint=str(path), step=int(ck.get("step") or 0), kind="network",
                        box_radius=int(model.cfg.box_radius))
                 if args.sd:
@@ -430,6 +457,9 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("--no_movie", action="store_true", help="skip the movie and activity (when adding checkpoints)")
     p.add_argument("--sd", action="store_true", help="also save each network's noise SD")
     p.add_argument("--stats_cache", default="", help="trial stats cache folder (default <out>/stats)")
+    p.add_argument("--regstats", default="",
+                   help="comma-separated folders with registration's statistics files (<stem>_REGSTATS-80Hz.h5), for "
+                        "checkpoints with a statistics encoder: every trial needs its file")
     p.add_argument("--workers", type=int, default=0)
     p.add_argument("--device", default="auto")
     p.add_argument("--precision", default="auto", choices=["auto", "fp16", "bf16", "amp", "fp32"],

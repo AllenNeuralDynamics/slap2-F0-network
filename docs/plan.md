@@ -3304,3 +3304,14 @@ Third and fourth model options, both for the box model and both off by default.
 **Checked** (`code/tests/test_model_stats.py`): the weighted features against a brute-force sum; every frame's pooled value against the single-frame feature; exact warm start for each option; the blind spot (gap and box) with every option in use; region against full output (to single precision, in which the pooled features are computed); a training run on three kinds with the box model and every option, warm-started from a box model without them at the same scores on the recorded windows.
 
 **Not yet**: memory and time at the training window with all options (`slap2-f0 probe --box_radii 4 --branch_mlp 1 --fuse_blocks 4 --stats_width 24 --norm_channels --pool_weights 4 --pool_to_arms`, on the GPU capsule); the streaming engine refuses checkpoints with any of the options, and `predict` runs only those without the encoder; the three shared modes (SVD) are not part of the model.
+
+## Next version: scoring and running checkpoints that read the maps (2026-11-29)
+
+A checkpoint with the statistics encoder needs its windows' maps wherever it runs. Two more paths now pass them:
+
+- `slap2-f0 evaluate --regstats DIRS`: the real windows carry their trials' maps (`regmaps.find_statistics`; trials without a statistics file are left out and reported). The held-out session's first windows are still the training validation's, with the same scores. The older simulator's windows have no maps (flags 0), so its kinds are not a fair score of such a checkpoint.
+- `slap2-f0 predict --regstats DIRS`, `predict_trial(maps=...)`: the trial's maps on the export's grid (`regmaps.export_maps`) are padded like the mean image and cut per tile. Small tiles and one tile over the whole trial give the same baseline and variance, with the encoder, the weighted pooling and the normalised channels in use: the halo (`spatial_reach` with `stats_halo`) covers the encoder at every tile. Every trial needs its statistics file.
+
+- `slap2-f0 predict-registered` (the path of `giant silo --f0-ckpt` and of the staged Code Ocean runs): the statistics file lies beside each registered movie (`<stem>_REGSTATS-80Hz.h5`), on the trial's own grid, so no pairing is needed; a movie without one stops the run before any work, as does the stream engine.
+
+**Not yet**: the streaming engine (`--fast`), which refuses these checkpoints, so inference with the encoder runs at the tile engine's speed.
