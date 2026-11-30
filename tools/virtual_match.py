@@ -179,22 +179,31 @@ def classifier_auc(parts):
     return float(np.mean(scores))
 
 
+MIN_PIXELS = 50
+"""A band, and a statistic within it, is summarised with at least this many recorded and simulated pixels."""
+
+
 def summarise(parts):
-    """Per brightness band: pixels, each statistic's medians (recorded, simulated) and its area alone."""
+    """Per brightness band: its pixels (recorded, simulated), and for each statistic the pixels that have it, its
+    medians and its area alone. A statistic that too few pixels of a band have is listed with its counts and
+    None for the rest (a short trial has no ``slow_rel``, say); the other statistics keep those pixels. Only the
+    classifier needs pixels with every statistic."""
     real = np.concatenate([p["real"] for p in parts])
     sim = np.concatenate([p["sim"] for p in parts])
-    real, sim = real[np.isfinite(real).all(1)], sim[np.isfinite(sim).all(1)]
     rows = []
     for lo, hi in BANDS:
         a, b = real[(real[:, 0] >= lo) & (real[:, 0] < hi)], sim[(sim[:, 0] >= lo) & (sim[:, 0] < hi)]
-        if len(a) < 50 or len(b) < 50:
+        if len(a) < MIN_PIXELS or len(b) < MIN_PIXELS:
             continue
         row = {"band": [lo, hi], "pixels": [int(len(a)), int(len(b))], "stats": {}}
         for j, name in enumerate(FEATURES, start=1):
-            score = np.concatenate([a[:, j], b[:, j]])
-            label = np.r_[np.ones(len(a), bool), np.zeros(len(b), bool)]
-            row["stats"][name] = {"recorded": float(np.median(a[:, j])), "simulated": float(np.median(b[:, j])),
-                                  "auc": auc(score, label)}
+            x, y = a[:, j][np.isfinite(a[:, j])], b[:, j][np.isfinite(b[:, j])]
+            entry = {"pixels": [int(x.size), int(y.size)], "recorded": None, "simulated": None, "auc": None}
+            if x.size >= MIN_PIXELS and y.size >= MIN_PIXELS:
+                label = np.r_[np.ones(x.size, bool), np.zeros(y.size, bool)]
+                entry.update(recorded=float(np.median(x)), simulated=float(np.median(y)),
+                             auc=auc(np.concatenate([x, y]), label))
+            row["stats"][name] = entry
         rows.append(row)
     return rows
 
@@ -253,8 +262,9 @@ def main(argv=None):
     print(f"{'mean':>8s} {'pixels':>7s} " + " ".join(f"{k:>22s}" for k in FEATURES))
     for row in rows:
         s = row["stats"]
-        print(f"{row['band'][0]:3d}-{row['band'][1]:<4d} {row['pixels'][0]:7d} " + " ".join(
-            f"{s[k]['recorded']:+7.3f}/{s[k]['simulated']:+7.3f} {s[k]['auc']:5.2f}" for k in FEATURES))
+        cells = [f"{s[k]['recorded']:+7.3f}/{s[k]['simulated']:+7.3f} {s[k]['auc']:5.2f}" if s[k]["auc"] is not None
+                 else f"{'not available':>22s}" for k in FEATURES]
+        print(f"{row['band'][0]:3d}-{row['band'][1]:<4d} {row['pixels'][0]:7d} " + " ".join(cells))
     both = classifier_auc(parts)
     print(f"\nall statistics together, logistic regression across trials: area {both:.3f} "
           f"({len(used)} trials: {', '.join(used)})")

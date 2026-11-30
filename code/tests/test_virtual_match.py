@@ -73,7 +73,22 @@ def test_auc_and_classifier():
     assert [r["band"] for r in rows] == [list(b) for b in tool.BANDS]
     areas = np.array([[r["stats"][name]["auc"] for name in tool.FEATURES] for r in rows])
     assert np.abs(areas - 0.5).max() < 0.06 and abs(tool.classifier_auc(same) - 0.5) < 0.03
-    assert sum(r["pixels"][0] for r in rows) <= 4 * (n - 5)
+    # a pixel that lacks one statistic is left out of that statistic only
+    lacking = tool.FEATURES[1]
+    assert sum(r["stats"][lacking]["pixels"][0] for r in rows) == sum(r["pixels"][0] for r in rows) - 4 * 5
+    assert all(r["stats"][tool.FEATURES[0]]["pixels"] == r["pixels"] for r in rows)
+    # a statistic that the recording does not have at all (a short trial has no slow map): the others stand
+    short = [dict(t) for t in same]
+    for t in short:
+        t["real"] = t["real"].copy()
+        t["real"][:, 2] = np.nan
+    rows_short = tool.summarise(short)
+    assert len(rows_short) == len(rows)
+    for r, full in zip(rows_short, rows):
+        assert r["stats"][lacking]["auc"] is None and r["stats"][lacking]["pixels"][0] == 0
+        assert r["stats"][lacking]["recorded"] is None and r["stats"][lacking]["pixels"][1] == r["pixels"][1]
+        assert r["stats"][tool.FEATURES[0]] == full["stats"][tool.FEATURES[0]]
+    assert np.isnan(tool.classifier_auc(short))  # the classifier needs every statistic
     off = [trial(1.0) for _ in range(4)]
     rows = tool.summarise(off)
     name = tool.FEATURES[3]

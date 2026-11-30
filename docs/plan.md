@@ -3178,14 +3178,14 @@ The maps do not read exactly 0 under photon noise in either (the expectation tak
 
 ## Raw-sample simulation: the matching test on GFP (2026-11-29)
 
-`tools/virtual_match.py` asks whether virtual trials can be told from the recording they are made from. For every trial with a layout file, a registered movie and registration's statistics it simulates windows as virtual trials from the recording's own mean image, without activity, and compares pixel by pixel: registration's normalised maps (`var_rel`, `slow_rel`, `fast_rel`, `fast_skew_rel`), the fast part's correlation between frames 1-3 apart, and its correlation with the next pixel along a row and a column. It reports each statistic's medians by brightness and the area under the ROC curve (0.5: recorded and simulated pixels cannot be told apart) of each statistic alone and of a logistic regression on all of them, trained on every second trial and scored on the others.
+`tools/virtual_match.py` asks whether virtual trials can be told from the recording they are made from. For every trial with a layout file, a registered movie and registration's statistics it simulates windows as virtual trials from the recording's own mean image, without activity, and compares pixel by pixel: registration's normalised maps (`var_rel`, `slow_rel`, `fast_rel`, `fast_skew_rel`), the fast part's correlation between frames 1-3 apart, and its correlation with the next pixel along a row and a column. It reports each statistic's medians by brightness and the area under the ROC curve (0.5: recorded and simulated pixels cannot be told apart) of each statistic alone (over the pixels that have it) and of a logistic regression on all of them (over the pixels that have every one), trained on every second trial and scored on the others.
 
-**GFP 847983, trials 1-5 on both paths, two 96 x 96 px windows each (46 000 pixels), default drift:**
+**GFP 847983, trials 1-5 on both paths, two 96 x 96 px windows each (49 000 pixels), default drift:**
 
 | | no residual motion | fast 0.05-0.15 px | fast 0.1-0.25 px | slow 0.04-0.1 px | slow 0.08-0.16 px |
 |---|---|---|---|---|---|
 | all statistics together | 0.60 | 0.58 | 0.57 | 0.58 | 0.55 |
-| `slow_rel` alone, by brightness | 0.51-0.62 | 0.51-0.59 | 0.50-0.57 | 0.51-0.58 | 0.50-0.51 |
+| `slow_rel` alone, by brightness | 0.51-0.62 | 0.51-0.60 | 0.50-0.57 | 0.51-0.58 | 0.50-0.51 |
 | `var_rel`, `fast_rel`, lags 1-2 alone | 0.49-0.52 | 0.47-0.52 | 0.43-0.51 | 0.49-0.52 | 0.49-0.52 |
 | row correlation at 45-150 raw units | 0.65 | 0.64 | 0.63 | 0.66 | 0.65 |
 
@@ -3193,13 +3193,13 @@ Fast residual motion is 20-250 ms, slow 1-10 s. With slow residual motion of 0.0
 
 | mean (raw units) | 0-2 | 2-5 | 5-15 | 15-45 | 45-150 |
 |---|---|---|---|---|---|
-| `var_rel` | -0.031 / -0.038 | -0.027 / -0.029 | -0.012 / -0.009 | +0.004 / +0.006 | +0.012 / +0.015 |
-| `slow_rel` | -0.031 / -0.041 | +0.001 / -0.006 | +0.053 / +0.043 | +0.122 / +0.114 | +0.123 / +0.124 |
-| `fast_rel` | -0.032 / -0.037 | -0.030 / -0.030 | -0.017 / -0.014 | -0.005 / -0.002 | +0.005 / +0.008 |
-| `fast_skew_rel` | -0.62 / -0.63 | -0.33 / -0.30 | -0.13 / -0.11 | -0.04 / -0.04 | -0.01 / +0.00 |
+| `var_rel` | -0.026 / -0.033 | -0.027 / -0.028 | -0.011 / -0.009 | +0.004 / +0.006 | +0.012 / +0.015 |
+| `slow_rel` | -0.027 / -0.034 | +0.001 / -0.007 | +0.054 / +0.044 | +0.123 / +0.114 | +0.123 / +0.123 |
+| `fast_rel` | -0.027 / -0.033 | -0.030 / -0.030 | -0.017 / -0.015 | -0.005 / -0.002 | +0.005 / +0.008 |
+| `fast_skew_rel` | -0.59 / -0.59 | -0.33 / -0.29 | -0.13 / -0.11 | -0.04 / -0.04 | -0.01 / +0.00 |
 | lag 1 | 0.679 / 0.678 | 0.679 / 0.677 | 0.678 / 0.677 | 0.674 / 0.673 | 0.673 / 0.672 |
-| row | 0.376 / 0.370 | 0.377 / 0.373 | 0.386 / 0.379 | 0.402 / 0.386 | 0.413 / 0.390 |
-| col | 0.221 / 0.222 | 0.228 / 0.229 | 0.233 / 0.233 | 0.244 / 0.240 | 0.247 / 0.240 |
+| row | 0.376 / 0.371 | 0.377 / 0.374 | 0.386 / 0.379 | 0.402 / 0.386 | 0.413 / 0.390 |
+| col | 0.221 / 0.222 | 0.228 / 0.229 | 0.233 / 0.233 | 0.244 / 0.240 | 0.248 / 0.240 |
 
 - **What registration leaves is slow.** Drift alone gives `slow_rel` +0.01 to +0.04 at 15-150 raw units against the recording's +0.12. Fast residual motion raises it but at 0.1-0.25 px also adds fast variance and frame-to-frame correlation that the recording does not have (areas of 0.43-0.46 for `fast_rel` and the lags). Slow residual motion of 0.08-0.16 px gives the recording's `slow_rel` at every brightness and leaves the fast statistics alone. It is now `SceneConfig`'s default; the viewer trials of five sensor sessions had given 0.07-0.22 px of slow local motion.
 - **What still tells them apart** is the correlation with the next pixel along a row at bright pixels (0.390 against 0.413; areas of 0.59-0.65 above 15 raw units): the extra covariance of consecutive samples at bright samples that the pulse model leaves out.
