@@ -44,19 +44,129 @@ statistics and the exports have them.
 
 from __future__ import annotations
 
+import re
+from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import Iterable, Optional, Sequence
 
+import h5py
 import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from .data import WindowConfig, _dilate_time
+from .data import SessionShares, WindowConfig, _dilate_time
+from .io import _path_id, _scalar
 from .rawsim import FrameEngine, PhotonModel, read_layout
+from .regmaps import SESSION, STATS_NAME
 from .trialmaps import GEOMETRY, MAPS, gain_curves, read_maps, trial_maps
 from .virtual import (EventConfig, EventStats, SceneConfig, draw_scene, draw_sources, labeled_pixels, labeled_threshold,
                       render, tissue_rate)
+
+LAYOUT_NAME = re.compile(r"^(?P<stem>.+)_F0LAYOUT\.h5$")
+
+
+def index_layouts(roots: Iterable) -> dict:
+    """The layout files under ``roots`` (folders, searched at any depth) by
+    stem."""
+    out = defaultdict(list)
+    for root in roots:
+        for p in sorted(Path(root).rglob("*_F0LAYOUT.h5")):
+            m = LAYOUT_NAME.match(p.name)
+            if m:
+                out[m["stem"]].append(p)
+    return dict(out)
+
+
+def _same_trial(layout_file: Path, stats_file: Path) -> bool:
+    """Whether a layout file and a statistics file can be of one registered
+    trial: the same grid, the same number of frames and, where both name
+    it, the same alignment file."""
+    try:
+        with h5py.File(layout_file, "r") as lay, h5py.File(stats_file, "r") as st:
+            at = lay.attrs
+            grid = (int(at["window_cols"]) + 2 * int(at["margin"]), int(at["window_rows"]) + 2 * int(at["margin"]))
+            if tuple(st["maps/mean"].shape[1:]) != grid:  # the statistics file holds (channels, cols, rows)
+                return False
+            if "n_frames" in st.attrs and int(st.attrs["n_frames"]) != lay["frames/lines"].shape[0]:
+                return False
+            names = [str(a.attrs["alignment"]) for a in (lay, st) if "alignment" in a.attrs]
+            return len(set(names)) <= 1
+    except (OSError, KeyError, ValueError):
+        return False
+
+
+def find_templates(found: dict, roots: Iterable, events: bool = True) -> tuple:
+    """The templates of exported trials: for each trial with a statistics
+    file (``regmaps.find_statistics``) its layout file and, for activity,
+    the event statistics of its path.
+
+    The layout file has the statistics file's stem (``<stem>_F0LAYOUT.h5``)
+    and must be of the same registered trial (grid, frames, alignment
+    file). The candidates are the files under ``roots`` and the one beside
+    the statistics file, whether it lies under ``roots`` or not. Of several
+    the one in the statistics file's folder comes first, then the ones
+    under a folder with its session token; a trial with more than one left
+    has none. The event statistics are the
+    export's ``event_statistics.json`` (two folders above the trial file,
+    with ``export_summary.json``) for the trial's path (its ``path``
+    attribute, or its folder's name: ``Path2``).
+
+    Parameters
+    ----------
+    found : dict
+        Trial file -> its record of ``find_statistics``.
+    roots : iterable of path
+        Folders that hold layout files, at any depth.
+    events : bool
+        Read the event statistics (False: templates without activity).
+
+    Returns
+    -------
+    templates : dict
+        Trial file -> ``(layout file, statistics file, EventStats or None,
+        channel)``, an entry of ``VirtualWindowDataset``'s ``templates``.
+    report : list of str
+        One line per trial without a layout file, and one per export and
+        path whose event statistics could not be read (its templates have
+        no activity).
+    """
+    index = index_layouts(roots)
+    templates, report, stats_of = {}, [], {}
+    for fn, rec in found.items():
+        stats_file = Path(rec["file"])
+        m = STATS_NAME.match(stats_file.name)
+        pool = {}  # by resolved path: a file reached through two roots, or beside the statistics file, counts once
+        if m:
+            beside = stats_file.with_name(f"{m['stem']}_F0LAYOUT.h5")
+            for p in index.get(m["stem"], []) + ([beside] if beside.exists() else []):
+                pool.setdefault(p.resolve(), p)
+        cands = [p for p in pool.values() if _same_trial(p, stats_file)]
+        token = SESSION.search(stats_file.as_posix()) or SESSION.search(Path(fn).as_posix())
+        for nearer in ([p for p in cands if p.resolve().parent == stats_file.resolve().parent],
+                       [p for p in cands if token and token.group(0) in p.as_posix()]):
+            if nearer:
+                cands = nearer
+                break
+        if len(cands) != 1:
+            report.append(f"{fn}: {len(cands) or 'no'} layout file{'s' if len(cands) > 1 else ''} for "
+                          f"{stats_file.name}")
+            continue
+        ev = None
+        ev_file = Path(fn).parent.parent / "event_statistics.json"
+        if events and ev_file.exists():
+            with h5py.File(fn, "r") as h:
+                path = _path_id(_scalar(h.attrs["path"]) if "path" in h.attrs else None, Path(fn).parent.name)
+            key = (str(ev_file), path)
+            if key not in stats_of:
+                try:
+                    stats_of[key] = EventStats.from_json(ev_file, int(path))
+                except (OSError, KeyError, ValueError) as e:
+                    stats_of[key] = None
+                    report.append(f"{ev_file} path {path}: no event statistics ({e})")
+            ev = stats_of[key]
+        templates[fn] = (str(cands[0]), str(stats_file), ev, int(rec["channel"]))
+    return templates, report
 
 
 def fill_missing(image: np.ndarray) -> np.ndarray:
@@ -165,7 +275,8 @@ def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, e
     dict
         ``movie``, ``quiet``, ``truth``, ``activity``: ``(frames, rows,
         cols)`` float32 in raw units, NaN where the registered movie has no
-        data and beyond the grid; ``maps``: the trial's maps
+        data, at pixels that are not valid (as an exported trial shows only
+        its valid pixels) and beyond the grid; ``maps``: the trial's maps
         (``trialmaps.trial_maps``) on the box; ``support``, ``labeled``,
         ``valid`` ``(rows, cols)`` bool; ``varfac`` and ``mean_act`` ``(rows,
         cols)``: the variance factor and the mean of the activity over the
@@ -216,6 +327,11 @@ def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, e
         out["sources"] = len(sources)
     got = render(eng, tp.model, made["images"], origin, made["courses"], sources, made["residual"], rng,
                  keep_samples=True)
+    # as in an exported trial (mask/valid), a pixel without data in most of the frames shows none at all
+    hidden = ~_crop(tp.valid, inner, False)
+    if hidden.any():
+        for k in ("movie", "quiet", "truth", "activity"):
+            got[k][:, hidden] = np.nan
     geometry = {k: _crop(v, inner) for k, v in tp.geometry.items()}
     maps = trial_maps(got["movie"], geometry, gain_curves(got["samples"], eng.photon_next))
     has = np.isfinite(got["movie"])  # the mean of the activity over the frames with data, once per trial
@@ -248,8 +364,10 @@ class VirtualWindowDataset(Dataset):
     Parameters
     ----------
     templates : sequence
-        ``(layout file, statistics file)`` or ``(layout file, statistics
-        file, EventStats)`` per trial and path.
+        ``(layout file, statistics file)``, ``(layout file, statistics
+        file, EventStats)`` or ``(layout file, statistics file, EventStats
+        or None, channel)`` per trial and path (``find_templates``); without
+        its own channel a template has ``channel``.
     cfg : data.WindowConfig
         The window's size and reach, ``min_valid_fraction``,
         ``sim_event_weight``, ``event_margin``, ``edge_frac`` and
@@ -265,11 +383,18 @@ class VirtualWindowDataset(Dataset):
         "rows" (default), "both" or "none", as ``data.WindowDataset``.
     max_open : int
         Templates a worker keeps loaded (a few tens of MB each).
+    groups, group_weights : dict, optional
+        Session -> the indices of its templates, and the sessions' shares
+        (default: alike): a virtual trial's session is drawn first, then
+        one of its templates, so that each session has a fixed share of the
+        virtual trials (``data.SessionShares``). Without ``groups`` every
+        template is as likely as any other.
     """
 
     def __init__(self, templates, cfg: WindowConfig, length: int = 10000, seed: int = 0,
                  scene: Optional[SceneConfig] = None, events: Optional[EventConfig] = None, per_trial: int = 3,
-                 flip: str = "rows", max_open: int = 8, channel: int = 0):
+                 flip: str = "rows", max_open: int = 8, channel: int = 0, groups: Optional[dict] = None,
+                 group_weights: Optional[dict] = None):
         self.templates = [tuple(t) for t in templates]
         if not self.templates:
             raise ValueError("no templates")
@@ -279,6 +404,11 @@ class VirtualWindowDataset(Dataset):
         self.scene = scene or SceneConfig()
         self.events = events or EventConfig()
         self.per_trial, self.flip, self.max_open, self.channel = max(int(per_trial), 1), flip, int(max_open), channel
+        self._shares = None
+        if groups is not None:
+            self._shares = SessionShares({g: [int(i) for i in m] for g, m in groups.items()}, group_weights)
+            if sorted(i for m in self._shares.members for i in m) != list(range(len(self.templates))):
+                raise ValueError("groups must hold every template's index once")
         self._loaded: dict = {}
         self._last: tuple = (None, None)
 
@@ -288,7 +418,8 @@ class VirtualWindowDataset(Dataset):
     def _template(self, i: int) -> VirtualTemplate:
         if i not in self._loaded:
             t = self.templates[i]
-            self._loaded[i] = VirtualTemplate.load(t[0], t[1], self.channel, t[2] if len(t) > 2 else None)
+            self._loaded[i] = VirtualTemplate.load(t[0], t[1], int(t[3]) if len(t) > 3 else self.channel,
+                                                   t[2] if len(t) > 2 else None)
             while self.max_open > 0 and len(self._loaded) > self.max_open:
                 self._loaded.pop(next(iter(self._loaded)))
         return self._loaded[i]
@@ -300,7 +431,8 @@ class VirtualWindowDataset(Dataset):
         rng = np.random.default_rng((self.seed, group, 0))
         c = self.cfg
         ns = c.out_px + 2 * c.s_reach
-        tp = self._template(int(rng.integers(len(self.templates))))
+        tp = self._template(int(rng.integers(len(self.templates))) if self._shares is None
+                            else self._shares.draw(rng))
         rows, cols = np.nonzero(tp.valid)  # centred on a valid pixel, where the data are
         k = int(rng.integers(rows.size))
         r0, c0 = int(rows[k]) - ns // 2, int(cols[k]) - ns // 2

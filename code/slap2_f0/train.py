@@ -7,6 +7,19 @@ Three kinds of data (``--data``):
           fine-tuning, usually from a simulation-pretrained checkpoint
           (``--init``)
     mix   each window simulated with probability ``--sim_frac``, else real
+Kinds with fixed shares (``--shares``, the next network's training data,
+instead of ``--data``): ``real`` (exported sensor trials; with
+``--activity_mask`` the loss is masked during activity), ``gfp`` (GFP
+recordings with injected events, ``--gfp_root`` or under the root: the
+target is the recording itself; the original trials of ``--gfp_holdout``
+are a validation set) and ``virtual`` (virtual trials rendered from the
+training trials' layout and statistics files, ``virtualdata``). Every kind
+has its share of each batch's windows (``mixdata.MixedWindows``) and, with
+``--session_shares equal``, every session an equal share of its kind's.
+``--regstats`` names the folders of registration's statistics files: every
+window then carries the trial's maps (``regmaps``), and trials without a
+statistics file are left out.
+
 ``--silent_trial`` and ``--silent_frac`` make simulated windows partly or
 wholly activity-free (``SimConfig``); ``--subtract_frac`` feeds real windows
 with movie - activity as the input (``data``); ``--exclude`` keeps sessions (e.g. a
@@ -65,12 +78,23 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
-from .data import WindowConfig, WindowDataset, loss_region
-from .io import TrialFile, filter_trials, list_trials
+from .data import GFP_INJECTED, WindowConfig, WindowDataset, loss_region
+from .io import TrialFile, _scalar, filter_trials, list_trials
 from .losses import gaussian_nll, student_t_nll
+from .mixdata import MixedWindows, parse_shares
 from .model import ModelConfig, SlabBlindSpotNet, blind_window_stats, config_from_dict, make_inputs
+from .regmaps import find_statistics
 from .simulate import SimConfig, excess_summary
 from .stats import load_stats
+from .trialmaps import MAPS
+from .virtualdata import VirtualWindowDataset, find_templates
+
+KINDS = ("real", "virtual", "gfp")
+"""The kinds of training windows that ``--shares`` knows, in the order in
+which their validation sets are taken for the checkpoint's choice."""
+ITEM_KEYS = ("movie", "mean_image", "varfac", "var_map", "mean_act", "scale", "gain", "target", "noisy", "weight",
+             "support", "labeled")
+"""The fields of a training window (``data.WindowDataset``)."""
 
 
 class LoaderWait:
@@ -316,6 +340,95 @@ def check_activity_masks(files: list[Path]) -> str:
     if taus:
         note += "; decay constants " + ", ".join(f"{t:g} s" for t in sorted(taus))
     return note
+
+
+def _folders(text: str) -> list[str]:
+    """A comma-separated list of folders."""
+    return [d.strip() for d in (text or "").split(",") if d.strip()]
+
+
+def gfp_original_trials(files) -> dict[str, int]:
+    """Trial file -> the recording's trial (``originalTrial``), for the files
+    of kind ``gfp_injected``: GFP recordings with injected events."""
+    import h5py
+
+    out = {}
+    for f in files:
+        with h5py.File(f, "r") as h:
+            if "kind" in h.attrs and _scalar(h.attrs["kind"]) == GFP_INJECTED:
+                out[str(f)] = int(_scalar(h.attrs["originalTrial"] if "originalTrial" in h.attrs else h.attrs["trial"]))
+    return out
+
+
+def _report(what: str, lines: list[str], show: int = 5) -> None:
+    for line in lines[:show]:
+        print(f"{what}: {line}")
+    if len(lines) > show:
+        print(f"{what}: ... and {len(lines) - show} more")
+
+
+def kind_data(args, shares: dict, train_files: list[Path], val_files: list[Path], gfp_files: list[Path],
+              gfp_orig: dict, stats: dict, cache) -> dict:
+    """What the kinds of ``--shares`` and the maps of ``--regstats`` need
+    beyond the sensor trials: the GFP recordings with injected events (their
+    trial statistics added to ``stats``; training and held-out files by
+    original trial), every trial's statistics-file record
+    (``regmaps.find_statistics``; trials without one are left out), and the
+    virtual kind's templates (``virtualdata.find_templates``).
+
+    Returns ``train_files``, ``val_files``, ``gfp_train``, ``gfp_val``,
+    ``found`` (None without ``--regstats``) and ``templates`` (trial file ->
+    template)."""
+    roots = _folders(getattr(args, "regstats", ""))
+    gfp_train, gfp_val = [], []
+    if "gfp" in shares:
+        new = [f for f in gfp_files if str(f) not in stats]
+        if new:
+            stats.update(load_stats(new, cache, workers=args.workers, sidecar_dirs=args.sidecars))
+        bad = _drop_files(gfp_files, stats)
+        hold = {int(t) for t in _folders(getattr(args, "gfp_holdout", ""))}
+        gfp_train = [f for f in gfp_files if str(f) not in bad and gfp_orig[str(f)] not in hold]
+        gfp_val = [f for f in gfp_files if str(f) not in bad and gfp_orig[str(f)] in hold]
+    found, templates = None, {}
+    if roots:
+        every = train_files + val_files + gfp_train + gfp_val
+        found, lines = find_statistics(every, roots)
+        print(f"registration's statistics files for {len(found)} of {len(every)} trials"
+              + (f"; the other {len(lines)} are left out" if lines else ""), flush=True)
+        _report("no maps", lines)
+        train_files, val_files, gfp_train, gfp_val = ([f for f in fl if str(f) in found]
+                                                      for fl in (train_files, val_files, gfp_train, gfp_val))
+    if "gfp" in shares and not gfp_train:
+        raise SystemExit("--shares gfp: no GFP recording with injected events to train on (--gfp_root, "
+                         "--gfp_holdout" + (", --regstats" if roots else "") + ")")
+    if "virtual" in shares:
+        if found is None:
+            raise SystemExit("--shares virtual: virtual trials are rendered from registration's statistics files "
+                             "(--regstats) and layout files (--layouts)")
+        sensor = {str(f): found[str(f)] for f in train_files + val_files}
+        templates, lines = find_templates(sensor, _folders(getattr(args, "layouts", "")) or roots)
+        n_train = sum(str(f) in templates for f in train_files)
+        quiet = sum(t[2] is None for t in templates.values())
+        print(f"virtual trials: templates for {n_train} of {len(train_files)} training trials and "
+              f"{len(templates) - n_train} of {len(val_files)} validation trials"
+              + (f"; {quiet} without event statistics (no activity)" if quiet else ""), flush=True)
+        _report("no template", lines)
+        if not n_train:
+            raise SystemExit("--shares virtual: no training trial has a layout file (--layouts)")
+    if ("real" in shares or not shares) and not train_files:
+        raise SystemExit("no training files left")
+    return {"train_files": train_files, "val_files": val_files, "gfp_train": gfp_train, "gfp_val": gfp_val,
+            "found": found, "templates": templates}
+
+
+def _window_mu_loss(b, mu, region) -> torch.Tensor:
+    """The mean loss of each window of a batch (``_losses``' first term per
+    window; NaN for a window without loss weight)."""
+    sel = (slice(None),) + region
+    w = b["weight"][sel]
+    se = (w * (b["target"][sel] - mu) ** 2 / _ref_var(b, region)).sum((1, 2, 3))
+    n = w.sum((1, 2, 3))
+    return torch.where(n > 0, se / n.clamp_min(1e-9), torch.full_like(se, float("nan")))
 
 
 def _drop_files(files: list[Path], stats: dict) -> set[str]:
@@ -832,15 +945,35 @@ def train(args) -> None:
     if args.l2sp and not args.init:
         raise SystemExit("--l2sp pulls toward the --init checkpoint: give --init")
     torch.manual_seed(args.seed)
+    shares = parse_shares(args.shares) if getattr(args, "shares", "") else None
+    if shares is not None:
+        unknown = [k for k in shares if k not in KINDS]
+        if unknown:
+            raise SystemExit(f"--shares: no such kind {', '.join(unknown)} (the kinds are {', '.join(KINDS)})")
+    if getattr(args, "regstats", "") and args.subtract_frac > 0:
+        raise SystemExit("--regstats: the maps describe the movie with its activity; --subtract_frac does not apply")
     files = quality_files(list_trials(args.root), args)
+    # GFP recordings with injected events are their own kind: not split by session, not validated as sensor data
+    gfp_files, gfp_orig = [], {}
+    if shares is not None:
+        pool = list(dict.fromkeys(files + (list_trials(args.gfp_root) if getattr(args, "gfp_root", "") else [])))
+        gfp_orig = gfp_original_trials(pool)
+        gfp_files = [f for f in pool if str(f) in gfp_orig]
+        files = [f for f in files if str(f) not in gfp_orig]
     if args.exclude:
         skip = set(args.exclude.split(","))
-        groups = session_groups(files)
-        print("excluded from training: " + ", ".join(f"{s} ({len(groups[s])} trials)" for s in sorted(skip & set(groups))))
+        groups, gfp_groups = session_groups(files), session_groups(gfp_files)
+        print("excluded from training: " + ", ".join(f"{s} ({len(g[s])} trials)" for g in (groups, gfp_groups)
+                                                      for s in sorted(skip & set(g))))
         files = [f for s, fl in groups.items() if s not in skip for f in fl]
-    if not files:
+        gfp_files = [f for s, fl in gfp_groups.items() if s not in skip for f in fl]
+    # the real and the virtual kind need sensor trials; the GFP kind alone does not
+    sensorless = shares is not None and not ({"real", "virtual"} & set(shares))
+    if not files and not sensorless:
         raise SystemExit(f"no trial files under {args.root}")
-    if args.val_sessions or args.train_sessions:
+    if not files:
+        train_files, val_files, how = [], [], "no sensor trials"
+    elif args.val_sessions or args.train_sessions:
         if not args.val_sessions:
             raise SystemExit("--train_sessions needs --val_sessions")
         train_files, val_files, how = explicit_split(session_groups(files), args.val_sessions, args.train_sessions)
@@ -862,9 +995,8 @@ def train(args) -> None:
     # event masking only in training windows, so validation metrics stay comparable across runs
     wcfg_train = replace(wcfg, event_mask=args.event_mask, event_margin=args.event_margin,
                          sim_event_weight=args.sim_event_weight, edge_frac=args.edge_frac,
-                         activity_mask=args.activity_mask and args.data != "sim")
-    if wcfg_train.activity_mask:  # validation keeps movie - activity, so its scores compare across runs
-        print(check_activity_masks(train_files), flush=True)
+                         activity_mask=args.activity_mask and ("real" in shares if shares is not None
+                                                               else args.data != "sim"))
     device = torch.device(args.device if args.device != "auto" else ("cuda" if torch.cuda.is_available() else "cpu"))
     amp_dtype = None
     if device.type == "cuda" and not args.no_amp:
@@ -872,7 +1004,8 @@ def train(args) -> None:
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
-    stats = load_stats(files, stats_cache(args, out), workers=args.workers, sidecar_dirs=args.sidecars)
+    cache = stats_cache(args, out)
+    stats = load_stats(files, cache, workers=args.workers, sidecar_dirs=args.sidecars)
     print(f"trial stats for {len(files)} files in {time.time() - t0:.0f} s; gain "
           + " ".join(f"{stats[str(f)]['gain']:.1f}" for f in files[:8]) + (" ..." if len(files) > 8 else ""), flush=True)
     bad = _drop_files(files, stats)
@@ -881,8 +1014,18 @@ def train(args) -> None:
         val_files = [f for f in val_files if str(f) not in bad]
         files = train_files + val_files
         secs = seconds_by_session(train_files)
-        if not train_files:
+        if not train_files and not sensorless:  # the GFP kind alone does not need them
             raise SystemExit("no training files left")
+    found, kd = None, None
+    if shares is not None or getattr(args, "regstats", ""):
+        kd = kind_data(args, shares or {}, train_files, val_files, gfp_files, gfp_orig, stats, cache)
+        train_files, val_files, found = kd["train_files"], kd["val_files"], kd["found"]
+        files = train_files + val_files
+        secs = seconds_by_session(train_files)
+    # on the trials that are kept: one left out above (no statistics file, no noise statistics) needs no mask.
+    # Validation keeps movie - activity, so its scores compare across runs
+    if wcfg_train.activity_mask:
+        print(check_activity_masks(train_files), flush=True)
 
     model = SlabBlindSpotNet(mcfg).to(device)
     if args.init:
@@ -904,8 +1047,8 @@ def train(args) -> None:
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, lambda s: min(1.0, (s + 1) / warm) * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * min(1.0, s / args.steps)))))
 
-    sim = sim_config(args) if args.data in ("sim", "mix") else None
-    frac = args.sim_frac if args.data == "mix" else 1.0
+    sim = sim_config(args) if args.data in ("sim", "mix") and shares is None else None
+    frac = args.sim_frac if args.data == "mix" and shares is None else 1.0
     # validation loaders start their workers at each validation and stop them
     # after it: kept alive, the 5 sets' workers (12 each) held memory for the
     # whole run on top of the training workers'
@@ -914,9 +1057,56 @@ def train(args) -> None:
         WindowDataset(fl, wcfg_train if seed == args.seed else wcfg, stats, length=n, seed=seed, sim=s,
                       flip=("none" if args.no_flip else args.flip) if seed == args.seed else "none",
                       sim_frac=fr, subtract_frac=args.subtract_frac if seed == args.seed else 0.0,
-                      max_open=getattr(args, "max_open", 32)),
+                      max_open=getattr(args, "max_open", 32), regstats=found),
         batch_size=args.batch, persistent_workers=False, **kw)
-    dl = mk(train_files, args.steps * args.batch * args.accum, args.seed, sim, frac)
+    n_items = args.steps * args.batch * args.accum
+    if shares is None:
+        dl = mk(train_files, n_items, args.seed, sim, frac)
+    else:
+        every = train_files + val_files + kd["gfp_train"] + kd["gfp_val"]
+        label = {str(f): g for g, fl in session_groups(every).items() for f in fl}
+        equal = getattr(args, "session_shares", "equal") == "equal"
+
+        def by_session(members, names):
+            """Session -> its members (``names``: each member's trial file)."""
+            groups = defaultdict(list)
+            for m, f in zip(members, names):
+                groups[label[str(f)]].append(m)
+            return dict(groups)
+
+        def virtual_set(fl, cfg, seed, n, per_trial, flip):
+            """Windows of virtual trials rendered from these trials' templates (None without any)."""
+            have = [f for f in fl if str(f) in kd["templates"]]
+            if not have:
+                return None
+            return VirtualWindowDataset([kd["templates"][str(f)] for f in have], cfg, length=n, seed=seed,
+                                        per_trial=per_trial, flip=flip,
+                                        groups=by_session(range(len(have)), have) if equal else None)
+
+        def kind_parts(fl, gfp, cfg, seed, n, flip, train):
+            """The datasets of the kinds of --shares (``train``: the training windows, whose real kind has
+            --subtract_frac as without --shares)."""
+            parts = {}
+            for k, (members, off) in {"real": (fl, 0), "gfp": (gfp, 1)}.items():
+                if k in shares:
+                    parts[k] = WindowDataset(members, cfg, stats, length=n, seed=seed + off, flip=flip,
+                                             subtract_frac=args.subtract_frac if train and k == "real" else 0.0,
+                                             max_open=getattr(args, "max_open", 32), regstats=found,
+                                             groups=by_session([str(f) for f in members], members) if equal else None)
+            if "virtual" in shares:
+                parts["virtual"] = virtual_set(fl, cfg, seed + 2, n, args.per_trial, flip)
+            return parts
+
+        keys = ITEM_KEYS + (MAPS if found is not None else ())
+
+        def mixed(seed, n, cfg, flip, train=False):
+            parts = kind_parts(train_files, kd["gfp_train"], cfg, seed, n, flip, train)
+            return DataLoader(MixedWindows(parts, shares, n, batch=args.batch, lanes=max(args.workers, 1), keys=keys),
+                              batch_size=args.batch, persistent_workers=False, **kw)
+
+        dl = mixed(args.seed, n_items, wcfg_train, "none" if args.no_flip else args.flip, train=True)
+        print("training windows: " + ", ".join(f"{k} {v}" for k, v in dl.dataset.counts().items())
+              + f" ({'every session alike' if equal else 'sessions by their trials'})", flush=True)
     # validation sets: one loader per validation mouse (session), --val_windows
     # windows each, the first windows held-out evaluation draws for that
     # session with the same seed (plan.md, "Experiments 1 and 2": the number of
@@ -935,9 +1125,27 @@ def train(args) -> None:
             sets["motion"] = (70_000, eval_sim("motion", args.photon_zeros, args.pz_legacy))
     evals = {name: {g: mk(fl, args.val_windows, seed0 + args.seed, s) for g, fl in vgroups.items()}
              for name, (seed0, s) in sets.items()}
-    evals["tr"] = {"all": mk(train_files, args.val_windows, 30_000 + args.seed, sim, frac)}  # did it learn anything at all?
+    if shares is None:
+        evals["tr"] = {"all": mk(train_files, args.val_windows, 30_000 + args.seed, sim, frac)}  # did it learn at all?
+        default_on = "real" if args.data == "mix" else args.data
+    else:
+        evals["tr"] = {"all": mixed(30_000 + args.seed, args.val_windows, wcfg, "none")}
+        if kd["gfp_val"]:  # the held-out trials of the GFP recordings: exact targets
+            evals["gfp"] = {"all": mk(kd["gfp_val"], args.val_windows, 80_000 + args.seed, None)}
+        if "virtual" in shares:  # virtual trials of the validation sessions; every batch is one rendered trial
+            vsets = {g: virtual_set(fl, wcfg, 60_000 + args.seed, args.val_windows, max(args.batch, 1), "none")
+                     for g, fl in vgroups.items()} if val_files else {}
+            vsets = {g: DataLoader(ds, batch_size=args.batch, persistent_workers=False, **kw)
+                     for g, ds in vsets.items() if ds is not None}
+            if vsets:
+                evals["virtual"] = vsets
+        # the first validation set of a trained kind; without any, the training windows
+        default_on = next((k for k in KINDS if k in shares and k in evals), "tr")
     region = loss_region(wcfg)
-    sel_kinds = parse_select_on(args.select_on or ("real" if args.data == "mix" else args.data)) if val_files         else {"tr": 1.0}
+    if shares is None:
+        sel_kinds = parse_select_on(args.select_on or default_on) if val_files else {"tr": 1.0}
+    else:  # the GFP and virtual sets do not depend on the sensor trials' split
+        sel_kinds = parse_select_on(args.select_on or default_on)
     missing = [k for k in sel_kinds if k not in evals]
     if missing:
         raise SystemExit(f"--select_on {','.join(missing)}: no such validation set ({', '.join(evals)})")
@@ -948,15 +1156,22 @@ def train(args) -> None:
         "device": str(device), "amp": str(amp_dtype), "split": how, "sim": asdict(sim or SimConfig()),
         "train_files": [str(f) for f in train_files], "val_files": [str(f) for f in val_files],
         "train_seconds": secs,
+        "kinds": None if shares is None else {
+            "shares": shares, "session_shares": getattr(args, "session_shares", "equal"),
+            "gfp_train": [str(f) for f in kd["gfp_train"]], "gfp_val": [str(f) for f in kd["gfp_val"]],
+            "templates": {k: list(v[:2]) + [v[2] is not None, v[3]] for k, v in kd["templates"].items()}},
+        "regstats": found,
     }, indent=2, default=str))
+    what = f"{args.data} data" if shares is None else "the kinds " + ", ".join(f"{k} {v:g}" for k, v in shares.items())
     print(f"{len(files)} trial files; split {how}: {len(train_files)} train, {len(val_files)} validation; "
-          f"training on {args.data} data, selecting on {sel_key}")
+          f"training on {what}, selecting on {sel_key}")
     print(f"model {n_params:,} parameters on {device} (amp {amp_dtype}); window {wcfg.out_frames + 2 * wcfg.t_reach} frames x "
           f"{wcfg.out_px + 2 * wcfg.s_reach}^2 px, loss on {wcfg.out_frames} x {wcfg.out_px}^2", flush=True)
 
     fields = None
     best = math.inf
     ema = None
+    kind_ema: dict[int, float] = {}  # with --shares: the mean loss of each kind's windows
 
     def weights():  # with --ema the average is the model; the raw weights are kept beside it
         if avg_model is None:
@@ -1037,12 +1252,21 @@ def train(args) -> None:
                 if avg_model is not None:
                     torch._foreach_lerp_(list(avg_model.parameters()), list(model.parameters()), 1.0 - args.ema)
             ema = mu_loss.item() if ema is None else 0.98 * ema + 0.02 * mu_loss.item()
+            if "kind" in b:  # the last micro-batch's windows, by kind
+                with torch.no_grad():
+                    per = _window_mu_loss(b, mu, region)
+                for k in b["kind"].unique().tolist():
+                    v = per[(b["kind"] == k) & torch.isfinite(per)]
+                    if v.numel():
+                        kind_ema[k] = v.mean().item() if k not in kind_ema else 0.98 * kind_ema[k] + 0.02 * v.mean().item()
             if step % args.log_every == 0 or step == 1:
                 mem = f" gpu peak {torch.cuda.max_memory_allocated() / 2**30:.1f} GB" if device.type == "cuda" else ""
                 wait, interval = waits.report()
                 print(f"step {step} mu_loss {mu_loss.item():.4f} (avg {ema:.4f}) var_loss {var_loss.item():.4f} "
                       f"lr {sched.get_last_lr()[0]:.2e} {time.time() - t0:.0f} s{mem}; data wait {wait:.1f} of "
-                      f"{interval:.1f} s", flush=True)
+                      f"{interval:.1f} s"
+                      + ("; " + " ".join(f"{dl.dataset.names[k]} {v:.4f}" for k, v in sorted(kind_ema.items()))
+                         if kind_ema else ""), flush=True)
             last_step = step == args.steps or (args.max_hours and time.time() - t0 > 3600 * args.max_hours)
             if last_step:  # close a window that training ends inside, before the final validation and saves
                 prof.finish(step)
@@ -1414,6 +1638,25 @@ def add_arguments(p) -> None:
     p.add_argument("--data", choices=["sim", "real", "mix"], default="sim",
                    help="train on simulated windows (true baseline), real residuals or a mix (--sim_frac)")
     p.add_argument("--sim_frac", type=float, default=0.5, help="with --data mix: fraction of simulated windows")
+    p.add_argument("--shares", default="",
+                   help='kinds of training windows with fixed shares, e.g. "real=0.4,virtual=0.5,gfp=0.1", instead of '
+                        "--data: real (the exported sensor trials), gfp (GFP recordings with injected events) and "
+                        "virtual (virtual trials rendered from the training trials' layout and statistics files)")
+    p.add_argument("--regstats", default="",
+                   help="comma-separated folders with registration's statistics files (<stem>_REGSTATS-80Hz.h5, at "
+                        "any depth): every window carries its trial's maps; trials without a file are left out")
+    p.add_argument("--layouts", default="",
+                   help="comma-separated folders with layout files (<stem>_F0LAYOUT.h5) for the virtual kind "
+                        "(default: the --regstats folders)")
+    p.add_argument("--gfp_root", default="",
+                   help="folder with exports of GFP recordings with injected events (kind gfp_injected), in "
+                        "addition to those under the root")
+    p.add_argument("--gfp_holdout", default="4,5",
+                   help="original trials of the GFP recordings kept out of training (validation set gfp)")
+    p.add_argument("--per_trial", type=int, default=3, help="virtual kind: windows cut from one rendered trial")
+    p.add_argument("--session_shares", choices=["equal", "trials"], default="equal",
+                   help="with --shares: every session has the same share of its kind's windows (equal), or sessions "
+                        "count by their trials, as without --shares (trials)")
     p.add_argument("--silent_trial", type=float, default=0.0,
                    help="probability that a simulated trial has no activity at all")
     p.add_argument("--silent_frac", default="0,0",

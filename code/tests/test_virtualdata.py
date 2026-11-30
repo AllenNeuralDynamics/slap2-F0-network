@@ -136,6 +136,13 @@ def test_virtual_trial_at_a_window(tmp_path):
     for k in MAPS:
         assert np.isfinite(trial["maps"][k][whole]).all(), k
     assert np.isnan(trial["maps"]["mean"][:3]).all() and np.allclose(trial["varfac"][inside], 1.0)
+    # as an exported trial, a virtual one shows its valid pixels only: (5, 5) has data in a sixth of the
+    # recording's frames, and the layout's raster would show it in most
+    off = ~trial["valid"]
+    assert np.isnan(trial["movie"][:, off]).all() and np.isnan(trial["truth"][:, off]).all()
+    assert np.isnan(trial["maps"]["mean"][off]).all() and np.isnan(trial["mean_act"][off]).all()
+    assert not trial["valid"][5 - box[0], 5 - box[2]] and trial["valid"][5 - box[0], 6 - box[2]]
+    assert np.isfinite(trial["movie"][:, 5 - box[0], 6 - box[2]]).mean() > 0.9
     # wholly beyond the grid, or on its unimaged margin where no raster pixel shows: nothing but NaN
     for where in ((40, 46, 0, 6), (0, 2, 0, 2)):
         none = virtual_trial(plain, where, SceneConfig(), EventConfig(), rng)
