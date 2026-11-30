@@ -41,6 +41,7 @@ import h5py
 import numpy as np
 
 from slap2_f0.rawsim import FrameEngine, PhotonModel, read_layout
+from slap2_f0.virtual import render, tissue_rate
 
 WINDOW = 65
 LAGS = 8
@@ -140,7 +141,7 @@ def statistics(movie, keep, valid):
     return out
 
 
-def simulate(layout, movie, channel, box, static=False, seed=0):
+def simulate(layout, movie, channel, box, static=False, seed=0, virtual=False):
     """The recorded, the simulated and the noise-free simulated movie of ``box`` (every frame of the trial),
     which frames have data, and timings."""
     n_ch = int(layout["attrs"]["num_channels"])
@@ -149,6 +150,17 @@ def simulate(layout, movie, channel, box, static=False, seed=0):
     eng = FrameEngine(layout, box, upstream=4)  # the rates are solved along the runs
     seconds = {"setup": time.perf_counter() - t0}
     t0 = time.perf_counter()
+    if virtual:  # as a virtual trial is made: rates from the tissue image, without the solve along the runs
+        area = eng.tissue_area()
+        tissue = tissue_rate(fill_missing(np.nanmean(movie_box(movie, n_ch, channel, area), 0)), model)
+        out = render(eng, model, tissue[None], (area[0], area[2]), rng=np.random.default_rng(seed))
+        seconds.update(samples=0.0, draw=0.0, frames=time.perf_counter() - t0)
+        info = {"slots": int(eng.slots.size), "photon_slots": int(eng.photon_slots.size),
+                "raw_pixels": int(eng.pixel_row.size), "samples": int(eng.photon_slots.size * eng.n_cycles),
+                "pulses_per_sample": out["events_per_sample"][0], "p_split": model.p_split,
+                "mean_pulse": model.own + model.spill, "background_per_sample": model.background_rate,
+                "background_mean": model.background_mean, "seconds": seconds}
+        return movie_box(movie, n_ch, channel, box), out["quiet"], out["truth"], eng.moved, info
     if static:
         mean = np.nan_to_num(layout["slots/mean"][channel][eng.photon_slots].astype(np.float64))
         expected = np.repeat(mean[:, None], eng.n_cycles, 1)
@@ -182,6 +194,8 @@ def main(argv=None):
     ap.add_argument("--size", type=int, default=96)
     ap.add_argument("--box", default="")
     ap.add_argument("--static", action="store_true", help="every slot at its recorded mean, without motion")
+    ap.add_argument("--virtual", action="store_true",
+                    help="as a virtual trial: rates = (mean image - background) / mean event (virtual.render)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", default="")
     args = ap.parse_args(argv)
@@ -191,7 +205,8 @@ def main(argv=None):
         box = tuple(int(v) for v in args.box.split(","))
     else:
         box = densest_box(args.movie, n_ch, args.channel, args.size)
-    real, sim, clean, valid, info = simulate(layout, args.movie, args.channel, box, args.static, args.seed)
+    real, sim, clean, valid, info = simulate(layout, args.movie, args.channel, box, args.static, args.seed,
+                                             args.virtual)
     valid = valid & np.isfinite(real).any((1, 2))  # frames with data, in their places
     keep = np.isfinite(real[valid]).all(0) & np.isfinite(sim[valid]).all(0)
     s_real, s_sim = statistics(real, keep, valid), statistics(sim, keep, valid)
