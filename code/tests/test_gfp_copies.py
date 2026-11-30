@@ -99,10 +99,15 @@ def _names(folder):
     return sorted(p.name for p in Path(folder).iterdir())
 
 
+def run(data, out, *args):
+    """The mode on the fake recording, named as it must be."""
+    return gc.main([str(data), str(out), "--datasets", "gfp_2026-02-24", *args])
+
+
 def test_copies_of_a_recording(stubbed):
     data, out, scratch = stubbed
-    rc = gc.main([str(data), str(out), "--copies", "base,dense", "--device", "cpu", "--scratch", str(scratch),
-                  "--seed", "100"])
+    rc = run(data, out, "--copies", "base,dense", "--device", "cpu", "--scratch", str(scratch),
+             "--seed", "100")
     assert rc == 0
     sess = out / "gfp_2026-02-24"
     assert _names(sess) == ["base", "dense", "orig", "stage_asset.json"]
@@ -148,8 +153,8 @@ def test_copies_of_a_recording(stubbed):
 def test_a_failed_copy_and_the_trials(stubbed, monkeypatch, capsys):
     data, out, scratch = stubbed
     monkeypatch.setenv("STUB_FAIL_COPY", "small")
-    rc = gc.main([str(data), str(out), "--copies", "small,busy", "--device", "cpu", "--scratch", str(scratch),
-                  "--trials", "1,2,3", "--keep_movie_trials", "2"])
+    rc = run(data, out, "--copies", "small,busy", "--device", "cpu", "--scratch", str(scratch),
+             "--trials", "1,2,3", "--keep_movie_trials", "2")
     assert rc == 1  # one copy failed; the other is made
     sess = out / "gfp_2026-02-24"
     small = json.loads((sess / "small" / "copy.json").read_text())
@@ -166,46 +171,50 @@ def test_a_failed_copy_and_the_trials(stubbed, monkeypatch, capsys):
     # a copy whose registration fails: reported, its raw data deleted all the same
     monkeypatch.delenv("STUB_FAIL_COPY")
     monkeypatch.setenv("STUB_FAIL_REGISTER", "large")
-    assert gc.main([str(data), str(out), "--copies", "large", "--device", "cpu", "--scratch", str(scratch)]) == 1
+    assert run(data, out, "--copies", "large", "--device", "cpu", "--scratch", str(scratch)) == 1
     large = json.loads((sess / "large" / "copy.json").read_text())
     assert large["error"].startswith("register failed (exit 4)") and not list(scratch.iterdir())
     # a copy made again replaces the earlier one: nothing of it is left or counted
     (sess / "busy" / "f0_export" / "Path1" / "trial_099.h5").write_text("stale")
     monkeypatch.delenv("STUB_FAIL_REGISTER")
-    assert gc.main([str(data), str(out), "--copies", "busy", "--device", "cpu", "--scratch", str(scratch)]) == 0
+    assert run(data, out, "--copies", "busy", "--device", "cpu", "--scratch", str(scratch)) == 0
     again = json.loads((sess / "busy" / "copy.json").read_text())
     assert again["trial_files"] == 10 and not (sess / "busy" / "f0_export" / "Path1" / "trial_099.h5").exists()
     assert (sess / "large" / "copy.json").is_file()  # other copies stay
-    assert gc.main([str(data), str(out), "--copies", "sparse", "--device", "cpu", "--scratch", str(scratch)]) == 0
+    assert run(data, out, "--copies", "sparse", "--device", "cpu", "--scratch", str(scratch)) == 0
     assert json.loads((sess / "stage_asset.json").read_text())["copies"] == ["busy", "sparse"]  # the good ones
 
 
 def test_the_original_must_register_and_the_choices(stubbed, monkeypatch, capsys, tmp_path):
     data, out, scratch = stubbed
     monkeypatch.setenv("STUB_FAIL_REGISTER", "orig")
-    assert gc.main([str(data), str(out), "--copies", "base", "--device", "cpu", "--scratch", str(scratch)]) == 1
+    assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 1
     rep = json.loads((out / "summary.json").read_text())["sessions"][0]
     assert "not registered" in rep["orig"]["error"] and rep["copies"] == []
     monkeypatch.delenv("STUB_FAIL_REGISTER")
     # a copy that is not in the list; a recording that is not attached
-    assert gc.main([str(data), str(out), "--copies", "base,nope", "--device", "cpu"]) == 1
+    assert run(data, out, "--copies", "base,nope", "--device", "cpu") == 1
     assert "no copy named nope" in capsys.readouterr().out
     assert gc.main([str(data), str(out), "--datasets", "other", "--device", "cpu"]) == 1
     assert "no SLAP2 recordings" in capsys.readouterr().out
+    # the recordings must be named: events would otherwise go into every attached recording
+    for given in ([], ["--datasets", "all"]):
+        assert gc.main([str(data), str(out), "--device", "cpu"] + given) == 1
+        assert "name the GFP recording" in capsys.readouterr().out
     # a list of one's own
     spec = tmp_path / "copies.json"
     spec.write_text(json.dumps({"slow": {"rate_hz": 0.5, "tau_s": 0.05, "class_weights": [3, 1], "sizes": [1, 2],
                                          "seed": 7},
                                 "fast": {"rate_hz": 2.0}}))
-    assert gc.main([str(data), str(out), "--spec", str(spec), "--copies", "slow", "--device", "cpu",
-                    "--scratch", str(scratch)]) == 0
+    assert run(data, out, "--spec", str(spec), "--copies", "slow", "--device", "cpu",
+               "--scratch", str(scratch)) == 0
     sess = out / "gfp_2026-02-24"
     given = " ".join(json.loads((sess / "slow" / "injection_truth.h5").read_text())["args"])
     assert "--seed 7 --rate-hz 0.5 --tau-s 0.05 --sizes 1 2 --class-weights 3 1" in given
     assert not (sess / "fast").exists()
     for bad in ({"orig": {}}, {"a b": {}}, {"x": {"rate": 1.0}}, {}, []):
         spec.write_text(json.dumps(bad))
-        assert gc.main([str(data), str(out), "--spec", str(spec), "--device", "cpu"]) == 1
+        assert run(data, out, "--spec", str(spec), "--device", "cpu") == 1
     # a recording outside DATA, by name and folder
     raw = data / "gfp_2026-02-24" / "slap2" / "dynamic_data"
     assert gc.main([str(tmp_path / "none"), str(tmp_path / "local"), "--raw", f"mine={raw}", "--copies", "base",
@@ -222,7 +231,7 @@ def test_a_skipped_trial_does_not_fail_the_copy(stubbed, monkeypatch, capsys):
     fails the copy, also with exit 1 if it named no skipped trial."""
     data, out, scratch = stubbed
     monkeypatch.setenv("STUB_SKIP_TRIAL", "2")
-    assert gc.main([str(data), str(out), "--copies", "base", "--device", "cpu", "--scratch", str(scratch)]) == 0
+    assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 0
     info = json.loads((out / "gfp_2026-02-24" / "base" / "copy.json").read_text())
     assert "error" not in info and info["trial_files"] == 8 and info["steps"][-1] == dict(
         info["steps"][-1], step="export", exit_code=1)
@@ -231,7 +240,7 @@ def test_a_skipped_trial_does_not_fail_the_copy(stubbed, monkeypatch, capsys):
     monkeypatch.delenv("STUB_SKIP_TRIAL")
     for crash, code in (("killed", 137), ("quiet", 1)):
         monkeypatch.setenv("STUB_CRASH", crash)
-        assert gc.main([str(data), str(out), "--copies", "base", "--device", "cpu", "--scratch", str(scratch)]) == 1
+        assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 1
         info = json.loads((out / "gfp_2026-02-24" / "base" / "copy.json").read_text())
         assert info["error"].startswith(f"export failed (exit {code})") and info["trial_files"] == 1
     assert gc.export_trials("$ x export-f0-injected a b\n[export-f0-injected] c path 1 trial 3 (original 3): 10 "

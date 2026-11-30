@@ -3,8 +3,8 @@
 Run by ``code/run --mode gfp_copies`` (GIAnT-Python on PYTHONPATH). A GFP recording has no activity, so events
 injected into a copy of its raw samples are known exactly: the copy's movie less the injected activity is the true
 event-free movie, under the recording's own noise, motion and sampling. The injected events can be redrawn without
-limit; the recording under them stays the same. For every GFP recording attached under DATA
-(``<session>/slap2/dynamic_data/*.dat``):
+limit; the recording under them stays the same. For every GFP recording named with ``--datasets`` and attached
+under DATA (``<session>/slap2/dynamic_data/*.dat``):
 
 1. the original: trial table and registration with online compensation, registration's statistics files, and the
    raster layouts (``giant trial-table``, ``giant register --compensate-online``, ``giant export-f0-layout``);
@@ -275,7 +275,8 @@ def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("data", type=Path, help="the attached data assets (/root/capsule/data)")
     p.add_argument("out", type=Path, help="results folder (OUT)")
-    p.add_argument("--datasets", default="all", help="recordings (folder names under DATA), comma-separated")
+    p.add_argument("--datasets", default="", help="the GFP recordings (folder names under DATA), comma-separated; "
+                                                  "they must be named: events are injected into each")
     p.add_argument("--copies", default="all", help="copies to make, comma-separated (default: all of the list)")
     p.add_argument("--spec", default="", help="JSON file {label: settings} in place of the built-in list")
     p.add_argument("--trials", default="", help="one-based trials to inject, comma-separated (default: all)")
@@ -309,6 +310,10 @@ def main(argv=None) -> int:
     if args.raw:  # a recording outside DATA (local runs)
         name, _, folder = args.raw.partition("=")
         sessions = [(name, Path(folder))] if name and Path(folder).is_dir() else []
+    elif args.datasets in ("", "all"):
+        # every attached recording would get events: a capsule holds sensor recordings too
+        print("name the GFP recording(s) with --datasets: a recording with activity is no control", flush=True)
+        return 1
     else:
         sessions = list(_sessions(args.data, args.datasets))
     if not sessions:
