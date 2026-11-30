@@ -3254,3 +3254,19 @@ On GFP 847983 (trial 1, path 1; window of 718 frames x 96 x 96 px, loss region 1
 **Records**: `config.json` holds the shares, the GFP training and held-out files, the templates (layout file, statistics file, whether with event statistics, channel) and every trial's statistics-file record; the step lines show the mean loss by kind. Without `--select_on` the checkpoint is chosen on the first validation set of a trained kind (`real`, then `virtual`, then `gfp`), and on the training windows when there is none; the `gfp` and `virtual` sets do not depend on the sensor trials' split.
 
 **Not yet there**: knobs for the virtual scene and events on the command line (`SceneConfig`, `EventConfig` defaults are used, synchronous events included only at their default); the old simulator's validation sets stay as they are and carry NaN maps; the model does not read the maps yet.
+
+## Next version, model: the statistics encoder (2026-11-29)
+
+First of the model changes of the next version (`ModelConfig.stats_width`, `slap2-f0 train --stats_width 24`; off by default). The others (normalised movie channels, weighted same-frame pooling, the same-frame estimate in the temporal arms) follow as further options.
+
+**What it is**
+- *Input* (`model.make_stats`, 10 channels per pixel): asinh of the trial's `slow_rel`, `fast_rel` and `fast_skew_rel` (0 under photon noise at any brightness; clamped to +-8), log of `var_ph` over gain x mean image (the pixel's own sampling against the trial's typical one), log of the mean image in scale units, a flag for each of the four maps and one for the pixel. Missing values are 0 with flag 0.
+- *Encoder* (`StatsEncoder`): three 3 x 3 layers at full resolution and two at half resolution on the window's maps; one context vector per pixel. Its reach is 9 px, inside the model's spatial reach.
+- *Modulation* (`Modulation`): after every block of the past, future and half-plane branches the features become `h * (1 + gamma) + beta`, with gamma and beta from a 1 x 1 layer on the context (pooled to the block's resolution; rotated with the half-plane views). The context is also an input of the fusion and modulates its pointwise blocks.
+
+**Properties**
+- *Starts as the identity.* The modulation layers start at zero and the fusion's new columns at zero (`load_compatible`), so a checkpoint without the encoder gives the same outputs with it: in a small training run the first validation of the warm-started model equals the last of the model it came from on every set.
+- *Blind spot.* The context is constant in time and made of whole-trial maps, as the mean image is. With the modulation and the new fusion columns away from zero, nothing within the gap (and the box) reaches an output; the output does read the maps of its own pixel and of neighbours.
+- *Memory.* The modulation runs inside the checkpointed block, so its temporaries are recomputed, not stored. `slap2-f0 probe --stats_width 24 --fuse_blocks 4 --branch_mlp 1` measures the deep model with it; not yet measured at the training window.
+
+**Use**: the windows need the maps (`--regstats`); the old simulator's validation windows have none (flags 0). `slap2-f0 evaluate`, `predict` and the streaming engine do not pass the maps yet, so a model with the encoder cannot be run through them (they stop with a message).

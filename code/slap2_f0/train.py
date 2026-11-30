@@ -82,7 +82,7 @@ from .data import GFP_INJECTED, WindowConfig, WindowDataset, loss_region
 from .io import TrialFile, _scalar, filter_trials, list_trials
 from .losses import gaussian_nll, student_t_nll
 from .mixdata import MixedWindows, parse_shares
-from .model import ModelConfig, SlabBlindSpotNet, blind_window_stats, config_from_dict, make_inputs
+from .model import ModelConfig, SlabBlindSpotNet, blind_window_stats, config_from_dict, make_inputs, make_stats
 from .regmaps import find_statistics
 from .simulate import SimConfig, excess_summary
 from .stats import load_stats
@@ -466,10 +466,17 @@ def _losses(args, b, mu, var, region):
 def _forward(model, b, device, amp_dtype, region, aux=False):
     """Model outputs on the loss region only (mu, var: (B, frames, rows, cols))."""
     b = {k: v.to(device, non_blocking=True) for k, v in b.items()}
+    cfg = getattr(model, "_orig_mod", model).cfg
     x = make_inputs(b["movie"], b["mean_image"], b["varfac"], b["scale"], b["var_map"], b["gain"],
-                    varfac_norm=getattr(model, "_orig_mod", model).cfg.varfac_norm)
+                    varfac_norm=cfg.varfac_norm)
+    stats = None
+    if cfg.stats_width:  # the statistics encoder reads the trial's maps
+        if any(k not in b for k in MAPS):
+            raise SystemExit("this model has a statistics encoder (--stats_width): the windows need the trials' "
+                             "maps (--regstats)")
+        stats = make_stats(b["mean_image"], b["scale"], b["gain"], *(b[k] for k in MAPS))
     with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
-        out = model(x, b["scale"], b["gain"], region, aux=aux)
+        out = model(x, b["scale"], b["gain"], region, aux=aux, stats=stats)
     if aux:
         return b, out[0].float(), out[1].float(), out[2]
     return b, out[0].float(), out[1].float()
@@ -745,6 +752,7 @@ def _model_config(args) -> ModelConfig:
     mcfg.branch_mlp = getattr(args, "branch_mlp", 0)
     mcfg.fuse_blocks = getattr(args, "fuse_blocks", 0)
     mcfg.pointwise_init = getattr(args, "pointwise_init", "rezero")
+    mcfg.stats_width = getattr(args, "stats_width", 0)
     if args.hp_temporal_dilations:
         mcfg.hp_temporal_dilations = [int(d) for d in args.hp_temporal_dilations.split(",")]
     if args.hp_spatial_dilations:
@@ -950,6 +958,8 @@ def train(args) -> None:
         unknown = [k for k in shares if k not in KINDS]
         if unknown:
             raise SystemExit(f"--shares: no such kind {', '.join(unknown)} (the kinds are {', '.join(KINDS)})")
+    if getattr(args, "stats_width", 0) and not getattr(args, "regstats", ""):
+        raise SystemExit("--stats_width: the statistics encoder reads the trials' maps; give --regstats")
     if getattr(args, "regstats", "") and args.subtract_frac > 0:
         raise SystemExit("--regstats: the maps describe the movie with its activity; --subtract_frac does not apply")
     files = quality_files(list_trials(args.root), args)
@@ -1517,14 +1527,16 @@ def probe(args) -> None:
             for b in [int(v) for v in args.batches.split(",")]]
     for b, w, fr, md, br in grid:
         dil = [2 ** k for k in range(int(math.log2(md)) + 1)]
-        mcfg = ModelConfig(width=w, full_res_blocks=fr, temporal_dilations=dil, box_radius=br, hp_width=args.hp_width)
+        mcfg = ModelConfig(width=w, full_res_blocks=fr, temporal_dilations=dil, box_radius=br, hp_width=args.hp_width,
+                           branch_mlp=args.branch_mlp, fuse_blocks=args.fuse_blocks, stats_width=args.stats_width)
         T = args.out_frames + 2 * (mcfg.gap + 1 + mcfg.temporal_reach)
         S = args.out_px + 2 * mcfg.spatial_reach
         region = (slice(T // 2 - args.out_frames // 2, T // 2 + args.out_frames // 2),
                   slice(mcfg.spatial_reach, mcfg.spatial_reach + args.out_px),
                   slice(mcfg.spatial_reach, mcfg.spatial_reach + args.out_px))
-        row = {"batch": b, "width": w, "full_res_blocks": fr, "max_dilation": md, "box_radius": br, "window_frames": T,
-               "window_px": S, "peak_gb": float("nan"), "s_per_step": float("nan"), "status": "ok"}
+        row = {"batch": b, "width": w, "full_res_blocks": fr, "max_dilation": md, "box_radius": br,
+               "branch_mlp": args.branch_mlp, "fuse_blocks": args.fuse_blocks, "stats_width": args.stats_width,
+               "window_frames": T, "window_px": S, "peak_gb": float("nan"), "s_per_step": float("nan"), "status": "ok"}
         model = opt = None
         try:
             model = SlabBlindSpotNet(mcfg).to(device)
@@ -1535,6 +1547,7 @@ def probe(args) -> None:
             scale = torch.full((b,), 10.0, device=device)
             y = torch.rand(b, args.out_frames, args.out_px, args.out_px, device=device)
             w8 = torch.ones_like(y)
+            stats = torch.randn(b, mcfg.n_stats, S, S, device=device) if mcfg.stats_width else None
             if device.type == "cuda":
                 torch.cuda.synchronize()
                 torch.cuda.reset_peak_memory_stats()
@@ -1543,7 +1556,7 @@ def probe(args) -> None:
                 t1 = time.time()
                 x = make_inputs(movie, mean, vf, scale)
                 with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
-                    mu, var = model(x, scale, region=region)
+                    mu, var = model(x, scale, region=region, stats=stats)
                 loss = student_t_nll(y, mu.float(), var.float(), w8)
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
@@ -1575,6 +1588,9 @@ def add_probe_arguments(p) -> None:
     p.add_argument("--full_res_list", default="0,1,2")
     p.add_argument("--max_dilations", default="32,64")
     p.add_argument("--box_radii", default="-1", help="comma-separated; -1 = slab model")
+    p.add_argument("--branch_mlp", type=int, default=0, help="pointwise blocks after every branch block (deep: 1)")
+    p.add_argument("--fuse_blocks", type=int, default=0, help="pointwise blocks after the fusion (deep: 4)")
+    p.add_argument("--stats_width", type=int, default=0, help="statistics encoder's context channels (0: none)")
     p.add_argument("--hp_width", type=int, default=24)
     p.add_argument("--out_frames", type=int, default=64)
     p.add_argument("--out_px", type=int, default=32)
@@ -1741,6 +1757,10 @@ def add_arguments(p) -> None:
                    help="pointwise residual blocks after the two fusion layers (ModelConfig.fuse_blocks): more "
                         "processing after the branches are combined, same reach; starts out exactly as --init "
                         "(default 4, the deep architecture; 0 for the shallow model)")
+    p.add_argument("--stats_width", type=int, default=0,
+                   help="statistics encoder (ModelConfig.stats_width): channels of a per-pixel context made from "
+                        "the trial's maps, which modulates every block of every branch and joins the fusion; "
+                        "needs --regstats; starts out exactly as --init (0: none)")
     p.add_argument("--pointwise_init", choices=["rezero", "zero_out"], default="zero_out",
                    help="how --fuse_blocks/--branch_mlp blocks start: rezero (scale 0; their weights get no gradient "
                         "until the scale moves, and warm-started they stayed off in S4's deep arm) or zero_out "
