@@ -48,7 +48,7 @@ BANDS = ((0, 2), (2, 5), (5, 15), (15, 45), (45, 150))
 
 
 def windows(movie, n_channels, channel, size, count):
-    """Up to ``count`` windows of ``size`` x ``size`` that do not overlap, those with the most pixels imaged in
+    """Up to ``count`` windows of ``size`` x ``size`` that share no pixel, those with the most pixels imaged in
     every one of a dozen frames first; windows with fewer than a tenth of their pixels imaged are left out."""
     with h5py.File(movie, "r") as f:
         data = f[next(iter(f.keys()))]
@@ -60,15 +60,16 @@ def windows(movie, n_channels, channel, size, count):
         return []
     imaged = finite.all(0).astype(np.float64)
     size_r, size_c = min(size, imaged.shape[0]), min(size, imaged.shape[1])
+    cs = np.cumsum(np.cumsum(np.pad(imaged, ((1, 0), (1, 0))), 0), 1)
+    total = cs[size_r:, size_c:] - cs[:-size_r, size_c:] - cs[size_r:, :-size_c] + cs[:-size_r, :-size_c]
     out = []
     for _ in range(count):
-        cs = np.cumsum(np.cumsum(np.pad(imaged, ((1, 0), (1, 0))), 0), 1)
-        total = cs[size_r:, size_c:] - cs[:-size_r, size_c:] - cs[size_r:, :-size_c] + cs[:-size_r, :-size_c]
         r0, c0 = np.unravel_index(int(np.argmax(total)), total.shape)
         if total[r0, c0] < 0.1 * size_r * size_c:
             break
         out.append((int(r0), int(r0) + size_r, int(c0), int(c0) + size_c))
-        imaged[r0:r0 + size_r, c0:c0 + size_c] = 0  # the next window takes other pixels
+        # no later window shares a pixel with this one: its pixels would count twice
+        total[max(r0 - size_r + 1, 0):r0 + size_r, max(c0 - size_c + 1, 0):c0 + size_c] = -1
     return out
 
 
@@ -124,14 +125,16 @@ def auc(score, label):
     return float((ranks[label].sum() - n1 * (n1 + 1) / 2) / (n1 * n0))
 
 
-def design(x):
-    """A classifier's inputs from pixel features: the statistics (clipped at their 1st and 99th percentiles),
-    the logarithm of the mean, and the statistics' products with it."""
+def design(x, bounds=None):
+    """A classifier's inputs from pixel features: the statistics, clipped at ``bounds`` (default: their own 1st
+    and 99th percentiles), the logarithm of the mean, and the statistics' products with it. Returns the inputs
+    and the bounds, so that held-out pixels are clipped as the training pixels were."""
     stats = x[:, 1:]
-    lo, hi = np.percentile(stats, [1, 99], 0)
-    stats = np.clip(stats, lo, hi)
+    if bounds is None:
+        bounds = np.percentile(stats, [1, 99], 0)
+    stats = np.clip(stats, bounds[0], bounds[1])
     bright = np.log(np.maximum(x[:, :1], 1e-3))
-    return np.concatenate([stats, bright, stats * bright], 1)
+    return np.concatenate([stats, bright, stats * bright], 1), bounds
 
 
 def logistic(x, y, ridge=1e-2, steps=30):
@@ -153,7 +156,8 @@ def logistic(x, y, ridge=1e-2, steps=30):
 
 def classifier_auc(parts):
     """Recorded against simulated pixels by a logistic regression on all statistics: trained on every second
-    trial and scored on the others, both ways; the mean of the two areas (NaN with fewer than two trials)."""
+    trial and scored on the others, both ways; the mean of the two areas. NaN with fewer than two trials, or if
+    either half lacks pixels with every statistic of one of the two kinds."""
     if len(parts) < 2:
         return float("nan")
     scores = []
@@ -163,8 +167,12 @@ def classifier_auc(parts):
             x = np.concatenate([np.concatenate([parts[i]["real"], parts[i]["sim"]]) for i in use])
             y = np.concatenate([np.r_[np.ones(len(parts[i]["real"])), np.zeros(len(parts[i]["sim"]))] for i in use])
             ok = np.isfinite(x).all(1)
-            sets.append((design(x[ok]), y[ok]))
+            sets.append((x[ok], y[ok]))
+        if any(y.size == 0 or y.min() == y.max() for _, y in sets):
+            return float("nan")
         (xa, ya), (xb, yb) = sets
+        xa, bounds = design(xa)
+        xb, _ = design(xb, bounds)  # the held-out pixels as the training pixels were prepared
         mu, sd = xa.mean(0), xa.std(0) + 1e-9
         w = logistic((xa - mu) / sd, ya)
         scores.append(auc(np.concatenate([(xb - mu) / sd, np.ones((xb.shape[0], 1))], 1) @ w, yb > 0.5))

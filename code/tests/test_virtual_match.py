@@ -32,6 +32,16 @@ def test_windows_do_not_overlap_and_need_imaged_pixels(tmp_path):
     r0, r1, c0, c1 = got[1]
     assert r0 <= 15 and r1 >= 20 and c0 <= 25 and c1 >= 35
     assert tool.windows(path, 1, 0, 10, 1) == [got[0]]
+    # windows share no pixel: a fully imaged 15 x 15 movie holds one window of 10, a 20 x 30 one holds six
+    for shape, most in (((15, 15), 1), ((30, 20), 6)):  # (cols, rows) of the pages
+        with h5py.File(path, "w") as f:
+            f["data"] = np.ones((48,) + shape, dtype=np.float32)
+        found = tool.windows(path, 1, 0, 10, 9)
+        assert len(found) == most
+        taken = np.zeros(shape[::-1], dtype=int)
+        for r0, r1, c0, c1 in found:
+            taken[r0:r1, c0:c1] += 1
+        assert taken.max() == 1
     with h5py.File(path, "w") as f:
         f["data"] = np.full((48, 40, 30), np.nan, dtype=np.float32)
     assert tool.windows(path, 1, 0, 10, 3) == []
@@ -74,6 +84,20 @@ def test_auc_and_classifier():
         assert np.abs(np.array(others) - 0.5).max() < 0.06
     assert tool.classifier_auc(off) > 0.72  # a shift of one SD in one statistic: 0.76 at best
     assert np.isnan(tool.classifier_auc(off[:1]))
+    # a half without pixels that have every statistic: no area, and no error
+    bare = [dict(t) for t in off]
+    for i in (1, 3):
+        bare[i] = {"real": np.full_like(off[i]["real"], np.nan), "sim": off[i]["sim"]}
+    assert np.isnan(tool.classifier_auc(bare))
+    gone = [{"real": np.full((10, k + 1), np.nan), "sim": np.full((10, k + 1), np.nan)} for _ in range(2)]
+    assert np.isnan(tool.classifier_auc(gone))
+    # held-out pixels are clipped at the training pixels' bounds
+    feats, bounds = tool.design(off[0]["sim"])
+    wide = off[0]["sim"].copy()
+    wide[:, 1:] *= 100
+    again, same_bounds = tool.design(wide, bounds)
+    assert same_bounds is bounds and np.abs(again[:, :k]).max() <= np.abs(bounds).max() + 1e-12
+    assert feats.shape == (n, 2 * k + 1)
     # the regression itself: a separable direction is found
     x = rng.normal(0, 1, (2000, 3))
     y = (x[:, 0] - 0.5 * x[:, 2] + rng.normal(0, 0.3, 2000) > 0).astype(float)
