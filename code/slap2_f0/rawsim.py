@@ -541,10 +541,15 @@ class _Bursts:
         self._length = length.clip(0, size - 1).astype(np.int64)
         self.mean_parts = np.zeros(size)
         self.moments = np.zeros((size, size))
+        # per event, summed over its samples: cube of a part, and the products of consecutive parts with
+        # the earlier and with the later one squared
+        self.third = np.zeros(3)
         for n in keep:
             b = self.bursts[n].astype(np.float64)
             self.mean_parts[: n + 1] += self.share[n] * b.mean(0)
             self.moments[: n + 1, : n + 1] += self.share[n] * (b.T @ b) / b.shape[0]
+            self.third += self.share[n] * np.array([(b**3).sum(1).mean(), (b[:, :-1] ** 2 * b[:, 1:]).sum(1).mean(),
+                                                    (b[:, :-1] * b[:, 1:] ** 2).sum(1).mean()])
 
     def before(self, slot_next: np.ndarray) -> list:
         """For each slot, the slots 1, 2, ... samples before it along the
@@ -837,6 +842,34 @@ class PhotonModel:
         if p_counts.sum() <= 0:
             return cls(bursts, np.asarray(counts)[channel][: kept.size])
         return cls(photon, p_counts, (float(b_counts.sum()), back, b_counts) if b_counts.sum() > 0 else None)
+
+    def gains(self, mean: np.ndarray) -> dict:
+        """The moments of a sample per unit of its mean, for samples of mean
+        ``mean`` inside a run of equally bright slots: ``g2`` (variance),
+        ``c2`` (covariance with the next sample), ``g3`` (third cumulant),
+        ``c3a`` and ``c3b`` (third cross-cumulants with the next sample, the
+        sample itself and the next one squared). These are the gains of
+        GIAnT-Python's registration statistics, which measures them on a
+        recording as curves over brightness; here they follow from the
+        events: photon events at the rate that gives the mean, and the
+        background, whose share makes dim samples' gains lower. A mean below
+        the background's has the background's gains."""
+        mean = np.asarray(mean, dtype=np.float64)
+        rate = np.maximum(mean - self.background_mean, 0.0) / (self.own + self.spill)
+
+        def per_event(lib):
+            """Variance, covariance with the next sample and the three third
+            cumulants that one event per sample gives."""
+            return np.array([np.trace(lib.moments), np.trace(lib.moments, 1), *lib.third])
+
+        total = rate[..., None] * per_event(self.photon)
+        level = rate * (self.own + self.spill)
+        if self.background is not None:
+            total = total + self.background_rate * per_event(self.background)
+            level = level + self.background_mean
+        with np.errstate(invalid="ignore", divide="ignore"):
+            per_mean = np.where(level[..., None] > 0, total / level[..., None], np.nan)
+        return {k: per_mean[..., i] for i, k in enumerate(("g2", "c2", "g3", "c3a", "c3b"))}
 
     def _background(self, slot_next: np.ndarray) -> np.ndarray:
         """Expected background ``(slots,)``."""
