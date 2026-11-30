@@ -3385,6 +3385,24 @@ A recording and its copy with injected events (GIAnT-Python's injection tool, wi
 
 From `slap2-f0 predict --sd` outputs and the exports' activity masks: outside the mask the movie is the baseline plus noise, so the mean of movie - baseline should be zero and its mean square the predicted variance. The tool reports the bias (% of the movie), the mean and variance of (movie - baseline) / predicted SD, and the ratio of squared residual to predicted variance, by pixel class (footprint support in its quiet frames, labeled pixels outside footprints, background), by brightness (photons per frame: mean image / gain) and by the time since the pixel was last masked. A bias that grows towards the masked events points to tails that the mask does not cover or to a baseline that follows the events. GFP recordings with injected events are scored on movie - activity with every sample quiet. `slap2-f0 evaluate --activity_mask` gives the per-class scores on evaluation windows; this tool adds the splits and works on whole trials.
 
+**GFP 847983 with injected events** (the masked export of the injected copy, ten trial-paths, 179 million samples, every one quiet once the injected activity is subtracted; s6_ft, `slap2-f0 predict --sd`):
+
+| | bias % | z variance | squared residual / predicted variance |
+|---|---|---|---|
+| all | +2.1 | 0.99 | 1.00 |
+| footprint support | +2.0 | 0.99 | 1.00 |
+| labeled outside footprints | +2.6 | 1.02 | 1.02 |
+| background | +1.1 | 0.98 | 1.00 |
+| 0-0.25 photons per frame | +0.2 | 0.97 | 0.98 |
+| 0.5-1 | +2.8 | 0.99 | 0.99 |
+| 1-2 | +3.4 | 0.99 | 0.99 |
+| above 4 | +1.6 | 1.01 | 1.01 |
+
+- The baseline is 2.1% below the truth, as the window scores say (2.2-2.5%), most at 1-2 photons per frame. The predicted noise is the spread around the baseline to within 3% in every class and brightness.
+- By the time since a pixel's last masked frame the bias is flat (1.8-2.1% from under 0.1 s to over 2 s): on GFP nothing follows the masked stretches, which is what the split is there to show on sensor recordings.
+- Not yet run on a sensor recording: it needs an export with activity masks and predictions with the noise SD on it.
+
+
 ## Raw-sample simulation: registrations with online compensation (2026-11-29)
 
 All future exports register with online compensation (`giant register --compensate-online`; the f0v3 exports were the last without). GIAnT-Python writes layout files for such registrations from version 4 (GIAnT-Python#82); the frame engine now reads them, so virtual trials can be made from them. `slap2_f0/rawsim.py`, `tests/test_rawsim.py`.
