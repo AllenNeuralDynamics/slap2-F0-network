@@ -54,12 +54,9 @@ from torch.utils.data import Dataset
 
 from .data import WindowConfig, _dilate_time
 from .rawsim import FrameEngine, PhotonModel, read_layout
-from .trialmaps import GEOMETRY, gain_curves, read_maps, trial_maps
+from .trialmaps import GEOMETRY, MAPS, gain_curves, read_maps, trial_maps
 from .virtual import (EventConfig, EventStats, SceneConfig, draw_scene, draw_sources, labeled_pixels, labeled_threshold,
                       render, tissue_rate)
-
-MAPS = ("slow_rel", "fast_rel", "fast_skew_rel", "var_ph")
-"""The trial maps that an item carries beside ``data.WindowDataset``'s fields."""
 
 
 def fill_missing(image: np.ndarray) -> np.ndarray:

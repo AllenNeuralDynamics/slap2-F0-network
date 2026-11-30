@@ -52,6 +52,11 @@ of it (65 frames)."""
 WINDOW_VALID = 49
 """Valid frames that window needs."""
 
+MAPS = ("slow_rel", "fast_rel", "fast_skew_rel", "var_ph")
+"""The trial maps that training windows carry: how much a pixel varies
+beyond photon noise slowly and fast, the skewness of its fast part, and
+the photon variance of a frame value (in the units of the movie squared)."""
+
 GEOMETRY = ("var_q", "var_qa", "slow_q", "slow_qa", "fast_q", "fast_qa", "fast_q3", "fast_q3a", "fast_q3b")
 """The maps of a statistics file that depend on frame formation and
 registration only."""
