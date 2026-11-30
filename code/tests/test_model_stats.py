@@ -423,6 +423,8 @@ def test_same_frame_estimate_in_the_temporal_branches(which, weights):
     assert "past.inp.weight" in msg and new.past.inp.weight.shape[1] == 7 + n
     assert all(v.inp.weight.shape[1] == 7 for v in new.hp_views)  # the half-plane branches do not get them
     x, stats = inputs(T=36, H=17, W=18)
+    # a movie around its mean image, as recorded ones are: the pooled deviations are then small, not at their clamp
+    x[:, 0] = x[:, 1] * x[:, 2] * (1 + 0.2 * torch.randn_like(x[:, 0]))
     a, b = old(x, stats=stats), new(x, stats=stats)
     assert torch.allclose(a[which], b[which], atol=1e-12)
     for branch in (new.past, new.future):
@@ -442,6 +444,47 @@ def test_same_frame_estimate_in_the_temporal_branches(which, weights):
     gap, rho = new.cfg.gap, new.cfg.box_radius
     assert torch.count_nonzero(g[t0 - gap: t0 + gap + 1, r0 - rho: r0 + rho + 1, c0 - rho: c0 + rho + 1]) == 0
     assert g[t0, r0 + rho + 1, c0] > 0 and g[t0 - gap - 1, r0, c0] > 0 and g[t0 + gap + 1, r0, c0] > 0
+    # the pooled inputs are computed without gradient, so the gradient cannot show a leak through them: change
+    # the hidden samples themselves (movie and validity within the gap and the box) and compare the output.
+    # The pooled sums subtract the box in single precision, so "unchanged" is to that precision; a visible
+    # sample changes the output by orders of magnitude more
+    target = (which, 0, t0, r0, c0)
+
+    def out_at(xx):
+        with torch.no_grad():
+            res = new(xx, stats=stats)
+        return res[target[0]][target[1:]]
+
+    ref = out_at(x)
+    hidden = (slice(t0 - gap, t0 + gap + 1), slice(r0 - rho, r0 + rho + 1), slice(c0 - rho, c0 + rho + 1))
+    xh = x.clone()
+    xh[0, 1][hidden] = 1 - xh[0, 1][hidden]  # data where there was none, and none where there was
+    xh[0, 0][hidden] = 3 * torch.randn(xh[0, 0][hidden].shape, dtype=torch.float64) * xh[0, 1][hidden]
+    assert (out_at(xh) - ref).abs() < 1e-6 * ref.abs().clamp_min(1.0)
+    seen = []
+    # a far column in a frame beyond the gap: out of the past branch's own reach in space, of the half-plane
+    # branches' reach in time and of the fusion's 8-frame pooling
+    far = (t0 - 5, slice(None), 0)
+    slab = ModelConfig(**KW).spatial_reach
+    assert abs(far[2] - c0) > slab and t0 - far[0] > max(new.cfg.hp_temporal_reach, 4, gap)
+    for t, r, c in ((t0 - gap - 1, r0, c0), (t0 + gap + 1, r0, c0), far, (t0, r0 + rho + 1, c0)):
+        xv = x.clone()
+        xv[0, 0, t, r, c] += 3.0
+        xv[0, 1, t, r, c] = 1.0
+        seen.append((out_at(xv) - ref).abs().item())
+    assert min(seen) > 1e-4, seen  # the pixel's own trace beyond the gap, the far column, the box's rim
+    # the far column reaches the output only through the pooled inputs (the whole window's deviation in its
+    # frame): without them (their first-layer columns at zero) it does not
+    blind = SlabBlindSpotNet(new.cfg).double().eval()
+    blind.load_state_dict(new.state_dict())
+    for branch in (blind.past, blind.future):
+        torch.nn.init.zeros_(branch.inp.weight[:, 7:])
+    xv = x.clone()
+    xv[(0, 0) + far] += 3.0
+    xv[(0, 1) + far] = 1.0
+    with torch.no_grad():
+        a, b = blind(x, stats=stats)[which][0, t0, r0, c0], blind(xv, stats=stats)[which][0, t0, r0, c0]
+    assert (a - b).abs() < 1e-6 * a.abs().clamp_min(1.0)
     if weights and which == 0:  # the weights learn through the fusion's features
         new.zero_grad()
         new(x, stats=stats)[0].sum().backward()
