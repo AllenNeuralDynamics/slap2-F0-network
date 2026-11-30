@@ -158,6 +158,41 @@ def test_positions_on_another_registration_of_the_original(tmp_path, shift):
     assert abs(off["control injected %"]) > 5 * abs(got["control injected %"])
 
 
+def test_leak_by_size_classes():
+    """The leak in fixed classes of the injected activity (% of the original). A source is in the class whose
+    lower edge it reaches (0.5% is in 0.5-1%), each class has its own leak and count, and a class with fewer
+    than MIN_BIN sources and a source with negative injected activity are left out."""
+    tool = load_tool()
+    assert tool.SIZE_BINS == (0.0, 0.5, 1.0, 2.0, 4.0, 8.0, np.inf) and tool.MIN_BIN == 3
+    classes = {  # injected % of the sources, and the leak of all of them
+        "injected 0-0.5%": ([0.1, 0.2, 0.49], 1.0),
+        "injected 0.5-1%": ([0.5, 0.7, 0.99], 0.8),
+        "injected 1-2%": ([1.0, 1.5], 0.6),  # two sources: not reported
+        "injected 2-4%": ([2.0, 3.0, 3.99], 0.5),
+        "injected 4-8%": ([4.0, 7.99], 0.3),  # two sources: not reported
+        "injected > 8%": ([8.0, 12.0, 20.0, 300.0], -0.2),
+    }
+    inj, leak = [-0.3], [0.9]  # a source with negative injected activity belongs to no class
+    for values, k in classes.values():
+        inj += values
+        leak += [k] * len(values)
+    order = np.random.default_rng(0).permutation(len(inj))
+    inj, leak = np.array(inj)[order], np.array(leak)[order]
+    mo = np.full(inj.size, 100.0)  # the original: injected activity in % of it is inj
+    src = {"inj": inj, "mo": mo, "db": leak * inj, "sxy": np.zeros(inj.size), "sxx": np.ones(inj.size)}
+    ctl = {"inj": np.zeros(4), "mo": np.full(4, 100.0), "db": np.zeros(4)}
+    got = tool.scores(src, ctl, truth=False)
+    want = {name: (len(values), k) for name, (values, k) in classes.items() if len(values) >= tool.MIN_BIN}
+    assert {k[len("leak, "):] for k in got if k.startswith("leak, injected")} == set(want)
+    assert {k[len("sources, "):] for k in got if k.startswith("sources, injected")} == set(want)
+    for name, (count, k) in want.items():
+        assert got[f"sources, {name}"] == count
+        assert got[f"leak, {name}"] == pytest.approx(k, abs=1e-12)
+    assert got["sources"] == inj.size  # the pooled scores count every source
+    # all of them alike would give the same number in every class: here the classes differ
+    assert len({round(got[f"leak, {name}"], 6) for name in want}) == len(want)
+
+
 def test_noise_that_follows_the_events_and_refusals(tmp_path):
     """A variance that grows with the injected photons reads as the photons' ratio in the event frames; a
     trial without its baseline files is left out; sources whose window leaves the grid are dropped."""
