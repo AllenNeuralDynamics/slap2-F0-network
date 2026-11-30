@@ -1,0 +1,205 @@
+"""code/gfp_copies.py (code/run --mode gfp_copies) on a fake recording, with a stub in place of GIAnT-Python's
+commands: the original is registered once with online compensation, every copy is injected, registered, compared
+and exported with its own settings and seed, only the small files and the kept trials' movies reach the results,
+and failures are reported per copy."""
+import json
+import sys
+import textwrap
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # code/, for gfp_copies.py
+import gfp_copies as gc  # noqa: E402
+
+STUB = textwrap.dedent('''
+    """Stands in for `python -m giant_python.cli ...` (first argument "giant") and for `python -m
+    giant_python.simulation.injection ...` ("injection"): each command writes the files the real one would."""
+    import json, os, sys
+    from pathlib import Path
+    tool, cmd, a = sys.argv[1], sys.argv[2], sys.argv[3:]
+    TRIALS = (1, 2, 3, 4, 5)
+
+    def moco_files(folder, trials):
+        moco = Path(folder, "motion_correction")
+        moco.mkdir(exist_ok=True)
+        for t in trials:
+            for k in (1, 2):
+                for tail in ("_ALIGNMENTDATA.h5", "_REGISTERED_DOWNSAMPLED-80Hz.h5", "_REGSTATS-80Hz.h5"):
+                    (moco / f"E1T{t}DMD{k}{tail}").write_bytes(b"x")
+        (moco / "E1T1DMD1_REGISTERED_DOWNSAMPLED-80Hz.h5.partial").write_bytes(b"x")  # an interrupted write
+
+    if tool == "giant" and cmd == "trial-table":
+        assert Path(a[0], "rec.dat").is_file() and a[1] == "--save-dir"
+        Path(a[2]).mkdir(parents=True, exist_ok=True)
+        Path(a[2], "trial_table.h5").write_text(json.dumps({"datadr": a[0], "trim": a[3:]}))
+    elif tool == "giant" and cmd == "register":
+        folder = Path(a[0]).parent
+        assert a[1] == "--compensate-online" and a[2:] == ["--device", "cpu"]
+        if os.environ.get("STUB_FAIL_REGISTER") == folder.name:
+            sys.exit(4)
+        picked = folder / "trials.json"
+        moco_files(folder, json.loads(picked.read_text()) if picked.is_file() else TRIALS)
+    elif tool == "giant" and cmd == "export-f0-layout":
+        assert a[1:] == ["--device", "cpu"]
+        for f in Path(a[0]).parent.glob("motion_correction/*_ALIGNMENTDATA.h5"):
+            f.with_name(f.name.replace("_ALIGNMENTDATA.h5", "_F0LAYOUT.h5")).write_bytes(b"x")
+    elif tool == "injection" and cmd == "inject":
+        table, out = Path(a[0]), Path(a[1])
+        assert table.is_file() and (table.parent / "motion_correction").is_dir()  # the original, registered
+        if os.environ.get("STUB_FAIL_COPY") == out.name:
+            print("placement failed")
+            sys.exit(3)
+        (out / "raw").mkdir(parents=True)
+        (out / "raw" / "rec.dat").write_bytes(b"x" * 1000)
+        trials = [int(t) for t in a[a.index("--trials") + 1:]] if "--trials" in a else list(TRIALS)
+        (out / "trials.json").write_text(json.dumps(trials))
+        (out / "trial_table.h5").write_text("copy")
+        (out / "injection_truth.h5").write_text(json.dumps({"args": a[2:]}))
+    elif tool == "injection" and cmd == "compare":
+        truth = Path(a[0], "injection_truth.h5")
+        truth.write_text(json.dumps(dict(json.loads(truth.read_text()), compared=True)))
+    elif tool == "giant" and cmd == "export-f0-injected":
+        copy, out = Path(a[0]), Path(a[1])
+        assert "--expected" in a and json.loads((copy / "injection_truth.h5").read_text())["compared"]
+        for f in sorted((copy / "motion_correction").glob("*_ALIGNMENTDATA.h5")):
+            t, k = f.name.split("T")[1].split("DMD")[0], f.name.split("DMD")[1][0]
+            (out / f"Path{k}").mkdir(parents=True, exist_ok=True)
+            (out / f"Path{k}" / f"trial_{int(t):03d}.h5").write_text(json.dumps({"args": a[2:]}))
+    else:
+        sys.exit(f"unexpected command {tool} {cmd}")
+''')
+
+
+@pytest.fixture
+def stubbed(tmp_path, monkeypatch):
+    """A fake recording under data/, and the stub in place of both tools."""
+    dyn = tmp_path / "data" / "gfp_2026-02-24" / "slap2" / "dynamic_data"
+    dyn.mkdir(parents=True)
+    (dyn / "rec.dat").write_bytes(b"")
+    stub = tmp_path / "stub.py"
+    stub.write_text(STUB)
+    monkeypatch.setattr(gc, "GIANT", [sys.executable, str(stub), "giant"])
+    monkeypatch.setattr(gc, "INJECTION", [sys.executable, str(stub), "injection"])
+    monkeypatch.setenv("GIANT_PYTHON_REF", "a673714")
+    monkeypatch.setenv("GIANT_PYTHON_COMMIT", "a673714" + "0" * 33)
+    return tmp_path / "data", tmp_path / "results" / "gfp_copies", tmp_path / "scratch"
+
+
+def _names(folder):
+    return sorted(p.name for p in Path(folder).iterdir())
+
+
+def test_copies_of_a_recording(stubbed):
+    data, out, scratch = stubbed
+    rc = gc.main([str(data), str(out), "--copies", "base,dense", "--device", "cpu", "--scratch", str(scratch),
+                  "--seed", "100"])
+    assert rc == 0
+    sess = out / "gfp_2026-02-24"
+    assert _names(sess) == ["base", "dense", "orig", "stage_asset.json"]
+    # the original: every small file, the movies of the held-out trials only, nothing half written
+    moco = _names(sess / "orig" / "motion_correction")
+    for tail, n in (("_REGSTATS-80Hz.h5", 10), ("_F0LAYOUT.h5", 10)):
+        assert sum(f.endswith(tail) for f in moco) == n
+    for tail in ("_REGISTERED_DOWNSAMPLED-80Hz.h5", "_ALIGNMENTDATA.h5"):  # the held-out trials' only
+        assert [f for f in moco if f.endswith(tail)] == [f"E1T{t}DMD{k}{tail}" for t in (4, 5) for k in (1, 2)]
+    assert (sess / "orig" / "trial_table.h5").is_file()
+    summary = json.loads((out / "summary.json").read_text())
+    rep = summary["sessions"][0]
+    assert [s["step"] for s in rep["orig"]["steps"]] == ["trial_table", "register", "layout"]
+    assert rep["orig"]["files"] == {"statistics": 10, "layouts": 10, "alignment_kept": 4, "movies_kept": 4}
+    # each copy: its trial files, truth, trial table, small registration files and the kept trials' movies
+    for label, place in (("base", 0), ("dense", 5)):
+        copy = sess / label
+        assert _names(copy) == ["copy.json", "copy.log", "f0_export", "injection_truth.h5", "motion_correction",
+                                "trial_table.h5"]
+        assert len(list((copy / "f0_export").glob("Path*/trial_*.h5"))) == 10
+        info = json.loads((copy / "copy.json").read_text())
+        assert [(s["step"], s["exit_code"]) for s in info["steps"]] == [
+            ("inject", 0), ("register", 0), ("compare", 0), ("export", 0)]
+        assert info["seed"] == 100 + place and info["trial_files"] == 10 and "error" not in info
+        assert info["files"] == {"statistics": 10, "layouts": 0, "alignment_kept": 4, "movies_kept": 4}
+        said = json.loads((copy / "injection_truth.h5").read_text())
+        assert said["compared"] and said["args"][:2] == ["--device", "cpu"]
+        given = " ".join(said["args"])
+        assert f"--seed {100 + place}" in given and "--trials" not in given
+        export = json.loads((copy / "f0_export" / "Path1" / "trial_001.h5").read_text())["args"]
+        assert export[export.index("--label") + 1] == label and "a673714" in export[export.index("--giant-ref") + 1]
+    base = " ".join(json.loads((sess / "base" / "injection_truth.h5").read_text())["args"])
+    dense = " ".join(json.loads((sess / "dense" / "injection_truth.h5").read_text())["args"])
+    assert "--rate-hz 1.0 --n-sources 60 --min-separation-px 6.0 --sizes 0.25 0.5 1.0 2.0 4.0 8.0" in base
+    assert "--n-sources 150 --min-separation-px 3.0" in dense
+    # nothing of the work is left: no raw copies in the results, the scratch folder empty
+    assert not list(out.rglob("raw")) and not list(out.rglob("*.partial")) and not list(scratch.iterdir())
+    record = json.loads((sess / "stage_asset.json").read_text())
+    assert record["kind"] == "gfp_copies" and record["copies"] == ["base", "dense"]
+    assert record["kept_movie_trials"] == [4, 5] and record["giant_python_ref"] == "a673714"
+
+
+def test_a_failed_copy_and_the_trials(stubbed, monkeypatch, capsys):
+    data, out, scratch = stubbed
+    monkeypatch.setenv("STUB_FAIL_COPY", "small")
+    rc = gc.main([str(data), str(out), "--copies", "small,busy", "--device", "cpu", "--scratch", str(scratch),
+                  "--trials", "1,2,3", "--keep_movie_trials", "2"])
+    assert rc == 1  # one copy failed; the other is made
+    sess = out / "gfp_2026-02-24"
+    small = json.loads((sess / "small" / "copy.json").read_text())
+    assert small["error"].startswith("inject failed (exit 3)") and small["trial_files"] == 0
+    assert "placement failed" in (sess / "small" / "copy.log").read_text()
+    busy = json.loads((sess / "busy" / "copy.json").read_text())
+    assert "error" not in busy and busy["trial_files"] == 6 and busy["seed"] == 20261130 + 2
+    given = json.loads((sess / "busy" / "injection_truth.h5").read_text())["args"]
+    assert given[given.index("--trials") + 1:] == ["1", "2", "3"] and "--rate-hz 3.0" in " ".join(given)
+    assert [f for f in _names(sess / "busy" / "motion_correction") if "_REGISTERED_" in f] == [
+        "E1T2DMD1_REGISTERED_DOWNSAMPLED-80Hz.h5", "E1T2DMD2_REGISTERED_DOWNSAMPLED-80Hz.h5"]
+    assert json.loads((sess / "stage_asset.json").read_text())["copies"] == ["busy"]
+    assert "small: 0 trial files" in capsys.readouterr().out
+    # a copy whose registration fails: reported, its raw data deleted all the same
+    monkeypatch.delenv("STUB_FAIL_COPY")
+    monkeypatch.setenv("STUB_FAIL_REGISTER", "large")
+    assert gc.main([str(data), str(out), "--copies", "large", "--device", "cpu", "--scratch", str(scratch)]) == 1
+    large = json.loads((sess / "large" / "copy.json").read_text())
+    assert large["error"].startswith("register failed (exit 4)") and not list(scratch.iterdir())
+
+
+def test_the_original_must_register_and_the_choices(stubbed, monkeypatch, capsys, tmp_path):
+    data, out, scratch = stubbed
+    monkeypatch.setenv("STUB_FAIL_REGISTER", "orig")
+    assert gc.main([str(data), str(out), "--copies", "base", "--device", "cpu", "--scratch", str(scratch)]) == 1
+    rep = json.loads((out / "summary.json").read_text())["sessions"][0]
+    assert "not registered" in rep["orig"]["error"] and rep["copies"] == []
+    monkeypatch.delenv("STUB_FAIL_REGISTER")
+    # a copy that is not in the list; a recording that is not attached
+    assert gc.main([str(data), str(out), "--copies", "base,nope", "--device", "cpu"]) == 1
+    assert "no copy named nope" in capsys.readouterr().out
+    assert gc.main([str(data), str(out), "--datasets", "other", "--device", "cpu"]) == 1
+    assert "no SLAP2 recordings" in capsys.readouterr().out
+    # a list of one's own
+    spec = tmp_path / "copies.json"
+    spec.write_text(json.dumps({"slow": {"rate_hz": 0.5, "tau_s": 0.05, "class_weights": [3, 1], "sizes": [1, 2],
+                                         "seed": 7},
+                                "fast": {"rate_hz": 2.0}}))
+    assert gc.main([str(data), str(out), "--spec", str(spec), "--copies", "slow", "--device", "cpu",
+                    "--scratch", str(scratch)]) == 0
+    sess = out / "gfp_2026-02-24"
+    given = " ".join(json.loads((sess / "slow" / "injection_truth.h5").read_text())["args"])
+    assert "--seed 7 --rate-hz 0.5 --tau-s 0.05 --sizes 1 2 --class-weights 3 1" in given
+    assert not (sess / "fast").exists()
+    for bad in ({"orig": {}}, {"a b": {}}, {"x": {"rate": 1.0}}, {}, []):
+        spec.write_text(json.dumps(bad))
+        assert gc.main([str(data), str(out), "--spec", str(spec), "--device", "cpu"]) == 1
+    # a recording outside DATA, by name and folder
+    raw = data / "gfp_2026-02-24" / "slap2" / "dynamic_data"
+    assert gc.main([str(tmp_path / "none"), str(tmp_path / "local"), "--raw", f"mine={raw}", "--copies", "base",
+                    "--device", "cpu", "--max_duration_s", "60"]) == 0
+    assert (tmp_path / "local" / "mine" / "base" / "copy.json").is_file()
+    assert not (tmp_path / "local" / "_work").exists()
+    assert json.loads((tmp_path / "local" / "mine" / "orig" / "trial_table.h5").read_text())["trim"] == [
+        "--max-duration-s", "60.0"]
+
+
+def test_seeds_do_not_depend_on_what_is_made():
+    """A copy's seed is its place in the whole list, so making some copies again gives the same events."""
+    assert gc.inject_args(gc.COPIES["busy"], 5)[:2] == ["--seed", "5"]
+    assert gc.inject_args({"seed": 9, "rate_hz": 2.0}, 5) == ["--seed", "9", "--rate-hz", "2.0"]
+    assert list(gc.COPIES) == ["base", "sparse", "busy", "small", "large", "dense", "dense_busy", "small_busy"]

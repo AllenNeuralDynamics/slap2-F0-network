@@ -1,6 +1,6 @@
 """Raster layouts of registered sessions attached as data assets, for the raw-sample simulator.
 
-Run by ``code/run --mode layout`` (GIAnT-Python on PYTHONPATH, default commit 996cd2a: layout version 3). For every
+Run by ``code/run --mode layout`` (GIAnT-Python on PYTHONPATH, default commit a673714: layout version 4). For every
 registered session found under DATA (a folder with ``trial_table.h5`` and ``motion_correction/*_ALIGNMENTDATA.h5``,
 the results of ``code/run --mode register --keep_registered 1`` attached as a data asset), GIAnT-Python's
 ``giant export-f0-layout`` writes one ``<stem>_F0LAYOUT.h5`` per trial and imaging path from the session's raw
