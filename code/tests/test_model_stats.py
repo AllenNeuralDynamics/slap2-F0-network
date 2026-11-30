@@ -4,7 +4,8 @@ context in use, and the region output."""
 import pytest
 import torch
 
-from slap2_f0.model import N_STATS, ModelConfig, Modulation, SlabBlindSpotNet, StatsEncoder, make_stats
+from slap2_f0.model import (N_STATS, STATS_REACH, ModelConfig, Modulation, SlabBlindSpotNet, StatsEncoder,
+                            make_stats)
 from slap2_f0.train import load_compatible
 
 KW = dict(gap=2, width=6, temporal_dilations=[1, 2, 4], spatial_dilations=[1, 2, 1], window_reach=6, full_res_blocks=1,
@@ -142,6 +143,36 @@ def test_blind_spot_with_the_context(box, which):
     assert gs[r0, c0] > 0 and gs[r0, c0 + 3] > 0
 
 
+@pytest.mark.parametrize("box", [False, True])
+def test_window_halo_covers_the_encoder(box):
+    """The spatial reach includes the encoder's: an output computed from a window that carries exactly that
+    halo equals the one from a larger window, so it does not depend on the window's border; the maps' influence
+    spreads beyond the encoder's own reach (the branches mix the modulated features), up to the halo."""
+    torch.manual_seed(21)
+    kw = dict(KW, **(dict(BOX, pool_scales=[3]) if box else {}))  # no pooling over the whole window
+    cfg = ModelConfig(**kw, stats_width=8)
+    R = cfg.spatial_reach
+    assert R == ModelConfig(**kw).spatial_reach + STATS_REACH
+    model = SlabBlindSpotNet(cfg).double().eval()
+    activate(model)
+    x, stats = inputs(T=24, H=2 * R + 20, W=2 * R + 22)
+    region = (slice(8, 16), slice(R + 4, R + 12), slice(R + 6, R + 14))  # even corners: the half-resolution grids
+    wide = model(x, region=region, stats=stats)
+    crop = (slice(None), slice(None), slice(None), slice(4, 2 * R + 12), slice(6, 2 * R + 14))
+    inner = (region[0], slice(R, R + 8), slice(R, R + 8))
+    tight = model(x[crop], region=inner, stats=stats[crop[:2] + crop[3:]])
+    assert torch.allclose(wide[0], tight[0], atol=1e-10) and torch.allclose(wide[1], tight[1], atol=1e-10)
+    # which maps an output reads: beyond the encoder's own reach, within the halo
+    sg = stats.clone().requires_grad_(True)
+    r0, c0 = R + 8, R + 10
+    model(x, stats=sg)[0][0, 12, r0, c0].backward()
+    g = sg.grad[0].abs().sum(0)
+    rows = torch.nonzero(g.sum(1)).flatten()
+    cols = torch.nonzero(g.sum(0)).flatten()
+    far = max(r0 - int(rows[0]), int(rows[-1]) - r0, c0 - int(cols[0]), int(cols[-1]) - c0)
+    assert STATS_REACH < far <= R
+
+
 def test_training_with_the_encoder(tmp_path, capsys):
     """A run with the statistics encoder on kinds with the maps; a checkpoint without the encoder starts one
     with it at the same validation scores; without the maps the encoder is refused; the probe runs with it."""
@@ -162,8 +193,10 @@ def test_training_with_the_encoder(tmp_path, capsys):
     assert "1 widened (fuse.0.weight)" in log and " new" in log
     last = list(csv.DictReader(open(tmp_path / "plain" / "metrics.csv")))[-1]
     first = list(csv.DictReader(open(tmp_path / "enc" / "metrics.csv")))[0]
-    for k in ("real_mse_net", "virtual_mse_net", "gfp_mse_net", "sim_mse_net", "real_loss"):
-        assert abs(float(first[k]) / float(last[k]) - 1) < 1e-4, k  # the same model at the start
+    # the same model at the start, on the recorded windows: their loss regions are the same pixels with the wider
+    # halo of the encoder (the simulated and virtual windows are other draws at another window size)
+    for k in ("real_mse_net", "gfp_mse_net", "real_loss", "gfp_loss"):
+        assert abs(float(first[k]) / float(last[k]) - 1) < 1e-4, k
     rows = list(csv.DictReader(open(tmp_path / "enc" / "metrics.csv")))
     assert len(rows) == 2 and all(float(r["real_mse_net"]) > 0 for r in rows)
     with pytest.raises(SystemExit, match="--stats_width: the statistics encoder reads the trials' maps"):

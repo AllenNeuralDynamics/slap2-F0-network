@@ -66,8 +66,12 @@ with gamma and beta from a 1 x 1 layer on the context; the context is also
 an input of the fusion and modulates its pointwise blocks. gamma and beta
 start at 0 and the fusion's new columns at 0, so a checkpoint without the
 encoder warm-starts exactly. The context is constant in time and made of
-whole-trial maps, like the mean image, so the blind spot is as before. Its
-reach in space is 9 px (three 3 x 3 layers and two at half resolution).
+whole-trial maps, like the mean image, so the blind spot is as before. In
+space the encoder reads the maps within ``STATS_REACH`` (3) px of a pixel
+(three 3 x 3 layers), and a branch mixes its modulated features over its
+own reach, so an output depends on maps up to the two together:
+``ModelConfig.spatial_reach``, the halo a window carries, includes the
+encoder's reach.
 
 Outputs, in units of the trial scale (see ``io.TrialFile.scale``):
     mu      baseline = base * exp(correction), where base = mean image +
@@ -95,6 +99,7 @@ N_INPUTS = 5  # movie, valid flag, mean image, variance factor, log variance rat
 N_FEATS = 6  # output-frame features for the fusion layers (SlabBlindSpotNet._features)
 N_EDGE = 6  # edge features (edge_features)
 N_STATS = 10  # channels of the statistics encoder's input (make_stats)
+STATS_REACH = 3  # pixels of maps around a pixel that its context reads (StatsEncoder)
 
 
 @dataclass
@@ -211,7 +216,10 @@ class ModelConfig:
     def spatial_reach(self) -> int:
         """Pixels of context on each side (an upper bound) that a window must
         carry around its output region; the pooled features use whatever the
-        window holds."""
+        window holds. With the statistics encoder the features that a branch
+        mixes over its reach are modulated by contexts that read the maps
+        ``STATS_REACH`` px further, so that much is added: an output then
+        does not depend on the window's border."""
         if self.spatial_kernel == 1:
             reach = 0
         else:
@@ -221,7 +229,8 @@ class ModelConfig:
             for i in range(len(self.temporal_dilations)):
                 reach += k * s[min(i, len(s) - 1)] * (1 if i < self.full_res_blocks else self.spatial_factor)
             reach += self.spatial_factor - 1
-        return max(reach, self.hp_reach) if self.box else reach
+        reach = max(reach, self.hp_reach) if self.box else reach
+        return reach + (STATS_REACH if self.stats_width else 0)
 
     @property
     def n_pool(self) -> int:
@@ -279,28 +288,23 @@ def _pointwise(width: int, cfg: "ModelConfig", n: int) -> nn.ModuleList:
 
 class StatsEncoder(nn.Module):
     """The context of each pixel from the trial's maps: (B, n, H, W) ->
-    (B, width, H, W). Three 3 x 3 layers at full resolution and two at half
-    resolution (added back by nearest upsampling), residual after the
-    first; zero padding at the window's border, which the model's spatial
-    reach (the tiles' halo in inference) keeps away from the outputs."""
+    (B, width, H, W). ``STATS_REACH`` 3 x 3 layers at full resolution,
+    residual after the first, so a context reads the maps within
+    ``STATS_REACH`` px. A wider encoder would widen every window's halo by
+    as much (``ModelConfig.spatial_reach``), and the branches spread the
+    modulated features over their own reach anyway. Zero padding at the
+    window's border, which the halo keeps away from the outputs."""
 
     def __init__(self, n_in: int, width: int):
         super().__init__()
         self.inp = nn.Conv2d(n_in, width, 3, padding=1)
-        self.full = nn.ModuleList([nn.Conv2d(width, width, 3, padding=1) for _ in range(2)])
-        self.down = nn.Conv2d(width, width, 2, stride=2)
-        self.low = nn.ModuleList([nn.Conv2d(width, width, 3, padding=1) for _ in range(2)])
+        self.full = nn.ModuleList([nn.Conv2d(width, width, 3, padding=1) for _ in range(STATS_REACH - 1)])
 
     def forward(self, s: torch.Tensor) -> torch.Tensor:
-        H, W = s.shape[2:]
         h = F.gelu(self.inp(s))
         for conv in self.full:
             h = h + F.gelu(conv(h))
-        hp = F.pad(h, (0, W % 2, 0, H % 2))
-        low = F.gelu(self.down(hp))
-        for conv in self.low:
-            low = low + F.gelu(conv(low))
-        return h + F.interpolate(low, size=hp.shape[2:], mode="nearest")[..., :H, :W]
+        return h
 
 
 class Modulation(nn.Module):
