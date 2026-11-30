@@ -146,6 +146,16 @@
 # See README.md for the output formats.
 set -uo pipefail
 
+# Check out a commit, tag or branch of a clone ($1: the clone, $2: the revision), detached. Anything that is
+# not a revision fails: `git checkout` alone would take a file's path, restore that file, stay on the default
+# branch and report success.
+checkout_ref() {
+    local commit
+    commit=$(git -C "$1" rev-parse --verify -q "$2^{commit}") \
+        || commit=$(git -C "$1" rev-parse --verify -q "origin/$2^{commit}") || return 1
+    git -C "$1" checkout -q --detach "$commit"
+}
+
 mode=export
 giant_ref=main
 max_duration_s=900
@@ -203,7 +213,7 @@ if [[ -n "$f0_ref" && -z "${F0_BOOTSTRAPPED:-}" ]]; then
     src=$ROOT/scratch/f0_src
     rm -rf "$src" && mkdir -p "$(dirname "$src")"
     if ! git clone -q "$F0_REPO" "$src" \
-        || ! git -C "$src" checkout -q "$f0_ref"; then
+        || ! checkout_ref "$src" "$f0_ref"; then
         echo "Could not check out slap2-F0-network $f0_ref"
         exit 1
     fi
@@ -313,7 +323,7 @@ elif [[ "$mode" == "register" || "$mode" == "predict_registered" || "$mode" == "
     work="$SCRATCH/${mode}_env"
     rm -rf "$work" && mkdir -p "$work"
     if ! git clone -q https://github.com/AllenNeuralDynamics/GIAnT-Python.git "$work/GIAnT-Python" \
-        || ! git -C "$work/GIAnT-Python" checkout -q "$giant_python_ref"; then
+        || ! checkout_ref "$work/GIAnT-Python" "$giant_python_ref"; then
         echo "Could not check out GIAnT-Python $giant_python_ref"
         exit 1
     fi
