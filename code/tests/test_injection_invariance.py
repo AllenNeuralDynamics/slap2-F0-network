@@ -35,12 +35,19 @@ def tissue(rr, cc):
     return out
 
 
-def make(tmp_path, shift, kappa=0.0, name="m", seed=0):
-    """The original and the copy (grid shifted by ``shift``), a model's baselines and noise SDs, the truth."""
+def make(tmp_path, shift, kappa=0.0, name="m", seed=0, said=None, motion=True):
+    """The original and the copy (grid shifted by ``shift``), a model's baselines and noise SDs, the truth.
+    ``said``: the copy's shift as the truth file has it, where its positions on the original's grid are those
+    of another registration of the original (default: this one's). ``motion``: whether the alignment files
+    hold the frames' shifts, which differ between the two registrations by the grids' shift."""
     rng = np.random.default_rng(seed)
     rr, cc = np.mgrid[0:ROWS, 0:COLS].astype(float)
     pos_o = np.array([[16.3, 18.6], [16.8, 58.2], [46.1, 20.4], [47.4, 60.9], [31.2, 39.5], [30.7, 8.1]])
     pos_c = pos_o + np.asarray(shift, float)
+    said = np.asarray(shift if said is None else said, float)
+    walk = np.cumsum(0.05 * rng.standard_normal((T, 2)), 0)
+    walk[40:44] = np.nan  # frames without motion
+    moved = {"orig": walk, "copy": walk - np.asarray(shift, float) + 0.02 * rng.standard_normal((T, 2))}
     t = np.arange(T)
     drift = 1 + 0.03 * np.sin(t / 90.0)
     courses = np.zeros((len(pos_o), T))
@@ -65,6 +72,8 @@ def make(tmp_path, shift, kappa=0.0, name="m", seed=0):
             f["numChannels"] = np.array([[1.0]])
             f["alignHz"] = np.array([[HZ]])
             f["recNegErr"] = (-0.5 + 0.001 * rng.standard_normal(T))[None]
+            if motion:
+                f["motionDSr"], f["motionDSc"] = moved[ds][:, 0][None], moved[ds][:, 1][None]
         with h5py.File(moco / "E1T1DMD1_REGISTERED_DOWNSAMPLED-80Hz.h5", "w") as f:
             f["data"] = movies[ds].transpose(0, 2, 1).astype(np.float32)  # pages (cols, rows)
         root = tmp_path / name / ds
@@ -77,9 +86,9 @@ def make(tmp_path, shift, kappa=0.0, name="m", seed=0):
         g = f.create_group("path1")
         g["trials"] = np.array([1])
         d = g.create_group("trials_detail/T1")
-        d["positions_rc"] = pos_o
+        d["positions_rc"] = pos_c - said
         d["positions_copy_rc"] = pos_c
-        d["copy_shift_rc"] = np.asarray(shift, float)
+        d["copy_shift_rc"] = said
     return inj_dir, tmp_path / name, float((inj[160:T - 160]).mean() / base_o.mean())
 
 
@@ -90,7 +99,7 @@ def test_scores_are_recovered_on_shifted_grids(tmp_path, shift):
     out = tool.run([("m", root)], inj_dir, "copy", "orig", truth=True, dmds=(1,), log=lambda *a: None)
     got = out["models"]["m"]["pooled"]
     assert got["sources"] == 6 and got["controls"] >= 8
-    assert out["copy_shift_rc"]["E1T1DMD1"] == list(map(float, shift))
+    assert out["copy_shift_rc"]["E1T1DMD1"] == list(map(float, shift)) and out["positions"]["E1T1DMD1"] == "file"
     assert abs(got["leak"] - LEAK) < 0.03 and abs(got["following"] - FOLLOW) < 0.01
     lo, hi = out["models"]["m"]["interval"]["leak"]
     assert lo < got["leak"] < hi and hi - lo < 0.2
@@ -106,7 +115,43 @@ def test_scores_are_recovered_on_shifted_grids(tmp_path, shift):
     assert abs(got["noise, event frames"] - 1) < 0.01 and abs(got["noise, quiet frames"] - 1) < 0.01
     assert got["noise, event frames, photons"] > 1.05
     assert set(out["models"]["m"]["trials"]) == {"E1T1DMD1"}
-    tool.report(out, log=lambda *a: None)
+    # the leak by classes of the sources' injected activity: every source in at most one class
+    sized = {k: v for k, v in got.items() if k.startswith("leak, injected")}
+    counts = [v for k, v in got.items() if k.startswith("sources, injected")]
+    assert sized and len(sized) == len(counts) and sum(counts) <= got["sources"] and min(counts) >= tool.MIN_BIN
+    assert all(abs(v - LEAK) < 0.06 for v in sized.values())
+    lines = []
+    tool.report(out, log=lines.append)
+    row = next(ln for ln in lines if ln.startswith("sources, injected"))
+    assert row.split()[-1] == str(counts[0])  # a count, not a signed score
+
+
+@pytest.mark.parametrize("shift", [(0.0, 0.0), (-0.6, 0.9)])
+def test_positions_on_another_registration_of_the_original(tmp_path, shift):
+    """The truth file's positions on the original's grid belong to the registration the injection was planned
+    on. Given another registration of the original (here the file has the copy's grid as shifted by (0.57,
+    -0.21) px, while the two lie as ``shift`` says), the windows are placed by the copy's positions and the
+    shift that the registrations' motion shows, and the scores are those of the right positions. Without the
+    motion in the files the file's positions are all there is, and the windows miss the sources."""
+    tool = load_tool()
+    said, lines = (0.57, -0.21), []
+    inj_dir, root, _ = make(tmp_path / "a", shift, said=said)
+    out = tool.run([("m", root)], inj_dir, "copy", "orig", truth=True, dmds=(1,), log=lines.append)
+    got = out["models"]["m"]["pooled"]
+    assert out["positions"]["E1T1DMD1"] == "motion" and "not on this registration" in lines[0]
+    assert np.abs(np.array(out["copy_shift_rc"]["E1T1DMD1"]) - shift).max() < 0.01
+    assert got["sources"] == 6 and abs(got["leak"] - LEAK) < 0.03 and abs(got["following"] - FOLLOW) < 0.01
+    assert abs(got["control injected %"]) < 0.1 and abs(got["bias at sources, original %"] - 100 * LOW) < 0.1
+    # the same file read against the registration it was planned on: its own positions
+    inj_dir, root, _ = make(tmp_path / "b", said, said=said)
+    ours = tool.run([("m", root)], inj_dir, "copy", "orig", truth=True, dmds=(1,), log=lambda *a: None)
+    assert ours["positions"]["E1T1DMD1"] == "file" and abs(ours["models"]["m"]["pooled"]["leak"] - LEAK) < 0.03
+    # alignment files without the motion: nothing to check the file against
+    inj_dir, root, _ = make(tmp_path / "c", shift, said=said, motion=False)
+    blind = tool.run([("m", root)], inj_dir, "copy", "orig", truth=True, dmds=(1,), log=lambda *a: None)
+    assert blind["positions"]["E1T1DMD1"] == "file" and blind["copy_shift_rc"]["E1T1DMD1"] == list(said)
+    off = blind["models"]["m"]["pooled"]
+    assert abs(off["control injected %"]) > 5 * abs(got["control injected %"])
 
 
 def test_noise_that_follows_the_events_and_refusals(tmp_path):
