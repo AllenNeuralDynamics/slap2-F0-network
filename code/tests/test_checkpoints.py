@@ -3,6 +3,7 @@
 import hashlib
 import io
 import pickle
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -94,3 +95,23 @@ def test_load_checkpoint_refuses_code(tmp_path):
     torch.save({"config": {}, "model": {}, "window": {}, "x": _Runs()}, f)
     with pytest.raises(pickle.UnpicklingError):
         load_checkpoint(f, torch.device("cpu"))
+
+
+def test_safe_torch_versions():
+    assert C.torch_loads_safely("2.6.0+cu124") and C.torch_loads_safely("2.10.1") and C.torch_loads_safely("3.0")
+    assert not C.torch_loads_safely("2.5.1") and not C.torch_loads_safely("2.4.1+cu121")
+
+
+def test_old_torch_warns_for_files_but_not_for_checked_names(fake_release, tmp_path, monkeypatch):
+    import slap2_f0.predict as P
+
+    monkeypatch.setattr(P, "torch_loads_safely", lambda: False)
+    f = tmp_path / "some.pt"
+    f.write_bytes(b"not a checkpoint")
+    with pytest.warns(UserWarning, match="CVE-2025-32434"), pytest.raises(Exception):
+        load_checkpoint(f, torch.device("cpu"))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        with pytest.raises(Exception) as e:  # the fake release serves bytes, not a checkpoint
+            load_checkpoint("tiny", torch.device("cpu"))
+        assert not isinstance(e.value, UserWarning)

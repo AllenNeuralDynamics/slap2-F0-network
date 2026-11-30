@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -21,6 +22,9 @@ import urllib.request
 from pathlib import Path
 
 RELEASE_URL = "https://github.com/AllenNeuralDynamics/slap2-F0-network/releases/download"
+# torch.load(weights_only=True) keeps crafted files from running code only from torch 2.6 on
+# (CVE-2025-32434); the Code Ocean images still have 2.4, so older versions are allowed, with a warning
+SAFE_LOAD_TORCH = (2, 6)
 CURRENT = "s7_ft"
 # name -> (release tag, file name, sha256)
 RELEASED = {
@@ -101,6 +105,17 @@ def _put_in_place(tmp: Path, out: Path, digest: str, tries: int = 100) -> None:
                 return
             time.sleep(0.1)
     raise PermissionError(f"could not put the downloaded {out.name} in place in {out.parent}")
+
+
+def torch_loads_safely(version: str | None = None) -> bool:
+    """Whether this torch's ``weights_only=True`` load is safe for untrusted
+    files (2.6 or later)."""
+    if version is None:
+        import torch
+
+        version = torch.__version__
+    parts = re.findall(r"\d+", version)[:2]
+    return tuple(int(x) for x in parts) >= SAFE_LOAD_TORCH
 
 
 def resolve(ckpt: str | Path) -> Path:

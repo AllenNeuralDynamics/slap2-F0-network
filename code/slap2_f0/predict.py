@@ -51,13 +51,14 @@ from __future__ import annotations
 
 import argparse
 import time
+import warnings
 from pathlib import Path
 
 import h5py
 import numpy as np
 import torch
 
-from .checkpoints import resolve
+from .checkpoints import RELEASED, resolve, torch_loads_safely
 from .data import WindowConfig
 from .io import TrialFile, list_trials
 from .model import SlabBlindSpotNet, config_from_dict, make_inputs, make_stats
@@ -76,14 +77,21 @@ def load_checkpoint(path: str | Path, device: torch.device) -> tuple[SlabBlindSp
     ``avg:SPEC;SPEC;...``: a weighted average of checkpoints made in memory
     (``train.averaged_checkpoint``, as in ``evaluate``), e.g. a WiSE-FT blend
     of a fine-tuning run's kept steps. A file or released name is read with
-    ``weights_only=True``: tensors and plain values only, so such a
-    checkpoint from elsewhere cannot run code when it is loaded. ``avg:``
-    specs (and the training and evaluation commands) still read their files
-    with full pickle loading: give them only checkpoints you trust."""
+    ``weights_only=True``: tensors and plain values only, so with torch 2.6
+    or later such a checkpoint from elsewhere cannot run code when it is
+    loaded (older torch: CVE-2025-32434; a released name is still safe, its
+    sha256 being checked, but a file by path gets a warning). ``avg:`` specs
+    (and the training and evaluation commands) still read their files with
+    full pickle loading: give them only checkpoints you trust."""
     if str(path).startswith("avg:"):
         ck = averaged_checkpoint(str(path)[4:])
     else:
-        ck = torch.load(resolve(path), map_location=device, weights_only=True)
+        file = resolve(path)
+        if str(path) not in RELEASED and not torch_loads_safely():
+            warnings.warn(f"torch {torch.__version__} (before 2.6) can run code hidden in a crafted checkpoint even with "
+                          f"weights_only=True (CVE-2025-32434): load {file} only if you trust it, or use torch 2.6 or later",
+                          stacklevel=2)
+        ck = torch.load(file, map_location=device, weights_only=True)
     model = SlabBlindSpotNet(config_from_dict(ck["config"])).to(device).eval()
     model.load_state_dict(ck["model"])
     return model, WindowConfig(**ck["window"]), ck
