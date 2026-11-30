@@ -268,7 +268,8 @@ def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, e
     dict
         ``movie``, ``quiet``, ``truth``, ``activity``: ``(frames, rows,
         cols)`` float32 in raw units, NaN where the registered movie has no
-        data and beyond the grid; ``maps``: the trial's maps
+        data, at pixels that are not valid (as an exported trial shows only
+        its valid pixels) and beyond the grid; ``maps``: the trial's maps
         (``trialmaps.trial_maps``) on the box; ``support``, ``labeled``,
         ``valid`` ``(rows, cols)`` bool; ``varfac`` and ``mean_act`` ``(rows,
         cols)``: the variance factor and the mean of the activity over the
@@ -319,6 +320,11 @@ def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, e
         out["sources"] = len(sources)
     got = render(eng, tp.model, made["images"], origin, made["courses"], sources, made["residual"], rng,
                  keep_samples=True)
+    # as in an exported trial (mask/valid), a pixel without data in most of the frames shows none at all
+    hidden = ~_crop(tp.valid, inner, False)
+    if hidden.any():
+        for k in ("movie", "quiet", "truth", "activity"):
+            got[k][:, hidden] = np.nan
     geometry = {k: _crop(v, inner) for k, v in tp.geometry.items()}
     maps = trial_maps(got["movie"], geometry, gain_curves(got["samples"], eng.photon_next))
     has = np.isfinite(got["movie"])  # the mean of the activity over the frames with data, once per trial
