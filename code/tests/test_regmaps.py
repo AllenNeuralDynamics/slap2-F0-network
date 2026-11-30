@@ -91,6 +91,11 @@ def test_pairing_by_stem_and_session(tmp_path):
     for k in ("slow_rel", "fast_rel", "fast_skew_rel"):
         np.testing.assert_allclose(maps[k], FACTORS[k] * part, rtol=1e-6)
     np.testing.assert_allclose(maps["var_ph"], 5.0 * part * rec["scale"] ** 2, rtol=1e-5)
+    # the session's own file is of another registration (another image): the matching copy elsewhere is found
+    write_stats(reg / f"giantreg_{SESSION}_300s" / "motion_correction" / "E1T2DMD1_REGSTATS-80Hz.h5", code(0.5, 5))
+    moved, report = find_statistics([fn], [reg])
+    assert not report and "222222_2025-02-02" in moved[str(fn)]["file"] and moved[str(fn)]["r"] > 0.9999
+    write_stats(mine, image)
     # a trial of a session without statistics falls back on the stem alone, and is still checked on the data
     far = write_trial(tmp_path / "f0v3_333333_2025-03-03_12-00-00" / "f0_export" / "Path1" / "trial_002.h5", image,
                       baselineFile="E1T2DMD1_BASELINE-80Hz.h5")
