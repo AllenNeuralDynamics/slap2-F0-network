@@ -5,6 +5,7 @@ and failures are reported per copy."""
 import json
 import sys
 import textwrap
+import types
 from pathlib import Path
 
 import pytest
@@ -32,7 +33,8 @@ STUB = textwrap.dedent('''
     if tool == "giant" and cmd == "trial-table":
         assert Path(a[0], "rec.dat").is_file() and a[1] == "--save-dir"
         Path(a[2]).mkdir(parents=True, exist_ok=True)
-        Path(a[2], "trial_table.h5").write_text(json.dumps({"datadr": a[0], "trim": a[3:]}))
+        Path(a[2], "trial_table.h5").write_text(json.dumps({"datadr": a[0], "trim": a[3:],
+                                                            "files": sorted(os.listdir(a[0]))}))
     elif tool == "giant" and cmd == "register":
         folder = Path(a[0]).parent
         assert a[1] == "--compensate-online" and a[2:] == ["--device", "cpu"]
@@ -318,6 +320,99 @@ def test_an_injection_that_cannot_calibrate_a_source_is_tried_with_other_sources
     assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 1
     base = json.loads((sess / "base" / "copy.json").read_text())
     assert base["seeds_tried"] == [20261130] and base["error"].startswith("inject failed (exit 3)")
+
+
+def test_the_first_trials_only(stubbed):
+    """--max_trials: the tools see a folder with the recording's other files and the raw files of its first
+    trials only, under their own names; without it they see the recording's folder."""
+    data, out, scratch = stubbed
+    dyn = data / "gfp_2026-02-24" / "slap2" / "dynamic_data"
+    for t in range(1, 8):
+        for k in (1, 2):
+            (dyn / f"activity_DMD{k}-TRIAL{t:06d}.dat").write_bytes(b"%d%d" % (k, t))
+    (dyn / "activity_DMD1.meta").write_text("meta")
+    (dyn / "reference_stack").mkdir()
+    (dyn / "reference_stack" / "stack.tif").write_bytes(b"s")
+    assert run(data, out, "--copies", "base", "--scratch", str(scratch), "--device", "cpu", "--max_trials", "5") == 0
+    table = json.loads((out / "gfp_2026-02-24" / "orig" / "trial_table.h5").read_text())
+    assert Path(table["datadr"]).name == "raw.first" and scratch in Path(table["datadr"]).parents
+    assert table["files"] == sorted(["activity_DMD1.meta", "rec.dat", "reference_stack"]
+                                    + [f"activity_DMD{k}-TRIAL{t:06d}.dat" for t in range(1, 6) for k in (1, 2)])
+    assert not (scratch / "gfp_2026-02-24").exists()  # the links go with the work
+    assert len(_names(dyn)) == 17 and (dyn / "activity_DMD2-TRIAL000007.dat").read_bytes() == b"27"  # untouched
+    # the folder itself: the files are the recording's; a subfolder is a real folder with its files linked, so
+    # that a search through the folders (rglob, which does not enter linked folders) finds the reference stack
+    first = gc.first_trials(dyn, scratch / "two", 2)
+    assert (first / "activity_DMD2-TRIAL000002.dat").read_bytes() == b"22"
+    assert (first / "reference_stack").is_dir() and not (first / "reference_stack").is_symlink()
+    assert [f.read_bytes() for f in first.rglob("stack.tif")] == [b"s"]
+    assert not (first / "activity_DMD1-TRIAL000003.dat").exists()
+    # the first trials that are there, whatever their numbers: of 1, 3 and 4 the first two are 1 and 3
+    gaps = data / "gaps"
+    gaps.mkdir()
+    for t in (1, 3, 4):
+        for k in (1, 2):
+            (gaps / f"activity_DMD{k}-TRIAL{t:06d}.dat").write_bytes(b"x")
+    assert _names(gc.first_trials(gaps, scratch / "gaps", 2)) == [
+        f"activity_DMD{k}-TRIAL{t:06d}.dat" for k in (1, 2) for t in (1, 3)]
+    assert len(_names(gc.first_trials(gaps, scratch / "gaps_all", 9))) == 6  # more than there are: all
+    # all of it without the option
+    assert run(data, out, "--copies", "base", "--scratch", str(scratch), "--device", "cpu") == 0
+    table = json.loads((out / "gfp_2026-02-24" / "orig" / "trial_table.h5").read_text())
+    assert Path(table["datadr"]) == dyn and len(table["files"]) == 17
+
+
+def test_a_recording_without_room_is_stopped_before_its_registration(stubbed, monkeypatch, capsys, tmp_path):
+    """The work needs WORK_FACTOR times the raw data used and every copy COPY_FACTOR more; a recording that does
+    not fit is stopped after its trial table, with the numbers."""
+    data, out, scratch = stubbed
+    raw_bytes = gc.raw_bytes
+    monkeypatch.setattr(gc, "raw_bytes", lambda table: int(10e9))
+    monkeypatch.setattr(gc.shutil, "disk_usage", lambda folder: types.SimpleNamespace(free=int(48e9)))
+    # two copies: 10 GB x (3.5 + 2 x 0.75) = 50 GB
+    assert run(data, out, "--copies", "base,small", "--scratch", str(scratch), "--device", "cpu") == 1
+    orig = json.loads((out / "summary.json").read_text())["sessions"][0]["orig"]
+    assert "not enough room" in orig["error"] and "50.0 GB" in orig["error"] and "48.0 GB free" in orig["error"]
+    assert [s["step"] for s in orig["steps"]] == ["trial_table"] and orig["registered"] == 0
+    assert "not enough room" in capsys.readouterr().out
+    assert _names(out / "gfp_2026-02-24") == ["orig", "stage_asset.json"]
+    assert _names(out / "gfp_2026-02-24" / "orig") == ["orig.log"]
+    # one copy fits (42.5 GB)
+    assert run(data, out, "--copies", "base", "--scratch", str(scratch), "--device", "cpu") == 0
+    orig = json.loads((out / "summary.json").read_text())["sessions"][0]["orig"]
+    assert (orig["raw_gb"], orig["work_gb"], orig["copies_gb"], orig["free_gb"]) == (10.0, 35.0, 7.5, 48.0)
+    assert "out_free_gb" not in orig
+    # the work and the results on two disks: each is checked against its own
+    free = {"work": 100e9, "out": 5e9}
+    monkeypatch.setattr(gc, "_same_disk", lambda a, b: False)
+    monkeypatch.setattr(gc.shutil, "disk_usage", lambda folder: types.SimpleNamespace(
+        free=int(free["out" if Path(folder) == out else "work"])))
+    assert run(data, out, "--copies", "base", "--scratch", str(scratch), "--device", "cpu") == 1
+    orig = json.loads((out / "summary.json").read_text())["sessions"][0]["orig"]
+    assert "the copies need about 7.5 GB" in orig["error"] and "5.0 GB free" in orig["error"]
+    assert str(out) in orig["error"] and orig["out_free_gb"] == 5.0
+    free.update(work=30e9, out=100e9)
+    assert run(data, out, "--copies", "base", "--scratch", str(scratch), "--device", "cpu") == 1
+    orig = json.loads((out / "summary.json").read_text())["sessions"][0]["orig"]
+    assert "the work needs about 35.0 GB" in orig["error"] and "30.0 GB free" in orig["error"]
+    free.update(work=36e9, out=8e9)  # less than both together, enough for each
+    assert run(data, out, "--copies", "base", "--scratch", str(scratch), "--device", "cpu") == 0
+
+    # the raw data of a trial table: the files it lists; nothing for a table or a file that cannot be read
+    h5py = pytest.importorskip("h5py")
+    raw = tmp_path / "rawsize"
+    raw.mkdir()
+    names = [f"a_DMD{k}-TRIAL{t:06d}.dat" for t in (1, 2) for k in (1, 2)]
+    for i, n in enumerate(names):
+        (raw / n).write_bytes(b"x" * (100 + i))
+    with h5py.File(tmp_path / "table.h5", "w") as h:
+        h["datadr"] = [[str(raw).encode()]]
+        h["filename"] = [[n.encode() for n in names[:2]], [n.encode() for n in names[2:]]]
+    assert raw_bytes(tmp_path / "table.h5") == 100 + 101 + 102 + 103
+    (raw / names[3]).unlink()
+    assert raw_bytes(tmp_path / "table.h5") == 0
+    (tmp_path / "text.h5").write_text("no table")
+    assert raw_bytes(tmp_path / "text.h5") == 0 and raw_bytes(tmp_path / "none.h5") == 0
 
 
 def test_seeds_do_not_depend_on_what_is_made():
