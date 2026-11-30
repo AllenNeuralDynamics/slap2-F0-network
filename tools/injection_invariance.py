@@ -1,0 +1,400 @@
+"""Injection invariance: what a network's baseline and noise do when known events are added to a recording
+(docs/plan.md, "Indirect tests on held-out mice", test 1; for a GFP control also the ground-truth scores).
+
+Two registrations of one recording: the original, and a copy with injected events of known place and time
+(GIAnT-Python's injection tool, with `injection compare` run, so that injection_truth.h5 holds every source's
+position on both registered grids). A baseline that is right does not move when events are added, and a noise
+estimate that is the variance without events does not either. Neither statement needs the true baseline, so the
+test runs on any recording: a sensor session of a held-out mouse as well as a GFP control.
+
+The copy's registration need not coincide with the original's (it re-anchors by up to about a pixel). For every
+injected source the movie, the baseline and the predicted noise variance are averaged over a Gaussian window
+(--sigma, default the injected footprint's) centred on the source's position on each registration's OWN grid;
+no image is resampled. With a window that wide the two averages are of the same patch of tissue to well below
+the injected signal; windows displaced from the sources (controls, where nothing is injected) measure what is
+left. A control keeps the injected footprint's radius plus the window's reach from every source, so that it holds
+no injected signal whatever the two widths.
+
+  injected     mean of (copy - original) in a source's window: the injected activity, in % of the original
+  leak         sum over sources of the baseline's change / sum of the injected activity: the share of the
+               injected mean activity that appears in the baseline (0 = none)
+  following    within-source slope of the baseline's change on the injected activity, 8-frame means: the share
+               of an event's time course that the baseline follows
+  noise        the predicted variance of the copy over the original's, in the frames with events and in the
+               quiet frames (files with an `sd` dataset: predict-registered --sd). 1 = the noise estimate does
+               not see the events; "photons" is what a variance that grows with the events' photons would give
+  controls     injected and baseline change at the displaced windows, in % of the original: both 0 up to the
+               difference of the two registrations and the photon noise
+  bias         with --truth (a recording without activity, where the original movie is the truth): the
+               original's and the copy's baseline against it, at the sources and at the controls; positive =
+               baseline below the truth
+
+Intervals are 95% bootstrap intervals over sources (a source in a trial is one unit). The first and last 2 s of
+a trial and frames discarded for motion in either registration are left out; a frame counts for a window only
+where every pixel of the window is observed in both movies and both baselines, and a window only if that holds
+in most kept frames.
+
+usage: python tools/injection_invariance.py NAME=BASELINE_ROOT [...] --inj DIR --copy COPY --orig ORIG
+           [--trials 4,5] [--epoch E1] [--sigma PX] [--truth] [--cache DIR] [--out FILE.json]
+
+DIR holds the folders COPY and ORIG, each with motion_correction/<stem>_ALIGNMENTDATA.h5 and
+<stem>_REGISTERED_DOWNSAMPLED-80Hz.h5 (stem = <epoch>T<trial>DMD<path>); COPY also holds injection_truth.h5.
+Each BASELINE_ROOT holds `slap2-f0 predict-registered` outputs for both: BASELINE_ROOT/COPY/<stem>_BASELINE-80Hz.h5
+and the same under ORIG. --cache keeps the movies at the windows' pixels (reading them takes a minute a trial).
+"""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+
+import h5py
+import numpy as np
+
+from slap2_f0.registered import discard_frames
+
+EDGE_S, SMOOTH = 2.0, 8
+CONTROL_GAP = 2.0
+"""A control window lies this much further from its source than it must (px; along the rows and along the
+columns, either side)."""
+MIN_FRAMES = 0.8
+"""Share of the kept frames in which a window must be observed whole."""
+
+
+def read_truth(copy_dir: Path, dmd: int) -> dict:
+    """The injected sources of one path: its trials, each trial's source positions on the original's and on
+    the copy's registered grid (zero-based row, col), the injected footprint's width and the radius at which
+    it ends (px)."""
+    with h5py.File(Path(copy_dir) / "injection_truth.h5", "r") as f:
+        g = f[f"path{dmd}"]
+        trials = [int(t) for t in g["trials"][:]]
+        settings = json.loads(f.attrs["settings"]) if "settings" in f.attrs else {}
+        sigma = float(settings.get("sigma_px", 1.33))
+        radius = float(settings.get("radius_sigmas", 4.0)) * sigma
+        pos = {}
+        for n in trials:
+            d = g[f"trials_detail/T{n}"]
+            pos[n] = (np.asarray(d["positions_rc"][:], float), np.asarray(d["positions_copy_rc"][:], float),
+                      np.asarray(d["copy_shift_rc"][:], float))
+    return {"trials": trials, "positions": pos, "sigma": sigma, "radius": radius}
+
+
+def clearance(radius: float, sigma: float) -> float:
+    """How far the centre of a control window must be from every source to hold no injected signal: the
+    footprint's radius plus the window's reach (3 sigma, rounded up as ``window`` does, and half a pixel for
+    its rounded centre)."""
+    return float(radius + np.ceil(3 * sigma) + 0.5)
+
+
+def window(pos_rc, sigma: float, shape: tuple):
+    """A Gaussian window centred on a (fractional) position: the flat page indices of its pixels and their
+    weights (summing to 1), or None where the window does not lie wholly on the grid. shape = (cols, rows) of a
+    stored page; the flat index of pixel (row, col) is col * rows + row."""
+    A, B = shape
+    radius = int(np.ceil(3 * sigma))
+    r0, c0 = int(np.round(pos_rc[0])), int(np.round(pos_rc[1]))
+    if r0 - radius < 0 or c0 - radius < 0 or r0 + radius >= B or c0 + radius >= A:
+        return None
+    rr, cc = np.mgrid[r0 - radius:r0 + radius + 1, c0 - radius:c0 + radius + 1]
+    w = np.exp(-((rr - pos_rc[0]) ** 2 + (cc - pos_rc[1]) ** 2) / (2 * sigma ** 2))
+    keep = w >= 1e-3 * w.max()
+    return (cc[keep] * B + rr[keep]).astype(np.int64), (w[keep] / w[keep].sum())
+
+
+def controls(pos_rc: np.ndarray, clear: float) -> np.ndarray:
+    """Positions displaced from the sources by ``clear`` + CONTROL_GAP along the rows and the columns, either
+    side, that keep ``clear`` (``clearance``) from every source: (n, 2), and the index of each one's source."""
+    out, of = [], []
+    step = clear + CONTROL_GAP
+    for k, p in enumerate(pos_rc):
+        for d in ((0.0, -step), (0.0, step), (-step, 0.0), (step, 0.0)):
+            q = p + np.array(d)
+            if np.hypot(*(pos_rc - q).T).min() >= clear:
+                out.append(q)
+                of.append(k)
+    return np.array(out).reshape(-1, 2), np.array(of, int)
+
+
+def pages_at(path: Path, name: str, idx: np.ndarray, n_ch: int = 1, chunk: int = 128) -> np.ndarray:
+    """A dataset of pages (frames x channels interleaved, cols, rows) at flat page indices, first channel:
+    (frames, len(idx)) float32."""
+    with h5py.File(path, "r") as f:
+        d = f[name]
+        n = d.shape[0] // n_ch
+        out = np.empty((n, len(idx)), np.float32)
+        for i0 in range(0, n, chunk):
+            i1 = min(n, i0 + chunk)
+            out[i0:i1] = d[i0 * n_ch:i1 * n_ch][::n_ch].reshape(i1 - i0, -1)[:, idx]
+    return out
+
+
+def movie_at(folder: Path, stem: str, idx: np.ndarray, cache: Path | None = None):
+    """The registered movie's first channel at flat page indices, the frames discarded for motion, and the
+    frame rate; cached by movie and pixel set."""
+    moco = Path(folder) / "motion_correction"
+    with h5py.File(moco / f"{stem}_ALIGNMENTDATA.h5", "r") as f:
+        n_ch = int(np.asarray(f["numChannels"]).ravel()[0])
+        hz = float(np.asarray(f["alignHz"]).ravel()[0])
+        disc = discard_frames(np.asarray(f["recNegErr"]).ravel(), hz)
+    movie = moco / f"{stem}_REGISTERED_DOWNSAMPLED-80Hz.h5"
+    cf = None
+    if cache is not None:
+        tag = hashlib.sha1((str(movie.resolve()) + str(movie.stat().st_size) + str(movie.stat().st_mtime_ns)).encode()
+                           + idx.tobytes()).hexdigest()[:12]
+        cf = Path(cache) / f"{stem}_{len(idx)}_{tag}.npy"
+        if cf.exists():
+            return np.load(cf), disc, hz
+    out = pages_at(movie, "data", idx, n_ch)
+    if cf is not None:
+        cf.parent.mkdir(parents=True, exist_ok=True)
+        np.save(cf, out)
+    return out, disc, hz
+
+
+def grid_shape(baseline_file: Path) -> tuple:
+    """(frames, cols, rows) of a baseline file."""
+    with h5py.File(baseline_file, "r") as f:
+        return tuple(f["baseline"].shape)
+
+
+def has_sd(baseline_file: Path) -> bool:
+    with h5py.File(baseline_file, "r") as f:
+        return "sd" in f
+
+
+def series(values: np.ndarray, cols: list, weights: list):
+    """The window averages of (frames, pixels) values: (frames, windows), NaN in the frames where a pixel of
+    the window is missing. cols[k] indexes the pixels of window k, weights[k] their weights."""
+    out = np.full((values.shape[0], len(cols)), np.nan)
+    for k, (c, w) in enumerate(zip(cols, weights)):
+        sub = values[:, c].astype(np.float64)
+        ok = np.isfinite(sub).all(1)
+        out[ok, k] = sub[ok] @ w
+    return out
+
+
+def smooth(x: np.ndarray, ok: np.ndarray, n: int = SMOOTH) -> np.ndarray:
+    """Centred running mean over n frames along axis 0 of the samples where ok, NaN with fewer than n / 2 of
+    them or where the centre frame is not ok."""
+    T = x.shape[0]
+    zero = np.zeros((1,) + x.shape[1:])
+    num = np.concatenate([zero, np.cumsum(np.where(ok, x, 0.0), 0, dtype=np.float64)])
+    den = np.concatenate([zero, np.cumsum(ok, 0, dtype=np.float64)])
+    t = np.arange(T)  # frames t - n / 2 .. t + n / 2 - 1 for an even n, as np.convolve(..., "same") centres them
+    lo, hi = np.clip(t - (n - 1 - (n - 1) // 2), 0, T), np.clip(t + (n - 1) // 2 + 1, 0, T)
+    s, c = num[hi] - num[lo], den[hi] - den[lo]
+    return np.where((c >= n / 2) & ok, s / np.maximum(c, 1), np.nan)
+
+
+def window_sets(pos_o: np.ndarray, pos_c: np.ndarray, sigma: float, shape_o: tuple, shape_c: tuple,
+                clear: float) -> dict:
+    """The windows of the sources and of their controls on both grids. Returns for each grid ("orig", "copy")
+    the sorted flat indices of all pixels used and, per kind ("src", "ctl"), the windows as (columns into that
+    index, weights), plus the index of each kept source and of each control's source. A window off either grid
+    drops its source (or control) on both."""
+    shift = pos_c - pos_o  # the same for every source: the copy's grid against the original's
+    ctl_o, ctl_of = controls(pos_o, clear)
+    ctl_c = ctl_o + shift[ctl_of] if len(ctl_o) else ctl_o
+    sets = {"src": (pos_o, pos_c, np.arange(len(pos_o))), "ctl": (ctl_o, ctl_c, ctl_of)}
+    raw = {}
+    for kind, (po, pc, of) in sets.items():
+        keep = []
+        for k in range(len(po)):
+            wo, wc = window(po[k], sigma, shape_o), window(pc[k], sigma, shape_c)
+            if wo is not None and wc is not None:
+                keep.append((int(of[k]), wo, wc))
+        raw[kind] = keep
+    out = {"source": {kind: np.array([k for k, _, _ in raw[kind]], int) for kind in raw}}
+    for j, grid in ((1, "orig"), (2, "copy")):
+        allpx = [w[j][0] for kind in raw for w in raw[kind]]
+        idx = np.unique(np.concatenate(allpx)) if allpx else np.zeros(0, np.int64)
+        out[grid] = {"idx": idx}
+        for kind in raw:
+            out[grid][kind] = ([np.searchsorted(idx, w[j][0]) for w in raw[kind]], [w[j][1] for w in raw[kind]])
+    return out
+
+
+def trial_sums(mo, mc, bo, bc, keep, vo=None, vc=None) -> dict:
+    """Per-window sums of one trial and path from the window averages (frames, windows) of the original's and
+    the copy's movie (mo, mc), baseline (bo, bc) and, optionally, predicted variance (vo, vc); keep: the frames
+    kept. Windows observed whole in fewer than MIN_FRAMES of the kept frames are left out (``used``)."""
+    J = keep[:, None] & np.isfinite(mo) & np.isfinite(mc) & np.isfinite(bo) & np.isfinite(bc)
+    if vo is not None:
+        J &= np.isfinite(vo) & np.isfinite(vc)
+    n = J.sum(0)
+    used = n >= MIN_FRAMES * max(int(keep.sum()), 1)
+    mean = lambda a: np.where(J, a, 0.0).sum(0) / np.maximum(n, 1)  # noqa: E731
+    x, y = mc - mo, bc - bo
+    out = {"used": used, "n": n, "inj": mean(x), "mo": mean(mo), "db": mean(y), "bo": mean(bo), "bc": mean(bc)}
+    xs, ys = smooth(x, J), smooth(y, J)
+    g = np.isfinite(xs) & np.isfinite(ys)
+    ng = np.maximum(g.sum(0), 1)
+    xm, ym = np.where(g, xs, 0.0).sum(0) / ng, np.where(g, ys, 0.0).sum(0) / ng
+    out["sxy"] = np.where(g, (xs - xm) * (ys - ym), 0.0).sum(0)
+    out["sxx"] = np.where(g, (xs - xm) ** 2, 0.0).sum(0)
+    if vo is not None:  # frames with events and quiet frames, by the injected signal itself (8-frame means)
+        top = np.nanmax(np.where(g, xs, np.nan), 0, initial=0.0)
+        ev = g & (xs > 0.25 * top) & (top > 0)
+        qu = g & (np.abs(xs) < 0.05 * top) & (top > 0)
+        for name, sel in (("ev", ev), ("qu", qu)):
+            out[f"vc_{name}"] = np.where(sel, vc, 0.0).sum(0)
+            out[f"vo_{name}"] = np.where(sel, vo, 0.0).sum(0)
+            out[f"mo_{name}"] = np.where(sel, mo, 0.0).sum(0)
+            out[f"mc_{name}"] = np.where(sel, mc, 0.0).sum(0)
+    return {k: (v if k == "used" else np.where(used, v, np.nan)) for k, v in out.items()}
+
+
+def ratio(num, den) -> float:
+    d = np.nansum(den)
+    return float(np.nansum(num) / d) if d != 0 else float("nan")
+
+
+def scores(src: dict, ctl: dict, truth: bool) -> dict:
+    """The scores from the pooled per-window sums of the sources and the controls (dicts of arrays)."""
+    out = {"sources": int(np.isfinite(src["inj"]).sum()), "controls": int(np.isfinite(ctl["inj"]).sum()),
+           "injected %": 100 * ratio(src["inj"], src["mo"]),
+           "leak": ratio(src["db"], src["inj"]),
+           "following": ratio(src["sxy"], src["sxx"]),
+           "control injected %": 100 * ratio(ctl["inj"], ctl["mo"]),
+           "control baseline change %": 100 * ratio(ctl["db"], ctl["mo"])}
+    rel = src["inj"] / src["mo"]
+    ok = np.isfinite(rel)
+    if ok.sum() >= 3:
+        order = np.flatnonzero(ok)[np.argsort(rel[ok])]
+        for name, part in zip(("leak, least active third", "leak, middle third", "leak, most active third"),
+                              np.array_split(order, 3)):
+            out[name] = ratio(src["db"][part], src["inj"][part])
+    if "vc_ev" in src:
+        out["noise, event frames"] = ratio(src["vc_ev"], src["vo_ev"])
+        out["noise, event frames, photons"] = ratio(src["mc_ev"], src["mo_ev"])
+        out["noise, quiet frames"] = ratio(src["vc_qu"], src["vo_qu"])
+    if truth:
+        out["bias at sources, original %"] = 100 * ratio(src["mo"] - src["bo"], src["mo"])
+        out["bias at sources, copy %"] = 100 * ratio(src["mo"] - src["bc"], src["mo"])
+        out["bias at controls, original %"] = 100 * ratio(ctl["mo"] - ctl["bo"], ctl["mo"])
+        out["bias at controls, copy %"] = 100 * ratio(ctl["mo"] - ctl["bc"], ctl["mo"])
+    return out
+
+
+def bootstrap(src: dict, n: int = 1000, seed: int = 0) -> dict:
+    """95% intervals of the leak and the following over sources."""
+    ok = np.flatnonzero(np.isfinite(src["inj"]))
+    if len(ok) < 5:
+        return {}
+    rng = np.random.default_rng(seed)
+    draws = ok[rng.integers(len(ok), size=(n, len(ok)))]
+    leak = src["db"][draws].sum(1) / src["inj"][draws].sum(1)
+    foll = src["sxy"][draws].sum(1) / src["sxx"][draws].sum(1)
+    return {"leak": [float(v) for v in np.quantile(leak, (0.025, 0.975))],
+            "following": [float(v) for v in np.quantile(foll, (0.025, 0.975))]}
+
+
+def pool(parts: list) -> dict:
+    """The per-window sums of several trial-paths, one after the other. Only the sums that every part has: a
+    model whose files hold the noise SD for some trials only is pooled without the noise sums."""
+    keys = [k for k in parts[0] if k != "used" and all(k in p for p in parts)]
+    return {k: np.concatenate([p[k] for p in parts]) for k in keys}
+
+
+def run(models: list, inj: Path, copy: str, orig: str, trials=None, epoch: str = "E1", sigma: float | None = None,
+        truth: bool = False, cache: Path | None = None, dmds=(1, 2), log=print) -> dict:
+    """The scores of every model (name, baseline root): pooled, and per path and trial."""
+    res = {name: {"parts": {}, "src": [], "ctl": []} for name, _ in models}
+    shifts = {}
+    for dmd in dmds:
+        tr = read_truth(inj / copy, dmd)
+        s = sigma or tr["sigma"]
+        for n in (tr["trials"] if trials is None else [t for t in trials if t in tr["trials"]]):
+            stem = f"{epoch}T{n}DMD{dmd}"
+            pos_o, pos_c, cs = tr["positions"][n]
+            shifts[stem] = [float(v) for v in cs]
+            files = {(name, ds): Path(root) / ds / f"{stem}_BASELINE-80Hz.h5" for name, root in models
+                     for ds in (copy, orig)}
+            missing = [str(f) for f in files.values() if not f.exists()]
+            if missing:
+                log(f"{stem}: left out, no baseline file {missing[0]}")
+                continue
+            so, sc = grid_shape(files[models[0][0], orig]), grid_shape(files[models[0][0], copy])
+            ws = window_sets(pos_o, pos_c, s, so[1:], sc[1:], clearance(tr["radius"], s))
+            mo, do, hz = movie_at(inj / orig, stem, ws["orig"]["idx"], cache)
+            mc, dc, _ = movie_at(inj / copy, stem, ws["copy"]["idx"], cache)
+            T = min(len(mo), len(mc), so[0], sc[0])
+            keep = ~(do[:T] | dc[:T])
+            e = int(round(EDGE_S * hz))
+            keep[:e] = False
+            keep[T - e:] = False
+            win = {kind: (series(mo[:T], *ws["orig"][kind]), series(mc[:T], *ws["copy"][kind]))
+                   for kind in ("src", "ctl")}
+            for name, _ in models:
+                fo, fc = files[name, orig], files[name, copy]
+                bo = pages_at(fo, "baseline", ws["orig"]["idx"], chunk=256)[:T]
+                bc = pages_at(fc, "baseline", ws["copy"]["idx"], chunk=256)[:T]
+                var = has_sd(fo) and has_sd(fc)
+                vo = pages_at(fo, "sd", ws["orig"]["idx"], chunk=256)[:T].astype(np.float64) ** 2 if var else None
+                vc = pages_at(fc, "sd", ws["copy"]["idx"], chunk=256)[:T].astype(np.float64) ** 2 if var else None
+                part = {}
+                for kind in ("src", "ctl"):
+                    a, b = win[kind]
+                    part[kind] = trial_sums(
+                        a, b, series(bo, *ws["orig"][kind]), series(bc, *ws["copy"][kind]), keep,
+                        None if vo is None else series(vo, *ws["orig"][kind]),
+                        None if vc is None else series(vc, *ws["copy"][kind]))
+                    res[name][kind].append(part[kind])
+                res[name]["parts"][stem] = scores(part["src"], part["ctl"], truth)
+            log(f"{stem}: {len(ws['source']['src'])} of {len(pos_o)} sources and {len(ws['source']['ctl'])} controls "
+                f"on both grids, {int(keep.sum())} of {T} frames kept, the copy's grid shifted by "
+                f"({cs[0]:+.2f}, {cs[1]:+.2f}) px")
+    out = {"copy": copy, "orig": orig, "copy_shift_rc": shifts, "models": {}}
+    for name, _ in models:
+        if not res[name]["src"]:
+            continue
+        src, ctl = pool(res[name]["src"]), pool(res[name]["ctl"])
+        out["models"][name] = {"pooled": scores(src, ctl, truth), "interval": bootstrap(src),
+                               "trials": res[name]["parts"]}
+    return out
+
+
+def report(out: dict, log=print) -> None:
+    names = list(out["models"])
+    if not names:
+        log("nothing scored")
+        return
+    # every score that some model has, in the order of first appearance (a model without the noise SD has no
+    # noise rows of its own)
+    keys = list(dict.fromkeys(k for n in names for k in out["models"][n]["pooled"]))
+    log(f"\n{out['copy']} against {out['orig']}, pooled over {len(out['models'][names[0]]['trials'])} trial-paths")
+    log(f"{'':34s}" + "".join(f"{n:>26s}" for n in names))
+    for k in keys:
+        cells = []
+        for n in names:
+            v = out["models"][n]["pooled"].get(k, float("nan"))
+            ci = out["models"][n]["interval"].get(k)
+            cell = f"{v:.0f}" if k in ("sources", "controls") else ("-" if v != v else f"{v:+.3f}")
+            cells.append((cell + (f" [{ci[0]:+.3f}, {ci[1]:+.3f}]" if ci else "")).rjust(26))
+        log(f"{k:34s}" + "".join(cells))
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    p.add_argument("models", nargs="+", metavar="NAME=BASELINE_ROOT")
+    p.add_argument("--inj", type=Path, required=True, help="folder holding the copy and the original")
+    p.add_argument("--copy", required=True, help="folder of the copy with injected events")
+    p.add_argument("--orig", required=True, help="folder of the original")
+    p.add_argument("--trials", default="", help="comma-separated trials (default: every injected trial)")
+    p.add_argument("--epoch", default="E1", help="prefix of the files' stems before T<trial> (default E1)")
+    p.add_argument("--sigma", type=float, default=0.0, help="window width in px (default: the injected footprint's)")
+    p.add_argument("--truth", action="store_true",
+                   help="the original has no activity: also score both baselines against the original movie")
+    p.add_argument("--cache", type=Path, default=None, help="folder for the movies at the windows' pixels")
+    p.add_argument("--out", type=Path, default=None, help="write the scores to this JSON file")
+    a = p.parse_args()
+    models = [tuple(m.split("=", 1)) for m in a.models]
+    trials = [int(t) for t in a.trials.split(",") if t] or None
+    out = run(models, a.inj, a.copy, a.orig, trials, a.epoch, a.sigma or None, a.truth, a.cache)
+    report(out)
+    if a.out is not None:
+        a.out.parent.mkdir(parents=True, exist_ok=True)
+        a.out.write_text(json.dumps(out, indent=1))
+
+
+if __name__ == "__main__":
+    main()
