@@ -3114,3 +3114,26 @@ Dim pixels without a brighter neighbour are at 0.99-1.00; those beside a pixel t
 **What is still off.** Where more than a tenth of the samples are occupied, the recordings have more variance and covariance than events that add up: at 77 raw units per sample (0.5 events) 2.4% more variance, 14% more covariance with the next sample, and covariance that reaches five samples on. 780125 shows the same. In frames this is 4% of the variance of the brightest pixels and a row correlation 5% low there. Most pixels of iGluSnFR recordings are below 15 raw units per sample, where raw samples and frames agree within 1-2%. One candidate was tried and not adopted: charge after each event that is recorded only where the sample holds other charge fits the extra covariance one to three samples on, but lowers the variance per unit mean at the brightest level where the recording's rises. The exporter keeps the measurement per trial (`photon/level_*`).
 
 **Cost** is unchanged: the background adds one event per thousand samples.
+
+## Raw-sample simulation: virtual trials (2026-11-29)
+
+`slap2_f0/virtual.py` makes a virtual trial from a real trial's geometry (its layout file) and a scene on the registered grid, in photon events per sample. Not yet used by training.
+
+**The scene.** A baseline that is a sum of images, each with its own course in time (the tissue times its drift: bleaching, a global fluctuation, smooth regional ones; `draw_scene`, sizes as in `SimConfig`); sources, each a small footprint with a course (`Source`, `event_course`: the sum of its events' kinetics, an event's size being its peak); and a residual motion of the scene beyond the registration's.
+
+**Every sample sees the scene at its own line**: at the tissue position its raw pixel shows at that line's motion, and at that line's time (`FrameEngine.tissue_series`, `add_source`, `line_course`). Fast events and motion within a frame are therefore sampled as SLAP2 samples them. The photons of the baseline and of the sources are drawn separately, and the one map from samples to registered frames gives four movies (`render`):
+
+| movie | what it is | use |
+|---|---|---|
+| `movie` | all photons | the network's input |
+| `quiet` | the baseline's photons alone, with the detector's background | the movie as it would be without events: the target of the noise estimate |
+| `truth` | the expected baseline samples | the noise-free baseline |
+| `activity` | the expected samples of the sources | the noise-free activity |
+
+**Rates from a mean image.** `tissue_rate` takes the tissue's photon events per sample as (mean image - background) / mean event, without the solve along the lines. On GFP 847983 (trial 1, path 1, the window above; `tools/rawsim_check.py --virtual`) this agrees with the recording as the exact rates did: variance per unit mean, simulated over recorded, 1.03, 0.98, 0.96 in the three brightness groups (exact rates: 1.01, 0.98, 0.96); correlation with the next pixel along a row 0.383, 0.394, 0.397 against 0.392, 0.409, 0.420.
+
+**Events in frames.** On that raster (each pixel sampled 4-5 times per 28 ms cycle, frames every 12.5 ms with a kernel of 12.5 ms), an event with a 2 ms rise and a 24 ms decay keeps 0.44 of its peak in the 80 Hz frames (SD 0.03 over 549 events at random phases; 0.39-0.49 for 90% of them), 13 ms after its start. The events' photons average 1.02 of their expectation.
+
+**Cost** (one CPU process, 19 million samples, 2 242 frames of 96 x 96 px): a whole trial with three baseline images and 25 sources renders in 9.5 s. Parts: sampling the baseline 2.5 s (1.2 s for one image), each of the four frame formations 1.2 s, each draw 0.7 s, a source 0.04 s. A training window is a part of it.
+
+**Not yet there.** Events drawn from the exports' event statistics and the synchronous-activity kind; the maps of a virtual trial with registration's definitions; the loader. A run's first sample gets nothing from the sample before it (in recordings the unrecorded sample before a run passes parts of its events on), so the first pixel of each scanned run is up to a quarter dimmer than its tissue.

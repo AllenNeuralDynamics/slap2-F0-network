@@ -287,10 +287,50 @@ class FrameEngine:
         t = self._all_lines[ok].astype(np.float64)
         return np.stack([np.interp(lines, t, mot[ok, a]) for a in range(2)], 1)
 
-    def tissue_samples(self, image: np.ndarray, origin: Sequence[int],
-                       motion: Optional[np.ndarray] = None) -> np.ndarray:
-        """What every sample shows of a tissue image that moves with the
-        brain.
+    def line_course(self, values: np.ndarray) -> np.ndarray:
+        """A course given at the trial's frames, at every line of the
+        samples' cycles: ``values`` ``(..., frames of the trial)``
+        interpolated linearly between the frames' lines and held beyond the
+        first and last; ``(..., cycles x P)``."""
+        values = np.asarray(values, dtype=np.float64)
+        if values.shape[-1] != self._all_lines.size:
+            raise ValueError(f"{values.shape[-1]} values for the trial's {self._all_lines.size} frames")
+        lines = (self.cycle0 * self.p + 1) + np.arange(self.n_cycles * self.p)
+        flat = values.reshape(-1, values.shape[-1])
+        out = np.stack([np.interp(lines, self._all_lines.astype(np.float64), v) for v in flat])
+        return out.reshape(values.shape[:-1] + (lines.size,))
+
+    def _where(self, rows: np.ndarray, origin: Sequence[int], motion: np.ndarray):
+        """Positions ``(y, x)`` on an image with ``origin`` of the samples of
+        the photon slots ``rows``, and each sample's index into the lines of
+        the samples' cycles; all ``(rows, cycles)``."""
+        lines = (np.arange(self.n_cycles) * self.p)[None, :] + (self.photon_line[rows, None] - 1)
+        mot = motion[lines]
+        y = (self.photon_row[rows, None] + self.margin - origin[0]) - mot[..., 0]
+        x = (self.photon_col[rows, None] + self.margin - origin[1]) - mot[..., 1]
+        return y, x, lines
+
+    @staticmethod
+    def _corners(shape, y: np.ndarray, x: np.ndarray):
+        """Bilinear corners and weights of positions on an image of
+        ``shape``; positions beyond it are held at its border."""
+        y = np.clip(y, 0, shape[0] - 1.001)
+        x = np.clip(x, 0, shape[1] - 1.001)
+        y0, x0 = np.floor(y).astype(np.int64), np.floor(x).astype(np.int64)
+        return y0, x0, (y - y0).astype(np.float32), (x - x0).astype(np.float32)
+
+    @staticmethod
+    def _bilinear(image: np.ndarray, y0, x0, fy, fx) -> np.ndarray:
+        """The image at the positions of ``_corners``."""
+        top = image[y0, x0] * (1 - fx) + image[y0, x0 + 1] * fx
+        bottom = image[y0 + 1, x0] * (1 - fx) + image[y0 + 1, x0 + 1] * fx
+        return top * (1 - fy) + bottom * fy
+
+    def tissue_series(self, images: np.ndarray, origin: Sequence[int], courses=None,
+                      motion: Optional[np.ndarray] = None, chunk: int = 2048) -> np.ndarray:
+        """What every sample shows of a tissue that moves with the brain and
+        whose brightness changes in time: the sum over ``q`` of ``images[q]``
+        at the sample's position times ``courses[q]`` at the sample's line.
 
         Registration reads the raw window at ``(i - margin + motion_r, j -
         margin + motion_c)`` for the registered pixel ``(i, j)``, so that
@@ -301,44 +341,104 @@ class FrameEngine:
 
         Parameters
         ----------
-        image : ndarray
-            ``(rows, cols)`` tissue brightness on the registered grid,
+        images : ndarray
+            ``(n, rows, cols)`` tissue brightness on the registered grid,
             without NaN, covering ``tissue_area()``.
         origin : (row, col)
-            The registered-grid position of ``image[0, 0]``.
+            The registered-grid position of ``images[:, 0, 0]``.
+        courses : sequence, optional
+            Per image, its course at every line of the samples' cycles
+            (``(cycles x P,)``, as ``line_course`` gives), or None for an
+            image that does not change (default: none changes).
         motion : ndarray, optional
             ``(cycles x P, 2)`` motion at every line (default:
             ``line_motion()``, the registration's).
+        chunk : int
+            Photon slots sampled at once.
 
         Returns
         -------
         ndarray of float32
-            ``(photon slots, cycles)``, the image interpolated bilinearly at
-            every sample's position (positions outside the image are held at
-            its border).
+            ``(photon slots, cycles)``; each image is interpolated
+            bilinearly at every sample's position (positions outside it are
+            held at its border).
         """
-        image = np.asarray(image, dtype=np.float32)
-        if not np.isfinite(image).all():
+        images = np.asarray(images, dtype=np.float32)
+        if images.ndim != 3:
+            raise ValueError(f"images are {images.shape}, expected (n, rows, cols)")
+        if not np.isfinite(images).all():
             raise ValueError("the tissue image has NaN or infinite values")
+        if courses is None:
+            courses = [None] * images.shape[0]
+        if len(courses) != images.shape[0]:
+            raise ValueError(f"{len(courses)} courses for {images.shape[0]} images")
+        courses = [None if c is None else np.asarray(c, dtype=np.float32) for c in courses]
         motion = self.line_motion() if motion is None else np.asarray(motion, dtype=np.float64)
-        h, w = image.shape
         out = np.empty((self.photon_slots.size, self.n_cycles), dtype=np.float32)
-        base_r = self.photon_row + self.margin - origin[0]
-        base_c = self.photon_col + self.margin - origin[1]
-        cyc = np.arange(self.n_cycles) * self.p
-        order = np.argsort(self.photon_line, kind="stable")
-        lines, start = np.unique(self.photon_line[order], return_index=True)
-        for ln, s0, s1 in zip(lines, start, np.append(start[1:], order.size)):
-            sel = order[s0:s1]
-            mot = motion[cyc + (ln - 1)]  # this line of the cycle, at every cycle
-            y = np.clip(base_r[sel, None] - mot[None, :, 0], 0, h - 1.001)
-            x = np.clip(base_c[sel, None] - mot[None, :, 1], 0, w - 1.001)
-            y0, x0 = np.floor(y).astype(np.int64), np.floor(x).astype(np.int64)
-            fy, fx = (y - y0).astype(np.float32), (x - x0).astype(np.float32)
-            top = image[y0, x0] * (1 - fx) + image[y0, x0 + 1] * fx
-            bottom = image[y0 + 1, x0] * (1 - fx) + image[y0 + 1, x0 + 1] * fx
-            out[sel] = top * (1 - fy) + bottom * fy
+        for a in range(0, self.photon_slots.size, chunk):
+            rows = np.arange(a, min(a + chunk, self.photon_slots.size))
+            y, x, lines = self._where(rows, origin, motion)
+            corners = self._corners(images.shape[1:], y, x)
+            total = None
+            for image, course in zip(images, courses):
+                v = self._bilinear(image, *corners)
+                if course is not None:
+                    v = v * course[lines]
+                total = v if total is None else total + v
+            out[rows] = total
         return out
+
+    def tissue_samples(self, image: np.ndarray, origin: Sequence[int],
+                       motion: Optional[np.ndarray] = None) -> np.ndarray:
+        """What every sample shows of one tissue image that moves with the
+        brain (``tissue_series`` of a single image that does not change):
+        ``(photon slots, cycles)`` float32."""
+        return self.tissue_series(np.asarray(image, dtype=np.float32)[None], origin, None, motion)
+
+    def add_source(self, out: np.ndarray, footprint: np.ndarray, origin: Sequence[int], course: np.ndarray,
+                   motion: Optional[np.ndarray] = None) -> np.ndarray:
+        """Add to ``out`` what the samples show of a small source: its
+        footprint, which is zero beyond its array, times its course.
+
+        Parameters
+        ----------
+        out : ndarray
+            ``(photon slots, cycles)``, changed in place.
+        footprint : ndarray
+            ``(rows, cols)`` brightness on the registered grid per unit of
+            the course.
+        origin : (row, col)
+            The registered-grid position of ``footprint[0, 0]``.
+        course : ndarray
+            ``(cycles x P,)`` the source's course at every line of the
+            samples' cycles.
+        motion : ndarray, optional
+            As for ``tissue_series``.
+
+        Returns
+        -------
+        ndarray of int
+            The photon slots that can see the source (the rows of ``out``
+            that were added to).
+        """
+        footprint = np.asarray(footprint, dtype=np.float32)
+        if not np.isfinite(footprint).all():
+            raise ValueError("the footprint has NaN or infinite values")
+        motion = self.line_motion() if motion is None else np.asarray(motion, dtype=np.float64)
+        course = np.asarray(course, dtype=np.float32)
+        # zero beyond the footprint: positions outside are held at the border, which reads the last two
+        # rows and columns (see _corners), so those are zero on the far side
+        pad = np.pad(footprint, ((1, 2), (1, 2)))
+        org = (origin[0] - 1, origin[1] - 1)
+        lo, hi = motion.min(0), motion.max(0)
+        y = self.photon_row + self.margin - org[0]
+        x = self.photon_col + self.margin - org[1]
+        rows = np.flatnonzero((y - lo[0] > 0) & (y - hi[0] < pad.shape[0] - 1)
+                              & (x - lo[1] > 0) & (x - hi[1] < pad.shape[1] - 1))
+        if rows.size:
+            yy, xx, lines = self._where(rows, org, motion)
+            out[rows] += self._bilinear(pad, *self._corners(pad.shape, yy, xx)) * course[lines]
+        return rows
 
     def pixel_sums(self, samples: np.ndarray) -> np.ndarray:
         """Each raw pixel's weighted sample sum at every frame.
@@ -745,13 +845,15 @@ class PhotonModel:
             return np.zeros(n)
         return self.background.expected(np.full(n, self.background_rate), slot_next)
 
-    def expected(self, rate: np.ndarray, slot_next: np.ndarray) -> np.ndarray:
+    def expected(self, rate: np.ndarray, slot_next: np.ndarray, background: bool = True) -> np.ndarray:
         """Expected samples for photon event rates ``(slots, ...)`` per
         sample: what each slot's own events leave in it, what the events of
-        the slots before it pass on, and the background."""
+        the slots before it pass on, and the background (``background``
+        False: the photon events alone, for a second kind of photons that is
+        added to samples which already hold the background)."""
         rate = np.asarray(rate)
         out = self.photon.expected(rate, slot_next)
-        if self.background is not None:
+        if background and self.background is not None:
             out += self._background(slot_next).reshape((-1,) + (1,) * (rate.ndim - 1))
         return out
 
@@ -779,9 +881,11 @@ class PhotonModel:
             cur = cur[cur >= 0]
         return rate
 
-    def draw(self, rate: np.ndarray, slot_next: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    def draw(self, rate: np.ndarray, slot_next: np.ndarray, rng: np.random.Generator,
+             background: bool = True) -> np.ndarray:
         """Samples ``(slots, cycles)`` float32 of Poisson photon events at
-        ``rate`` events per sample, and of the background.
+        ``rate`` events per sample, and of the background (``background``
+        False: the photon events alone).
 
         The parts of an event that would go to a slot without a next (-1)
         are lost. This is what the recordings show at the end of a run of
@@ -801,7 +905,7 @@ class PhotonModel:
         idx = np.repeat(flat, counts.ravel()[flat])  # one entry per event
         where, what = [np.zeros(0, dtype=np.int64)], [np.zeros(0, dtype=np.float32)]
         self.photon.deposit(idx, n_cycles, slot_next, rng, where, what)
-        if self.background is not None:
+        if background and self.background is not None:
             n_back = rng.poisson(self.background_rate * rate.size)
             self.background.deposit(rng.integers(0, rate.size, n_back), n_cycles, slot_next, rng, where, what)
         out = np.bincount(np.concatenate(where), weights=np.concatenate(what), minlength=rate.size)
