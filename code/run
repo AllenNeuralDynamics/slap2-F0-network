@@ -115,6 +115,7 @@
 #         [--giant_python_ref 72664df]
 #         [--copies all] [--gfp_spec /root/capsule/data/<asset>/copies.json]
 #         [--keep_movie_trials 4,5] [--gfp_seed 20261130]
+#         [--gfp_max_trials 0]
 #   copies: names from the list in code/gfp_copies.py (base, sparse, busy,
 #   small, large, dense, dense_busy, small_busy, sync), or of gfp_spec.
 #   Every trial is injected (the loader holds trials out by --gfp_holdout).
@@ -122,8 +123,25 @@
 #   stay in the results, for tools/injection_invariance.py. Results in
 #   results/gfp_copies/<session>
 #   (see code/gfp_copies.py), one data asset per recording. The whole
-#   recording is used; max_duration_s does not apply. datasets must name
+#   recording is used unless gfp_max_trials names a number of trials (its
+#   first ones, whole; 0: all); max_duration_s does not apply. The work
+#   (the original's registration, a copy's raw data and its registration:
+#   about 3.5 times the raw data used) is done under
+#   results/gfp_copies/_work, on the results disk, and removed at the end:
+#   /root/capsule/scratch is on the 5 GB system disk. datasets must name
 #   the GFP recordings (events go into each one named).
+#
+# Code from GitHub in place of the capsule's (any mode):
+#   ./run --f0_ref <commit, branch or tag of slap2-F0-network> --mode ...
+#   The run goes on in that checkout's code/run with the same parameters,
+#   so a change of the code needs no push to the capsule (after a push from
+#   outside, a capsule's workspace keeps the old files until its changes
+#   are discarded in the IDE). The environment stays the capsule's.
+#
+# selfcheck: which code runs (seconds; nothing else is done).
+#   ./run --mode selfcheck [--f0_ref <ref>]
+#   results/logs/selfcheck.txt: the code folder, its commit (with --f0_ref)
+#   and the disks.
 #
 # See README.md for the output formats.
 set -uo pipefail
@@ -160,6 +178,9 @@ copies=all  # gfp_copies: which copies to make
 gfp_spec=""  # gfp_copies: a JSON file {label: settings} in place of the built-in list
 keep_movie_trials=4,5  # gfp_copies: trials whose registered movies are kept
 gfp_seed=20261130  # gfp_copies: the first copy's seed
+gfp_max_trials=0  # gfp_copies: use only the recording's first trials (0: all)
+f0_ref=""  # any mode: run slap2-F0-network's code at this commit, branch or tag in place of the capsule's
+args=("$@")
 
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -168,10 +189,28 @@ while [[ $# -gt 0 ]]; do
         *) shift; continue ;;
     esac
     case $name in
-        mode|giant_ref|max_duration_s|datasets|n_workers|export_workers|channels|keep_giant_outputs|compensate_online|save_tif|peak_method|wmf_peakth|stats|disk_gb|train_args|finetune_args|eval_args|predict_args|giant_python_ref|ckpt|keep_registered|ckpt_label|trial_paths|out_frames|asset_ids|f0_args|layout_jobs|layout_threads|copies|gfp_spec|keep_movie_trials|gfp_seed) printf -v "$name" '%s' "$value" ;;
+        mode|giant_ref|max_duration_s|datasets|n_workers|export_workers|channels|keep_giant_outputs|compensate_online|save_tif|peak_method|wmf_peakth|stats|disk_gb|train_args|finetune_args|eval_args|predict_args|giant_python_ref|ckpt|keep_registered|ckpt_label|trial_paths|out_frames|asset_ids|f0_args|layout_jobs|layout_threads|copies|gfp_spec|keep_movie_trials|gfp_seed|gfp_max_trials|f0_ref) printf -v "$name" '%s' "$value" ;;
         *) echo "Ignoring unknown parameter --$name" ;;
     esac
 done
+
+# the capsule's folders; CAPSULE_ROOT and F0_REPO are for trying this script outside a capsule
+ROOT=${CAPSULE_ROOT:-/root/capsule}
+F0_REPO=${F0_REPO:-https://github.com/AllenNeuralDynamics/slap2-F0-network.git}
+
+# code from GitHub in place of the capsule's: go on in that checkout's code/run, with the same parameters
+if [[ -n "$f0_ref" && -z "${F0_BOOTSTRAPPED:-}" ]]; then
+    src=$ROOT/scratch/f0_src
+    rm -rf "$src" && mkdir -p "$(dirname "$src")"
+    if ! git clone -q "$F0_REPO" "$src" \
+        || ! git -C "$src" checkout -q "$f0_ref"; then
+        echo "Could not check out slap2-F0-network $f0_ref"
+        exit 1
+    fi
+    echo "slap2-F0-network $f0_ref -> $(git -C "$src" rev-parse HEAD)"
+    export F0_BOOTSTRAPPED=1
+    exec bash "$src/code/run" "${args[@]}"
+fi
 
 if [[ -z "$giant_python_ref" ]]; then
     if [[ "$mode" == "predict_registered" ]]; then
@@ -185,14 +224,23 @@ if [[ -z "$giant_python_ref" ]]; then
     fi
 fi
 
-DATA=/root/capsule/data
-RESULTS=/root/capsule/results
-SCRATCH=/root/capsule/scratch
+DATA=$ROOT/data
+RESULTS=$ROOT/results
+SCRATCH=$ROOT/scratch
 CODE=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$RESULTS/logs" "$SCRATCH"
 df -h /root/capsule/scratch /root/capsule/results /tmp 2>/dev/null | tee "$RESULTS/logs/disk.txt"
 
-if [[ "$mode" == "train" ]]; then
+if [[ "$mode" == "selfcheck" ]]; then
+    {
+        echo "code: $CODE"
+        echo "commit: $(git -C "$CODE" rev-parse HEAD 2>/dev/null || echo "none (the capsule's own code)")"
+        echo "f0_ref: ${f0_ref:-none}"
+        echo "features: f0_ref, selfcheck, gfp_max_trials (gfp_copies works on the results disk)"
+        df -h / "$RESULTS" 2>/dev/null
+    } | tee "$RESULTS/logs/selfcheck.txt"
+    exit 0
+elif [[ "$mode" == "train" ]]; then
     nvidia-smi 2>&1 | tee "$RESULTS/logs/nvidia-smi.txt" || true
     # shellcheck disable=SC2086  # train_args is a list of arguments
     PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True PYTHONPATH="$CODE" python3 -u -m slap2_f0.cli train "$DATA" --out "$RESULTS/train" $train_args \
@@ -296,11 +344,13 @@ elif [[ "$mode" == "register" || "$mode" == "predict_registered" || "$mode" == "
             2>&1 | tee "$RESULTS/logs/layout.log"
         status="${PIPESTATUS[0]}"
     elif [[ "$mode" == "gfp_copies" ]]; then
-        # the whole recording: max_duration_s (the export mode's limit) is not applied
+        # the whole recording, or its first gfp_max_trials trials (max_duration_s, the export mode's limit, is
+        # not applied). No --scratch: the work goes to results/gfp_copies/_work, on the results disk, and is
+        # removed at the end (/root/capsule/scratch is on the 5 GB system disk)
         PYTHONPATH="$pypath" python3 -u "$CODE/gfp_copies.py" \
             "$DATA" "$RESULTS/gfp_copies" --datasets "$datasets" --copies "$copies" --spec "$gfp_spec" \
             --keep_movie_trials "$keep_movie_trials" --seed "$gfp_seed" \
-            --scratch "$SCRATCH/gfp_copies" 2>&1 | tee "$RESULTS/logs/gfp_copies.log"
+            --max_trials "$gfp_max_trials" 2>&1 | tee "$RESULTS/logs/gfp_copies.log"
         status="${PIPESTATUS[0]}"
     elif [[ "$mode" == "register" ]]; then
         PYTHONPATH="$pypath" python3 -u "$CODE/register_gpu.py" \
@@ -318,7 +368,7 @@ elif [[ "$mode" == "register" || "$mode" == "predict_registered" || "$mode" == "
     kill "$monitor" 2>/dev/null
     exit "$status"
 elif [[ "$mode" != "export" ]]; then
-    echo "Unknown mode: $mode (use export, register, predict_registered, layout, gfp_copies, train, eval, predict, probe, bench, stats or disktest)"
+    echo "Unknown mode: $mode (use export, register, predict_registered, layout, gfp_copies, train, eval, predict, probe, bench, stats, disktest or selfcheck)"
     exit 2
 fi
 
