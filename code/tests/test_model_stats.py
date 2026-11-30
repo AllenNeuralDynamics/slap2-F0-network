@@ -539,6 +539,39 @@ def test_tiles_with_the_maps(tmp_path, box):
     assert np.abs(mu_c - mu_b).max() > 1e-2  # the maps are read
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the tile sizing probes run on a GPU only")
+def test_gpu_tile_sizing_with_the_encoder(tmp_path):
+    """On a GPU the tile length is sized by probing the model: a checkpoint with the encoder is probed with
+    maps, and predict_trial with the default tile length (0) then runs and agrees with the CPU."""
+    from slap2_f0.data import WindowConfig
+    from slap2_f0.io import TrialFile
+    from slap2_f0.predict import predict_trial, tile_frames
+    from slap2_f0.stats import load_stats
+    from slap2_f0.trialmaps import MAPS
+    from test_predict import _trial
+
+    torch.manual_seed(3)
+    cfg = ModelConfig(gap=2, width=4, temporal_dilations=[1, 2], spatial_dilations=[1, 1], full_res_blocks=1,
+                      window_reach=6, checkpoint=False, fuse_blocks=1, stats_width=6)
+    model = SlabBlindSpotNet(cfg).eval()
+    activate(model)
+    wcfg = WindowConfig(out_frames=16, out_px=8, t_reach=cfg.gap + 1 + cfg.temporal_reach, s_reach=cfg.spatial_reach)
+    fn = tmp_path / "s" / "Path1" / "trial_000.h5"
+    fn.parent.mkdir(parents=True)
+    _trial(fn, 1)
+    st = load_stats([fn])[str(fn)]
+    rng = np.random.default_rng(0)
+    gpu = torch.device("cuda")
+    with TrialFile(fn) as tr:
+        maps = {k: rng.standard_normal((tr.n_rows, tr.n_cols)).astype(np.float32) for k in MAPS}
+        maps["var_ph"] = np.abs(maps["var_ph"]) + 1
+        cpu_mu, _ = predict_trial(model, wcfg, tr, st, torch.device("cpu"), out_frames=160, maps=maps)
+        model = model.to(gpu)
+        assert tile_frames(model, wcfg, tr.n_frames, gpu) == tr.n_frames  # this small trial fits in one tile
+        gpu_mu, _ = predict_trial(model, wcfg, tr, st, gpu, maps=maps)  # out_frames 0: sized by the probes
+    assert np.allclose(cpu_mu, gpu_mu, rtol=1e-3, atol=1e-3)
+
+
 def test_training_with_the_encoder(tmp_path, capsys):
     """A run with the statistics encoder on kinds with the maps; a checkpoint without the encoder starts one
     with it at the same validation scores; without the maps the encoder is refused; the probe runs with it."""

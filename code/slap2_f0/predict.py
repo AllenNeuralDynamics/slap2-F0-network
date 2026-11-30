@@ -146,7 +146,9 @@ def tile_frames(model: SlabBlindSpotNet, wcfg: WindowConfig, T: int, device: tor
     frames only dominate). Also caps this process at 95% of the GPU's memory,
     so that running out raises the allocator's error, which predict_trial
     handles by splitting the tile, rather than failing in the driver (after
-    which the allocator can be left broken). 512 on the CPU."""
+    which the allocator can be left broken). 512 on the CPU. A model with a
+    statistics encoder is probed with maps of the tile's size (their memory
+    counts)."""
     if device.type != "cuda":
         return min(T, 512)
     torch.cuda.set_per_process_memory_fraction(0.95)  # the current device
@@ -162,10 +164,12 @@ def tile_frames(model: SlabBlindSpotNet, wcfg: WindowConfig, T: int, device: tor
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
         base = torch.cuda.memory_allocated()
+        # after the baseline, so that the maps' own memory counts
+        stats = torch.randn(1, model.cfg.n_stats, ns, ns, device=device) if model.cfg.stats_width else None
         with torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=amp_dtype is not None):
-            model(x, one, 10 * one, (slice(tR, tR + nf), slice(sR, sR + op), slice(sR, sR + op)))
+            model(x, one, 10 * one, (slice(tR, tR + nf), slice(sR, sR + op), slice(sR, sR + op)), stats=stats)
         peaks.append(torch.cuda.max_memory_allocated() - base)
-        del x
+        del x, stats
     slope = margin * max((peaks[1] - peaks[0]) / (sizes[1] - sizes[0]), 1.0)
     fixed = max(peaks[1] - slope * (sizes[1] + 2 * tR), 0.0)
     torch.cuda.empty_cache()
