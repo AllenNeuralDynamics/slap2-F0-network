@@ -16,6 +16,16 @@ sampling: it draws raw samples for the slots under a window and forms the
 window's frames from them. Because the map is linear, the same engine turns
 expected sample values into the noise-free movie.
 
+A registration that undid the online motion correction (GIAnT's
+``compensateOnline``; layout files from version 4) does not place a sample
+at its slot's raster pixel: it moves it by its line's online offset less
+the frame's own, rows following y and columns x, and leaves it out if that
+lies outside the window. The engine does the same, and it knows where such
+a sample looked: the brain's motion in the DMD's own coordinates is the
+frame's shift plus the frame's offset, which changes smoothly from frame to
+frame, and a sample's line saw it less the line's offset, which steps at
+the lines where the correction switched (``FrameEngine.line_motion``).
+
 Conventions (the layout file's): frame lines and a slot's line within the
 cycle are one-based; cycles, slots and pixel positions are zero-based. The
 registered grid is the registration window padded by ``margin`` pixels on
@@ -32,22 +42,28 @@ from typing import Optional, Sequence, Tuple, Union
 import h5py
 import numpy as np
 
-LAYOUT_VERSION = 3  # slots/next links neighbouring pixels only; photon/burst_*, strata_* and level_*
+LAYOUT_VERSIONS = (3, 4)
+"""Layout versions that are read. 3: slots/next links neighbouring pixels
+only; photon/burst_*, strata_* and level_*. 4: every slot's raster position
+(slots/row, slots/col), and registrations with online compensation
+(lines/x, lines/y_eff, frames/ref_xy)."""
 
 
 def read_layout(path: Union[str, Path]) -> dict:
     """Read a layout file (``giant export-f0-layout``).
 
     Returns ``attrs`` (dict) and every dataset under its path
-    (``frames/lines``, ``slots/line`` and so on) as NumPy arrays.
+    (``frames/lines``, ``slots/line`` and so on) as NumPy arrays. A version
+    3 file is returned with ``slots/row`` and ``slots/col`` (its slots'
+    pixels in its pixel list), as version 4 stores them.
     """
     out = {}
     with h5py.File(path, "r") as f:
         version = int(f.attrs.get("layout_version", 0))
-        if version != LAYOUT_VERSION:
-            raise ValueError(f"{path}: layout version {version}, expected {LAYOUT_VERSION}")
-        if bool(f.attrs.get("compensated", False)):
-            raise ValueError(f"{path}: registrations with online compensation are not supported")
+        if version not in LAYOUT_VERSIONS:
+            raise ValueError(f"{path}: layout version {version}, expected one of {LAYOUT_VERSIONS}")
+        if bool(f.attrs.get("compensated", False)) and version < 4:
+            raise ValueError(f"{path}: a compensated registration in a version {version} file")
         out["attrs"] = {k: (v.item() if isinstance(v, np.generic) else v) for k, v in f.attrs.items()}
 
         def visit(name, obj):
@@ -55,7 +71,17 @@ def read_layout(path: Union[str, Path]) -> dict:
                 out[name] = obj[()]
 
         f.visititems(visit)
+    _slot_positions(out)
     return out
+
+
+def _slot_positions(layout: dict) -> None:
+    """Give a layout without them its slots' raster positions (version 3:
+    every slot's own pixel is in the pixel list)."""
+    if "slots/row" not in layout:
+        pix = np.asarray(layout["slots/pixel"], dtype=np.int64)
+        layout["slots/row"] = np.asarray(layout["pixels/row"])[pix]
+        layout["slots/col"] = np.asarray(layout["pixels/col"])[pix]
 
 
 class FrameEngine:
@@ -90,7 +116,13 @@ class FrameEngine:
     slot_line : ndarray of int
         Their one-based line within the cycle.
     slot_pixel : ndarray of int
-        Their raw pixel, an index into ``pixel_row`` / ``pixel_col``.
+        Their raw pixel, an index into ``pixel_row`` / ``pixel_col`` (-1
+        with online compensation for a slot whose own pixel no frame of the
+        window reads: its samples land on other pixels).
+    compensated : bool
+        Whether the registration undid the online motion correction: a
+        sample then belongs to its slot's pixel moved by its line's offset
+        less the frame's own.
     photon_slots : ndarray of int
         The layout's slots to draw photons for: ``slots`` first, in the same
         order, then the upstream slots. Per-sample arrays (``sample_lines``,
@@ -143,6 +175,16 @@ class FrameEngine:
         self.motion = self._all_motion[index]
         self.moved = np.isfinite(self.motion).all(1)
         self.shape = (index.size, r1 - r0, c1 - c0)
+        self.compensated = bool(at.get("compensated", False))
+        if self.compensated:
+            # as (row, col): rows follow y, columns x. The offsets of every line of the samples' cycles,
+            # and the offset each frame mostly saw
+            self._off = np.stack([np.asarray(layout["lines/y_eff"], dtype=np.int64),
+                                  np.asarray(layout["lines/x"], dtype=np.int64)], 1)
+            if self._off.shape[0] != self.n_cycles * self.p:
+                raise ValueError(f"{self._off.shape[0]} line offsets for {self.n_cycles} cycles of {self.p} lines")
+            self._all_ref = np.asarray(layout["frames/ref_xy"], dtype=np.int64)[:, ::-1]
+            self.ref = self._all_ref[index]
         self._select(layout, win)
         self._kernel()
         self._groups()
@@ -163,23 +205,36 @@ class FrameEngine:
         row = np.asarray(layout["pixels/row"], dtype=np.int64)
         col = np.asarray(layout["pixels/col"], dtype=np.int64)
         rr, cc = row - self.raw_r0, col - self.raw_c0
-        inside = (rr >= 0) & (rr < self.raw_shape[0]) & (cc >= 0) & (cc < self.raw_shape[1])
+        h, w = self.raw_shape
+        inside = (rr >= 0) & (rr < h) & (cc >= 0) & (cc < w)
         pixels = np.flatnonzero(inside)
-        renumber = np.full(row.size, -1, dtype=np.int64)
-        renumber[pixels] = np.arange(pixels.size)
-        slot_pixel = renumber[np.asarray(layout["slots/pixel"], dtype=np.int64)]
+        self.pixel_row, self.pixel_col = row[pixels], col[pixels]
+        self._pixel_flat = rr[pixels] * w + cc[pixels]
+        # the raw window's pixels by position: where a sample lands
+        self._lookup = np.full(h * w, -1, dtype=np.int64)
+        self._lookup[self._pixel_flat] = np.arange(pixels.size)
+        _slot_positions(layout)
+        srow = np.asarray(layout["slots/row"], dtype=np.int64)
+        scol = np.asarray(layout["slots/col"], dtype=np.int64)
+        sr, sc = srow - self.raw_r0, scol - self.raw_c0
+        own = (sr >= 0) & (sr < h) & (sc >= 0) & (sc < w)
+        slot_pixel = np.where(own, self._lookup[np.where(own, sr * w + sc, 0)], -1)
         line = np.asarray(layout["slots/line"], dtype=np.int64)
-        keep = np.flatnonzero(slot_pixel >= 0)
+        if self.compensated:
+            # every slot whose samples can land in the raw window at some line's offset and frame's own
+            ref = self.ref[self.moved] if self.moved.any() else np.zeros((1, 2), dtype=np.int64)
+            d_lo, d_hi = self._off.min(0) - ref.max(0), self._off.max(0) - ref.min(0)
+            keep = np.flatnonzero((sr + d_hi[0] >= 0) & (sr + d_lo[0] < h) & (sc + d_hi[1] >= 0) & (sc + d_lo[1] < w))
+        else:
+            keep = np.flatnonzero(slot_pixel >= 0)
         keep = keep[np.argsort(line[keep], kind="stable")]
         self.slots = keep
         self.slot_line = line[keep]
         self.slot_pixel = slot_pixel[keep]
-        self.pixel_row, self.pixel_col = row[pixels], col[pixels]
-        self._pixel_flat = rr[pixels] * self.raw_shape[1] + cc[pixels]
+        self._slot_r, self._slot_c = sr[keep], sc[keep]
         nxt = np.asarray(layout["slots/next"], dtype=np.int64)
-        pix = np.asarray(layout["slots/pixel"], dtype=np.int64)
         to = np.maximum(nxt, 0)
-        near = (np.abs(row[pix[to]] - row[pix]) <= 1) & (np.abs(col[pix[to]] - col[pix]) <= 1)
+        near = (np.abs(srow[to] - srow) <= 1) & (np.abs(scol[to] - scol) <= 1)
         nxt = np.where((nxt >= 0) & near, nxt, -1)
         # the slots to draw photons for: the frames' own, then the slots
         # before them along the sharing runs, whose pulses reach into them
@@ -202,7 +257,7 @@ class FrameEngine:
         new[photon] = np.arange(photon.size)
         self.photon_slots = photon
         self.photon_line = line[photon]
-        self.photon_row, self.photon_col = row[pix[photon]], col[pix[photon]]
+        self.photon_row, self.photon_col = srow[photon], scol[photon]
         self.photon_next = np.where(nxt[photon] >= 0, new[np.maximum(nxt[photon], 0)], -1)
         # slots of each line, as a run of the line-sorted slot order
         self._lines, start = np.unique(self.slot_line, return_index=True)
@@ -225,12 +280,51 @@ class FrameEngine:
         w = np.where(ok, np.exp(-np.abs(t - (c * p + j)) / dt), 0.0)
         self._cycle = np.clip(local, 0, self.n_cycles - 1).astype(np.int32)
         self._weight = w.astype(np.float32)
+        self._landings(ok)
         fresh = np.zeros((self._pixel_flat.size, self.lines.size), dtype=np.float64)
-        per_line = w.sum(2)
-        for a, (s0, s1) in enumerate(zip(self._runs[:-1], self._runs[1:])):
-            np.add.at(fresh, self.slot_pixel[s0:s1], per_line[a][None, :])
+        for parts in self._land:
+            for frames, weight, dest in parts:
+                at = dest >= 0
+                if not at.any():
+                    continue
+                per = weight.sum(1, dtype=np.float64)
+                if frames is None:
+                    np.add.at(fresh, dest[at], per[None, :])
+                else:
+                    np.add.at(fresh, (dest[at][:, None], frames[None, :]), per[None, :])
         self.freshness = fresh.astype(np.float32)
         self._stale = self.freshness <= 0  # no sample in reach (trial ends)
+
+    def _landings(self, ok: np.ndarray) -> None:
+        """Where the samples of each line of the cycle go. ``_land[a]``, for
+        the engine's ``a``-th line, lists ``(frames, weights, pixels)``:
+        the frames concerned (None: all), the weights of their cycles in
+        reach ``(those frames, cycles in reach)`` and each of the line's
+        slots' raw pixel (-1: outside the raw window or off the raster).
+        Without online compensation there is one entry per line, the slots'
+        own pixels. With it a sample is moved by its line's offset less the
+        frame's own, so a line has one entry per displacement that occurs:
+        (0, 0) for nearly all frames, and others for the frames whose reach
+        spans a switch of the correction."""
+        self._land = []
+        runs = list(zip(self._runs[:-1], self._runs[1:]))
+        if not self.compensated:
+            self._land = [[(None, self._weight[a], self.slot_pixel[s0:s1])] for a, (s0, s1) in enumerate(runs)]
+            return
+        h, w = self.raw_shape
+        at_line = self._cycle.astype(np.int64) * self.p + (self._lines[:, None, None] - 1)
+        for a, (s0, s1) in enumerate(runs):
+            disp = self._off[at_line[a]] - self.ref[:, None, :]  # (frames, cycles in reach, 2)
+            used = ok[a] & (self._weight[a] > 0)
+            parts = []
+            for d in np.unique(disp[used], axis=0):
+                m = used & (disp[..., 0] == d[0]) & (disp[..., 1] == d[1])
+                frames = np.flatnonzero(m.any(1))
+                r, c = self._slot_r[s0:s1] + d[0], self._slot_c[s0:s1] + d[1]
+                on = (r >= 0) & (r < h) & (c >= 0) & (c < w)
+                dest = np.where(on, self._lookup[np.where(on, r * w + c, 0)], -1)
+                parts.append((frames, np.where(m[frames], self._weight[a][frames], 0).astype(np.float32), dest))
+            self._land.append(parts)
 
     def _groups(self) -> None:
         """Frames that read the same raw rows and columns."""
@@ -253,8 +347,13 @@ class FrameEngine:
         return cyc[None, :] + self.photon_line[:, None]
 
     def _motion_range(self) -> Tuple[np.ndarray, np.ndarray]:
-        """Whole-pixel bounds of the trial's motion (rows, cols)."""
-        mot = self._all_motion[np.isfinite(self._all_motion).all(1)]
+        """Whole-pixel bounds of the trial's motion (rows, cols): the
+        frames', or with online compensation the lines' (``line_motion``),
+        which step by the correction's offsets."""
+        if self.compensated:
+            mot = self.line_motion()
+        else:
+            mot = self._all_motion[np.isfinite(self._all_motion).all(1)]
         if mot.size == 0:
             mot = np.zeros((1, 2))
         return np.floor(mot.min(0)).astype(int), np.ceil(mot.max(0)).astype(int)
@@ -278,14 +377,26 @@ class FrameEngine:
         2)``: the motion of all the trial's frames (plus ``extra``, one row
         per frame of the trial, if given) interpolated linearly between the
         frames with motion and held beyond the first and last. It does not
-        depend on the frames the engine forms."""
+        depend on the frames the engine forms.
+
+        With online compensation a frame's shift is measured in the DMD
+        coordinates of its own offset, so what moves smoothly is the shift
+        plus that offset: this is interpolated, and each line's own offset
+        is taken off. A raw pixel sampled on a line then shows the
+        registered grid at its position less this motion, as without
+        compensation, and the motion steps where the correction
+        switched."""
         lines = (self.cycle0 * self.p + 1) + np.arange(self.n_cycles * self.p)
         mot = self._all_motion if extra is None else self._all_motion + np.asarray(extra, dtype=np.float64)
+        if self.compensated:
+            mot = mot + self._all_ref
         ok = np.isfinite(mot).all(1)
         if not ok.any():
-            return np.zeros((lines.size, 2))
-        t = self._all_lines[ok].astype(np.float64)
-        return np.stack([np.interp(lines, t, mot[ok, a]) for a in range(2)], 1)
+            out = np.zeros((lines.size, 2))
+        else:
+            t = self._all_lines[ok].astype(np.float64)
+            out = np.stack([np.interp(lines, t, mot[ok, a]) for a in range(2)], 1)
+        return out - self._off if self.compensated else out
 
     def line_course(self, values: np.ndarray) -> np.ndarray:
         """A course given at the trial's frames, at every line of the
@@ -460,13 +571,21 @@ class FrameEngine:
                              f"or {(self.photon_slots.size, self.n_cycles)}")
         out = np.zeros((self._pixel_flat.size, self.lines.size), dtype=np.float32)
         for a, (s0, s1) in enumerate(zip(self._runs[:-1], self._runs[1:])):
-            x = samples[s0:s1]
-            acc = np.zeros((s1 - s0, self.lines.size), dtype=np.float32)
-            for k in range(self._weight.shape[2]):
-                w = self._weight[a, :, k]
-                if w.any():
-                    acc += x[:, self._cycle[a, :, k]] * w[None, :]
-            np.add.at(out, self.slot_pixel[s0:s1], acc)
+            for frames, weight, dest in self._land[a]:
+                at = dest >= 0
+                if not at.any():
+                    continue
+                x = samples[s0:s1] if at.all() else samples[s0:s1][at]  # a view where it can be
+                cycle = self._cycle[a] if frames is None else self._cycle[a][frames]
+                acc = np.zeros((x.shape[0], cycle.shape[0]), dtype=np.float32)
+                for k in range(weight.shape[1]):
+                    w = weight[:, k]
+                    if w.any():
+                        acc += x[:, cycle[:, k]] * w[None, :]
+                if frames is None:
+                    np.add.at(out, dest[at], acc)
+                else:
+                    np.add.at(out, (dest[at][:, None], frames[None, :]), acc)
         return out
 
     def _images(self, values: np.ndarray, frames: np.ndarray) -> np.ndarray:
