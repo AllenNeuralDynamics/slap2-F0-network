@@ -92,6 +92,17 @@
 #   giant_python_ref defaults here to GIAnT-Python dev 346c9dc (#41: the
 #   records' SHA-256 digests); older refs lack the SILo modules it needs.
 #
+# layout: raster layouts for the raw-sample simulator. For every registered
+# session under /data (a registration asset) whose raw recording is attached
+# too (as /data/<session>), GIAnT-Python's `giant export-f0-layout` writes
+# <stem>_F0LAYOUT.h5 per trial and path from the raw .dat files, alignment
+# files and trial table, on the CPU (no GPU, no MATLAB).
+#   ./run --mode layout [--giant_python_ref 996cd2a] [--datasets all]
+#         [--layout_jobs 0] [--layout_threads 8]
+#   Results in results/layout/<session> (see code/layout_registered.py), one
+#   data asset per session; giant_python_ref defaults here to GIAnT-Python
+#   dev 996cd2a (#80: layout version 3). Registrations must be uncompensated.
+#
 # See README.md for the output formats.
 set -uo pipefail
 
@@ -121,6 +132,8 @@ trial_paths=""
 out_frames=0
 asset_ids=""
 f0_args=""  # predict_registered: more slap2-f0 predict-registered options, e.g. "--engine stream --prefetch 1"
+layout_jobs=0  # layout: sessions side by side (0: CPUs // layout_threads)
+layout_threads=8  # layout: threads per session
 
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -129,7 +142,7 @@ while [[ $# -gt 0 ]]; do
         *) shift; continue ;;
     esac
     case $name in
-        mode|giant_ref|max_duration_s|datasets|n_workers|export_workers|channels|keep_giant_outputs|compensate_online|save_tif|peak_method|wmf_peakth|stats|disk_gb|train_args|finetune_args|eval_args|predict_args|giant_python_ref|ckpt|keep_registered|ckpt_label|trial_paths|out_frames|asset_ids|f0_args) printf -v "$name" '%s' "$value" ;;
+        mode|giant_ref|max_duration_s|datasets|n_workers|export_workers|channels|keep_giant_outputs|compensate_online|save_tif|peak_method|wmf_peakth|stats|disk_gb|train_args|finetune_args|eval_args|predict_args|giant_python_ref|ckpt|keep_registered|ckpt_label|trial_paths|out_frames|asset_ids|f0_args|layout_jobs|layout_threads) printf -v "$name" '%s' "$value" ;;
         *) echo "Ignoring unknown parameter --$name" ;;
     esac
 done
@@ -137,6 +150,8 @@ done
 if [[ -z "$giant_python_ref" ]]; then
     if [[ "$mode" == "predict_registered" ]]; then
         giant_python_ref=346c9dcad758cf18bf8acbb576547c1f1ad8315f  # dev with #41
+    elif [[ "$mode" == "layout" ]]; then
+        giant_python_ref=996cd2a  # dev with #80: layout version 3
     else
         giant_python_ref=slap2-trial-table
     fi
@@ -217,7 +232,7 @@ elif [[ "$mode" == "disktest" ]]; then
     rmdir "$RESULTS/_disktest"
     df -BG /root/capsule/results | tee -a "$RESULTS/logs/disktest.txt"
     exit 0
-elif [[ "$mode" == "register" || "$mode" == "predict_registered" ]]; then
+elif [[ "$mode" == "register" || "$mode" == "predict_registered" || "$mode" == "layout" ]]; then
     nvidia-smi 2>&1 | tee "$RESULTS/logs/nvidia-smi.txt" || true
     work="$SCRATCH/${mode}_env"
     rm -rf "$work" && mkdir -p "$work"
@@ -247,7 +262,12 @@ elif [[ "$mode" == "register" || "$mode" == "predict_registered" ]]; then
     done ) > "$RESULTS/logs/usage.txt" 2>&1 &
     monitor=$!
     pypath="$work/GIAnT-Python/src:$work/SLAP2_Utils:$work/pydeps:$CODE"
-    if [[ "$mode" == "register" ]]; then
+    if [[ "$mode" == "layout" ]]; then
+        PYTHONPATH="$pypath" python3 -u "$CODE/layout_registered.py" \
+            "$DATA" "$RESULTS/layout" --sessions "$datasets" --jobs "$layout_jobs" --threads "$layout_threads" \
+            2>&1 | tee "$RESULTS/logs/layout.log"
+        status="${PIPESTATUS[0]}"
+    elif [[ "$mode" == "register" ]]; then
         PYTHONPATH="$pypath" python3 -u "$CODE/register_gpu.py" \
             "$DATA" "$RESULTS/register" --datasets "$datasets" --max_duration_s "$max_duration_s" \
             --compensate_online "$compensate_online" --ckpt "$ckpt" --predict_args "$predict_args" \
@@ -263,7 +283,7 @@ elif [[ "$mode" == "register" || "$mode" == "predict_registered" ]]; then
     kill "$monitor" 2>/dev/null
     exit "$status"
 elif [[ "$mode" != "export" ]]; then
-    echo "Unknown mode: $mode (use export, register, predict_registered, train, eval, predict, probe, bench, stats or disktest)"
+    echo "Unknown mode: $mode (use export, register, predict_registered, layout, train, eval, predict, probe, bench, stats or disktest)"
     exit 2
 fi
 
