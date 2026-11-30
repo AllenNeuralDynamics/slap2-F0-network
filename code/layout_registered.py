@@ -60,6 +60,10 @@ def run_session(name: str, folder: Path, data: Path, out: Path, threads: int, gi
     dest = out / name / name
     moco_out = dest / "motion_correction"
     moco_out.mkdir(parents=True, exist_ok=True)
+    # this run writes every layout anew: earlier files go first, so a trial-path that fails now cannot be counted
+    # (or published) through a layout of an earlier run (GIAnT keeps an existing file when regenerating it fails)
+    for old in moco_out.glob("*_F0LAYOUT.h5"):
+        old.unlink()
     moco = folder / "motion_correction"
     registered = sorted(p.name[: -len("_ALIGNMENTDATA.h5")] for p in moco.glob("*_ALIGNMENTDATA.h5"))
     rep = {"session": name, "registration_asset": mount_of(folder, data), "registered": len(registered)}

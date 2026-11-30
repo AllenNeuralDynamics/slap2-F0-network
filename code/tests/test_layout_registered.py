@@ -102,12 +102,14 @@ def test_stale_layouts_and_abnormal_exits(tmp_path, monkeypatch):
     stale = out / "sessB" / "sessB" / "motion_correction"
     stale.mkdir(parents=True)
     (stale / "E1T9DMD1_F0LAYOUT.h5").write_bytes(b"old")  # not registered now
+    (stale / "E1T1DMD2_F0LAYOUT.h5").write_bytes(b"old")  # registered, and fails again in this run
     stub = tmp_path / "stub.py"
     stub.write_text(STUB)
     monkeypatch.setattr(lr, "GIANT", [sys.executable, str(stub)])
     assert lr.main([str(data), str(out)]) == 1
     rep = json.loads((out / "sessB" / "sessB" / "layout_report.json").read_text())
     assert rep["written"] == 0 and rep["missing"] == ["E1T1DMD2"] and "error" not in rep  # per-trial failure
+    assert not list(stale.glob("*_F0LAYOUT.h5"))  # the earlier run's layouts are gone, not published
     _registered(data, "giantreg_c_300s", "sessC", ["E1T1DMD1", "E1T2DMD1"])
     monkeypatch.setenv("STUB_MODE", "crash")
     assert lr.main([str(data), str(out), "--sessions", "sessC"]) == 1
