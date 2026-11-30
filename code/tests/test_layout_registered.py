@@ -115,3 +115,16 @@ def test_stale_layouts_and_abnormal_exits(tmp_path, monkeypatch):
     assert lr.main([str(data), str(out), "--sessions", "sessC"]) == 1
     rep = json.loads((out / "sessC" / "sessC" / "layout_report.json").read_text())
     assert rep["written"] == 1 and rep["exit_code"] == 137 and "abnormally" in rep["error"]
+
+
+def test_concurrency_options_checked(tmp_path):
+    """--threads 0 or --jobs < 0 are refused before anything runs (argparse exit 2)."""
+    import pytest
+
+    data = tmp_path / "data"
+    _registered(data, "giantreg_a_300s", "sessA", ["E1T1DMD1"])
+    for bad in (["--threads", "0"], ["--jobs", "-1"]):
+        with pytest.raises(SystemExit) as e:
+            lr.main([str(data), str(tmp_path / "out")] + bad)
+        assert e.value.code == 2
+    assert not (tmp_path / "out").exists()

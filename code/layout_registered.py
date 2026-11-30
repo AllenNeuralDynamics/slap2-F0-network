@@ -120,6 +120,8 @@ def main(argv=None) -> int:
     p.add_argument("--jobs", type=int, default=0, help="sessions side by side (0: CPUs // threads)")
     p.add_argument("--threads", type=int, default=8, help="threads per session")
     args = p.parse_args(argv)
+    if args.threads < 1 or args.jobs < 0:
+        p.error(f"--threads must be at least 1 and --jobs at least 0 (got {args.threads}, {args.jobs})")
     sessions = find_sessions(args.data)
     if args.sessions not in ("", "all"):
         wanted = set(args.sessions.split(","))
