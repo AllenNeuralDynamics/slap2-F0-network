@@ -86,8 +86,9 @@ def load_checkpoint(path: str | Path, device: torch.device) -> tuple[SlabBlindSp
     if str(path).startswith("avg:"):
         ck = averaged_checkpoint(str(path)[4:])
     else:
+        checked = str(path) in RELEASED and not Path(path).is_file()  # only then does resolve() fetch and check it
         file = resolve(path)
-        if str(path) not in RELEASED and not torch_loads_safely():
+        if not checked and not torch_loads_safely():
             warnings.warn(f"torch {torch.__version__} (before 2.6) can run code hidden in a crafted checkpoint even with "
                           f"weights_only=True (CVE-2025-32434): load {file} only if you trust it, or use torch 2.6 or later",
                           stacklevel=2)

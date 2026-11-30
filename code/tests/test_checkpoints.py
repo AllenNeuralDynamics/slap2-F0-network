@@ -110,6 +110,11 @@ def test_old_torch_warns_for_files_but_not_for_checked_names(fake_release, tmp_p
     f.write_bytes(b"not a checkpoint")
     with pytest.warns(UserWarning, match="CVE-2025-32434"), pytest.raises(Exception):
         load_checkpoint(f, torch.device("cpu"))
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "tiny").write_bytes(b"a local file with a released name")  # used as it is, unchecked: warns
+    with pytest.warns(UserWarning, match="CVE-2025-32434"), pytest.raises(Exception):
+        load_checkpoint("tiny", torch.device("cpu"))
+    (tmp_path / "tiny").unlink()
     with warnings.catch_warnings():
         warnings.simplefilter("error", UserWarning)
         with pytest.raises(Exception) as e:  # the fake release serves bytes, not a checkpoint
