@@ -3398,7 +3398,7 @@ From `slap2-f0 predict --sd` outputs and the exports' activity masks: outside th
 | 1-2 | +3.4 | 0.99 | 0.99 |
 | above 4 | +1.6 | 1.01 | 1.01 |
 
-- The baseline lies 2.1% below the movie outside the mask, most at 1-2 photons per frame. Against the truth the window scores give 2.2-2.5%, so what the mask misses adds little here. The predicted noise is the spread around the baseline to within 3% in every class and brightness.
+- The baseline lies 2.1% below the movie outside the mask, most at 1-2 photons per frame. Against the truth the window scores give 2.2-2.5% at the sources and the controls; these are other pixels, so how much of the 2.1% is injected activity that the mask left cannot be read from the comparison. The predicted noise is the spread around the baseline to within 3% in every class and brightness.
 - By the time since a pixel's last masked frame the bias is flat (1.8-2.1% from under 0.1 s to over 2 s; 2.4% at pixels never masked before): no deficit towards the masked events, which is what the split would show if their tails were left unmasked or the baseline followed them.
 - Not yet run on a sensor recording: it needs an export with activity masks and predictions with the noise SD on it.
 
