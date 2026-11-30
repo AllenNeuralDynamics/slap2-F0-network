@@ -149,10 +149,17 @@ def test_window_halo_covers_the_encoder(box):
     halo equals the one from a larger window, so it does not depend on the window's border; the maps' influence
     spreads beyond the encoder's own reach (the branches mix the modulated features), up to the halo."""
     torch.manual_seed(21)
-    kw = dict(KW, **(dict(BOX, pool_scales=[3]) if box else {}))  # no pooling over the whole window
+    # no pooling over the whole window; in the box model the slab branches reach further than the half-planes
+    # (as in the trained models: the half-planes' stated reach is a pixel short at some rows of their
+    # half-resolution path, which only shows when it sets the halo)
+    kw = dict(KW, **(dict(BOX, pool_scales=[3], spatial_dilations=[1, 2, 4]) if box else {}))
     cfg = ModelConfig(**kw, stats_width=8)
     R = cfg.spatial_reach
-    assert R == ModelConfig(**kw).spatial_reach + STATS_REACH
+    old_cfg = ModelConfig(**kw)
+    # the encoder's reach, as whole half-resolution cells: 3 px -> 4
+    assert cfg.stats_halo == 4 and R == old_cfg.spatial_reach + 4 and old_cfg.stats_halo == 0
+    assert ModelConfig(**dict(kw, downsample=1, box_radius=-1), stats_width=8).stats_halo == STATS_REACH
+    assert ModelConfig(**dict(kw, downsample=4), stats_width=8).stats_halo == 4
     model = SlabBlindSpotNet(cfg).double().eval()
     activate(model)
     x, stats = inputs(T=24, H=2 * R + 20, W=2 * R + 22)
@@ -171,6 +178,19 @@ def test_window_halo_covers_the_encoder(box):
     cols = torch.nonzero(g.sum(0)).flatten()
     far = max(r0 - int(rows[0]), int(rows[-1]) - r0, c0 - int(cols[0]), int(cols[-1]) - c0)
     assert STATS_REACH < far <= R
+    # a checkpoint without the encoder gives the same outputs in the wider window around the same pixels: the
+    # half-resolution cells group the same pixels (the halo grew by whole cells)
+    old = SlabBlindSpotNet(old_cfg).double().eval()
+    activate(old, stats=False)
+    new = SlabBlindSpotNet(cfg).double().eval()
+    load_compatible(new, old.state_dict(), old_cfg)
+    Ro = old_cfg.spatial_reach
+    r1, c1 = R + 4, R + 6  # the region's corner in the large window
+    small = (slice(None), slice(None), slice(None), slice(r1 - Ro, r1 + 8 + Ro), slice(c1 - Ro, c1 + 8 + Ro))
+    a = old(x[small], region=(region[0], slice(Ro, Ro + 8), slice(Ro, Ro + 8)))
+    b = new(x[crop], region=inner, stats=stats[crop[:2] + crop[3:]])
+    tol = 1e-5 if box else 1e-10  # the pooled features are computed in single precision
+    assert torch.allclose(a[0], b[0], atol=tol) and torch.allclose(a[1], b[1], atol=tol)
 
 
 def test_training_with_the_encoder(tmp_path, capsys):

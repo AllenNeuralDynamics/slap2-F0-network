@@ -71,7 +71,9 @@ space the encoder reads the maps within ``STATS_REACH`` (3) px of a pixel
 (three 3 x 3 layers), and a branch mixes its modulated features over its
 own reach, so an output depends on maps up to the two together:
 ``ModelConfig.spatial_reach``, the halo a window carries, includes the
-encoder's reach.
+encoder's reach, rounded up to a whole number of half-resolution cells
+(``ModelConfig.stats_halo``), so that the cells group the same pixels as in
+a window without the encoder.
 
 Outputs, in units of the trial scale (see ``io.TrialFile.scale``):
     mu      baseline = base * exp(correction), where base = mean image +
@@ -218,7 +220,7 @@ class ModelConfig:
         carry around its output region; the pooled features use whatever the
         window holds. With the statistics encoder the features that a branch
         mixes over its reach are modulated by contexts that read the maps
-        ``STATS_REACH`` px further, so that much is added: an output then
+        ``STATS_REACH`` px further, so ``stats_halo`` is added: an output then
         does not depend on the window's border."""
         if self.spatial_kernel == 1:
             reach = 0
@@ -230,7 +232,21 @@ class ModelConfig:
                 reach += k * s[min(i, len(s) - 1)] * (1 if i < self.full_res_blocks else self.spatial_factor)
             reach += self.spatial_factor - 1
         reach = max(reach, self.hp_reach) if self.box else reach
-        return reach + (STATS_REACH if self.stats_width else 0)
+        return reach + self.stats_halo
+
+    @property
+    def stats_halo(self) -> int:
+        """Pixels that the statistics encoder adds to the halo: its reach,
+        rounded up to a multiple of the branches' downsampling (the slab
+        branches' ``spatial_factor``, the half-plane branches' 2). The
+        half-resolution cells start at the window's corner, so only a halo
+        that grows by whole cells leaves them on the same pixels: a
+        checkpoint without the encoder then gives the same outputs in the
+        wider window. 0 without the encoder."""
+        if not self.stats_width:
+            return 0
+        cell = math.lcm(self.spatial_factor, 2 if self.box else 1)
+        return -(-STATS_REACH // cell) * cell
 
     @property
     def n_pool(self) -> int:
