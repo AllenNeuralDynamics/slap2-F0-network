@@ -219,6 +219,22 @@ def test_find_templates(tmp_path):
     tpl, report = find_templates(both, [reg])
     assert tpl[str(two)][2] is None and tpl[str(fn)][2] is not None
     assert len(report) == 1 and "path 2: no event statistics" in report[0]
+    # a layout file without any measured pulses gives no photon model: no template, and the reason
+    kept = lay.read_bytes()
+    with h5py.File(lay, "r+") as f:
+        for name in list(f["photon"]):
+            f["photon"][name][...] = 0
+        for name, bins in (("height_single", 64), ("height_split", 64), ("split_fraction", 20)):
+            if name not in f["photon"]:  # the histograms of a layout file, empty as well
+                f["photon"].create_dataset(name, data=np.zeros((1, bins)))
+    tpl, report = find_templates(found, [reg])
+    assert not tpl and len(report) == 1
+    assert "no photon model in E1T1DMD1_F0LAYOUT.h5, channel 1 (no pulses were measured)" in report[0]
+    with pytest.raises(ValueError, match="template .*E1T1DMD1_F0LAYOUT.h5: no pulses were measured"):
+        VirtualWindowDataset([(str(lay), str(stats))], WindowConfig(out_frames=16, out_px=4, t_reach=2, s_reach=1),
+                             length=3, seed=1, per_trial=3, flip="none")[0]
+    lay.write_bytes(kept)
+    assert find_templates(found, [reg])[0][str(fn)][0] == str(lay)
     # layout files elsewhere: a second copy leaves the choice open unless one is beside the statistics file
     lay_root.mkdir()
     other = lay_root / lay.name
