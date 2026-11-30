@@ -1,0 +1,137 @@
+"""The injection-invariance tool on a synthetic recording and its copy with injected events, registered a
+fraction of a pixel apart: the leak, the following, the noise ratios, the bias and the controls are recovered."""
+
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import h5py
+import numpy as np
+import pytest
+
+ROWS, COLS, T, HZ = 64, 80, 640, 80.0
+SIGMA = 1.33
+LEAK, FOLLOW, LOW = 0.2, 0.1, 0.03  # of the injected mean, of its time course; the baseline is 3% low
+
+
+def load_tool():
+    tools = Path(__file__).resolve().parents[2] / "tools"
+    if str(tools) not in sys.path:
+        sys.path.insert(0, str(tools))
+    spec = importlib.util.spec_from_file_location("injection_invariance", tools / "injection_invariance.py")
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    return tool
+
+
+def tissue(rr, cc):
+    """A smooth image (structures of 2-4 px), defined at any position."""
+    rng = np.random.default_rng(1)
+    out = np.full(np.broadcast(rr, cc).shape, 20.0)
+    for _ in range(70):
+        r0, c0, s, a = rng.uniform(0, ROWS), rng.uniform(0, COLS), rng.uniform(2.0, 4.0), rng.uniform(5, 25)
+        out = out + a * np.exp(-((rr - r0) ** 2 + (cc - c0) ** 2) / (2 * s * s))
+    return out
+
+
+def make(tmp_path, shift, kappa=0.0, name="m", seed=0):
+    """The original and the copy (grid shifted by ``shift``), a model's baselines and noise SDs, the truth."""
+    rng = np.random.default_rng(seed)
+    rr, cc = np.mgrid[0:ROWS, 0:COLS].astype(float)
+    pos_o = np.array([[16.3, 18.6], [16.8, 58.2], [46.1, 20.4], [47.4, 60.9], [31.2, 39.5], [30.7, 8.1]])
+    pos_c = pos_o + np.asarray(shift, float)
+    t = np.arange(T)
+    drift = 1 + 0.03 * np.sin(t / 90.0)
+    courses = np.zeros((len(pos_o), T))
+    for k in range(len(pos_o)):
+        for onset in rng.integers(170, T - 180, 6):
+            courses[k, onset:] += rng.uniform(4, 12) * np.exp(-(t[onset:] - onset) / 20.0)
+    base_o = tissue(rr, cc)[None] * drift[:, None, None]
+    base_c = tissue(rr - shift[0], cc - shift[1])[None] * drift[:, None, None]
+    inj = np.zeros((T, ROWS, COLS))
+    for k, p in enumerate(pos_c):
+        inj += courses[k][:, None, None] * np.exp(-((rr - p[0]) ** 2 + (cc - p[1]) ** 2) / (2 * SIGMA ** 2))[None]
+    movies = {"orig": base_o + 0.05 * rng.standard_normal(base_o.shape),
+              "copy": base_c + inj + 0.05 * rng.standard_normal(base_c.shape)}
+    mean_inj = inj[160:T - 160].mean(0)
+    baselines = {"orig": (1 - LOW) * base_o, "copy": (1 - LOW) * base_c + LEAK * mean_inj + FOLLOW * (inj - mean_inj)}
+    variances = {"orig": 0.5 * base_o, "copy": 0.5 * (base_c + kappa * inj)}
+    inj_dir = tmp_path / "inj"
+    for ds in ("orig", "copy"):
+        moco = inj_dir / ds / "motion_correction"
+        moco.mkdir(parents=True, exist_ok=True)
+        with h5py.File(moco / "E1T1DMD1_ALIGNMENTDATA.h5", "w") as f:
+            f["numChannels"] = np.array([[1.0]])
+            f["alignHz"] = np.array([[HZ]])
+            f["recNegErr"] = (-0.5 + 0.001 * rng.standard_normal(T))[None]
+        with h5py.File(moco / "E1T1DMD1_REGISTERED_DOWNSAMPLED-80Hz.h5", "w") as f:
+            f["data"] = movies[ds].transpose(0, 2, 1).astype(np.float32)  # pages (cols, rows)
+        root = tmp_path / name / ds
+        root.mkdir(parents=True, exist_ok=True)
+        with h5py.File(root / "E1T1DMD1_BASELINE-80Hz.h5", "w") as f:
+            f["baseline"] = baselines[ds].transpose(0, 2, 1).astype(np.float32)
+            f["sd"] = np.sqrt(variances[ds]).transpose(0, 2, 1).astype(np.float32)
+    with h5py.File(inj_dir / "copy" / "injection_truth.h5", "w") as f:
+        f.attrs["settings"] = json.dumps({"sigma_px": SIGMA})
+        g = f.create_group("path1")
+        g["trials"] = np.array([1])
+        d = g.create_group("trials_detail/T1")
+        d["positions_rc"] = pos_o
+        d["positions_copy_rc"] = pos_c
+        d["copy_shift_rc"] = np.asarray(shift, float)
+    return inj_dir, tmp_path / name, float((inj[160:T - 160]).mean() / base_o.mean())
+
+
+@pytest.mark.parametrize("shift", [(0.0, 0.0), (0.4, -0.7), (-1.3, 1.0)])
+def test_scores_are_recovered_on_shifted_grids(tmp_path, shift):
+    tool = load_tool()
+    inj_dir, root, _ = make(tmp_path, shift)
+    out = tool.run([("m", root)], inj_dir, "copy", "orig", truth=True, dmds=(1,), log=lambda *a: None)
+    got = out["models"]["m"]["pooled"]
+    assert got["sources"] == 6 and got["controls"] >= 8
+    assert out["copy_shift_rc"]["E1T1DMD1"] == list(map(float, shift))
+    assert abs(got["leak"] - LEAK) < 0.03 and abs(got["following"] - FOLLOW) < 0.01
+    lo, hi = out["models"]["m"]["interval"]["leak"]
+    assert lo < got["leak"] < hi and hi - lo < 0.2
+    # nothing is injected at the controls: what is left there is the difference of the two grids and the noise
+    assert abs(got["control injected %"]) < 0.1 and abs(got["control baseline change %"]) < 0.1
+    # the original's baseline is 3% low everywhere; the copy's is higher at the sources by the leak
+    assert abs(got["bias at sources, original %"] - 100 * LOW) < 0.1
+    assert abs(got["bias at controls, original %"] - 100 * LOW) < 0.1
+    assert abs(got["bias at controls, copy %"] - 100 * LOW) < 0.15
+    assert abs(got["bias at sources, copy %"] - (100 * LOW - LEAK * got["injected %"])) < 0.15
+    assert 1 < got["injected %"] < 20
+    # a noise estimate that does not see the events: the same in event frames and quiet frames
+    assert abs(got["noise, event frames"] - 1) < 0.01 and abs(got["noise, quiet frames"] - 1) < 0.01
+    assert got["noise, event frames, photons"] > 1.05
+    assert set(out["models"]["m"]["trials"]) == {"E1T1DMD1"}
+    tool.report(out, log=lambda *a: None)
+
+
+def test_noise_that_follows_the_events_and_refusals(tmp_path):
+    """A variance that grows with the injected photons reads as the photons' ratio in the event frames; a
+    trial without its baseline files is left out; sources whose window leaves the grid are dropped."""
+    tool = load_tool()
+    inj_dir, root, _ = make(tmp_path, (0.4, -0.7), kappa=1.0)
+    out = tool.run([("m", root)], inj_dir, "copy", "orig", dmds=(1,), log=lambda *a: None)
+    got = out["models"]["m"]["pooled"]
+    assert abs(got["noise, event frames"] - got["noise, event frames, photons"]) < 0.01
+    assert got["noise, event frames"] > 1.05 and abs(got["noise, quiet frames"] - 1) < 0.02
+    assert "bias at sources, original %" not in got  # only with truth
+    # the cache gives the same numbers
+    again = tool.run([("m", root)], inj_dir, "copy", "orig", dmds=(1,), cache=tmp_path / "cache", log=lambda *a: None)
+    third = tool.run([("m", root)], inj_dir, "copy", "orig", dmds=(1,), cache=tmp_path / "cache", log=lambda *a: None)
+    assert len(list((tmp_path / "cache").glob("*.npy"))) == 2
+    assert again["models"]["m"]["pooled"] == third["models"]["m"]["pooled"] == got
+    # a model without baseline files for the trial: nothing scored, and said
+    said = []
+    none = tool.run([("x", tmp_path / "nowhere")], inj_dir, "copy", "orig", dmds=(1,), log=said.append)
+    assert not none["models"] and "no baseline file" in said[0]
+    # windows: off the grid, None; weights sum to 1 and centre on the position
+    assert tool.window((2.0, 20.0), SIGMA, (COLS, ROWS)) is None
+    idx, w = tool.window((20.3, 30.6), SIGMA, (COLS, ROWS))
+    r, c = idx % ROWS, idx // ROWS
+    assert abs(w.sum() - 1) < 1e-12 and abs((w * r).sum() - 20.3) < 0.01 and abs((w * c).sum() - 30.6) < 0.01
+    ctl, of = tool.controls(np.array([[20.0, 20.0], [20.0, 32.0]]))
+    assert len(ctl) == 6 and sorted(of.tolist()) == [0, 0, 0, 1, 1, 1]  # the two between the sources are too near

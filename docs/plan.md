@@ -3333,3 +3333,32 @@ A checkpoint with the statistics encoder needs its windows' maps wherever it run
 | + `--pool_to_arms` | 84 | 2.98 GB | 1.67 |
 
 The encoder's halo makes this window 22% larger in area, and that is most of its cost: beyond the area the encoder adds 3% memory and 10% time, the other three options together 3% memory and 6% time. Scaled to the training window (96 -> 104 px a side, 17% more area), every option together comes to about 21 GB of the 44.4 GB card and about 1.36 times the deep model's step time (9.8 h for a run that took 7.2 h); the encoder alone to about 1.29 times. The loader's virtual renders grow with the window as well. Not yet measured at the training window itself.
+
+## Next version, evaluation: injection invariance and calibration on quiet samples (2026-11-29)
+
+Two tools for the indirect tests on held-out mice. Neither needs the true baseline, so both run on sensor recordings; on a GFP control the first also gives the ground-truth scores.
+
+### `tools/injection_invariance.py`
+
+A recording and its copy with injected events (GIAnT-Python's injection tool, with `injection compare` run): a baseline that is right does not move when events are added, and a noise estimate that is the variance without events does not either.
+
+- **Windows on each grid.** The copy's registration re-anchors by up to about a pixel, so pixel-by-pixel differences work only on trials where the two registrations coincide (`tools/gfp_check.py` refuses the others). Here the movie, the baseline and the predicted variance are averaged over a Gaussian window (the injected footprint's width, 1.33 px) centred on each source's position on each registration's own grid, from the truth file; nothing is resampled.
+- **Scores.** *Leak*: the baseline's change over the injected activity, summed over sources (0 = none; negative = the baseline of the copy is lower). *Following*: the within-source slope of the baseline's change on the injected activity, 8-frame means. *Noise*: the copy's predicted variance over the original's in the frames with events and in quiet frames, beside what a variance that grows with the events' photons would give (files with `sd`). *Controls*: the same windows 12 px from the sources, where nothing is injected: what the two registrations' difference and the noise leave. With `--truth` (a recording without activity) both baselines against the original movie, at the sources and at the controls. 95% bootstrap intervals over sources.
+- **Checked on a synthetic recording** with grids shifted by (0.4, -0.7) and (-1.3, 1.0) px: a leak of 0.20, a following of 0.10, a baseline 3% low and both kinds of noise estimate are recovered (leak within 0.03, following within 0.01).
+
+**GFP 847983, all five trials, both paths** (546 source-trials, 4.7% injected; baselines of 2026-11-26):
+
+| | s6_ft | s4_deep2 | s4_ctrl |
+|---|---|---|---|
+| leak | -0.107 [-0.141, -0.071] | -0.319 [-0.359, -0.276] | -0.325 [-0.366, -0.282] |
+| following | +0.004 | +0.003 | +0.003 |
+| baseline below the truth at the sources, original / copy | 2.2% / 2.8% | 2.8% / 4.3% | 2.9% / 4.5% |
+| baseline below the truth at the controls, original / copy | 2.5% / 2.5% | 3.0% / 3.0% | 3.1% / 3.1% |
+
+- These agree with the single-trial check of 2026-11-26 (all models 2-4% low; the baseline of the copy lower by 11-33% of the injected activity, not higher).
+- **Held-out trials 4 and 5 alone** (218 source-trials): s6_ft leak -0.096 [-0.147, -0.040], baseline 2.2% low at the sources and 2.5% at the controls. These are the trials a network trained on trials 1-3 and 6-7 is scored on.
+- **The grid shift.** On the seven trial-paths whose registrations coincide the controls show 0.00-0.04% of the baseline as injected; on the three shifted by 1.1-1.4 px, 0.10-0.19%, against 4-6% injected at the sources. The leak of a shifted trial-path is therefore good to about 0.03; pooled over trial-paths the control residual is 0.02%.
+
+### `tools/quiet_calibration.py`
+
+From `slap2-f0 predict --sd` outputs and the exports' activity masks: outside the mask the movie is the baseline plus noise, so the mean of movie - baseline should be zero and its mean square the predicted variance. The tool reports the bias (% of the movie), the mean and variance of (movie - baseline) / predicted SD, and the ratio of squared residual to predicted variance, by pixel class (footprint support in its quiet frames, labeled pixels outside footprints, background), by brightness (photons per frame: mean image / gain) and by the time since the pixel was last masked. A bias that grows towards the masked events points to tails that the mask does not cover or to a baseline that follows the events. GFP recordings with injected events are scored on movie - activity with every sample quiet. `slap2-f0 evaluate --activity_mask` gives the per-class scores on evaluation windows; this tool adds the splits and works on whole trials.
