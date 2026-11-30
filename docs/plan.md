@@ -3136,4 +3136,15 @@ Dim pixels without a brighter neighbour are at 0.99-1.00; those beside a pixel t
 
 **Cost** (one CPU process, 19 million samples, 2 242 frames of 96 x 96 px): a whole trial with three baseline images and 25 sources renders in 9.5 s. Parts: sampling the baseline 2.5 s (1.2 s for one image), each of the four frame formations 1.2 s, each draw 0.7 s, a source 0.04 s. A training window is a part of it.
 
-**Not yet there.** Events drawn from the exports' event statistics and the synchronous-activity kind; the maps of a virtual trial with registration's definitions; the loader. A run's first sample gets nothing from the sample before it (in recordings the unrecorded sample before a run passes parts of its events on), so the first pixel of each scanned run is up to a quarter dimmer than its tissue.
+**Not yet there** (the events are in the next section). The maps of a virtual trial with registration's definitions; the loader. A run's first sample gets nothing from the sample before it (in recordings the unrecorded sample before a run passes parts of its events on), so the first pixel of each scanned run is up to a quarter dimmer than its tissue.
+
+## Raw-sample simulation: sources and events from a recording's statistics (2026-11-29)
+
+`virtual.draw_sources` draws the activity of a virtual trial from one path of GIAnT-Python's `event_statistics.json` (`giant export-f0 --event-stats`; `EventStats`).
+
+- **How many and where.** The statistics give the sources per labeled pixel (sources of the path over the labeled pixels in `export_summary.json`; labeled as the exporter marks it, the 3 x 3 median of the mean image above 3 x its 25th percentile). A virtual trial gets a Poisson number at that density times a factor per trial, placed on the labeled tissue with a probability proportional to its brightness (`EventConfig.brightness_power`; 0 places them anywhere on it alike). The statistics do not say where sources sit relative to brightness; this is a guess for the matching test to check.
+- **What each does.** Each source takes the footprint width, event rate and event sizes of one of the recording's sources, picked at random. Its footprint is a Gaussian of that width; its events are a Poisson process at that rate (times a factor per trial), with sizes drawn from that source's quantiles (interpolated in the logarithm, tails continued) and the kinetics of `event_course` with SILo's decay. A size is a dF/F: an event of size d adds, at its peak, d times the tissue's brightness at the source's centre.
+- **Synchronous trials** (`sync_prob`): shared onsets as a Poisson process of their own; at each a share of the sources has an event within a few milliseconds. This is the activity that a baseline estimate from neighbouring pixels of the same frame cannot tell from a change of the baseline.
+- The statistics describe events above SILo's detection limit (6 noise SDs); smaller events are not drawn.
+
+With the statistics of 847983 with injected events (63 sources, 0.0073 per labeled pixel, median rate 4.1 Hz, median dF/F 0.61) on the GFP window above: 74 sources and 12 800 events in one trial, activity above a tenth of the median baseline in 5% of the pixel-frames; drawing the sources takes 0.5 s, the scene and the render 14 s.
