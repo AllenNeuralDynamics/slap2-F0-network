@@ -3503,7 +3503,7 @@ An injection that stops because a source it placed cannot be calibrated (no data
 
 ## S7: masked fine-tuning on the re-extraction's exports; s7_ft is locked in (2026-11-30)
 
-**In short.** S7 is S6's recipe on the re-extraction's exports, with real windows fine-tuned on the movie and the loss zeroed during activity (`--activity_mask`, #36). On the GFP control with injected events, s7_ft beats s6_ft on every bias and error measure. Its baseline is closer to the truth without activity (1.75% below instead of 2.29%) and at the injected sources (0.61% instead of 3.02%). One change goes the other way: at active sources the baseline now rises by 17% of the mean injected activity, where s6_ft removed 112%. The user locked in s7_ft on 2026-11-30.
+**In short.** S7 is S6's recipe on the re-extraction's exports, with real windows fine-tuned on the movie and the loss zeroed during activity (`--activity_mask`, #36). On the GFP control with injected events, s7_ft beats s6_ft on every bias and error measure. Its baseline is closer to the truth without activity (1.75% below instead of 2.29%) and at the injected sources (0.61% instead of 3.02%). One change goes the other way: at active sources the baseline now rises by 17% of the mean injected activity, where s6_ft's fell by 12% of it (so that 112% of the injected activity was removed). The user locked in s7_ft on 2026-11-30.
 
 **What the run was trained on.**
 
