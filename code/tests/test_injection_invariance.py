@@ -128,6 +128,34 @@ def test_noise_that_follows_the_events_and_refusals(tmp_path):
     said = []
     none = tool.run([("x", tmp_path / "nowhere")], inj_dir, "copy", "orig", dmds=(1,), log=said.append)
     assert not none["models"] and "no baseline file" in said[0]
+    # the noise SD in some files only: the trial-paths are pooled without the noise sums; a model with the SD
+    # listed after one without still gets its noise rows in the report
+    with h5py.File(inj_dir / "copy" / "injection_truth.h5", "r+") as f:
+        f.copy("path1", "path2")
+    for ds in ("orig", "copy"):
+        moco = inj_dir / ds / "motion_correction"
+        for kind in ("ALIGNMENTDATA", "REGISTERED_DOWNSAMPLED-80Hz"):
+            (moco / f"E1T1DMD2_{kind}.h5").write_bytes((moco / f"E1T1DMD1_{kind}.h5").read_bytes())
+        for name in ("m", "bare"):
+            (tmp_path / name / ds).mkdir(parents=True, exist_ok=True)
+            for dmd in (1, 2):
+                src = root / ds / "E1T1DMD1_BASELINE-80Hz.h5"
+                dst = tmp_path / name / ds / f"E1T1DMD{dmd}_BASELINE-80Hz.h5"
+                if src != dst:
+                    dst.write_bytes(src.read_bytes())
+                if name == "bare" or dmd == 2:
+                    with h5py.File(dst, "r+") as f:
+                        del f["sd"]
+    mixed = tool.run([("bare", tmp_path / "bare"), ("m", root)], inj_dir, "copy", "orig", log=lambda *a: None)
+    assert "noise, event frames" in mixed["models"]["m"]["trials"]["E1T1DMD1"]
+    assert "noise, event frames" not in mixed["models"]["m"]["trials"]["E1T1DMD2"]
+    pooled = mixed["models"]["m"]["pooled"]
+    assert "noise, event frames" not in pooled and pooled["sources"] == 12 and abs(pooled["leak"] - LEAK) < 0.03
+    one = tool.run([("bare", tmp_path / "bare"), ("m", root)], inj_dir, "copy", "orig", dmds=(1,), log=lambda *a: None)
+    lines = []
+    tool.report(one, log=lines.append)
+    row = next(ln for ln in lines if ln.startswith("noise, event frames "))
+    assert row.split()[-2] == "-" and float(row.split()[-1]) > 1.05  # no value for the model without the SD
     # windows: off the grid, None; weights sum to 1 and centre on the position
     assert tool.window((2.0, 20.0), SIGMA, (COLS, ROWS)) is None
     idx, w = tool.window((20.3, 30.6), SIGMA, (COLS, ROWS))

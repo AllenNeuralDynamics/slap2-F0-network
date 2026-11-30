@@ -277,7 +277,9 @@ def bootstrap(src: dict, n: int = 1000, seed: int = 0) -> dict:
 
 
 def pool(parts: list) -> dict:
-    keys = [k for k in parts[0] if k != "used"]
+    """The per-window sums of several trial-paths, one after the other. Only the sums that every part has: a
+    model whose files hold the noise SD for some trials only is pooled without the noise sums."""
+    keys = [k for k in parts[0] if k != "used" and all(k in p for p in parts)]
     return {k: np.concatenate([p[k] for p in parts]) for k in keys}
 
 
@@ -334,8 +336,7 @@ def run(models: list, inj: Path, copy: str, orig: str, trials=None, epoch: str =
         if not res[name]["src"]:
             continue
         src, ctl = pool(res[name]["src"]), pool(res[name]["ctl"])
-        keys = set(src)  # a model with the noise SD in some files only: the common sums
-        out["models"][name] = {"pooled": scores({k: src[k] for k in keys}, ctl, truth), "interval": bootstrap(src),
+        out["models"][name] = {"pooled": scores(src, ctl, truth), "interval": bootstrap(src),
                                "trials": res[name]["parts"]}
     return out
 
@@ -345,7 +346,9 @@ def report(out: dict, log=print) -> None:
     if not names:
         log("nothing scored")
         return
-    keys = list(out["models"][names[0]]["pooled"])
+    # every score that some model has, in the order of first appearance (a model without the noise SD has no
+    # noise rows of its own)
+    keys = list(dict.fromkeys(k for n in names for k in out["models"][n]["pooled"]))
     log(f"\n{out['copy']} against {out['orig']}, pooled over {len(out['models'][names[0]]['trials'])} trial-paths")
     log(f"{'':34s}" + "".join(f"{n:>26s}" for n in names))
     for k in keys:
@@ -353,7 +356,7 @@ def report(out: dict, log=print) -> None:
         for n in names:
             v = out["models"][n]["pooled"].get(k, float("nan"))
             ci = out["models"][n]["interval"].get(k)
-            cell = f"{v:.0f}" if k in ("sources", "controls") else f"{v:+.3f}"
+            cell = f"{v:.0f}" if k in ("sources", "controls") else ("-" if v != v else f"{v:+.3f}")
             cells.append((cell + (f" [{ci[0]:+.3f}, {ci[1]:+.3f}]" if ci else "")).rjust(26))
         log(f"{k:34s}" + "".join(cells))
 
