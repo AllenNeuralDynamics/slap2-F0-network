@@ -250,7 +250,7 @@ def predict_trial(model: SlabBlindSpotNet, wcfg: WindowConfig, tr: TrialFile, st
     if getattr(tr, "subpixel", None) is not None:
         sub_p[pt0:pt0 + T] = tr.subpixel
     use_fvf = bool(getattr(model.cfg, "frame_varfac", False))
-    has_3d_vf = bool(getattr(tr, "has_frame_varfac", False))
+    has_3d_vf = use_fvf and bool(getattr(tr, "has_frame_varfac", False))
     for r0, cs in tile_origins(index >= 0, op):  # one band of rows at a time: each compressed chunk is read about twice
         band = np.full((T + pt0 + pt1, ns, C + pc0 + pc1), np.nan, np.float32)
         rs, re = max(r0 - sR, 0), min(r0 - sR + ns, R)
@@ -260,16 +260,12 @@ def predict_trial(model: SlabBlindSpotNet, wcfg: WindowConfig, tr: TrialFile, st
         band[pt0:pt0 + T, rs - (r0 - sR): re - (r0 - sR), pc0:pc0 + C] = m
         del m
         vf_band = None
-        if use_fvf:
+        if has_3d_vf:
             vf_band = np.zeros((T + pt0 + pt1, ns, C + pc0 + pc1), np.float32)
-            if has_3d_vf:
-                v_raw = tr._f["varfac"][:, rs:re, :].astype(np.float32) / np.float32(tr.varfac_ref)
-                v_raw = np.nan_to_num(v_raw, nan=0.0, posinf=0.0, neginf=0.0)
-                v_raw[:, ~tr.valid[rs:re]] = 0.0
-                v_raw[tr.discard] = 0.0
-            else:
-                v2 = np.where(tr.valid[rs:re], np.nan_to_num(tr.varfac[rs:re]), 0.0).astype(np.float32)
-                v_raw = np.where(tr.discard[:, None, None], np.float32(0.0), v2[None])
+            v_raw = tr._f["varfac"][:, rs:re, :].astype(np.float32) / np.float32(tr.varfac_ref)
+            v_raw = np.nan_to_num(v_raw, nan=0.0, posinf=0.0, neginf=0.0)
+            v_raw[:, ~tr.valid[rs:re]] = 0.0
+            v_raw[tr.discard] = 0.0
             vf_band[pt0:pt0 + T, rs - (r0 - sR): re - (r0 - sR), pc0:pc0 + C] = v_raw
             del v_raw
         sp = lambda a, c0: a[r0:r0 + ns, c0:c0 + ns]  # noqa: E731
@@ -296,7 +292,7 @@ def predict_trial(model: SlabBlindSpotNet, wcfg: WindowConfig, tr: TrialFile, st
                 x = make_inputs(torch.from_numpy(movie).to(device), mean_t,
                                 torch.from_numpy(vf_np).to(device), scale,
                                 torch.from_numpy(np.stack([sp(var_p, c0) for *_, c0 in chunk])).to(device), gain,
-                                varfac_norm=model.cfg.varfac_norm)
+                                varfac_norm=model.cfg.varfac_norm, frame_varfac=use_fvf)
                 del movie, vf_np
                 region = (slice(tR, tR + nf), slice(sR, sR + op), slice(sR, sR + op))
                 with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):

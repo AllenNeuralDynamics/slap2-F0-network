@@ -1090,7 +1090,7 @@ def config_from_dict(d: dict) -> ModelConfig:
 
 def make_inputs(movie: torch.Tensor, mean_image: torch.Tensor, varfac: torch.Tensor, scale: torch.Tensor,
                 var_map: torch.Tensor | None = None, gain: torch.Tensor | None = None,
-                varfac_norm: str = "trial") -> torch.Tensor:
+                varfac_norm: str = "trial", frame_varfac: bool = False) -> torch.Tensor:
     """Network inputs from a batch of windows.
 
     movie (B, T, H, W) in counts with NaN where there is no data; mean_image,
@@ -1126,7 +1126,9 @@ def make_inputs(movie: torch.Tensor, mean_image: torch.Tensor, varfac: torch.Ten
         g = torch.full((B,), 10.0, device=movie.device) if gain is None else gain
         ratio = var_map / (g.view(-1, 1, 1) * mean_image.clamp_min(1e-3))
         vr = torch.nan_to_num(torch.log(ratio.clamp_min(1e-3)), nan=0.0).clamp(-3, 5)
-    vf4 = torch.where(valid, vf, torch.zeros_like(vf)) if vf.ndim == 4 else vf.unsqueeze(1).expand(-1, T, -1, -1)
+    vf4 = vf if vf.ndim == 4 else vf.unsqueeze(1).expand(-1, T, -1, -1)
+    if vf.ndim == 4 or frame_varfac:
+        vf4 = torch.where(valid, vf4, torch.zeros_like(vf4))
     return torch.stack([m, valid.float(), mi.unsqueeze(1).expand(-1, T, -1, -1), vf4,
                         vr.unsqueeze(1).expand(-1, T, -1, -1)], 1)
 

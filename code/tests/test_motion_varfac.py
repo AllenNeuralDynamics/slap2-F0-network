@@ -16,8 +16,9 @@ from slap2_f0.registered import movie_stats
 from slap2_f0.stream import StreamPredictor
 from slap2_f0.train import load_compatible
 from slap2_f0.trialmaps import SVD_MAPS, gains_at, shared_modes_from_bins, svd_geometry_from_engine, trial_maps
-from slap2_f0.virtual import SceneConfig, draw_scene, render
-from test_virtualdata import write_files
+from slap2_f0.virtual import EventConfig, SceneConfig, draw_scene, render
+from slap2_f0.virtualdata import VirtualTemplate, VirtualWindowDataset, virtual_trial
+from test_virtualdata import events_record, write_files
 
 
 @pytest.mark.filterwarnings("ignore:Mean of empty slice")
@@ -225,3 +226,82 @@ def test_frame_varfac_and_subpixel_blindspot_warmstart_and_stream_parity(tmp_pat
             mu_s2, var_s2 = sp.predict(tr2, st, rows, cols, maps=reg_maps)
             np.testing.assert_allclose(mu_s2, mu_ref2, rtol=1e-5, atol=1e-5)
             np.testing.assert_allclose(var_s2, var_ref2, rtol=1e-5, atol=1e-5)
+        # Also verify direct window parity against TrialFile.read(..., frame_varfac=True) across trial edge + discard
+        tR, sR, op = wcfg.t_reach, wcfg.s_reach, wcfg.out_px
+        ns = op + 2 * sR
+        p_win = tr2.read(-tR, 24 + 2 * tR, -sR, ns, -sR, ns, frame_varfac=True)
+        sc_t = torch.tensor([float(tr2.scale)])
+        gn_t = torch.tensor([float(st["gain"])])
+        from slap2_f0.data import _crop as _crop2d
+        from slap2_f0.model import make_stats_from_maps
+        vm_win = np.where(np.isfinite(p_win.mean_image), _crop2d(st["var_movie"], -sR, ns, -sR, ns), np.nan)
+        x_win = make_inputs(torch.from_numpy(p_win.movie[None]), torch.from_numpy(p_win.mean_image[None]),
+                            torch.from_numpy(p_win.varfac[None]), sc_t, torch.from_numpy(vm_win[None]), gn_t,
+                            varfac_norm="trial", frame_varfac=True)
+        mp_win = {k: torch.from_numpy(np.where(np.isfinite(p_win.mean_image),
+                                               _crop2d(reg_maps[k], -sR, ns, -sR, ns), np.nan)[None])
+                  for k in grown_cfg.needed_maps()}
+        st_win = make_stats_from_maps(torch.from_numpy(p_win.mean_image[None]), sc_t, gn_t, mp_win, grown_cfg)
+        with torch.no_grad():
+            mu_w, var_w = m_grown(x_win, sc_t, gn_t, (slice(tR, tR + 24), slice(sR, sR + op), slice(sR, sR + op)),
+                                  stats=st_win, subpixel=torch.from_numpy(p_win.subpixel[None]))
+        mu_tile = mu_w[0].numpy() * float(tr2.scale)
+        var_tile = var_w[0].numpy() * (float(tr2.scale) ** 2)
+        in_tile = (rows < op) & (cols < op)
+        np.testing.assert_allclose(mu_ref2[:24, in_tile], mu_tile[:, rows[in_tile], cols[in_tile]], rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(var_ref2[:24, in_tile], var_tile[:, rows[in_tile], cols[in_tile]],
+                                   rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.filterwarnings("ignore:Mean of empty slice")
+def test_virtual_window_dataset_frame_varfac_and_subpixel_padded_flipped(tmp_path):
+    """VirtualWindowDataset with frame_varfac=True and subpixel_features=True
+    aligns 3-D varfac with movie finite mask across out-of-bounds spatial
+    padding, trial-edge frame padding, and row/column flips, and preserves
+    exact per-frame subpixel blur timing."""
+    lay_path, st_path = write_files(tmp_path, seed=21, stem="E1T1DMD1")[:2]
+    tp = VirtualTemplate.load(lay_path, st_path)
+    # Direct out-of-bounds cropped/padded virtual_trial check
+    vt = virtual_trial(tp, (-4, 12, -3, 14), SceneConfig(), EventConfig(), np.random.default_rng(7),
+                       frame_varfac=True)
+    assert vt["frame_varfac"].shape == vt["movie"].shape
+    # Padded spatial margins (:4 rows, :3 cols) must be NaN in movie and 0 in frame_varfac
+    assert np.isnan(vt["movie"][:, :4, :]).all() and (vt["frame_varfac"][:, :4, :] == 0).all()
+    assert np.isnan(vt["movie"][:, :, :3]).all() and (vt["frame_varfac"][:, :, :3] == 0).all()
+    np.testing.assert_array_equal(vt["frame_varfac"] > 0, np.isfinite(vt["movie"]))
+
+    # Dataset-level test with edge_frac=1.0 (temporal padding) and flip="both" (row & col flips)
+    wcfg = WindowConfig(out_frames=32, out_px=12, t_reach=10, s_reach=6, min_valid_fraction=0.05,
+                        edge_frac=1.0, edge_frames=16, frame_varfac=True, subpixel_features=True)
+    ds = VirtualWindowDataset([(lay_path, st_path, events_record())], wcfg, length=8, seed=9, per_trial=2,
+                              flip="both")
+    eng_full = FrameEngine(tp.layout, (0, tp.mean.shape[0], 0, tp.mean.shape[1]), upstream=tp.model.reach)
+    ref_sub = subpixel_blur(eng_full.motion[:, 0], eng_full.motion[:, 1], ~eng_full.moved)
+    saw_temporal_pad = False
+    for idx in range(len(ds)):
+        item = ds[idx]
+        mov = item["movie"].numpy()
+        vf = item["varfac"].numpy()
+        sub = item["subpixel"].numpy()
+        assert vf.shape == mov.shape and sub.shape == (mov.shape[0], 2)
+        # After cropping, padding, and random row/col flips, varfac > 0 must match finite movie voxels everywhere
+        np.testing.assert_array_equal(vf > 0, np.isfinite(mov))
+        # Frames completely outside the trial have all-NaN movie and zero subpixel blur
+        frame_has_data = np.isfinite(mov).any(axis=(1, 2))
+        if not frame_has_data.all():
+            saw_temporal_pad = True
+            assert (sub[~frame_has_data] == 0.0).all()
+        # Verify in-bounds subpixel slice matches a contiguous slice of ref_sub (invariant to spatial flips)
+        valid_t = np.flatnonzero(frame_has_data)
+        if valid_t.size >= 8:
+            # Find matching start offset via exact t0 rng replay for VirtualWindowDataset
+            rng_item = np.random.default_rng((ds.seed, idx, 1))
+            _ = rng_item.random()  # c.edge_frac > 0 draw
+            e = int(rng_item.integers(-wcfg.edge_frames, wcfg.edge_frames + 1))
+            t0 = (e if rng_item.random() < 0.5 else tp.n_frames - wcfg.out_frames + e) - wcfg.t_reach
+            ts, te = max(t0, 0), min(t0 + mov.shape[0], tp.n_frames)
+            want_sub = np.zeros_like(sub)
+            if ts < te:
+                want_sub[ts - t0:te - t0] = ref_sub[ts:te]
+            np.testing.assert_allclose(sub, want_sub, atol=1e-6)
+    assert saw_temporal_pad

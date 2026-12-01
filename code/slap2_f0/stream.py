@@ -607,7 +607,8 @@ class StreamPredictor:
         vf_t = (t(self._vf_rect(self._fvf, f0, f1, r0, r1, c0, c1))
                 if self._fvf is not None and f0 is not None and f1 is not None else t(vf_p[sl]))
         return make_inputs(t(movie_np), t(mean_p[sl]), vf_t, scale, t(var_p[sl]), gain,
-                           varfac_norm=self.cfg.varfac_norm)
+                           varfac_norm=self.cfg.varfac_norm,
+                           frame_varfac=bool(getattr(self.cfg, "frame_varfac", False)))
 
     # ----------------------------------------------------------- predict
     @torch.no_grad()
@@ -642,15 +643,11 @@ class StreamPredictor:
             sub_np = np.zeros((T, 2), np.float32)
         self._sub_t = torch.from_numpy(np.ascontiguousarray(sub_np.T, dtype=np.float32)).to(dev)  # (2, T)
         self._fvf = None
-        if getattr(cfg, "frame_varfac", False):
-            if getattr(tr, "has_frame_varfac", False):
-                fvf = np.array(tr._f["varfac"][:], np.float32) / np.float32(tr.varfac_ref)
-                fvf = np.nan_to_num(fvf, nan=0.0, posinf=0.0, neginf=0.0)
-                fvf[:, ~self._valid] = 0.0
-                fvf[self._discard] = 0.0
-            else:
-                v2 = np.where(self._valid, np.nan_to_num(tr.varfac), 0.0).astype(np.float32)
-                fvf = np.where(self._discard[:, None, None], np.float32(0.0), v2[None])
+        if getattr(cfg, "frame_varfac", False) and getattr(tr, "has_frame_varfac", False):
+            fvf = np.array(tr._f["varfac"][:], np.float32) / np.float32(tr.varfac_ref)
+            fvf = np.nan_to_num(fvf, nan=0.0, posinf=0.0, neginf=0.0)
+            fvf[:, ~self._valid] = 0.0
+            fvf[self._discard] = 0.0
             self._fvf = fvf
         sR, op = w.s_reach, w.out_px
         index = np.full((R, C), -1, np.int64)
@@ -766,7 +763,8 @@ class StreamPredictor:
                     mp = [q[a0:a1, b0:b1] for q in rmaps]
                     vf_ = vf_[:, a0:a1, b0:b1] if rvf is not None else mp[1]
                 return make_inputs(mv_[None], mp[0][None], vf_[None], scale, mp[2][None], gain,
-                                   varfac_norm=cfg.varfac_norm)
+                                   varfac_norm=cfg.varfac_norm,
+                                   frame_varfac=bool(getattr(cfg, "frame_varfac", False)))
             w_ = win or rc
             return self._x(self._movie_rect(movie, f0, f1, *w_), maps, w_, pad, scale, gain, f0=f0, f1=f1)
 
@@ -981,11 +979,12 @@ class StreamPredictor:
                     tail.append(self._sub_t[:, out_t:t1, None].expand(-1, -1, k1 - k0))
                 fgb_k = (None if fuse_gb is None
                          else [(g_i[:, k0:k1], b_i[:, k0:k1]) for g_i, b_i in fuse_gb])
-                if self._fvf is not None:
+                if getattr(cfg, "frame_varfac", False):
                     mv_f = movie[out_t:t1, rr[k0:k1], cc[k0:k1]]
-                    vf_f = self._fvf[out_t:t1, rr[k0:k1], cc[k0:k1]]
-                    x_piece = make_inputs(tt(mv_f)[None, :, :, None], mi[:, k0:k1], tt(vf_f)[None, :, :, None],
-                                          scale, vm[:, k0:k1], gain, varfac_norm=cfg.varfac_norm)
+                    vf_f = (tt(self._fvf[out_t:t1, rr[k0:k1], cc[k0:k1]])[None, :, :, None]
+                            if self._fvf is not None else vf[:, k0:k1])
+                    x_piece = make_inputs(tt(mv_f)[None, :, :, None], mi[:, k0:k1], vf_f, scale, vm[:, k0:k1], gain,
+                                          varfac_norm=cfg.varfac_norm, frame_varfac=True)
                 else:
                     x_piece = xpx[:, :, :, k0:k1].expand(-1, -1, n, -1, -1)
                 with self._autocast():
@@ -1226,7 +1225,8 @@ class StreamPredictor:
             k1 = min(k0 + B, N)
             vf_k = t(fvf_span[:, k0:k1])[None, :, :, None] if fvf_span is not None else vf[:, k0:k1]
             x = make_inputs(t(mv[:, k0:k1])[None, :, :, None], mi[:, k0:k1], vf_k, scale, vm[:, k0:k1], gain,
-                            varfac_norm=cfg.varfac_norm)  # (1, 5, b - a, n_px, 1)
+                            varfac_norm=cfg.varfac_norm,
+                            frame_varfac=bool(getattr(cfg, "frame_varfac", False)))  # (1, 5, b - a, n_px, 1)
             wm, wv, nn_ = blind_window_stats(x[:, 0], x[:, 1], cfg.gap, cfg.window_reach)
             core = slice(span, span + n)
             edge = gates = None

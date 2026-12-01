@@ -540,7 +540,7 @@ def _forward(model, b, device, amp_dtype, region, aux=False):
     b = {k: v.to(device, non_blocking=True) for k, v in b.items()}
     cfg = getattr(model, "_orig_mod", model).cfg
     x = make_inputs(b["movie"], b["mean_image"], b["varfac"], b["scale"], b["var_map"], b["gain"],
-                    varfac_norm=cfg.varfac_norm)
+                    varfac_norm=cfg.varfac_norm, frame_varfac=bool(getattr(cfg, "frame_varfac", False)))
     stats = None
     if cfg.stats_width:  # the statistics encoder reads the trial's maps
         need = cfg.needed_maps()
