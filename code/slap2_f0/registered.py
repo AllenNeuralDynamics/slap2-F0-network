@@ -339,15 +339,18 @@ def run(args: argparse.Namespace) -> None:
           f"{bool(args.async_write)}, cuDNN benchmark {bool(args.cudnn_benchmark)}, compile {bool(args.compile)}",
           flush=True)
     if model.cfg.stats_width:  # the statistics encoder reads each trial's maps
-        if args.engine == "stream":
-            raise SystemExit("this checkpoint has a statistics encoder: the stream engine (--engine stream, --fast) "
-                             "does not pass the trial's maps yet; use the tile engine")
         missing = [m.name for m in movies
                    if not (moco / f"{m.name[: m.name.index('_REGISTERED')]}_REGSTATS-80Hz.h5").exists()]
         if missing:
             raise SystemExit(f"this checkpoint has a statistics encoder, and {len(missing)} of {len(movies)} "
                              f"registered movies have no <stem>_REGSTATS-80Hz.h5 beside them (e.g. {missing[0]}): "
                              "register with the statistics (giant reg-stats)")
+    if args.engine == "stream":
+        from .stream import check_supported
+        try:
+            check_supported(model.cfg, wcfg)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
     out.mkdir(parents=True, exist_ok=True)
     t_all = time.time()
     units = []
@@ -400,17 +403,17 @@ def run(args: argparse.Namespace) -> None:
             valid, discard = tr.valid, tr.discard
             t2 = time.time()
             rows, cols = valid_index(tr)
+            maps = None
+            if model.cfg.stats_width:  # on the registered grid, which is the trial's own here
+                found = read_maps(moco / f"{stem}_REGSTATS-80Hz.h5", model.cfg.needed_maps(), args.channel - 1)
+                maps = {k: v.astype(np.float32) for k, v in found.items()}
             if sp is not None:
-                mu, var = sp.predict(tr, st, rows, cols, movie=movie, masked=True)  # load_registered masked it
+                mu, var = sp.predict(tr, st, rows, cols, movie=movie, masked=True, maps=maps)
                 tile = sp.chunk
             else:
                 # the tile size predict_trial would choose, made explicit for the report
                 tile = args.out_frames if args.out_frames > 0 else tile_frames(
                     model, wcfg, movie.shape[0], device, amp_dtype, wcfg.out_px)
-                maps = None
-                if model.cfg.stats_width:  # on the registered grid, which is the trial's own here
-                    found = read_maps(moco / f"{stem}_REGSTATS-80Hz.h5", model.cfg.needed_maps(), args.channel - 1)
-                    maps = {k: v.astype(np.float32) for k, v in found.items()}
                 mu, var = predict_trial(model, wcfg, tr, st, device, amp_dtype, tile, None, args.batch, rows, cols,
                                         maps)
             t3 = time.time()

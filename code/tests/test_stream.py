@@ -61,15 +61,42 @@ def _model(kind: str) -> tuple[SlabBlindSpotNet, WindowConfig]:
         cfg = ModelConfig(**{**asdict(cfg), "hp_shared": True})
     if kind == "edge_motion":
         cfg = ModelConfig(**{**asdict(cfg), "edge_features": True, "motion_features": True})
+    if kind == "stats_all":
+        cfg = ModelConfig(**{
+            **asdict(cfg), "edge_features": True, "motion_features": True,
+            "stats_width": 6, "campbell_features": True, "count_features": True, "svd_features": True,
+            "mask_branch_inputs": True, "hp_mod_in": True, "norm_channels": True,
+            "pool_weights": 2, "quiet_pool_weight": True, "pool_to_arms": True, "arm_scales": [2],
+        })
     model = SlabBlindSpotNet(cfg).eval()
     _activate_box(model)
-    for m in model.modules():  # zero_out starts the pointwise blocks at the identity: make them act
+    for m in model.modules():  # zero_out / Modulation start at the identity: make them act
         if type(m).__name__ == "PointwiseBlock":
             torch.nn.init.normal_(m.w2.weight, std=0.3)
+        elif type(m).__name__ == "Modulation":
+            for layer in m.layers:
+                torch.nn.init.normal_(layer.weight, std=0.2)
+                torch.nn.init.normal_(layer.bias, std=0.1)
     for head in [model.head_mu, model.head_var, model.head_mix] + ([model.head_edge] if model.head_edge else []):
         torch.nn.init.normal_(head.weight, std=0.3)
-    wcfg = WindowConfig(out_frames=16, out_px=8, t_reach=cfg.gap + 1 + cfg.temporal_reach, s_reach=cfg.spatial_reach)
+    s_reach = max(cfg.spatial_reach, 14) if kind == "stats_all" else cfg.spatial_reach
+    wcfg = WindowConfig(out_frames=16, out_px=8, t_reach=cfg.gap + 1 + cfg.temporal_reach, s_reach=s_reach)
     return model, wcfg
+
+
+def _synth_maps(R: int, C: int, seed: int = 9) -> dict[str, np.ndarray]:
+    """Synthetic trial maps covering ALL_MAPS for StatsEncoder parity tests."""
+    from slap2_f0.trialmaps import ALL_MAPS
+    g = np.random.default_rng(seed)
+    out = {}
+    for k in ALL_MAPS:
+        a = g.standard_normal((R, C)).astype(np.float32)
+        if k in ("var_ph", "n_fast", "n_blocks"):
+            a = np.abs(a) * 20.0 + 2.0
+        elif k in ("excess_var_ratio", "fast_skew", "svd_var_share"):
+            a = np.abs(a) * 0.5
+        out[k] = a
+    return out
 
 
 def test_rectangles_hold_every_tile_window():
@@ -93,7 +120,7 @@ def test_rectangles_hold_every_tile_window():
     assert len(plan_rects(want, op, sR, 900)) > len(plan_rects(want, op, sR, 0))
 
 
-@pytest.mark.parametrize("kind", ["slab", "box", "shared", "edge_motion"])
+@pytest.mark.parametrize("kind", ["slab", "box", "shared", "edge_motion", "stats_all"])
 @pytest.mark.parametrize("chunk,max_px,layout", [(7, 0, "ncdhw"), (5, 0, "cl"), (40, 600, "cl"), (400, 0, "cl")])
 def test_stream_matches_predict_trial(tmp_path, kind, chunk, max_px, layout):
     """Same baselines and variances as the reference tiling (float32, CPU), for
@@ -104,12 +131,13 @@ def test_stream_matches_predict_trial(tmp_path, kind, chunk, max_px, layout):
     _trial(fn, 2)
     model, wcfg = _model(kind)
     st = load_stats([fn])[str(fn)]
+    maps = _synth_maps(40, 58) if model.cfg.stats_width else None
     cpu = torch.device("cpu")
     with TrialFile(fn) as tr:
         rows, cols = valid_index(tr)
-        mu_a, var_a = predict_trial(model, wcfg, tr, st, cpu, out_frames=40, rows=rows, cols=cols)
+        mu_a, var_a = predict_trial(model, wcfg, tr, st, cpu, out_frames=40, rows=rows, cols=cols, maps=maps)
         sp = StreamPredictor(model, wcfg, cpu, None, chunk=chunk, max_px=max_px, pixel_block=50, layout=layout)
-        mu_b, var_b = sp.predict(tr, st, rows, cols)
+        mu_b, var_b = sp.predict(tr, st, rows, cols, maps=maps)
     assert np.isfinite(mu_b).all() and np.isfinite(var_b).all()
     assert np.std(mu_a / mu_a.mean(0)) > 1e-3  # the activated network varies in time
     np.testing.assert_allclose(mu_b, mu_a, rtol=2e-5, atol=2e-5)
@@ -131,10 +159,15 @@ def test_pooled_features_at_equal_the_full_map():
     full = pooled_features(x, 3, 27, 1, [2, 6, 0])
     got = pooled_features_at(x, 3, 27, 1, [2, 6, 0], r, c)
     assert torch.equal(got, full[:, :, :, 5:15, 4:18])
+    weights = torch.from_numpy(rng.uniform(0.2, 2.0, (1, 3, 20, 22)).astype(np.float32))
+    full_w = pooled_features(x, 3, 27, 1, [2, 6, 0], weights=weights)
+    got_w = pooled_features_at(x, 3, 27, 1, [2, 6, 0], r, c, weights=weights)
+    assert torch.equal(got_w, full_w[:, :, :, 5:15, 4:18])
 
 
 def test_unsupported_checkpoints_are_refused():
     """Geometries the rectangles or streams cannot reproduce raise before any work."""
+    from dataclasses import replace
     from slap2_f0.stream import check_supported
 
     model, wcfg = _model("box")
@@ -144,14 +177,18 @@ def test_unsupported_checkpoints_are_refused():
         cfg = ModelConfig(**{**asdict(model.cfg), **change})
         with pytest.raises(ValueError, match=match):
             check_supported(cfg, wcfg)
-    from dataclasses import replace
     with pytest.raises(ValueError, match="even tile"):
         check_supported(model.cfg, replace(wcfg, out_px=7))
-    with pytest.raises(ValueError, match="statistics encoder"):  # the streams do not carry the maps yet
-        check_supported(ModelConfig(**{**asdict(model.cfg), "stats_width": 8}), wcfg)
-    for option in ({"norm_channels": True}, {"pool_to_arms": True}):  # nor compute the newer inputs
-        with pytest.raises(ValueError, match="does not compute " + next(iter(option))):
-            check_supported(ModelConfig(**{**asdict(model.cfg), **option}), wcfg)
+    # stats_width, norm_channels, pool_weights, and bounded pool_to_arms are supported when s_reach covers them
+    ok_stats, ok_wcfg = _model("stats_all")
+    check_supported(ok_stats.cfg, ok_wcfg)
+    with pytest.raises(ValueError, match="s_reach"):
+        check_supported(ok_stats.cfg, replace(ok_wcfg, s_reach=ok_stats.cfg.spatial_reach - 1))
+    for bad_scales in ([2, 0], [-1]):
+        with pytest.raises(ValueError, match="whole-window arm_scales"):
+            check_supported(ModelConfig(**{**asdict(ok_stats.cfg), "arm_scales": bad_scales}), ok_wcfg)
+    with pytest.raises(ValueError, match="pool_to_arms reach"):
+        check_supported(ModelConfig(**{**asdict(ok_stats.cfg), "arm_scales": [16]}), ok_wcfg)
     with pytest.raises(ValueError, match="window statistics"):
         check_supported(ModelConfig(**{**asdict(model.cfg), "window_reach": wcfg.t_reach}), wcfg)
 
