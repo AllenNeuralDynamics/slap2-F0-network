@@ -271,6 +271,38 @@ def test_find_templates(tmp_path):
     assert not tpl and "no layout file for E1T1DMD1_REGSTATS-80Hz.h5" in report[0]
 
 
+def test_templates_from_the_nearest_first(tmp_path, monkeypatch):
+    """A stem is every session's: a trial's layout is looked for among its own session's files first, and the
+    other sessions' files are opened only if none of those is the trial's."""
+    from slap2_f0 import virtualdata
+    tokens = ["111111_2025-01-01_10-00-00", "222222_2025-02-02_11-00-00", "333333_2025-03-03_12-00-00"]
+    lays, trials = {}, {}
+    for k, s in enumerate(tokens):  # as on Code Ocean: a session's export, registration and layouts in three folders
+        lay, stats, image = registered(tmp_path / f"giantreg_{s}" / "motion_correction", "E1T1DMD1", seed=k)
+        lays[s] = tmp_path / f"f0layout_{s}" / lay.name
+        lays[s].parent.mkdir()
+        lay.rename(lays[s])
+        trials[s] = write_trial(tmp_path / f"f0v3_{s}" / "f0_export" / "Path1" / "trial_001.h5", image,
+                                baselineFile="E1T1DMD1_BASELINE-80Hz.h5")
+    found, report = find_statistics(list(trials.values()), [tmp_path])
+    assert not report
+    calls = []
+    check = virtualdata._same_trial
+    monkeypatch.setattr(virtualdata, "_same_trial", lambda lay, st: calls.append(lay) or check(lay, st))
+    tpl, report = find_templates(found, [tmp_path])
+    assert not report and {s: tpl[str(trials[s])][0] for s in tokens} == {s: str(lays[s]) for s in tokens}
+    assert len(calls) == 3  # one check per trial, not one per trial and session
+    # without its own session's layout the others are tried: two that could be the trial's leave it open
+    one = {str(trials[tokens[0]]): found[str(trials[tokens[0]])]}
+    lays[tokens[0]].unlink()
+    calls.clear()
+    tpl, report = find_templates(one, [tmp_path])
+    assert not tpl and "2 layout files for E1T1DMD1_REGSTATS-80Hz.h5" in report[0] and len(calls) == 2
+    lays[tokens[1]].unlink()
+    tpl, report = find_templates(one, [tmp_path])
+    assert not report and tpl[str(trials[tokens[0]])][0] == str(lays[tokens[2]])
+
+
 SESSIONS = ["111111_2025-01-01_10-00-00", "111111_2025-01-01_10-00-00", "222222_2025-02-02_11-00-00",
             "333333_2025-03-03_12-00-00"]
 GFP = "847983_2025-04-04_13-00-00"

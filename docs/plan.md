@@ -3589,3 +3589,14 @@ A short run of both stages with the statistics encoder (`--stats_width 24`, 30 s
 - A trial's statistics file is looked for in the folder nearest to the trial file first, among those of its session (`regmaps.find_statistics`). The copies of a GFP recording hold ten registrations with the same stems in one session folder (the original and nine copies); before, all ten were read for every trial and the best taken, now a copy's trial takes its own copy's file after one read. For a sensor trial, whose export and registration are different assets, every candidate of the session is as near as the other, and nothing changes.
 - For the runs: `--max_hours` must leave room for the setup of each stage.
 
+**Third probe (code at #62, 60 steps and three validations per stage): both stages ran to their end (exit 0, 99 minutes with the machine's start).**
+- Setup, stage 1 / stage 2: trial statistics 127 s / 21 s; statistics files paired in 151 s / 146 s; templates found in 1126 s / 1246 s. The change of #62 to the photon check did not shorten the search for templates, so reading the layouts whole was not what took the time.
+- A training step with the encoder took 3.76 s in both stages (batch 1, two windows per step), with no wait for data after the first step: twelve loader workers keep up with the rendering of virtual trials. GPU memory 19.8 GB and 19.9 GB at the peak.
+- A validation with 8 windows per set (real and sim per validation session, tr, gfp, virtual per validation session: 112 windows, without the free and fast sets) took 237 s and 233 s, about 2.1 s per window.
+- From these: 3000 and 1700 steps take 3.1 h and 1.8 h with the encoder. A validation as in S7 (48 windows per set, with the free and fast sets: 1056 windows) would take about 37 minutes if those sets cost the same per window, which is not measured; seven per stage would cost more than the steps. With 16 windows per set and five validations per stage the validations take about 2 h per arm.
+
+**Changed after it: the search for templates.**
+- A stem (`E1T1DMD1`) is every session's. `find_templates` compared each trial's statistics file with every layout file of its stem (`_same_trial` opens both files) and only then kept the nearest. With 34 sessions a trial with a low trial number was compared with the layout files of all of them instead of one.
+- Now the candidates beside the statistics file are checked first, then those under a folder with the session's token, then the others, and a farther group only if none of the nearer is the trial's. The templates found are the same. The paths of the layout files are resolved once.
+- Not measured on Code Ocean yet: the next run's `templates found in ... s` will show it.
+
