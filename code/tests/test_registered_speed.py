@@ -106,8 +106,8 @@ def test_speed_options_write_the_same_baselines(tmp_path):
 
 def test_checkpoint_with_the_encoder_reads_the_statistics_files(tmp_path):
     """predict-registered gives a checkpoint with a statistics encoder the maps of the statistics file beside
-    each registered movie: the baselines depend on them; a movie without the file, and the stream engine, stop
-    the run before any work."""
+    each registered movie in both tile and stream (--fast) engines; a movie without the file stops the run
+    before any work."""
     from slap2_f0.data import WindowConfig
     from slap2_f0.model import ModelConfig, SlabBlindSpotNet
     from slap2_f0.trialmaps import MAPS
@@ -152,9 +152,17 @@ def test_checkpoint_with_the_encoder_reads_the_statistics_files(tmp_path):
     assert ok.mean() > 0.8
     assert np.abs(got["a", "E1T1DMD1"] - got["b", "E1T1DMD1"])[ok].max() > 1e-2  # the maps are read
     np.testing.assert_array_equal(got["a", "E1T2DMD1"], got["b", "E1T2DMD1"])
-    with pytest.raises(SystemExit, match="stream engine"):
-        main(common + ["--out", str(tmp_path / "c"), "--fast"])
+    main(common + ["--out", str(tmp_path / "c"), "--fast", "--stream_frames", "40", "--sd"])
+    main(common + ["--out", str(tmp_path / "b_sd"), "--sd"])
+    for stem in ("E1T1DMD1", "E1T2DMD1"):
+        with h5py.File(tmp_path / "b_sd" / f"{stem}_BASELINE-80Hz.h5", "r") as a, \
+                h5py.File(tmp_path / "c" / f"{stem}_BASELINE-80Hz.h5", "r") as b:
+            for ds in ("baseline", "sd"):
+                xa, xb = a[ds][()].astype(np.float32), b[ds][()].astype(np.float32)
+                ok_ds = np.isfinite(xa)
+                assert np.array_equal(np.isnan(xa), np.isnan(xb))
+                np.testing.assert_allclose(xb[ok_ds], xa[ok_ds], rtol=2 ** -10, atol=1e-6)
     (moco / "E1T2DMD1_REGSTATS-80Hz.h5").unlink()
     with pytest.raises(SystemExit, match="1 of 2 registered movies have no <stem>_REGSTATS-80Hz.h5"):
-        main(common + ["--out", str(tmp_path / "d")])
+        main(common + ["--out", str(tmp_path / "d"), "--fast"])
     assert not (tmp_path / "d").exists()

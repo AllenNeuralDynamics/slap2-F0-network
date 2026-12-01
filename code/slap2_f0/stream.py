@@ -49,9 +49,9 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from .model import (SlabBlindSpotNet, _residual, blind_window_stats, edge_features, make_inputs, motion_features,
-                    soft_cap,
-                    pooled_features)
+from .model import (SOFTPLUS_ONE, STATS_REACH, SlabBlindSpotNet, _pooled_ctx, _residual, blind_window_stats,
+                    edge_features, make_inputs, make_stats_from_maps, motion_features, normalised_channels,
+                    pooled_features, pooled_frames, quiet_pool_weights, soft_cap)
 from .predict import _is_oom, tile_origins
 
 
@@ -66,16 +66,22 @@ def _box_sums_at(a: torch.Tensor, half: int, r: torch.Tensor, c: torch.Tensor) -
 
 
 def pooled_features_at(x: torch.Tensor, t0: int, t1: int, radius: int, scales: list[int], r: torch.Tensor,
-                       c: torch.Tensor) -> torch.Tensor:
+                       c: torch.Tensor, weights: torch.Tensor | None = None) -> torch.Tensor:
     """``model.pooled_features`` evaluated at rows r and columns c of the window
-    only (B, 2 * len(scales), t1 - t0, len(r), len(c)): the box sums are
+    only (B, K * 2 * len(scales), t1 - t0, len(r), len(c)): the box sums are
     taken from the same integral images, so the values equal those of the
     full map at these pixels."""
-    B, _, T, H, W = x.shape
+    B0, _, T, H, W = x.shape
     a, b = max(0, t0 - 3), min(T, t1 + 4)
     m, v, mi = x[:, 0, a:b].float(), x[:, 1, a:b].float(), x[:, 2, a:b].float()
-    num = (v * (m - mi)).reshape(-1, H, W)
-    den = (v * mi.clamp_min(0)).reshape(-1, H, W)
+    num, den = v * (m - mi), v * mi.clamp_min(0)
+    K = 1
+    if weights is not None:
+        K = weights.shape[1]
+        w = weights.float()[:, :, None]  # (B0, K, 1, H, W)
+        num, den = num[:, None] * w, den[:, None] * w
+    B = B0 * K
+    num, den = num.reshape(-1, H, W), den.reshape(-1, H, W)
     bn, bd = _box_sums_at(num, radius, r, c), _box_sums_at(den, radius, r, c)
     nr, nc = len(r), len(c)
     out = []
@@ -91,7 +97,19 @@ def pooled_features_at(x: torch.Tensor, t0: int, t1: int, radius: int, scales: l
         n8, d8 = cn[:, hi] - cn[:, lo], cd[:, hi] - cd[:, lo]
         r8 = torch.where(d8 > 1e-6, n8 / d8.clamp_min(1e-6), torch.zeros_like(n8))
         out += [r1[:, t0 - a: t1 - a].clamp(-1, 1), r8.clamp(-1, 1)]
-    return torch.stack(out, 1)
+    return torch.stack(out, 1).reshape(B0, K * len(out), t1 - t0, nr, nc)
+
+
+def _causal_reach(cfg) -> int:
+    """Spatial reach of ``CausalBranch`` alone (without half-planes or stats_halo)."""
+    if cfg.spatial_kernel == 1:
+        return 0
+    k = cfg.spatial_kernel // 2
+    s = cfg.spatial_dilations
+    reach = 0
+    for i in range(len(cfg.temporal_dilations)):
+        reach += k * s[min(i, len(s) - 1)] * (1 if i < cfg.full_res_blocks else cfg.spatial_factor)
+    return reach + cfg.spatial_factor - 1
 
 
 def check_supported(cfg, wcfg) -> None:
@@ -103,18 +121,9 @@ def check_supported(cfg, wcfg) -> None:
       temporal halo (the streams would see frames the tiles do not);
     - half-plane branches reaching further in time than the window (their
       inputs would then be clipped at the window's edge, as the streams do not);
-    - a statistics encoder (``stats_width``): the streams do not carry the
-      trial's maps yet;
-    - the normalised movie channels, the weighted pooling and the pooled
-      inputs of the temporal branches (``norm_channels``, ``pool_weights``,
-      ``pool_to_arms``): the streams do not compute them yet."""
-    if getattr(cfg, "stats_width", 0):
-        raise ValueError("the stream engine does not pass the trial's maps yet: a checkpoint with a statistics "
-                         "encoder (stats_width) cannot be streamed")
-    later = [k for k in ("norm_channels", "pool_weights", "pool_to_arms") if getattr(cfg, k, 0)]
-    if later:
-        raise ValueError(f"the stream engine does not compute {', '.join(later)} yet: this checkpoint cannot be "
-                         "streamed")
+    - ``stats_width`` when ``wcfg.s_reach < cfg.spatial_reach``;
+    - ``pool_to_arms`` when ``arm_scales`` includes whole-window ``0`` or reaches
+      past ``wcfg.s_reach`` (so rectangle pooling would cross tile borders)."""
     if cfg.varfac_norm != "trial":
         raise ValueError("the stream engine needs a checkpoint with varfac_norm 'trial' (after v6)")
     if cfg.spatial_factor > 2:
@@ -128,6 +137,15 @@ def check_supported(cfg, wcfg) -> None:
     if cfg.box and cfg.hp_temporal_reach > wcfg.t_reach:
         raise ValueError(f"the stream engine needs the half-planes' temporal reach ({cfg.hp_temporal_reach}) within "
                          f"the window's ({wcfg.t_reach})")
+    if getattr(cfg, "stats_width", 0) and wcfg.s_reach < cfg.spatial_reach:
+        raise ValueError(f"the stream engine needs s_reach ({wcfg.s_reach}) >= spatial_reach ({cfg.spatial_reach}) "
+                         "for the statistics encoder")
+    if getattr(cfg, "pool_to_arms", False):
+        if 0 in cfg.arm_scales:
+            raise ValueError("the stream engine does not support whole-window arm_scales (0) with pool_to_arms")
+        arm_need = _causal_reach(cfg) + max(cfg.arm_scales, default=0) + (STATS_REACH if cfg.pool_weights else 0)
+        if arm_need > wcfg.s_reach:
+            raise ValueError(f"the stream engine needs pool_to_arms reach ({arm_need}) within s_reach ({wcfg.s_reach})")
 
 
 @dataclass
@@ -206,10 +224,13 @@ class _CausalState:
     """A causal branch run forwards over chunks: each temporal convolution
     keeps the last 2 x dilation frames of its input (``CausalBlock``)."""
 
-    def __init__(self, branch):
+    def __init__(self, branch, ctx: torch.Tensor | None = None):
         self.b = branch
         self.full = [None] * len(branch.full)
         self.low = [None] * len(branch.low)
+        self.ctx = ctx
+        self.ctx_low = (None if ctx is None or branch.down is None
+                        else _pooled_ctx(ctx, branch.cfg.spatial_factor))
 
     @staticmethod
     def _block(blk, x, cache):
@@ -233,6 +254,8 @@ class _CausalState:
         h = b.inp(x)
         for i, blk in enumerate(b.full):
             h, self.full[i] = self._block(blk, h, self.full[i])
+            if b.mod is not None and self.ctx is not None:
+                h = b.mod(i, h, self.ctx)
         if b.down is not None:
             L, H, W = h.shape[2:]
             f = b.cfg.spatial_factor
@@ -241,6 +264,8 @@ class _CausalState:
             low = b.down(h)
             for i, blk in enumerate(b.low):
                 low, self.low[i] = self._block(blk, low, self.low[i])
+                if b.mod is not None and self.ctx_low is not None:
+                    low = b.mod(len(b.full) + i, low, self.ctx_low)
             up = F.interpolate(low, size=(L, H, W), mode="nearest")
             h = h + up
         return h
@@ -283,10 +308,30 @@ def _pointwise_cl(blocks, x):
     return x
 
 
+def _mod_pair_cl(mod, idx: int, ctx: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Channels-last ``(gamma, beta)`` of shape ``(1, H, W, C)`` from ``mod.layers[idx](ctx)``."""
+    return mod.layers[idx](ctx).permute(0, 2, 3, 1).chunk(2, -1)
+
+
+def _apply_mod_cl(h: torch.Tensor, gb: tuple[torch.Tensor, torch.Tensor] | None) -> torch.Tensor:
+    """Apply channels-last modulation ``h * (1 + gamma) + beta`` when ``gb`` is present."""
+    if gb is None or h.shape[0] == 0:
+        return h
+    g, b = gb
+    return h * (1 + g.to(h.dtype)) + b.to(h.dtype)
+
+
 class _CausalStateCL(_CausalState):
     """``_CausalState`` on channels-last frames (T, H, W, C); ``step`` returns
     the full-resolution part and the half-resolution part, which the caller
     adds at its pixels (the reference upsamples by nearest neighbour)."""
+
+    def __init__(self, branch, ctx: torch.Tensor | None = None):
+        super().__init__(branch, ctx)
+        self.mod_full = ([_mod_pair_cl(branch.mod, i, ctx) for i in range(len(branch.full))]
+                         if branch.mod is not None and ctx is not None else None)
+        self.mod_low = ([_mod_pair_cl(branch.mod, len(branch.full) + i, self.ctx_low) for i in range(len(branch.low))]
+                        if branch.mod is not None and self.ctx_low is not None else None)
 
     @staticmethod
     def _block(blk, x, cache):
@@ -312,6 +357,8 @@ class _CausalStateCL(_CausalState):
         h = _lin(x, b.inp)
         for i, blk in enumerate(b.full):
             h, self.full[i] = self._block(blk, h, self.full[i])
+            if self.mod_full is not None:
+                h = _apply_mod_cl(h, self.mod_full[i])
         low = None
         if b.down is not None:
             f = b.cfg.spatial_factor
@@ -320,6 +367,8 @@ class _CausalStateCL(_CausalState):
             low = _conv_sp(h, b.down, stride=f)
             for i, blk in enumerate(b.low):
                 low, self.low[i] = self._block(blk, low, self.low[i])
+                if self.mod_low is not None:
+                    low = _apply_mod_cl(low, self.mod_low[i])
         return h, low
 
 
@@ -365,26 +414,36 @@ class _HalfPlaneStreamCL:
     pixels, (n, N, C), for the next n frames from the stream's start (delay:
     the sum of the temporal dilations)."""
 
-    def __init__(self, br, i, j):
+    def __init__(self, br, i, j, ctx: torch.Tensor | None = None):
         self.br = br
         self.full = [_SymBlockCL(b) for b in br.full]
         self.low = [_SymBlockCL(b) for b in br.low]
         self.i, self.j = i, j
         self.fb = self.lb = None  # gathered full and low outputs not yet combined
+        self.mod_in = _mod_pair_cl(br.mod_in, 0, ctx) if br.mod_in is not None and ctx is not None else None
+        self.mod_full = ([_mod_pair_cl(br.mod, k, ctx) for k in range(len(br.full))]
+                         if br.mod is not None and ctx is not None else None)
+        ctx_low = None if ctx is None or br.down is None else _pooled_ctx(ctx, 2)
+        self.mod_low = ([_mod_pair_cl(br.mod, len(br.full) + k, ctx_low) for k in range(len(br.low))]
+                        if br.mod is not None and ctx_low is not None else None)
 
     def step(self, x):
         """x (L, H, W, n_inputs) rotated frames -> (n, N, C)."""
         br = self.br
-        h = _lin(x, br.inp)
-        for b in self.full:
+        h = _apply_mod_cl(_lin(x, br.inp), self.mod_in)
+        for k, b in enumerate(self.full):
             h = b.step(h)
+            if self.mod_full is not None:
+                h = _apply_mod_cl(h, self.mod_full[k])
         g = h[:, self.i, self.j]
         if br.down is None:
             return g
         low = _conv_sp(h, br.down, stride=2) if h.shape[0] else h[:, ::2, ::2]
         del h
-        for b in self.low:
+        for k, b in enumerate(self.low):
             low = b.step(low)
+            if self.mod_low is not None:
+                low = _apply_mod_cl(low, self.mod_low[k])
         gl = low[:, (self.i - 1) // 2, self.j // 2]  # row r <- low row (r - 1) // 2
         self.fb = g if self.fb is None else torch.cat([self.fb, g], 0)
         self.lb = gl if self.lb is None else torch.cat([self.lb, gl], 0)
@@ -394,12 +453,14 @@ class _HalfPlaneStreamCL:
         return out
 
 
-def _half_plane_cl(br, x):
+def _half_plane_cl(br, x, ctx: torch.Tensor | None = None):
     """HalfPlaneBranch on channels-last frames x (T, H, W, n_inputs) (H, W even),
     before its final shift: (full (T, H, W, C), low (T, H/2, W/2, C) or None);
     the output at row i is full[i - s] + low[(i - s - 1) // 2] (s = box_radius
     + 1, rows i - s >= 1), as the reference's padding and shifts give."""
     h = _lin(x, br.inp)
+    if br.mod_in is not None and ctx is not None:
+        h = _apply_mod_cl(h, _mod_pair_cl(br.mod_in, 0, ctx))
 
     def block(blk, x):
         d = blk.s_dil
@@ -409,13 +470,18 @@ def _half_plane_cl(br, x):
         out = _residual(x, blk.alpha, F.gelu(t))
         return _pointwise_cl(blk.mlp, out)
 
-    for blk in br.full:
+    for i, blk in enumerate(br.full):
         h = block(blk, h)
+        if br.mod is not None and ctx is not None:
+            h = _apply_mod_cl(h, _mod_pair_cl(br.mod, i, ctx))
     low = None
     if br.down is not None:
         low = _conv_sp(h, br.down, stride=2)
-        for blk in br.low:
+        ctx_low = None if ctx is None else _pooled_ctx(ctx, 2)
+        for i, blk in enumerate(br.low):
             low = block(blk, low)
+            if br.mod is not None and ctx_low is not None:
+                low = _apply_mod_cl(low, _mod_pair_cl(br.mod, len(br.full) + i, ctx_low))
     return h, low
 
 
@@ -446,7 +512,7 @@ class StreamPredictor:
         return torch.autocast(device_type=self.device.type, dtype=self.amp, enabled=self.amp is not None)
 
     # ------------------------------------------------------------- inputs
-    def _maps(self, tr, st, pad: int):
+    def _maps(self, tr, st, pad: int, reg_maps: dict | None = None):
         """Whole-trial maps padded by `pad` on every side, as predict_trial."""
         R, C = tr.n_rows, tr.n_cols
         mean_p = np.full((R + 2 * pad, C + 2 * pad), np.nan, np.float32)
@@ -456,7 +522,58 @@ class StreamPredictor:
         var_p = np.full_like(mean_p, np.nan)
         var_p[pad:pad + R, pad:pad + C] = st["var_movie"]
         var_p = np.where(np.isfinite(mean_p), var_p, np.nan).astype(np.float32)
-        return mean_p, vf_p, var_p
+        maps_p = None
+        if self.cfg.stats_width:
+            if reg_maps is None:
+                raise ValueError("this model reads the trial's maps (stats_width): pass maps (regmaps.export_maps)")
+            need = self.cfg.needed_maps()
+            missing = [k for k in need if k not in reg_maps]
+            if missing:
+                raise ValueError(f"missing trial maps for StatsEncoder: {', '.join(missing)}")
+            maps_p = {}
+            for k in need:
+                maps_p[k] = np.full_like(mean_p, np.nan)
+                maps_p[k][pad:pad + R, pad:pad + C] = np.where(tr.valid, reg_maps[k], np.nan)
+        return mean_p, vf_p, var_p, maps_p
+
+    def _rect_stats_ctx(self, mean_p, maps_p, rc, pad, scale, gain):
+        """Rectangle ``(r_stats, r_ctx, r_wq, r_wk_all)`` for ``StatsEncoder`` and arm pooling."""
+        if maps_p is None:
+            return None, None, None, None
+        dev = self.device
+        rsl = (slice(rc[0] + pad, rc[1] + pad), slice(rc[2] + pad, rc[3] + pad))
+        tt = lambda a: torch.from_numpy(np.ascontiguousarray(a)).to(dev)[None]  # noqa: E731
+        mean_r = tt(mean_p[rsl])
+        rm = {k: tt(v[rsl]) for k, v in maps_p.items()}
+        r_stats = make_stats_from_maps(mean_r, scale, gain, rm, self.cfg)
+        with self._autocast():
+            r_ctx = self.m.stats(r_stats.to(self.m.stats.inp.weight.dtype))
+            r_wk = (F.softplus(self.m.pool_w(r_ctx).float() + SOFTPLUS_ONE)
+                    if self.m.pool_w is not None else None)
+        r_wq = quiet_pool_weights(r_stats) if self.cfg.quiet_pool_weight else None
+        r_wk_all = r_wq if r_wk is None else (r_wk if r_wq is None else torch.cat([r_wk, r_wq], 1))
+        return r_stats, r_ctx, r_wq, r_wk_all
+
+    def _tile_pool_weights(self, r_stats, r_wq, wr: int, wc: int, ns: int):
+        """Tile-window ``(wk, wq)`` matching ``predict_trial``'s per-tile border padding."""
+        wk = None
+        if self.m.pool_w is not None and r_stats is not None:
+            ts = r_stats[:, :, wr:wr + ns, wc:wc + ns]
+            with self._autocast():
+                t_ctx = self.m.stats(ts.to(self.m.stats.inp.weight.dtype))
+                wk = F.softplus(self.m.pool_w(t_ctx).float() + SOFTPLUS_ONE)
+        wq = None if r_wq is None else r_wq[:, :, wr:wr + ns, wc:wc + ns]
+        return wk, wq
+
+    def _branch_in(self, x: torch.Tensor, gs: torch.Tensor, r_wk_all=None, arms: bool = True) -> torch.Tensor:
+        """Branch input tensor with optional validity mask, normalised channels, and arm pooling."""
+        cfg = self.cfg
+        xb = x * x[:, 1:2] if cfg.mask_branch_inputs else x
+        if cfg.norm_channels:
+            xb = torch.cat([xb, normalised_channels(x, gs).to(x.dtype)], 1)
+        if arms and cfg.pool_to_arms:
+            xb = torch.cat([xb, pooled_frames(x, cfg.box_radius, cfg.arm_scales, r_wk_all).to(x.dtype)], 1)
+        return xb
 
     def _movie_rect(self, movie, f0, f1, r0, r1, c0, c1):
         """movie[f0:f1, r0:r1, c0:c1] with NaN outside the trial (frames and
@@ -473,7 +590,7 @@ class StreamPredictor:
     def _x(self, movie_np, maps, rect_rc, pad, scale, gain):
         """make_inputs of a movie block (L, H, W) over rows/cols rect_rc."""
         r0, r1, c0, c1 = rect_rc
-        mean_p, vf_p, var_p = maps
+        mean_p, vf_p, var_p, _ = maps
         dev = self.device
         sl = (slice(r0 + pad, r1 + pad), slice(c0 + pad, c1 + pad))
         t = lambda a: torch.from_numpy(np.ascontiguousarray(a)).to(dev)[None]  # noqa: E731
@@ -483,17 +600,20 @@ class StreamPredictor:
     # ----------------------------------------------------------- predict
     @torch.no_grad()
     def predict(self, tr, st, rows: np.ndarray, cols: np.ndarray, movie: np.ndarray | None = None,
-                masked: bool = False):
+                masked: bool = False, maps: dict | None = None):
         """Baseline and noise variance at the valid pixels (rows, cols): (frame,
         N) float32 in counts and counts^2, as ``predict.predict_trial``.
         ``movie`` (frame, row, col) in counts with NaN where not valid or
         discarded; default read from ``tr``. ``masked``: the movie is NaN already
         at every pixel that is not valid and on every discarded frame (as
         ``registered.load_registered`` makes it), so it is used as it is;
-        otherwise a masked copy is made."""
+        otherwise a masked copy is made. ``maps``: registration maps for models
+        with ``stats_width > 0``."""
         cfg, w = self.cfg, self.w
         dev = self.device
         check_supported(cfg, w)
+        if cfg.stats_width and maps is None:
+            raise ValueError("this model reads the trial's maps (stats_width): pass maps (regmaps.export_maps)")
         self._valid = np.asarray(tr.valid, bool)
         self._discard = np.asarray(tr.discard, bool)
         if movie is None:
@@ -515,7 +635,7 @@ class StreamPredictor:
             max_px = int(self.mem_fraction * torch.cuda.mem_get_info()[0] / (self.bytes_per_voxel * L))
         rects = plan_rects(index >= 0, op, sR, max_px)
         pad = sR + op + 2  # maps padded so every rectangle is a plain slice
-        maps = self._maps(tr, st, pad)
+        padded_maps = self._maps(tr, st, pad, reg_maps=maps)
         s = float(tr.scale)
         scale = torch.full((1,), s, device=dev)
         gain = torch.full((1,), float(st["gain"]), device=dev)
@@ -540,8 +660,8 @@ class StreamPredictor:
             self._shrink = 1.0
             while True:
                 try:
-                    (self._rect_cl if self.cl else self._rect)(movie, maps, pad, rect, index, rows, cols, px, Lr,
-                                                               scale, gain, mu_out, var_out, tim)
+                    (self._rect_cl if self.cl else self._rect)(
+                        movie, padded_maps, pad, rect, index, rows, cols, px, Lr, scale, gain, mu_out, var_out, tim)
                     tim["chunks"].append(Lr)
                     break
                 except (torch.OutOfMemoryError, RuntimeError) as e:
@@ -585,7 +705,9 @@ class StreamPredictor:
         N = len(px)
         rc = (rect.r0, rect.r1, rect.c0, rect.c1)
         rr, cc = rows[px], cols[px]
-        mean_p, vf_p, var_p = maps
+        mean_p, vf_p, var_p, maps_p = maps
+        r_stats, r_ctx, r_wq, r_wk_all = self._rect_stats_ctx(mean_p, maps_p, rc, pad, scale, gain)
+        gs_val = gain.float() / scale.float()
         tt = lambda q: torch.from_numpy(np.ascontiguousarray(q)).to(dev)  # noqa: E731
         mi, vf, vm = (tt(q[rr + pad, cc + pad])[None, :, None] for q in (mean_p, vf_p, var_p))
         B = max(1, self.pixel_block)
@@ -600,7 +722,7 @@ class StreamPredictor:
         if dev.type == "cuda" and (T + 2 * tR) * rect.area * 4 < 0.15 * torch.cuda.mem_get_info()[0]:
             rmov = tt(self._movie_rect(movie, -tR, T + tR, *rc))
         rsl = (slice(rect.r0 + pad, rect.r1 + pad), slice(rect.c0 + pad, rect.c1 + pad))
-        rmaps = [tt(q[rsl]) for q in maps]
+        rmaps = [tt(q[rsl]) for q in (mean_p, vf_p, var_p)]
 
         def xin(f0, f1, win=None):
             """make_inputs of frames f0..f1-1 over the rectangle, or over the window
@@ -646,9 +768,12 @@ class StreamPredictor:
         tim["pixel_stats"] = tim.get("pixel_stats", 0.0) + time.time() - t0
         # 1. pooled (and motion) features per tile, on the tile's own window
         t0 = time.time()
-        pf = None
+        pf = tail_pf = None
+        n_tail_pf = cfg.n_pool_weighted + cfg.n_pool_quiet
         if cfg.box:
             pf = self._store((T, cfg.n_pool + cfg.n_motion, N), half, 0.15)
+            if n_tail_pf:
+                tail_pf = self._store((T, n_tail_pf, N), half, 0.15)
             pos = np.full(index.max() + 1, -1, np.int64)
             pos[px] = np.arange(N)
             ns = op + 2 * sR
@@ -664,7 +789,9 @@ class StreamPredictor:
                     continue
                 ii, jj = (torch.from_numpy(v).to(dev) for v in np.nonzero(ok))
                 k = torch.from_numpy(pos[sub[ok]]).to(pf.device)
+                k_tail = None if tail_pf is None else torch.from_numpy(pos[sub[ok]]).to(tail_pf.device)
                 wrc = (r0 - sR, r0 - sR + ns, c0 - sR, c0 - sR + ns)
+                wk_tile, wq_tile = self._tile_pool_weights(r_stats, r_wq, r0 - sR - rect.r0, c0 - sR - rect.c0, ns)
                 for a in range(0, T, Lp):
                     b = min(a + Lp, T)
                     x = xin(a - 3, b + 4, wrc)
@@ -675,7 +802,19 @@ class StreamPredictor:
                         feats.append(mf[:, :, :, sR:sR + op, sR:sR + op])
                     fe = torch.cat(feats, 1)[0][:, :, ii, jj]  # (npool, frames, K)
                     pf[a:b, :, k] = fe.permute(1, 0, 2).to(half).to(pf.device)
+                    if tail_pf is not None:
+                        t_feats = []
+                        if wk_tile is not None:
+                            t_feats.append(pooled_features_at(
+                                x, 3, 3 + b - a, cfg.box_radius, cfg.pool_scales, region, region, weights=wk_tile))
+                        if wq_tile is not None:
+                            t_feats.append(pooled_features_at(
+                                x, 3, 3 + b - a, cfg.box_radius, cfg.pool_scales, region, region, weights=wq_tile))
+                        t_fe = torch.cat(t_feats, 1)[0][:, :, ii, jj]
+                        tail_pf[a:b, :, k_tail] = t_fe.permute(1, 0, 2).to(half).to(tail_pf.device)
+                        del t_feats, t_fe
                     del x, feats, fe
+        del r_stats, r_wq
         tim["same_frame"] += time.time() - t0
         if dev.type == "cuda":  # the chunk again, now that the stores and the movie hold their memory
             L = max(16, min(L, int(self.mem_fraction * torch.cuda.mem_get_info()[0] * self._shrink
@@ -684,12 +823,13 @@ class StreamPredictor:
         # 2. future branch, backwards over trial frames [shift, T + tR): kept at the output pixels
         t0 = time.time()
         hf_store = self._store((T, cfg.width, N), half, 0.25)
-        fut = _CausalStateCL(self.m.future)
+        with self._autocast():
+            fut = _CausalStateCL(self.m.future, r_ctx)
         hi = T + tR
         while hi > shift:
             lo = max(hi - L, shift)
             ti = time.time()
-            x = xin(lo, hi)
+            x = self._branch_in(xin(lo, hi), gs_val, r_wk_all, arms=True)
             tim["inputs"] += time.time() - ti
             with self._autocast():
                 g = self._branch(fut, x, pr, pc, flip=True)
@@ -703,7 +843,8 @@ class StreamPredictor:
         tim["future"] += time.time() - t0
         # 3. past branch and half-planes forwards on the same input chunks; fusion as outputs arrive
         R = cfg.hp_temporal_reach if cfg.box else 0
-        past = _CausalStateCL(self.m.past)
+        with self._autocast():
+            past = _CausalStateCL(self.m.past, r_ctx)
         hps = []
         if cfg.box:
             H, W = rect.r1 - rect.r0, rect.c1 - rect.c0
@@ -716,21 +857,34 @@ class StreamPredictor:
                 inv = torch.empty(H * W, dtype=torch.long)
                 inv[ridx.flatten()] = torch.arange(H * W)
                 p = inv[torch.from_numpy(pr * W + pc)]
-                hps.append((k, _HalfPlaneStreamCL(br, (p // ridx.shape[1]).to(dev) - (cfg.box_radius + 1),
-                                                  (p % ridx.shape[1]).to(dev))))
+                ctx_k = None if r_ctx is None else torch.rot90(r_ctx, k, (2, 3))
+                with self._autocast():
+                    hp_st = _HalfPlaneStreamCL(
+                        br, (p // ridx.shape[1]).to(dev) - (cfg.box_radius + 1), (p % ridx.shape[1]).to(dev), ctx_k)
+                hps.append((k, hp_st))
+        ctx_px = None if r_ctx is None else r_ctx[0, :, prt, pct]  # (sw, N)
+        fuse_gb = None
+        if self.m.fuse_mod is not None and r_ctx is not None:
+            ctx_4d = r_ctx[:, :, prt, pct][..., None]  # (1, sw, N, 1)
+            with self._autocast():
+                fuse_gb = [layer(ctx_4d)[0, :, :, 0].permute(1, 0).unsqueeze(0).chunk(2, -1)
+                           for layer in self.m.fuse_mod.layers]
+        del r_ctx
         pend_p, pend_h = None, [None] * len(hps)  # outputs from frame out_t on
         got_p = 0  # past outputs for frames < got_p are in pend_p (or fused)
         got_h = [-R] * len(hps)  # half-plane streams start at frame -R
         f_in = -tR
         out_t = 0
         f_end = T + R  # last input frame + 1 the half-planes need; the past branch needs T - shift
+        n_hp_ch = cfg.branch_inputs
         while out_t < T:
             t0 = time.time()
             if f_in < f_end:
                 fe = min(f_in + L, f_end)
                 ti = time.time()
-                x = xin(f_in, fe)
-                xc = x[0].permute(1, 2, 3, 0).contiguous()  # (frames, H, W, n_inputs)
+                need_arms = f_in < T - shift
+                x = self._branch_in(xin(f_in, fe), gs_val, r_wk_all, arms=need_arms)
+                xc = x[0].permute(1, 2, 3, 0).contiguous()  # (frames, H, W, C_in)
                 del x
                 tim["inputs"] += time.time() - ti
                 with self._autocast():
@@ -750,8 +904,9 @@ class StreamPredictor:
                     tt0 = time.time()
                     a = max(f_in, -R)  # half-planes see frames -R .. T + R - 1
                     if hps and fe > a:
+                        xhp = xc[a - f_in:, :, :, :n_hp_ch]
                         for n_k, (k, hs) in enumerate(hps):
-                            g = hs.step(torch.rot90(xc[a - f_in:], k, (1, 2)).contiguous())  # (n, N, C)
+                            g = hs.step(torch.rot90(xhp, k, (1, 2)).contiguous())  # (n, N, C)
                             first = got_h[n_k]
                             got_h[n_k] += g.shape[0]
                             g = g.permute(2, 0, 1)[:, max(out_t - first, 0):]
@@ -782,15 +937,23 @@ class StreamPredictor:
             ws_p = [st_[out_t:t1].to(dev, non_blocking=True) for st_ in wst]
             est_p = None if est is None else est[out_t:t1].to(dev, non_blocking=True).permute(1, 0, 2)
             gst_p = None if gst is None else gst[out_t:t1].to(dev, non_blocking=True).permute(1, 0, 2)
+            tpf_p = None if tail_pf is None else tail_pf[out_t:t1].to(dev, non_blocking=True).permute(1, 0, 2)
             for k0 in range(0, N, B):
                 k1 = min(k0 + B, N)
+                tail = []
+                if ctx_px is not None:
+                    tail.append(ctx_px[:, None, k0:k1].expand(-1, n, -1))
+                if tpf_p is not None:
+                    tail.append(tpf_p[:, :, k0:k1])
+                fgb_k = (None if fuse_gb is None
+                         else [(g_i[:, k0:k1], b_i[:, k0:k1]) for g_i, b_i in fuse_gb])
                 with self._autocast():
                     mu, var = self._head_cl(
                         hp_c[:, :, k0:k1], hf_p[:, :, k0:k1], [e[:, :, k0:k1] for e in extra],
                         None if est_p is None else est_p[:, :, k0:k1],
                         None if gst_p is None else gst_p[:, :, k0:k1],
                         [w[:, k0:k1] for w in ws_p], xpx[:, :, :, k0:k1].expand(-1, -1, n, -1, -1),
-                        scale.float(), gain.float())
+                        scale.float(), gain.float(), tail=tail, fuse_gb=fgb_k)
                 mus.append(mu.float().cpu().numpy())
                 vars_.append(var.float().cpu().numpy())
             mu_out[out_t:t1, px] = np.concatenate(mus, 1) * s
@@ -798,7 +961,7 @@ class StreamPredictor:
             tim["fusion"] += time.time() - tf
             out_t = t1
 
-    def _head_cl(self, hp, hf, extra, edge, gates, ws, x, s, g):
+    def _head_cl(self, hp, hf, extra, edge, gates, ws, x, s, g, tail=(), fuse_gb=None):
         """``SlabBlindSpotNet.head`` on flat pixels, channels last: the same
         features (the model's ``_features``) and layers (its 1 x 1 x 1 weights
         as matrix products). hp, hf (C, n, P); extra, edge (C', n, P); gates
@@ -808,11 +971,15 @@ class StreamPredictor:
         gs = (g / s).view(-1, 1, 1, 1)
         wm, wv, nn_ = (a[None, :, :, None] for a in ws)
         feats = m._features(x.float(), wm, wv, nn_, gs).to(hp.dtype)[0, :, :, :, 0]  # (6, n, P)
-        parts = [hp, hf, feats] + [e.to(hp.dtype) for e in extra + ([] if edge is None else [edge])]
+        ed = [] if edge is None else [edge]
+        parts = [hp, hf, feats] + [e.to(hp.dtype) for e in extra + ed + list(tail)]
         z = torch.cat([q.permute(1, 2, 0) for q in parts], -1)  # (n, P, inputs), ModelConfig.fusion_inputs order
         h = F.gelu(_lin(F.gelu(_lin(z, m.fuse[0])), m.fuse[2]))
         del z
-        h = _pointwise_cl(m.fuse_more, h)
+        for i, blk in enumerate(m.fuse_more or ()):
+            h = _residual(h, blk.alpha, _lin(F.gelu(_lin(h, blk.w1)), blk.w2))
+            if fuse_gb is not None:
+                h = _apply_mod_cl(h, fuse_gb[i])
         mi = x[0, 2, :, :, 0].float()
         wm = torch.where(ws[2] > 0, ws[0], mi)
         mix = torch.tanh(_lin(h, m.head_mix)[..., 0].float())
@@ -837,11 +1004,14 @@ class StreamPredictor:
         tR = w.t_reach
         shift = cfg.gap + 1
         s = float(scale[0])
+        gs_val = gain.float() / scale.float()
         pr, pc = rows[px] - rect.r0, cols[px] - rect.c0  # positions in the rectangle
         pr, pc = pr.astype(np.int64), pc.astype(np.int64)
         prt, pct = torch.from_numpy(pr).to(dev), torch.from_numpy(pc).to(dev)
         N = len(px)
         rc = (rect.r0, rect.r1, rect.c0, rect.c1)
+        mean_p, _, _, maps_p = maps
+        r_stats, r_ctx, r_wq, r_wk_all = self._rect_stats_ctx(mean_p, maps_p, rc, pad, scale, gain)
         # 1. future branch, backwards over trial frames [shift, T + tR): keep it at the output pixels
         t0 = time.time()
         on_gpu = self.keep_future_on_gpu
@@ -850,13 +1020,14 @@ class StreamPredictor:
             on_gpu = dev.type != "cuda" or need < 0.25 * torch.cuda.mem_get_info()[0]
         hf_store = (torch.empty((cfg.width, T, N), dtype=self.amp or torch.float32,
                                 device=dev if on_gpu else "cpu", pin_memory=(not on_gpu and dev.type == "cuda")))
-        fut = (_CausalStateCL if self.cl else _CausalState)(self.m.future)
+        with self._autocast():
+            fut = (_CausalStateCL if self.cl else _CausalState)(self.m.future, r_ctx)
         hi = T + tR  # exclusive end of the reversed sequence's first chunk
         while hi > shift:  # pre-shift frames shift..T-1+shift give outputs 0..T-1
             lo = max(hi - L, shift)
             ti = time.time()
             xm = self._movie_rect(movie, lo, hi, *rc)
-            x = self._x(xm, maps, rc, pad, scale, gain)
+            x = self._branch_in(self._x(xm, maps, rc, pad, scale, gain), gs_val, r_wk_all, arms=True)
             tim["inputs"] += time.time() - ti
             with self._autocast():
                 g = self._branch(fut, x, pr, pc, flip=True)  # (C, frames lo..hi-1, N)
@@ -871,7 +1042,8 @@ class StreamPredictor:
         del fut
         tim["future"] += time.time() - t0
         # 2. past branch forwards from frame -tR; same-frame parts and fusion per chunk of output frames
-        past = (_CausalStateCL if self.cl else _CausalState)(self.m.past)
+        with self._autocast():
+            past = (_CausalStateCL if self.cl else _CausalState)(self.m.past, r_ctx)
         f_in = -tR  # next pre-shift frame to process (zero state before it, as the window's padding)
         pending = None  # past branch at output frames out_t.., (C, frames, N)
         out_t = 0
@@ -882,7 +1054,7 @@ class StreamPredictor:
                 fe = min(f_in + L, t1 - shift)
                 ti = time.time()
                 xm = self._movie_rect(movie, f_in, fe, *rc)
-                x = self._x(xm, maps, rc, pad, scale, gain)
+                x = self._branch_in(self._x(xm, maps, rc, pad, scale, gain), gs_val, r_wk_all, arms=True)
                 tim["inputs"] += time.time() - ti
                 with self._autocast():
                     g = self._branch(past, x, pr, pc)
@@ -897,7 +1069,7 @@ class StreamPredictor:
             n = t1 - out_t
             hp_chunk, pending = pending[:, :n], pending[:, n:]
             mu, var = self._fuse(movie, maps, rc, pad, rect, index, px, pr, pc, prt, pct, out_t, t1, hp_chunk,
-                                 hf_store[:, out_t:t1], scale, gain, tim)
+                                 hf_store[:, out_t:t1], scale, gain, tim, r_stats=r_stats, r_ctx=r_ctx, r_wq=r_wq)
             mu_out[out_t:t1, px] = mu * s
             var_out[out_t:t1, px] = var * s * s
             out_t = t1
@@ -926,7 +1098,8 @@ class StreamPredictor:
             g = g.flip(0)
         return g.permute(2, 0, 1)
 
-    def _fuse(self, movie, maps, rc, pad, rect, index, px, pr, pc, prt, pct, t0, t1, hp, hf, scale, gain, tim):
+    def _fuse(self, movie, maps, rc, pad, rect, index, px, pr, pc, prt, pct, t0, t1, hp, hf, scale, gain, tim,
+              r_stats=None, r_ctx=None, r_wq=None):
         """mu and var (frames, N) in scale units for output frames t0..t1 of one
         rectangle, given the past and future branches there (C, frames, N)."""
         import time
@@ -936,19 +1109,26 @@ class StreamPredictor:
         N = len(px)
         tc = time.time()
         extra = []
+        pw = pq = None
         if cfg.box:
             R = max(cfg.hp_temporal_reach, 4)  # the half-planes' reach; the pooled features need t-3..t+4
             xm = self._movie_rect(movie, t0 - R, t1 + R, *rc)
             x = self._x(xm, maps, rc, pad, scale, gain)  # (1, 5, n + 2R, H, W)
+            xb = self._branch_in(x, gain.float() / scale.float(), arms=False)
             with self._autocast():
                 if self.cl:
-                    hh = self._half_planes_cl(x, pr, pc)[:, :, R:R + n]
+                    hh = self._half_planes_cl(xb, pr, pc, r_ctx)[:, :, R:R + n]
                 else:
-                    hh = self._half_planes(x, prt, pct)[:, :, R:R + n]  # (1, 4 hp_width, n, N, 1)
+                    hh = self._half_planes(xb, prt, pct, r_ctx)[:, :, R:R + n]  # (1, 4 hp_width, n, N, 1)
+            del xb
             # pooled (and motion) features per tile, on the tile's own window
             op, sR = w.out_px, w.s_reach
             npool = cfg.n_pool + cfg.n_motion
             pf = torch.zeros((1, npool, n, N, 1), dtype=torch.float32, device=dev)
+            if cfg.n_pool_weighted:
+                pw = torch.zeros((1, cfg.n_pool_weighted, n, N, 1), dtype=torch.float32, device=dev)
+            if cfg.n_pool_quiet:
+                pq = torch.zeros((1, cfg.n_pool_quiet, n, N, 1), dtype=torch.float32, device=dev)
             pos = {int(p): k for k, p in enumerate(px)}
             for r0, c0 in rect.tiles:
                 sub = index[r0:r0 + op, c0:c0 + op]
@@ -963,8 +1143,19 @@ class StreamPredictor:
                     feats.append(motion_features(xt, 3, 3 + n, cfg.box_radius, cfg.pool_scales))
                 fe = torch.cat(feats, 1)[:, :, :, sR:sR + op, sR:sR + op][:, :, :, :sub.shape[0], :sub.shape[1]]
                 ii, jj = np.nonzero(ok)
+                ii_t, jj_t = torch.from_numpy(ii).to(dev), torch.from_numpy(jj).to(dev)
                 k = torch.from_numpy(np.array([pos[int(p)] for p in sub[ok]], np.int64)).to(dev)
-                pf[:, :, :, k, 0] = fe[:, :, :, torch.from_numpy(ii).to(dev), torch.from_numpy(jj).to(dev)]
+                pf[:, :, :, k, 0] = fe[:, :, :, ii_t, jj_t]
+                if pw is not None or pq is not None:
+                    wk_t, wq_t = self._tile_pool_weights(r_stats, r_wq, wr, wc, ns)
+                    if pw is not None and wk_t is not None:
+                        fe_w = pooled_features(xt, 3, 3 + n, cfg.box_radius, cfg.pool_scales, weights=wk_t)
+                        fe_w = fe_w[:, :, :, sR:sR + op, sR:sR + op][:, :, :, :sub.shape[0], :sub.shape[1]]
+                        pw[:, :, :, k, 0] = fe_w[:, :, :, ii_t, jj_t]
+                    if pq is not None and wq_t is not None:
+                        fe_q = pooled_features(xt, 3, 3 + n, cfg.box_radius, cfg.pool_scales, weights=wq_t)
+                        fe_q = fe_q[:, :, :, sR:sR + op, sR:sR + op][:, :, :, :sub.shape[0], :sub.shape[1]]
+                        pq[:, :, :, k, 0] = fe_q[:, :, :, ii_t, jj_t]
             del x
             extra = [hh, pf]
         tim["same_frame"] += time.time() - tc
@@ -978,9 +1169,10 @@ class StreamPredictor:
         mv = np.full((b - a, N), np.nan, np.float32)
         aa, bb = max(a, 0), min(b, T)
         mv[aa - a:bb - a] = movie[aa:bb, rr, cc]  # (masked: NaN on discarded frames)
-        mean_p, vf_p, var_p = maps
+        mean_p, vf_p, var_p, _ = maps
         t = lambda q: torch.from_numpy(np.ascontiguousarray(q)).to(dev)  # noqa: E731
         mi, vf, vm = (t(q[rr + pad, cc + pad])[None, :, None] for q in (mean_p, vf_p, var_p))
+        ctx_px = None if r_ctx is None else r_ctx[:, :, prt, pct][..., None]  # (1, sw, N, 1)
         mus, vars_ = [], []
         B = max(1, self.pixel_block)
         for k0 in range(0, N, B):
@@ -996,7 +1188,10 @@ class StreamPredictor:
             p = {"hp": hp[None, :, :, k0:k1, None], "hf": hf[None, :, :, k0:k1, None].to(hp.device),
                  "wm": wm[:, core], "wv": wv[:, core], "n": nn_[:, core],
                  "extra": [e[:, :, :, k0:k1] for e in extra], "edge": edge, "gates": gates,
-                 "x": x[:, :, core], "s": scale.float(), "g": gain.float()}
+                 "x": x[:, :, core], "s": scale.float(), "g": gain.float(),
+                 "ctx": None if ctx_px is None else ctx_px[:, :, k0:k1],
+                 "pooled_w": None if pw is None else pw[:, :, :, k0:k1].to(hp.dtype),
+                 "pooled_q": None if pq is None else pq[:, :, :, k0:k1].to(hp.dtype)}
             if extra:
                 p["extra"] = [e.to(extra[0].dtype) for e in p["extra"]]
             with self._autocast():
@@ -1006,21 +1201,23 @@ class StreamPredictor:
         tim["fusion"] += time.time() - tf
         return np.concatenate(mus, 1), np.concatenate(vars_, 1)
 
-    def _half_planes(self, x, prt, pct):
+    def _half_planes(self, x, prt, pct, ctx=None):
         """SlabBlindSpotNet._half_planes at the output pixels only: (1, 4 *
         hp_width, frames, N, 1), one direction at a time."""
         m = self.m
         H, W = x.shape[3:]
         xp = F.pad(x, (0, W % 2, 0, H % 2))
+        cp = None if ctx is None else F.pad(ctx, (0, W % 2, 0, H % 2))
         outs = []
         for k in range(4):
             br = m.hp_views[k] if m.hp_views is not None else m.hp
-            o = torch.rot90(br(torch.rot90(xp, k, (3, 4))), -k, (3, 4))[..., :H, :W]
+            ck = None if cp is None else torch.rot90(cp, k, (2, 3))
+            o = torch.rot90(br(torch.rot90(xp, k, (3, 4)), ck), -k, (3, 4))[..., :H, :W]
             outs.append(o[:, :, :, prt, pct][..., None])
             del o
         return torch.cat(outs, 1)
 
-    def _half_planes_cl(self, x, pr, pc):
+    def _half_planes_cl(self, x, pr, pc, ctx=None):
         """``_half_planes`` on channels-last frames, at the output pixels only:
         each direction runs on the rotated rectangle and is read at the output
         pixels' rotated positions (no rotation back): (1, 4 * hp_width,
@@ -1036,6 +1233,7 @@ class StreamPredictor:
         for k in range(4):
             br = m.hp_views[k] if m.hp_views is not None else m.hp
             xr = torch.rot90(x[0], k, (2, 3)).permute(1, 2, 3, 0).contiguous()  # (T, H', W', n_inputs)
+            ck = None if ctx is None else torch.rot90(ctx, k, (2, 3))
             ridx = torch.rot90(idx, k, (0, 1))
             Wr = ridx.shape[1]
             inv = torch.empty(H * W, dtype=torch.long)
@@ -1043,7 +1241,7 @@ class StreamPredictor:
             pos = inv[torch.from_numpy(pr * W + pc)]
             i = (pos // Wr).to(dev) - s
             j = (pos % Wr).to(dev)
-            full, low = _half_plane_cl(br, xr)
+            full, low = _half_plane_cl(br, xr, ck)
             g = full[:, i, j]
             if low is not None:
                 g = g + low[:, (i - 1) // 2, j // 2]
