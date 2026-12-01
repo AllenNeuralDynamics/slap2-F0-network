@@ -97,16 +97,25 @@ def _same_trial(layout_file: Path, stats_file: Path) -> bool:
 
 
 def _no_photon_model(layout_file: Path, channel: int) -> Optional[str]:
-    """Why a layout file gives no photon model for ``channel`` (``PhotonModel.from_layout``), or None if it gives
-    one. A trial-path in which no pulses were measured has neither a burst library nor height histograms: the
-    noise of a virtual trial could not be drawn from it."""
+    """Why a layout file gives no photon model for ``channel``, or None if it gives one. A trial-path in which no
+    pulses were measured has neither a burst library nor height histograms: the noise of a virtual trial could
+    not be drawn from it. The conditions are those of ``PhotonModel.from_layout``, read from the file's pulse
+    counts alone (a burst library with counts and examples, else the height histogram of single pulses): reading
+    every layout whole to build its model took 20 minutes for 900 trials on Code Ocean's data mounts."""
     try:
-        PhotonModel.from_layout(read_layout(layout_file), channel)
-    except KeyError as e:  # a file without the pulse statistics
-        return f"no {e.args[0]}"
-    except (OSError, IndexError, ValueError) as e:
+        with h5py.File(layout_file, "r") as f:
+            if "photon/burst_counts" in f:
+                counts = np.asarray(f["photon/burst_counts"][channel], dtype=np.float64)
+                if counts.sum() > 0:  # the library: a burst length that occurred and has examples
+                    kept = np.asarray(f["photon/burst_examples"][channel])
+                    n = min(counts.size, kept.size)
+                    return None if np.any((counts[:n] > 0) & (kept[:n] > 0)) else "no pulses were measured"
+            if "photon/height_single" not in f:
+                return "no photon/height_single"
+            single = np.asarray(f["photon/height_single"][channel], dtype=np.float64)
+            return None if single.sum() > 0 else "no pulses were measured"
+    except (OSError, KeyError, IndexError, ValueError) as e:
         return str(e) or type(e).__name__
-    return None
 
 
 def find_templates(found: dict, roots: Iterable, events: bool = True) -> tuple:
@@ -116,9 +125,9 @@ def find_templates(found: dict, roots: Iterable, events: bool = True) -> tuple:
 
     The layout file has the statistics file's stem (``<stem>_F0LAYOUT.h5``)
     and must be of the same registered trial (grid, frames, alignment
-    file) and hold pulses of the trial's channel (a photon model,
-    ``PhotonModel.from_layout``: a trial-path without any measured pulses
-    is no template). The candidates are the files under ``roots`` and the one beside
+    file) and hold pulses of the trial's channel (what
+    ``PhotonModel.from_layout`` needs: a trial-path without any measured
+    pulses is no template). The candidates are the files under ``roots`` and the one beside
     the statistics file, whether it lies under ``roots`` or not. Of several
     the one in the statistics file's folder comes first, then the ones
     under a folder with its session token; a trial with more than one left
