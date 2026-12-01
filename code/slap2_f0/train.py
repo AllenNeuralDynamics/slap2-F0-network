@@ -831,6 +831,9 @@ def _model_config(args) -> ModelConfig:
     mcfg.norm_channels = getattr(args, "norm_channels", False)
     mcfg.pool_weights = getattr(args, "pool_weights", 0)
     mcfg.pool_to_arms = getattr(args, "pool_to_arms", False)
+    mcfg.mask_branch_inputs = getattr(args, "mask_branch_inputs", False)
+    mcfg.hp_mod_in = getattr(args, "hp_mod_in", False)
+    mcfg.quiet_pool_weight = getattr(args, "quiet_pool_weight", False)
     if args.hp_temporal_dilations:
         mcfg.hp_temporal_dilations = [int(d) for d in args.hp_temporal_dilations.split(",")]
     if args.hp_spatial_dilations:
@@ -1689,7 +1692,10 @@ def probe(args) -> None:
                            count_features=getattr(args, "count_features", False),
                            svd_features=getattr(args, "svd_features", False),
                            norm_channels=args.norm_channels, pool_weights=args.pool_weights,
-                           pool_to_arms=args.pool_to_arms)
+                           pool_to_arms=args.pool_to_arms,
+                           mask_branch_inputs=getattr(args, "mask_branch_inputs", False),
+                           hp_mod_in=getattr(args, "hp_mod_in", False),
+                           quiet_pool_weight=getattr(args, "quiet_pool_weight", False))
         T = args.out_frames + 2 * (mcfg.gap + 1 + mcfg.temporal_reach)
         S = args.out_px + 2 * mcfg.spatial_reach
         region = (slice(T // 2 - args.out_frames // 2, T // 2 + args.out_frames // 2),
@@ -1758,6 +1764,9 @@ def add_probe_arguments(p) -> None:
     p.add_argument("--norm_channels", action="store_true", help="the normalised movie channels in every branch")
     p.add_argument("--pool_weights", type=int, default=0, help="weightings of the same-frame pooling (0: none)")
     p.add_argument("--pool_to_arms", action="store_true", help="the pooled same-frame estimate in the temporal arms")
+    p.add_argument("--mask_branch_inputs", action="store_true", help="zero branch inputs on invalid frames")
+    p.add_argument("--hp_mod_in", action="store_true", help="pre-conv input modulation in HalfPlaneBranch")
+    p.add_argument("--quiet_pool_weight", action="store_true", help="analytical inverse-excess surround pooling")
     p.add_argument("--hp_width", type=int, default=24)
     p.add_argument("--out_frames", type=int, default=64)
     p.add_argument("--out_px", type=int, default=32)
@@ -1950,6 +1959,14 @@ def add_arguments(p) -> None:
     p.add_argument("--norm_channels", action="store_true",
                    help="every branch also reads the movie's deviation from the mean image as a fraction of it and "
                         "in photon-noise units (ModelConfig.norm_channels); starts out exactly as --init")
+    p.add_argument("--mask_branch_inputs", action="store_true",
+                   help="zero all 5 branch input channels on invalid/missing frames (ModelConfig.mask_branch_inputs)")
+    p.add_argument("--hp_mod_in", action="store_true",
+                   help="modulate HalfPlaneBranch inputs with the statistics context before its first spatial conv "
+                        "(ModelConfig.hp_mod_in; box model with --stats_width); starts out exactly as --init")
+    p.add_argument("--quiet_pool_weight", action="store_true",
+                   help="add analytical inverse-excess surround pooling 1 / (1 + r2 + r3) to suppress active "
+                        "synapses during synchronous barrages (ModelConfig.quiet_pool_weight); starts out as --init")
     p.add_argument("--pointwise_init", choices=["rezero", "zero_out"], default="zero_out",
                    help="how --fuse_blocks/--branch_mlp blocks start: rezero (scale 0; their weights get no gradient "
                         "until the scale moves, and warm-started they stayed off in S4's deep arm) or zero_out "

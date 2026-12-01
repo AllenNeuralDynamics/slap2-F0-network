@@ -240,6 +240,15 @@ class ModelConfig:
     # deviation at arm_scales (half-widths, 0 = the whole window), unweighted and with each weighting
     pool_to_arms: bool = False
     arm_scales: list[int] = field(default_factory=lambda: [16, 0])
+    # zero all 5 make_inputs channels on invalid/missing frames (x * x[:, 1:2]) before feeding CausalBranch and
+    # HalfPlaneBranch, preventing non-zero static maps (mi, vf, vr) on missing frames from biasing trial edges
+    mask_branch_inputs: bool = False
+    # modulate HalfPlaneBranch's pointwise input projection before its first 2x3 spatial conv so active surround
+    # pixels can be gated before spatial mixing (needs box model and stats_width > 0)
+    hp_mod_in: bool = False
+    # analytical inverse-excess surround pooling weight 1 / (1 + max(fast_rel, 0) + max(fast_skew_rel, 0)) so
+    # active surround synapses are downweighted from step 0 during synchronous barrages (box + stats_width > 0)
+    quiet_pool_weight: bool = False
 
     def stats_input_parts(self) -> list[tuple[str, int]]:
         """Input parts of ``StatsEncoder.inp`` in channel order: ``(name, count)``."""
@@ -262,9 +271,15 @@ class ModelConfig:
         return self.n_pool * self.pool_weights
 
     @property
+    def n_pool_quiet(self) -> int:
+        return self.n_pool if self.quiet_pool_weight else 0
+
+    @property
     def n_arm_pool(self) -> int:
         """Pooled same-frame channels of the past and future branches."""
-        return (1 + self.pool_weights) * len(self.arm_scales) if self.pool_to_arms else 0
+        if not self.pool_to_arms:
+            return 0
+        return (1 + self.pool_weights + (1 if self.quiet_pool_weight else 0)) * len(self.arm_scales)
 
     @property
     def branch_inputs(self) -> int:
@@ -281,7 +296,8 @@ class ModelConfig:
         shift the columns of one the checkpoint already has."""
         n = len(self.arm_scales) if self.pool_to_arms and temporal else 0
         return [("inputs", self.n_inputs), ("normalised", 2 if self.norm_channels else 0),
-                ("pooled", n), ("pooled_weighted", n * self.pool_weights)]
+                ("pooled", n), ("pooled_weighted", n * self.pool_weights),
+                ("pooled_quiet", n if self.quiet_pool_weight else 0)]
 
     @property
     def spatial_factor(self) -> int:
@@ -365,7 +381,7 @@ class ModelConfig:
         return [("past", self.width), ("future", self.width), ("window", N_FEATS),
                 ("half_planes", 4 * self.hp_width if box else 0), ("pooled", self.n_pool),
                 ("motion", self.n_motion), ("edge", self.n_edge), ("stats", self.stats_width),
-                ("pooled_weighted", self.n_pool_weighted)]
+                ("pooled_weighted", self.n_pool_weighted), ("pooled_quiet", self.n_pool_quiet)]
 
 
 def _residual(x: torch.Tensor, alpha: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
@@ -589,6 +605,7 @@ class HalfPlaneBranch(nn.Module):
         self.low = nn.ModuleList(blocks[nf:])
         self.down = nn.Conv3d(w, w, (1, 2, 2), stride=(1, 2, 2)) if len(self.low) else None
         self.shift = cfg.box_radius + 1
+        self.mod_in = Modulation(cfg.stats_width, w, 1) if cfg.stats_width and cfg.hp_mod_in else None
         self.mod = Modulation(cfg.stats_width, w, len(blocks)) if cfg.stats_width else None
 
     def _run(self, block: nn.Module, h: torch.Tensor, i: int = 0, ctx=None) -> torch.Tensor:
@@ -597,6 +614,8 @@ class HalfPlaneBranch(nn.Module):
     def forward(self, x: torch.Tensor, ctx: torch.Tensor | None = None) -> torch.Tensor:
         H, W = x.shape[3:]
         h = self.inp(x)
+        if self.mod_in is not None and ctx is not None:
+            h = self.mod_in(0, h, ctx)
         for i, b in enumerate(self.full):
             h = self._run(b, h, i, ctx)
         if self.down is not None:
@@ -855,6 +874,12 @@ class SlabBlindSpotNet(nn.Module):
         if self.cfg.pool_to_arms and not self.cfg.box:
             raise ValueError("pool_to_arms needs the box model (box_radius >= 0): the pooled surround leaves "
                              "the box out")
+        if self.cfg.hp_mod_in and not (self.cfg.box and sw):
+            raise ValueError("hp_mod_in needs the box model (box_radius >= 0) and the statistics encoder "
+                             "(stats_width > 0)")
+        if self.cfg.quiet_pool_weight and not (self.cfg.box and sw):
+            raise ValueError("quiet_pool_weight needs the box model (box_radius >= 0) and the statistics encoder "
+                             "(stats_width > 0)")
         self.pool_w = None
         if self.cfg.pool_weights:
             if not (self.cfg.box and sw):
@@ -940,16 +965,18 @@ class SlabBlindSpotNet(nn.Module):
             if stats is None:
                 raise ValueError("this model reads the trial's maps (stats_width): pass stats (make_stats)")
             ctx = self.stats(stats.to(self.stats.inp.weight.dtype))
-        xb = x  # what the branches read
+        xb = x * x[:, 1:2] if self.cfg.mask_branch_inputs else x  # what the branches read
         if self.cfg.norm_channels:
-            xb = torch.cat([x, normalised_channels(x, g / s).to(x.dtype)], 1)
+            xb = torch.cat([xb, normalised_channels(x, g / s).to(x.dtype)], 1)
         wk = None  # the weightings of the same-frame pooling: the surround pixels' weights from their context
         if self.pool_w is not None:
             wk = F.softplus(self.pool_w(ctx).float() + SOFTPLUS_ONE)
+        wq = quiet_pool_weights(stats) if self.cfg.quiet_pool_weight else None
+        wk_all = wq if wk is None else (wk if wq is None else torch.cat([wk, wq], 1))
         xa = xb  # what the past and future branches read
         if self.cfg.pool_to_arms:
             with torch.no_grad():  # the weightings as they are: they learn through the fusion's features
-                pooled = pooled_frames(x, self.cfg.box_radius, self.cfg.arm_scales, wk)
+                pooled = pooled_frames(x, self.cfg.box_radius, self.cfg.arm_scales, wk_all)
             xa = torch.cat([xb, pooled.to(x.dtype)], 1)
         hp = self.past(xa, ctx)
         if sel is not None:  # crop each branch as soon as it is done (memory)
@@ -961,7 +988,7 @@ class SlabBlindSpotNet(nn.Module):
             hf = hf[(slice(None), slice(None), slice(T - tb, T - ta)) + tuple(region[1:])]
         hf = hf.flip(2)
         wm, wv, n = blind_window_stats(x[:, 0], x[:, 1], self.cfg.gap, self.cfg.window_reach)
-        extra, pooled_w = [], None
+        extra, pooled_w, pooled_q = [], None, None
         if self.cfg.box:  # box blind spot: same-frame context outside the box
             t0 = 0 if region is None or region[0].start is None else region[0].start
             t1 = T if region is None or region[0].stop is None else region[0].stop
@@ -974,10 +1001,13 @@ class SlabBlindSpotNet(nn.Module):
                 extra.append(motion_features(x, t0, t1, self.cfg.box_radius, self.cfg.pool_scales))
             if wk is not None:  # the surround weighted by its pixels' statistics
                 pooled_w = pooled_features(x, t0, t1, self.cfg.box_radius, self.cfg.pool_scales, weights=wk)
+            if wq is not None:  # analytical inverse-excess surround weighting
+                pooled_q = pooled_features(x, t0, t1, self.cfg.box_radius, self.cfg.pool_scales, weights=wq)
             if region is not None:
                 sp = (slice(None), slice(None), slice(None)) + tuple(region[1:])
                 extra = [e[sp] for e in extra]
                 pooled_w = None if pooled_w is None else pooled_w[sp]
+                pooled_q = None if pooled_q is None else pooled_q[sp]
             extra = [e.to(hh.dtype) for e in extra]
         edge = gates = None
         if self.cfg.edge_features:
@@ -992,7 +1022,7 @@ class SlabBlindSpotNet(nn.Module):
             if ctx is not None:
                 ctx = ctx[(slice(None), slice(None)) + tuple(region[1:])]
         return {"hp": hp, "hf": hf, "wm": wm, "wv": wv, "n": n, "extra": extra, "edge": edge, "gates": gates,
-                "x": x, "s": s, "g": g, "ctx": ctx, "pooled_w": pooled_w}
+                "x": x, "s": s, "g": g, "ctx": ctx, "pooled_w": pooled_w, "pooled_q": pooled_q}
 
     def head(self, p: dict, aux: bool = False):
         """mu and var (and with aux the window mean, base and mix) from ``parts``."""
@@ -1004,6 +1034,8 @@ class SlabBlindSpotNet(nn.Module):
         tail = [] if ctx is None else [ctx.unsqueeze(2).expand(-1, -1, hp.shape[2], -1, -1)]
         if p.get("pooled_w") is not None:
             tail.append(p["pooled_w"])
+        if p.get("pooled_q") is not None:
+            tail.append(p["pooled_q"])
         # in the order of ModelConfig.fusion_inputs (load_compatible matches columns by it)
         h = self.fuse(torch.cat([hp, hf, feats] + [e.to(hp.dtype) for e in extra + edge + tail], 1))
         for i, b in enumerate(self.fuse_more or ()):
@@ -1091,6 +1123,17 @@ def normalised_channels(x: torch.Tensor, gs: torch.Tensor) -> torch.Tensor:
     floor = mi.clamp_min(1e-2)
     sd = torch.sqrt(gs.float().view(-1, 1, 1, 1).clamp_min(1e-6) * floor * torch.exp(x[:, 3].float()))
     return torch.stack([(dev / floor).clamp(-20, 20), (dev / sd).clamp(-20, 20)], 1)
+
+
+def quiet_pool_weights(stats: torch.Tensor) -> torch.Tensor:
+    """Analytical inverse-excess surround weight ``1 / (1 + r2 + r3)`` from
+    ``make_stats`` output ``stats`` ``(B, C, H, W)``: ``(B, 1, H, W)`` float32
+    in ``(0, 1]``, equal to 1 at pixels with photon-noise statistics (or no
+    fast maps) and small at active synaptic pixels."""
+    s = stats.float()
+    r2 = torch.sinh(s[:, 1].clamp(0.0, 8.0)) * (s[:, 6] > 0.5).float()
+    r3 = torch.sinh(s[:, 2].clamp(0.0, 8.0)) * (s[:, 7] > 0.5).float()
+    return (1.0 / (1.0 + r2 + r3)).unsqueeze(1)
 
 
 def make_stats(mean_image: torch.Tensor, scale: torch.Tensor, gain: torch.Tensor, slow_rel: torch.Tensor,
