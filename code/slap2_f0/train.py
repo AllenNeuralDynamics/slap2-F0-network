@@ -82,12 +82,12 @@ from .data import GFP_INJECTED, WindowConfig, WindowDataset, loss_region
 from .io import TrialFile, _scalar, filter_trials, list_trials
 from .losses import gaussian_nll, student_t_nll
 from .mixdata import MixedWindows, parse_shares
-from .model import ModelConfig, SlabBlindSpotNet, blind_window_stats, config_from_dict, make_inputs, make_stats
+from .model import (ModelConfig, SlabBlindSpotNet, blind_window_stats, config_from_dict, make_inputs,
+                    make_stats_from_maps)
 from .regmaps import find_statistics
 from .simulate import SimConfig, excess_summary
 from .stats import load_stats
-from .trialmaps import MAPS
-from .virtualdata import VirtualWindowDataset, find_templates
+from .virtualdata import VirtualWindowDataset, attach_event_stats, find_templates
 
 KINDS = ("real", "virtual", "gfp")
 """The kinds of training windows that ``--shares`` knows, in the order in
@@ -390,14 +390,30 @@ def kind_data(args, shares: dict, train_files: list[Path], val_files: list[Path]
         gfp_train = [f for f in gfp_files if str(f) not in bad and gfp_orig[str(f)] not in hold]
         gfp_val = [f for f in gfp_files if str(f) not in bad and gfp_orig[str(f)] in hold]
     found, templates = None, {}
+    p_cache = Path(args.pairing_cache) if getattr(args, "pairing_cache", "") else None
+    saved = json.loads(p_cache.read_text()) if p_cache and p_cache.exists() else {}
+    dirty = False
     if roots:
         every = train_files + val_files + gfp_train + gfp_val
+        every_keys = [str(f) for f in every]
         t0 = time.time()
-        found, lines = find_statistics(every, roots)
+        if saved.get("roots") == roots and set(every_keys) <= set(saved.get("checked_stats", ())):
+            cached_found = saved.get("found", {})
+            found = {k: cached_found[k] for k in every_keys if k in cached_found}
+            by_st = saved.get("stats_report_by_file", {})
+            lines = [by_st[k] for k in every_keys if k in by_st]
+            how_s = f"from cache in {time.time() - t0:.1f} s"
+        else:
+            found, lines = find_statistics(every, roots, workers=args.workers)
+            unpaired_s = [k for k in every_keys if k not in found]
+            by_st = dict(zip(unpaired_s, lines)) if len(unpaired_s) == len(lines) else {}
+            saved.update(roots=roots, checked_stats=every_keys, found=found, stats_report_by_file=by_st)
+            dirty = True
+            how_s = f"in {time.time() - t0:.0f} s"
         print(f"registration's statistics files for {len(found)} of {len(every)} trials"
               + (f"; the other {len(lines)} are left out" if lines else ""), flush=True)
         _report("no maps", lines)
-        print(f"statistics files paired in {time.time() - t0:.0f} s", flush=True)
+        print(f"statistics files paired {how_s}", flush=True)
         train_files, val_files, gfp_train, gfp_val = ([f for f in fl if str(f) in found]
                                                       for fl in (train_files, val_files, gfp_train, gfp_val))
     if "gfp" in shares and not gfp_train:
@@ -408,17 +424,39 @@ def kind_data(args, shares: dict, train_files: list[Path], val_files: list[Path]
             raise SystemExit("--shares virtual: virtual trials are rendered from registration's statistics files "
                              "(--regstats) and layout files (--layouts)")
         sensor = {str(f): found[str(f)] for f in train_files + val_files}
+        l_roots = _folders(getattr(args, "layouts", "")) or roots
         t0 = time.time()
-        templates, lines = find_templates(sensor, _folders(getattr(args, "layouts", "")) or roots)
+        if (saved.get("layout_roots") == l_roots
+                and set(sensor) <= set(saved.get("checked_templates", ()))):
+            raw_tpl = {k: saved["templates"][k] for k in sensor if k in saved.get("templates", {})}
+            templates, ev_lines = attach_event_stats(raw_tpl)
+            by_tpl = saved.get("templates_report_by_file", {})
+            lines = [by_tpl[k] for k in sensor if k in by_tpl] + ev_lines
+            how_t = f"from cache in {time.time() - t0:.1f} s"
+        else:
+            templates, lines = find_templates(sensor, l_roots, workers=args.workers)
+            tpl_only = [ln for ln in lines if ": no event statistics (" not in ln]
+            unpaired_t = [k for k in sensor if k not in templates]
+            by_tpl = dict(zip(unpaired_t, tpl_only)) if len(unpaired_t) == len(tpl_only) else {}
+            saved.update(layout_roots=l_roots, checked_templates=list(sensor),
+                         templates={k: [v[0], v[1], v[3]] for k, v in templates.items()},
+                         templates_report_by_file=by_tpl)
+            dirty = True
+            how_t = f"in {time.time() - t0:.0f} s"
         n_train = sum(str(f) in templates for f in train_files)
         quiet = sum(t[2] is None for t in templates.values())
         print(f"virtual trials: templates for {n_train} of {len(train_files)} training trials and "
               f"{len(templates) - n_train} of {len(val_files)} validation trials"
               + (f"; {quiet} without event statistics (no activity)" if quiet else ""), flush=True)
         _report("no template", lines)
-        print(f"templates found in {time.time() - t0:.0f} s", flush=True)
+        print(f"templates found {how_t}", flush=True)
         if not n_train:
             raise SystemExit("--shares virtual: no training trial has a layout file (--layouts)")
+    if p_cache is not None and dirty:
+        p_cache.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p_cache.with_suffix(".tmp")
+        tmp.write_text(json.dumps(saved, indent=1))
+        tmp.replace(p_cache)
     if ("real" in shares or not shares) and not train_files:
         raise SystemExit("no training files left")
     return {"train_files": train_files, "val_files": val_files, "gfp_train": gfp_train, "gfp_val": gfp_val,
@@ -475,10 +513,11 @@ def _forward(model, b, device, amp_dtype, region, aux=False):
                     varfac_norm=cfg.varfac_norm)
     stats = None
     if cfg.stats_width:  # the statistics encoder reads the trial's maps
-        if any(k not in b for k in MAPS):
+        need = cfg.needed_maps()
+        if any(k not in b for k in need):
             raise SystemExit("this model has a statistics encoder (--stats_width): the windows need the trials' "
                              "maps (--regstats)")
-        stats = make_stats(b["mean_image"], b["scale"], b["gain"], *(b[k] for k in MAPS))
+        stats = make_stats_from_maps(b["mean_image"], b["scale"], b["gain"], b, cfg)
     with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
         out = model(x, b["scale"], b["gain"], region, aux=aux, stats=stats)
     if aux:
@@ -757,6 +796,9 @@ def _model_config(args) -> ModelConfig:
     mcfg.fuse_blocks = getattr(args, "fuse_blocks", 0)
     mcfg.pointwise_init = getattr(args, "pointwise_init", "rezero")
     mcfg.stats_width = getattr(args, "stats_width", 0)
+    mcfg.campbell_features = getattr(args, "campbell_features", False)
+    mcfg.count_features = getattr(args, "count_features", False)
+    mcfg.svd_features = getattr(args, "svd_features", False)
     mcfg.norm_channels = getattr(args, "norm_channels", False)
     mcfg.pool_weights = getattr(args, "pool_weights", 0)
     mcfg.pool_to_arms = getattr(args, "pool_to_arms", False)
@@ -838,6 +880,13 @@ def branch_columns(key: str, src: ModelConfig, dst: ModelConfig) -> list[tuple[s
     return part_columns(src.branch_input_parts(temporal), dst.branch_input_parts(temporal), "branch")
 
 
+def stats_columns(key: str, src: ModelConfig, dst: ModelConfig) -> list[tuple[slice, slice]] | None:
+    """As ``fusion_columns`` for ``StatsEncoder.inp.weight``."""
+    if key != "stats.inp.weight":
+        return None
+    return part_columns(src.stats_input_parts(), dst.stats_input_parts(), "stats")
+
+
 def load_compatible(model: torch.nn.Module, state: dict, src_config: dict | ModelConfig) -> str:
     """Load a checkpoint (its weights ``state`` and config ``src_config``) into
     a model that may have more parts (e.g. a slab model's weights into a box
@@ -871,6 +920,8 @@ def load_compatible(model: torch.nn.Module, state: dict, src_config: dict | Mode
         pairs = fusion_columns(src_config, model.cfg) if k == "fuse.0.weight" and fits else None
         if pairs is None and fits:
             pairs = branch_columns(k, src_config, model.cfg)
+        if pairs is None and fits:
+            pairs = stats_columns(k, src_config, model.cfg)
         if pairs is not None:  # by input part, also at equal width
             if sum(s.stop - s.start for s, _ in pairs) != w.shape[1]:
                 raise SystemExit(f"checkpoint tensor {k} {tuple(w.shape)} does not match its config")
@@ -1094,12 +1145,13 @@ def train(args) -> None:
     # validation loaders start their workers at each validation and stop them
     # after it: kept alive, the 5 sets' workers (12 each) held memory for the
     # whole run on top of the training workers'
+    map_names = mcfg.needed_maps()
     kw = dict(num_workers=args.workers, pin_memory=device.type == "cuda")
     mk = lambda fl, n, seed, s, fr=1.0: DataLoader(  # noqa: E731
         WindowDataset(fl, wcfg_train if seed == args.seed else wcfg, stats, length=n, seed=seed, sim=s,
                       flip=("none" if args.no_flip else args.flip) if seed == args.seed else "none",
                       sim_frac=fr, subtract_frac=args.subtract_frac if seed == args.seed else 0.0,
-                      max_open=getattr(args, "max_open", 32), regstats=found),
+                      max_open=getattr(args, "max_open", 32), regstats=found, map_names=map_names),
         batch_size=args.batch, persistent_workers=False, **kw)
     n_items = args.steps * args.batch * args.accum
     if shares is None:
@@ -1122,7 +1174,7 @@ def train(args) -> None:
             if not have:
                 return None
             return VirtualWindowDataset([kd["templates"][str(f)] for f in have], cfg, length=n, seed=seed,
-                                        per_trial=per_trial, flip=flip,
+                                        per_trial=per_trial, flip=flip, map_names=map_names,
                                         groups=by_session(range(len(have)), have) if equal else None)
 
         def kind_parts(fl, gfp, cfg, seed, n, flip, train):
@@ -1134,12 +1186,13 @@ def train(args) -> None:
                     parts[k] = WindowDataset(members, cfg, stats, length=n, seed=seed + off, flip=flip,
                                              subtract_frac=args.subtract_frac if train and k == "real" else 0.0,
                                              max_open=getattr(args, "max_open", 32), regstats=found,
+                                             map_names=map_names,
                                              groups=by_session([str(f) for f in members], members) if equal else None)
             if "virtual" in shares:
                 parts["virtual"] = virtual_set(fl, cfg, seed + 2, n, args.per_trial, flip)
             return parts
 
-        keys = ITEM_KEYS + (MAPS if found is not None else ())
+        keys = ITEM_KEYS + (map_names if found is not None else ())
 
         def mixed(seed, n, cfg, flip, train=False):
             parts = kind_parts(train_files, kd["gfp_train"], cfg, seed, n, flip, train)
@@ -1372,7 +1425,7 @@ def evaluate_checkpoints(args) -> None:
         groups = session_groups(files)
     found = None
     if _folders(getattr(args, "regstats", "")):
-        found, lines = find_statistics(files, _folders(args.regstats))
+        found, lines = find_statistics(files, _folders(args.regstats), workers=args.workers)
         print(f"registration's statistics files for {len(found)} of {len(files)} trials"
               + (f"; the other {len(lines)} are left out" if lines else ""), flush=True)
         _report("no maps", lines)
@@ -1467,12 +1520,13 @@ def evaluate_checkpoints(args) -> None:
     for wkey, group in by_window.items():
         wcfg = group[0]["wcfg"]
         region = loss_region(wcfg)
+        group_maps = tuple(dict.fromkeys(k for c in group for k in config_from_dict(c["config"]).needed_maps()))
         for sess in sorted(groups):
             for kind in args.kinds.split(","):
                 sim = eval_sim(kind, pz_legacy=args.pz_legacy)
                 seed = EVAL_SEEDS[_base_kind(kind)] + args.seed
                 ds = WindowDataset(groups[sess], wcfg, stats, length=args.windows, seed=seed, sim=sim, flip=False,
-                                   regstats=found)
+                                   regstats=found, map_names=group_maps)
                 loader = DataLoader(ds, batch_size=args.batch, num_workers=args.workers,
                                     pin_memory=device.type == "cuda")
                 t1 = time.time()
@@ -1602,6 +1656,9 @@ def probe(args) -> None:
         dil = [2 ** k for k in range(int(math.log2(md)) + 1)]
         mcfg = ModelConfig(width=w, full_res_blocks=fr, temporal_dilations=dil, box_radius=br, hp_width=args.hp_width,
                            branch_mlp=args.branch_mlp, fuse_blocks=args.fuse_blocks, stats_width=args.stats_width,
+                           campbell_features=getattr(args, "campbell_features", False),
+                           count_features=getattr(args, "count_features", False),
+                           svd_features=getattr(args, "svd_features", False),
                            norm_channels=args.norm_channels, pool_weights=args.pool_weights,
                            pool_to_arms=args.pool_to_arms)
         T = args.out_frames + 2 * (mcfg.gap + 1 + mcfg.temporal_reach)
@@ -1622,7 +1679,7 @@ def probe(args) -> None:
             scale = torch.full((b,), 10.0, device=device)
             y = torch.rand(b, args.out_frames, args.out_px, args.out_px, device=device)
             w8 = torch.ones_like(y)
-            stats = torch.randn(b, mcfg.n_stats, S, S, device=device) if mcfg.stats_width else None
+            stats = torch.randn(b, mcfg.stats_inputs, S, S, device=device) if mcfg.stats_width else None
             if device.type == "cuda":
                 torch.cuda.synchronize()
                 torch.cuda.reset_peak_memory_stats()
@@ -1666,6 +1723,9 @@ def add_probe_arguments(p) -> None:
     p.add_argument("--branch_mlp", type=int, default=0, help="pointwise blocks after every branch block (deep: 1)")
     p.add_argument("--fuse_blocks", type=int, default=0, help="pointwise blocks after the fusion (deep: 4)")
     p.add_argument("--stats_width", type=int, default=0, help="statistics encoder's context channels (0: none)")
+    p.add_argument("--campbell_features", action="store_true", help="Campbell cumulant channels in StatsEncoder")
+    p.add_argument("--count_features", action="store_true", help="n_fast and n_blocks channels in StatsEncoder")
+    p.add_argument("--svd_features", action="store_true", help="shared-mode SVD channels in StatsEncoder")
     p.add_argument("--norm_channels", action="store_true", help="the normalised movie channels in every branch")
     p.add_argument("--pool_weights", type=int, default=0, help="weightings of the same-frame pooling (0: none)")
     p.add_argument("--pool_to_arms", action="store_true", help="the pooled same-frame estimate in the temporal arms")
@@ -1742,6 +1802,9 @@ def add_arguments(p) -> None:
     p.add_argument("--layouts", default="",
                    help="comma-separated folders with layout files (<stem>_F0LAYOUT.h5) for the virtual kind "
                         "(default: the --regstats folders)")
+    p.add_argument("--pairing_cache", default="",
+                   help="JSON file saving --regstats and --layouts pairing so a second stage reuses it without "
+                        "reopening every file")
     p.add_argument("--gfp_root", default="",
                    help="folder with exports of GFP recordings with injected events (kind gfp_injected), in "
                         "addition to those under the root")
@@ -1839,6 +1902,15 @@ def add_arguments(p) -> None:
                    help="statistics encoder (ModelConfig.stats_width): channels of a per-pixel context made from "
                         "the trial's maps, which modulates every block of every branch and joins the fusion; "
                         "needs --regstats; starts out exactly as --init (0: none)")
+    p.add_argument("--campbell_features", action="store_true",
+                   help="statistics encoder: add Campbell cumulant event-size and skewness-gated mean-activity "
+                        "fraction channels (ModelConfig.campbell_features); starts out exactly as --init")
+    p.add_argument("--count_features", action="store_true",
+                   help="statistics encoder: add log(n_fast) and log(n_blocks) channels and flags "
+                        "(ModelConfig.count_features); starts out exactly as --init")
+    p.add_argument("--svd_features", action="store_true",
+                   help="statistics encoder: add length-normalised 8-frame shared-mode SVD variance share and "
+                        "spatial weights (ModelConfig.svd_features); starts out exactly as --init")
     p.add_argument("--pool_to_arms", action="store_true",
                    help="the past and future branches also read the pooled same-frame deviation of every frame "
                         "(ModelConfig.pool_to_arms; box model); starts out exactly as --init")

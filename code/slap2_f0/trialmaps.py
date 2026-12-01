@@ -57,6 +57,24 @@ MAPS = ("slow_rel", "fast_rel", "fast_skew_rel", "var_ph")
 beyond photon noise slowly and fast, the skewness of its fast part, and
 the photon variance of a frame value (in the units of the movie squared)."""
 
+COUNT_MAPS = ("n_fast", "n_blocks")
+"""Valid fast-part centres and valid 64-frame blocks per pixel."""
+
+SVD_MAPS = ("svd_var_share", "svd_w1", "svd_w2", "svd_w3")
+"""Length-normalised 8-frame shared-mode weights (``weight_ph / sqrt(n_bins)``)
+and their sum of squares (``sum_j w_j^2``)."""
+
+ALL_MAPS = MAPS + COUNT_MAPS + SVD_MAPS
+"""All registration summary maps that models with extended ``StatsEncoder``
+inputs may request."""
+
+SVD_COMPONENTS = 3
+SVD_BIN = 8
+SVD_BIN_VALID = 6
+SVD_MIN_BINS = 64
+SVD_RANK_TOL = 1e-6
+SVD_MAX_CONDITION = 1e8
+
 GEOMETRY = ("var_q", "var_qa", "slow_q", "slow_qa", "fast_q", "fast_qa", "fast_q3", "fast_q3a", "fast_q3b")
 """The maps of a statistics file that depend on frame formation and
 registration only."""
@@ -122,24 +140,54 @@ def moments(movie: np.ndarray) -> dict:
     return out
 
 
+def _crop_box(full: np.ndarray, box: Optional[Sequence[int]]) -> np.ndarray:
+    """``full`` ``(rows, cols)`` float64, or its part ``box`` (``r0, r1, c0, c1``;
+    NaN beyond the grid)."""
+    if box is None:
+        return full.astype(np.float64)
+    r0, r1, c0, c1 = box
+    a0, a1, b0, b1 = max(r0, 0), min(r1, full.shape[0]), max(c0, 0), min(c1, full.shape[1])
+    part = np.full((r1 - r0, c1 - c0), np.nan)
+    if a0 < a1 and b0 < b1:  # a box wholly beyond the grid has nothing to copy
+        part[a0 - r0:a1 - r0, b0 - c0:b1 - c0] = full[a0:a1, b0:b1]
+    return part
+
+
+def _svd_from_weight_ph(weight_ph: np.ndarray, n_bins: int) -> dict:
+    """Length-normalised ``SVD_MAPS`` from ``weight_ph`` ``(3, rows, cols)`` and
+    ``n_bins`` (``weight_ph / sqrt(max(n_bins, 1))``). Where a trial had fewer
+    than three non-zero modes, higher components are 0 at pixels with a fit and
+    NaN where the pixel had too few valid bins."""
+    scale = np.sqrt(max(int(n_bins), 1))
+    w = np.asarray(weight_ph, dtype=np.float64) / scale
+    ok = np.isfinite(w[0]) if w.shape[0] else np.zeros(w.shape[1:], dtype=bool)
+    modes = []
+    for j in range(SVD_COMPONENTS):
+        wj = w[j] if j < w.shape[0] else np.zeros(w.shape[1:], dtype=np.float64)
+        modes.append(np.where(ok, np.where(np.isfinite(wj), wj, 0.0), np.nan))
+    share = np.where(ok, sum(m * m for m in modes), np.nan)
+    return {"svd_var_share": share, "svd_w1": modes[0], "svd_w2": modes[1], "svd_w3": modes[2]}
+
+
 def read_maps(path: Union[str, Path], names: Sequence[str], channel: int = 0,
               box: Optional[Sequence[int]] = None) -> dict:
     """Maps of a statistics file (``<stem>_REGSTATS-80Hz.h5``) for one
     channel, as ``(rows, cols)`` on the registered grid, or its part
-    ``box`` (``r0, r1, c0, c1``; NaN beyond the grid)."""
+    ``box`` (``r0, r1, c0, c1``; NaN beyond the grid). Also derives
+    ``SVD_MAPS`` from ``svd/weight_ph`` and ``svd/n_bins`` when requested."""
     out = {}
+    svd = None
     with h5py.File(path, "r") as f:
         for name in names:
-            full = np.asarray(f["maps"][name][channel]).T  # the file holds (cols, rows)
-            if box is None:
-                out[name] = full.astype(np.float64)
+            if name in SVD_MAPS:
+                if svd is None:
+                    w = np.swapaxes(np.asarray(f["svd"]["weight_ph"][channel]), -1, -2)
+                    n_bins = int(np.asarray(f["svd"]["n_bins"][()]))
+                    svd = _svd_from_weight_ph(w, n_bins)
+                out[name] = _crop_box(svd[name], box)
                 continue
-            r0, r1, c0, c1 = box
-            a0, a1, b0, b1 = max(r0, 0), min(r1, full.shape[0]), max(c0, 0), min(c1, full.shape[1])
-            part = np.full((r1 - r0, c1 - c0), np.nan)
-            if a0 < a1 and b0 < b1:  # a box wholly beyond the grid has nothing to copy
-                part[a0 - r0:a1 - r0, b0 - c0:b1 - c0] = full[a0:a1, b0:b1]
-            out[name] = part
+            full = np.asarray(f["maps"][name][channel]).T  # the file holds (cols, rows)
+            out[name] = _crop_box(full, box)
     return out
 
 
@@ -148,6 +196,33 @@ def read_geometry(path: Union[str, Path], channel: int = 0, box: Optional[Sequen
     registration only (``GEOMETRY``): each moment's photon-noise
     expectation per unit of the gains."""
     return read_maps(path, GEOMETRY, channel, box)
+
+
+def read_svd_geometry(path: Union[str, Path], channel: int = 0) -> dict:
+    """Optional 8-frame bin photon-noise geometry of a statistics file for
+    ``shared_modes_maps``: ``q8`` (``v8 / n8`` per pixel, recovered from
+    ``sigma8_ph`` and the template's mean and gains), ``spatial_factor``
+    (``kappa``) and ``pair_bin_factor`` (``lam``). Empty when the statistics
+    file has no ``sigma8_ph`` (synthetic test fixtures)."""
+    with h5py.File(path, "r") as f:
+        maps = f.get("maps")
+        if maps is None or not all(k in maps for k in ("sigma8_ph", "mean", "gain_g2", "var_q", "var_qa")):
+            return {}
+        s8 = np.asarray(maps["sigma8_ph"][channel], dtype=np.float64).T
+        mu = np.asarray(maps["mean"][channel], dtype=np.float64).T
+        g2 = np.asarray(maps["gain_g2"][channel], dtype=np.float64).T
+        c2 = np.asarray(maps["gain_c2"][channel], dtype=np.float64).T if "gain_c2" in maps else np.zeros_like(g2)
+        vq = np.asarray(maps["var_q"][channel], dtype=np.float64).T
+        vqa = np.asarray(maps["var_qa"][channel], dtype=np.float64).T
+        with np.errstate(invalid="ignore", divide="ignore"):
+            r = np.where(vq > 0, vqa / vq, 0.0)
+            den = mu * (g2 + 2.0 * c2 * r)
+            q8 = np.where((den > 0) & np.isfinite(s8), (s8 ** 2) / den, np.nan)
+        kappa = float(f.attrs.get("spatial_factor", 1.0))
+        lam = float(f.attrs.get("pair_bin_factor", 0.0))
+        return {"q8": q8,
+                "spatial_factor": kappa if np.isfinite(kappa) else 1.0,
+                "pair_bin_factor": lam if np.isfinite(lam) else 0.0}
 
 
 N_BINS = 16
@@ -263,7 +338,120 @@ def gains_at(curves: dict, mean: np.ndarray) -> dict:
     return out
 
 
-def trial_maps(movie: np.ndarray, geometry: dict, gains) -> dict:
+def _bin_members(idx: np.ndarray, shape: tuple) -> np.ndarray:
+    """``(n_space, 4)`` compact positions of every 2 x 2 spatial bin whose four
+    pixels are all in ``idx``, matching ``registration/stats/svd.py``."""
+    h, w = shape
+    h2, w2 = h // 2, w // 2
+    if h2 == 0 or w2 == 0 or idx.size == 0:
+        return np.zeros((0, 4), dtype=np.int64)
+    pos = np.full(h * w, -1, dtype=np.int64)
+    pos[idx] = np.arange(idx.size)
+    grid = pos.reshape(h, w)[: 2 * h2, : 2 * w2]
+    four = grid.reshape(h2, 2, w2, 2).transpose(0, 2, 1, 3).reshape(-1, 4)
+    return four[(four >= 0).all(1)]
+
+
+def _svd_components(y: np.ndarray, k: int) -> tuple:
+    """Top ``k`` signed left singular vectors and singular values of ``y``
+    ``(n_bins, n_space)``, matching ``registration/stats/svd.py``."""
+    tall = y.shape[0] > y.shape[1]
+    gram = y.T @ y if tall else y @ y.T
+    evals, evecs = np.linalg.eigh(gram)
+    order = np.argsort(evals)[::-1][: min(k, evals.size)]
+    s = np.sqrt(np.maximum(evals[order], 0.0))
+    keep = s > (s[0] if s.size else 0.0) * SVD_RANK_TOL
+    s, u = s[keep], evecs[:, order[keep]]
+    if tall:
+        u = (y @ u) / s
+    sign = np.sign((y.T @ u).sum(0))
+    sign[sign == 0] = 1
+    return u * sign, s
+
+
+def _regression_weights(y: np.ndarray, u: np.ndarray) -> np.ndarray:
+    """Least-squares coefficients of ``u`` ``(n_bins, k)`` (with an intercept)
+    for every pixel's 8-frame bin means ``y`` ``(n_bins, n_px)``."""
+    nb, k = u.shape
+    out = np.full((y.shape[1], k), np.nan)
+    if k == 0 or not np.isfinite(u).all():
+        return out
+    d = np.concatenate([np.ones((nb, 1)), u], 1)
+    m = np.isfinite(y).astype(np.float64)
+    prod = (d[:, :, None] * d[:, None, :]).reshape(nb, -1)
+    gram = (m.T @ prod).reshape(-1, k + 1, k + 1)
+    rhs = np.where(m > 0, y, 0.0).T @ d
+    ok = m.sum(0) >= SVD_MIN_BINS
+    if ok.any():
+        sv = np.linalg.svd(gram[ok], compute_uv=False)
+        ok[ok] = sv[:, -1] > sv[:, 0] / SVD_MAX_CONDITION
+    if ok.any():
+        sol = np.linalg.solve(gram[ok], rhs[ok][:, :, None])[:, :, 0]
+        out[ok] = sol[:, 1:]
+    return out
+
+
+def shared_modes_maps(movie: np.ndarray, mu: np.ndarray, g: dict, geometry: dict,
+                      svd_geometry: Optional[dict] = None) -> dict:
+    """Length-normalised shared-mode maps (``SVD_MAPS``) of a movie
+    ``(frames, rows, cols)``, matching GIAnT-Python's
+    ``registration/stats/svd.py`` divided by ``sqrt(n_bins)``."""
+    movie = np.asarray(movie)
+    n_t, h, w = movie.shape
+    n_bins = n_t // SVD_BIN
+    empty = {k: np.full((h, w), np.nan) for k in SVD_MAPS}
+    if n_bins < SVD_MIN_BINS:
+        return empty
+    part = movie[: n_bins * SVD_BIN].reshape(n_bins, SVD_BIN, h * w)
+    valid = np.isfinite(part)
+    cnt = valid.sum(1)
+    has_bin = cnt >= SVD_BIN_VALID
+    with np.errstate(invalid="ignore", divide="ignore"):
+        bins = np.where(has_bin, np.where(valid, part, 0.0).astype(np.float64).sum(1) / np.maximum(cnt, 1), np.nan)
+    mu_flat = np.asarray(mu, dtype=np.float64).ravel()
+    idx = np.flatnonzero(has_bin.any(0) & np.isfinite(mu_flat) & (mu_flat > 0))
+    if idx.size == 0:
+        return empty
+    full = bins[:, idx]
+    g2 = np.asarray(g["g2"], dtype=np.float64).ravel()[idx]
+    c2 = np.asarray(g["c2"], dtype=np.float64).ravel()[idx]
+    vq = np.asarray(geometry["var_q"], dtype=np.float64).ravel()[idx]
+    vqa = np.asarray(geometry["var_qa"], dtype=np.float64).ravel()[idx]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        r = np.where(vq > 0, vqa / vq, 0.0)
+        if svd_geometry and "q8" in svd_geometry:
+            q8 = np.asarray(svd_geometry["q8"], dtype=np.float64).ravel()[idx]
+            kappa = float(svd_geometry.get("spatial_factor", 1.0))
+            lam = float(svd_geometry.get("pair_bin_factor", 0.0))
+        else:
+            inv_c = np.where(cnt[:, idx] >= SVD_BIN_VALID, 1.0 / np.maximum(cnt[:, idx], 1), np.nan)
+            q8 = np.nanmean(inv_c, axis=0)
+            kappa, lam = 1.0, 0.0
+        mu_i = mu_flat[idx]
+        sigma8 = np.sqrt(np.maximum(mu_i * q8 * (g2 + 2.0 * c2 * r), 0.0))
+        sigma8 = np.where(q8 > 0, sigma8, np.nan)
+        bin_var = np.where(q8 > 0, mu_i * q8 * (g2 * kappa + 2.0 * c2 * lam), np.nan)
+    members = _bin_members(idx, (h, w))
+    if members.shape[0] < SVD_COMPONENTS or n_bins <= SVD_COMPONENTS:
+        return empty
+    b = full[:, members].mean(-1)
+    with np.errstate(invalid="ignore"):
+        sd = np.sqrt(bin_var[members].sum(-1) / 16.0)
+    use = np.isfinite(b).all(0) & np.isfinite(sd) & (sd > 0)
+    if use.sum() < SVD_COMPONENTS:
+        return empty
+    y = (b[:, use] - b[:, use].mean(0)) / sd[use]
+    u, s = _svd_components(y, SVD_COMPONENTS)
+    if s.size == 0:
+        return empty
+    wts = _regression_weights(full, u)
+    dense = np.full((SVD_COMPONENTS, h * w), np.nan)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        dense[: s.size, idx] = (wts / sigma8[:, None]).T
+    return _svd_from_weight_ph(dense.reshape(SVD_COMPONENTS, h, w), n_bins)
+
+
+def trial_maps(movie: np.ndarray, geometry: dict, gains, svd_geometry: Optional[dict] = None) -> dict:
     """The summary maps of a movie whose frames were formed as the
     geometry's trial formed them.
 
@@ -278,14 +466,18 @@ def trial_maps(movie: np.ndarray, geometry: dict, gains) -> dict:
         The gain curves of the movie's raw samples (``gain_curves``), or a
         function that gives the gains (``g2``, ``c2``, ``g3``, ``c3a``,
         ``c3b``) at an array of means, as ``PhotonModel.gains`` does.
+    svd_geometry : dict, optional
+        ``read_svd_geometry`` of the template trial on the movie's pixels
+        (without it, frames in each 8-frame bin are treated as unshared).
 
     Returns
     -------
     dict
         The moments (``moments``), the gains at each pixel's mean
         (``gain_g2`` and so on), ``var_ph``, ``slow_var_ph``,
-        ``fast_var_ph``, ``fast_m3_ph`` and the normalised maps
-        ``var_rel``, ``slow_rel``, ``fast_rel``, ``fast_skew_rel``.
+        ``fast_var_ph``, ``fast_m3_ph``, the normalised maps ``var_rel``,
+        ``slow_rel``, ``fast_rel``, ``fast_skew_rel``, and the shared-mode
+        maps ``SVD_MAPS``.
     """
     out = moments(movie)
     mu = out["mean"]
@@ -301,4 +493,5 @@ def trial_maps(movie: np.ndarray, geometry: dict, gains) -> dict:
         out["fast_m3_ph"] = ph3
         ph2 = out["fast_var_ph"]
         out["fast_skew_rel"] = np.where(ph2 > 0, (out["fast_m3"] - ph3) / ph2**1.5, np.nan)
+    out.update(shared_modes_maps(movie, mu, g, geometry, svd_geometry))
     return out

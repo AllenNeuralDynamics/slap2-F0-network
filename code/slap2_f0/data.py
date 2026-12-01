@@ -206,7 +206,8 @@ class WindowDataset(Dataset):
     def __init__(self, files, cfg: WindowConfig, stats: dict, length: int = 10000, seed: int = 0,
                  sim: SimConfig | None = None, flip: str | bool = "rows", sim_frac: float = 1.0,
                  subtract_frac: float = 0.0, max_open: int = 32, regstats: dict | None = None,
-                 groups: dict | None = None, group_weights: dict | None = None):
+                 groups: dict | None = None, group_weights: dict | None = None,
+                 map_names: tuple[str, ...] = MAPS):
         self.files = [str(f) for f in files]
         self.cfg = cfg
         self.stats = {str(k): v for k, v in stats.items()}
@@ -222,6 +223,7 @@ class WindowDataset(Dataset):
             raise ValueError("activity_mask trains real windows on the movie: subtract_frac (residual inputs) "
                              "does not apply")
         self.max_open = max_open
+        self.map_names = tuple(map_names)
         # trial file -> its statistics file's record (regmaps.find_statistics); None: items without the maps
         self.regstats = None if regstats is None else {str(k): v for k, v in regstats.items()}
         if self.regstats is not None:
@@ -260,7 +262,7 @@ class WindowDataset(Dataset):
     def _regmaps(self, fn: str) -> dict:
         """The trial's registration maps on the export's grid (kept while the trial is open)."""
         if fn not in self._maps:
-            self._maps[fn] = export_maps(self.regstats[fn])
+            self._maps[fn] = export_maps(self.regstats[fn], self.map_names)
         return self._maps[fn]
 
     def _template(self, fn: str) -> Template:
@@ -351,10 +353,11 @@ class WindowDataset(Dataset):
         if self.regstats is not None:
             inside = np.isfinite(mean_image)
             if use_sim:  # the older simulator has no such maps
-                maps = {k: np.full((ns, ns), np.nan, np.float32) for k in MAPS}
+                maps = {k: np.full((ns, ns), np.nan, np.float32) for k in self.map_names}
             else:
                 full = self._regmaps(fn)
-                maps = {k: np.where(inside, _crop(full[k], r0, ns, c0, ns), np.nan).astype(np.float32) for k in MAPS}
+                maps = {k: np.where(inside, _crop(full[k], r0, ns, c0, ns), np.nan).astype(np.float32)
+                        for k in self.map_names}
         if self.flip != "none":
             axes = [ax for ax in ((1, 2) if self.flip == "both" else (1,)) if rng.random() < 0.5]
             if axes:

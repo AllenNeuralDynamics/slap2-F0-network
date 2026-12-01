@@ -279,7 +279,8 @@ if [[ "$mode" == "selfcheck" ]]; then
 elif [[ "$mode" == "train" ]]; then
     nvidia-smi 2>&1 | tee "$RESULTS/logs/nvidia-smi.txt" || true
     # shellcheck disable=SC2086  # train_args is a list of arguments
-    PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True PYTHONPATH="$CODE" python3 -u -m slap2_f0.cli train "$DATA" --out "$RESULTS/train" $train_args \
+    PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True PYTHONPATH="$CODE" python3 -u -m slap2_f0.cli train "$DATA" --out "$RESULTS/train" \
+        --pairing_cache "$RESULTS/train/pairing.json" $train_args \
         2>&1 | tee "$RESULTS/logs/train.log"
     status="${PIPESTATUS[0]}"
     [[ "$status" -ne 0 ]] && exit "$status"
@@ -287,7 +288,8 @@ elif [[ "$mode" == "train" ]]; then
     if [[ -n "$finetune_args" ]]; then
         # shellcheck disable=SC2086
         PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True PYTHONPATH="$CODE" python3 -u -m slap2_f0.cli train "$DATA" --out "$RESULTS/finetune" \
-            --init "$RESULTS/train/best.pt" --stats_cache "$RESULTS/train/stats" $finetune_args \
+            --init "$RESULTS/train/best.pt" --stats_cache "$RESULTS/train/stats" \
+            --pairing_cache "$RESULTS/train/pairing.json" $finetune_args \
             2>&1 | tee "$RESULTS/logs/finetune.log"
         status="${PIPESTATUS[0]}"
         [[ "$status" -ne 0 ]] && exit "$status"

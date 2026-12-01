@@ -61,11 +61,10 @@ import torch
 from .checkpoints import RELEASED, resolve, torch_loads_safely
 from .data import WindowConfig
 from .io import TrialFile, list_trials
-from .model import SlabBlindSpotNet, config_from_dict, make_inputs, make_stats
+from .model import SlabBlindSpotNet, config_from_dict, make_inputs, make_stats_from_maps
 from .regmaps import export_maps, find_statistics
 from .stats import load_stats
 from .train import averaged_checkpoint, silo_baseline
-from .trialmaps import MAPS
 
 FORMAT_VERSION = 1
 FRAME_RATE = 80.0  # exported trials are on an 80 Hz grid (see io.py)
@@ -181,7 +180,7 @@ def tile_frames(model: SlabBlindSpotNet, wcfg: WindowConfig, T: int, device: tor
         torch.cuda.reset_peak_memory_stats()
         base = torch.cuda.memory_allocated()
         # after the baseline, so that the maps' own memory counts
-        stats = torch.randn(1, model.cfg.n_stats, ns, ns, device=device) if model.cfg.stats_width else None
+        stats = torch.randn(1, model.cfg.stats_inputs, ns, ns, device=device) if model.cfg.stats_width else None
         with torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=amp_dtype is not None):
             model(x, one, 10 * one, (slice(tR, tR + nf), slice(sR, sR + op), slice(sR, sR + op)), stats=stats)
         peaks.append(torch.cuda.max_memory_allocated() - base)
@@ -235,9 +234,13 @@ def predict_trial(model: SlabBlindSpotNet, wcfg: WindowConfig, tr: TrialFile, st
     var_p[pr0:pr0 + R, pc0:pc0 + C] = st["var_movie"]
     var_p = np.where(np.isfinite(mean_p), var_p, np.nan).astype(np.float32)
     maps_p = None
+    need = model.cfg.needed_maps()
     if model.cfg.stats_width:  # the encoder's maps, padded like the mean image
+        missing = [k for k in need if k not in maps]
+        if missing:
+            raise ValueError(f"missing trial maps for StatsEncoder: {', '.join(missing)}")
         maps_p = {}
-        for k in MAPS:
+        for k in need:
             maps_p[k] = np.full_like(mean_p, np.nan)
             maps_p[k][pr0:pr0 + R, pc0:pc0 + C] = np.where(tr.valid, maps[k], np.nan)
     pt0, pt1 = tR, tR + out_frames
@@ -263,8 +266,9 @@ def predict_trial(model: SlabBlindSpotNet, wcfg: WindowConfig, tr: TrialFile, st
                 mean_t = torch.from_numpy(np.stack([sp(mean_p, c0) for *_, c0 in chunk])).to(device)
                 stats = None
                 if maps_p is not None:
-                    stats = make_stats(mean_t, scale, gain, *(
-                        torch.from_numpy(np.stack([sp(maps_p[k], c0) for *_, c0 in chunk])).to(device) for k in MAPS))
+                    tile_maps = {k: torch.from_numpy(np.stack([sp(maps_p[k], c0) for *_, c0 in chunk])).to(device)
+                                 for k in need}
+                    stats = make_stats_from_maps(mean_t, scale, gain, tile_maps, model.cfg)
                 x = make_inputs(torch.from_numpy(movie).to(device), mean_t,
                                 torch.from_numpy(np.stack([sp(vf_p, c0) for *_, c0 in chunk])).to(device), scale,
                                 torch.from_numpy(np.stack([sp(var_p, c0) for *_, c0 in chunk])).to(device), gain,
@@ -404,7 +408,7 @@ def run(args: argparse.Namespace) -> None:
         roots = [d.strip() for d in (getattr(args, "regstats", "") or "").split(",") if d.strip()]
         if not roots:
             raise SystemExit("a checkpoint with a statistics encoder reads the trials' maps: give --regstats")
-        found, lines = find_statistics(files, roots)
+        found, lines = find_statistics(files, roots, workers=args.workers)
         for line in lines[:5]:
             print(f"no maps: {line}")
         if lines:
@@ -442,7 +446,7 @@ def run(args: argparse.Namespace) -> None:
             names = list(f.attrs.get("models", []))
             for name, path, model, wcfg, ck, amp_dtype in models:
                 t1 = time.time()
-                maps = export_maps(found[str(fn)]) if model.cfg.stats_width else None
+                maps = export_maps(found[str(fn)], model.cfg.needed_maps()) if model.cfg.stats_width else None
                 mu, var = predict_trial(model, wcfg, tr, st, device, amp_dtype, args.out_frames, args.out_px,
                                         args.batch, rows, cols, maps)
                 _write(f, f"baseline/{name}", mu, checkpoint=str(path), step=int(ck.get("step") or 0), kind="network",

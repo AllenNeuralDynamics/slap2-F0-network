@@ -677,3 +677,82 @@ def test_training_with_the_encoder(tmp_path, capsys):
     assert len(list(csv.DictReader(open(tmp_path / "simonly" / "eval.csv")))) == len(set(SESSIONS))
     with pytest.raises(SystemExit, match="no mask/activity"):
         main(common + ["--out", str(tmp_path / "realtoo"), "--kinds", "sim,real"])
+
+
+def test_campbell_count_and_svd_stats_and_warm_start(tmp_path):
+    """Campbell cumulant channels separate small dense events from large sparse events and stay zero on
+    symmetric motion; count and SVD channels handle NaNs; load_compatible matches stats.inp.weight by named
+    part and predict_trial agrees across tile sizes."""
+    from slap2_f0.data import WindowConfig
+    from slap2_f0.io import TrialFile
+    from slap2_f0.model import make_stats_from_maps
+    from slap2_f0.predict import predict_trial
+    from slap2_f0.stats import load_stats
+    from slap2_f0.trialmaps import ALL_MAPS
+    from test_predict import _trial
+
+    cfg_all = ModelConfig(**KW, **BOX, stats_width=8, campbell_features=True, count_features=True, svd_features=True)
+    assert cfg_all.stats_inputs == 21 and cfg_all.needed_maps() == ALL_MAPS
+
+    # 4 pixels: [0] pure photon noise, [1] symmetric motion (fast_rel > 0, skew <= 0),
+    # [2] small frequent events (r2 = 1.0, r3 = 0.4), [3] large sparse events (r2 = 1.0, r3 = 6.0)
+    mean = torch.tensor([[[100.0, 100.0], [100.0, 100.0]]])
+    maps = {
+        "slow_rel": torch.zeros(1, 2, 2),
+        "fast_rel": torch.tensor([[[0.0, 2.0], [1.0, 1.0]]]),
+        "fast_skew_rel": torch.tensor([[[0.0, -0.3], [0.4, 6.0]]]),
+        "var_ph": torch.full((1, 2, 2), 100.0),
+        "n_fast": torch.tensor([[[2000.0, float("nan")], [500.0, 2000.0]]]),
+        "n_blocks": torch.tensor([[[32.0, 16.0], [float("nan"), 32.0]]]),
+        "svd_var_share": torch.tensor([[[0.01, float("nan")], [0.5, 0.2]]]),
+        "svd_w1": torch.tensor([[[0.1, 0.2], [0.6, -0.4]]]),
+        "svd_w2": torch.zeros(1, 2, 2),
+        "svd_w3": torch.zeros(1, 2, 2),
+    }
+    s = make_stats_from_maps(mean, torch.tensor([50.0]), torch.tensor([1.0]), maps, cfg_all)
+    assert s.shape == (1, 21, 2, 2) and torch.isfinite(s).all()
+    amp, frac = s[0, 10], s[0, 11]
+    assert amp[0, 0] == 0 and frac[0, 0] == 0  # photon noise -> 0
+    assert amp[0, 1] == 0 and frac[0, 1] == 0  # symmetric motion (r3 <= 0) -> never mistaken for events
+    assert amp[1, 0] < amp[1, 1]  # small events have smaller Campbell size proxy than large events
+    assert frac[1, 0] > frac[1, 1]  # small dense events have larger mean-activity share at equal fast_rel
+    # Count and SVD validity flags
+    assert s[0, 14].tolist() == [[1, 0], [1, 1]] and s[0, 15].tolist() == [[1, 1], [0, 1]]
+    assert s[0, 20].tolist() == [[1, 0], [1, 1]] and s[0, 16, 0, 1] == 0
+
+    # Named-part warm start: base(10) + svd(5) -> base(10) + campbell(2) + counts(4) + svd(5)
+    torch.manual_seed(9)
+    cfg_svd = ModelConfig(**KW, **BOX, stats_width=8, svd_features=True)
+    m_svd = SlabBlindSpotNet(cfg_svd).double().eval()
+    activate(m_svd)
+    m_all = SlabBlindSpotNet(cfg_all).double().eval()
+    msg = load_compatible(m_all, m_svd.state_dict(), m_svd.cfg)
+    assert "stats.inp.weight" in msg
+    x, _ = inputs(T=24, H=15, W=16)
+    maps_rand = {k: torch.randn(1, 15, 16, dtype=torch.float64).abs() + 0.5 for k in ALL_MAPS}
+    s_svd = make_stats_from_maps(x[:, 2, 0], torch.tensor([1.0], dtype=torch.float64),
+                                 torch.tensor([2.0], dtype=torch.float64), maps_rand, cfg_svd)
+    s_all = make_stats_from_maps(x[:, 2, 0], torch.tensor([1.0], dtype=torch.float64),
+                                 torch.tensor([2.0], dtype=torch.float64), maps_rand, cfg_all)
+    out_svd = m_svd(x, stats=s_svd)
+    out_all = m_all(x, stats=s_all)
+    assert torch.allclose(out_svd[0], out_all[0], atol=1e-12) and torch.allclose(out_svd[1], out_all[1], atol=1e-12)
+
+    # Tiled predict_trial with all extended map groups
+    fn = tmp_path / "s" / "Path1" / "trial_000.h5"
+    fn.parent.mkdir(parents=True)
+    _trial(fn, 1)
+    st = load_stats([fn])[str(fn)]
+    m_f32 = SlabBlindSpotNet(ModelConfig(gap=2, width=4, temporal_dilations=[1, 2], spatial_dilations=[1, 1],
+                                         full_res_blocks=1, window_reach=6, checkpoint=False, fuse_blocks=1,
+                                         stats_width=6, campbell_features=True, count_features=True,
+                                         svd_features=True)).eval()
+    activate(m_f32)
+    wcfg = WindowConfig(out_frames=16, out_px=8, t_reach=m_f32.cfg.gap + 1 + m_f32.cfg.temporal_reach,
+                        s_reach=m_f32.cfg.spatial_reach)
+    rng = np.random.default_rng(4)
+    with TrialFile(fn) as tr:
+        tmaps = {k: np.abs(rng.standard_normal((tr.n_rows, tr.n_cols)).astype(np.float32)) + 1.0 for k in ALL_MAPS}
+        mu1, var1 = predict_trial(m_f32, wcfg, tr, st, torch.device("cpu"), out_frames=16, out_px=8, maps=tmaps)
+        mu2, var2 = predict_trial(m_f32, wcfg, tr, st, torch.device("cpu"), out_frames=160, out_px=26, maps=tmaps)
+    assert np.allclose(mu1, mu2, rtol=1e-4, atol=1e-4) and np.allclose(var1, var2, rtol=1e-4, atol=1e-4)

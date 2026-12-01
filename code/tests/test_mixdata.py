@@ -403,3 +403,28 @@ def test_real_kind_keeps_the_training_options(tmp_path, monkeypatch):
     train_sets = [k for _, k in made if k["length"] == n_train]
     assert sorted(k.get("subtract_frac", 0.0) for k in train_sets) == [0.0, 1.0]  # the real kind only
     assert all(k.get("subtract_frac", 0.0) == 0.0 for _, k in made if k["length"] != n_train)
+
+
+def test_pairing_cache_reuses_stage1_pairing(tmp_path, monkeypatch, capsys):
+    """--pairing_cache writes stats and layout pairing in stage 1 and reuses it in stage 2 without reopening
+    statistics or layout HDF5 files."""
+    from slap2_f0 import train as train_mod
+
+    data, reg, lays, gfp = make_data(tmp_path)
+    p_cache = tmp_path / "pairing.json"
+    common = ["--regstats", str(reg), "--layouts", str(lays), "--gfp_root", str(gfp), "--val_sessions", SESSIONS[3],
+              "--steps", "1", "--val_every", "1", "--pairing_cache", str(p_cache)] + MODEL
+    main(["train", str(data), "--out", str(tmp_path / "s1"), "--shares", "gfp=0.5,virtual=0.5"] + common)
+    log1 = capsys.readouterr().out
+    assert "statistics files paired in " in log1 and "templates found in " in log1 and p_cache.exists()
+
+    def forbidden(*_a, **_kw):
+        raise AssertionError("stage 2 should load from --pairing_cache")
+
+    monkeypatch.setattr(train_mod, "find_statistics", forbidden)
+    monkeypatch.setattr(train_mod, "find_templates", forbidden)
+    main(["train", str(data), "--out", str(tmp_path / "s2"), "--shares", "real=0.5,virtual=0.25,gfp=0.25",
+          "--activity_mask", "--init", str(tmp_path / "s1" / "best.pt"),
+          "--stats_cache", str(tmp_path / "s1" / "stats")] + common)
+    log2 = capsys.readouterr().out
+    assert "statistics files paired from cache" in log2 and "templates found from cache" in log2

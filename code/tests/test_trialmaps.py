@@ -5,7 +5,8 @@ import numpy as np
 import pytest
 
 from slap2_f0.rawsim import PhotonModel
-from slap2_f0.trialmaps import (GEOMETRY, gain_curves, gains_at, moments, read_geometry, read_maps, trial_maps)
+from slap2_f0.trialmaps import (GEOMETRY, SVD_MAPS, gain_curves, gains_at, moments, read_geometry, read_maps,
+                                read_svd_geometry, trial_maps)
 
 
 def direct_moments(x):
@@ -170,3 +171,84 @@ def test_normalised_maps_read_zero_under_photon_noise(tmp_path):
         assert beyond.shape == (box[1] - box[0], box[3] - box[2]) and np.isnan(beyond).all()
     with pytest.raises(KeyError):
         read_maps(path, ["nothing"])
+
+
+def test_shared_modes_match_giant_svd_and_length_normalise(tmp_path):
+    """Shared-mode maps match GIAnT-Python's registration SVD (divided by
+    sqrt(n_bins)), round-trip through _REGSTATS-80Hz.h5, and stay length-invariant."""
+    import torch
+    from giant_python.registration.stats.svd import shared_modes
+
+    rng = np.random.default_rng(7)
+    n_bins, h, w = 80, 8, 10
+    n_t = n_bins * 8
+    t = np.arange(n_t)
+    rr, cc = np.mgrid[0:h, 0:w]
+    base = 20.0 + 3.0 * rr + 2.0 * cc
+    mode1 = (0.30 * np.sin(2 * np.pi * t / n_t))[:, None, None] * (rr < h // 2)[None]
+    mode2 = (0.20 * np.cos(6 * np.pi * t / n_t))[:, None, None] * (cc >= w // 2)[None]
+    movie = (base[None] * (1.0 + mode1 + mode2) + rng.normal(0.0, 2.0, (n_t, h, w))).astype(np.float32)
+    movie[:, 0, 0] = np.nan  # unimaged pixel
+    movie[40 * 8:, 1, 1] = np.nan  # fewer than 64 valid 8-frame bins
+
+    geo = {k: np.full((h, w), v) for k, v in (
+        ("var_q", 0.8), ("var_qa", 0.08), ("slow_q", 0.02), ("slow_qa", 0.002),
+        ("fast_q", 0.78), ("fast_qa", 0.07), ("fast_q3", 0.5), ("fast_q3a", 0.02), ("fast_q3b", 0.02))}
+    gains_fn = lambda m: {k: np.full_like(m, v, dtype=np.float64)  # noqa: E731
+                          for k, v in (("g2", 100.0), ("c2", 15.0), ("g3", 8000.0), ("c3a", 500.0), ("c3b", 500.0))}
+    q8 = np.full((h, w), 0.14)
+    kappa, lam = 1.35, 0.09
+    r = geo["var_qa"] / geo["var_q"]
+    mu = np.nanmean(movie.astype(np.float64), 0)
+    sigma8 = np.sqrt(mu * q8 * (100.0 + 2.0 * 15.0 * r))
+    bin_var = mu * q8 * (100.0 * kappa + 2.0 * 15.0 * lam)
+
+    part = movie.reshape(n_bins, 8, h * w)
+    cnt = np.isfinite(part).sum(1)
+    bins_full = np.where(cnt >= 6, np.where(np.isfinite(part), part, 0.0).sum(1) / np.maximum(cnt, 1), np.nan)
+    idx = np.flatnonzero((cnt >= 6).any(0) & np.isfinite(mu.ravel()) & (mu.ravel() > 0))
+    ref = shared_modes([torch.from_numpy(bins_full[:, idx][None])], idx, (h, w),
+                       sigma8.ravel()[idx][None], bin_var.ravel()[idx][None])
+
+    stats_file = tmp_path / "E1T1DMD1_REGSTATS-80Hz.h5"
+    dense_w = np.full((1, 3, h * w), np.nan, dtype=np.float32)
+    dense_w[0][:, idx] = ref["weight_ph"][0].T.astype(np.float32)
+    dense_w = dense_w.reshape(1, 3, h, w)
+    with h5py.File(stats_file, "w") as f:
+        f.attrs["spatial_factor"] = kappa
+        f.attrs["pair_bin_factor"] = lam
+        for name, arr in [("mean", mu), ("sigma8_ph", sigma8), ("gain_g2", np.full((h, w), 100.0)),
+                          ("gain_c2", np.full((h, w), 15.0))] + list(geo.items()):
+            f.create_dataset(f"maps/{name}", data=np.swapaxes(arr[None].astype(np.float32), -1, -2))
+        f.create_dataset("svd/weight_ph", data=np.swapaxes(dense_w, -1, -2))
+        f.create_dataset("svd/n_bins", data=np.int64(n_bins))
+
+    svd_geo = read_svd_geometry(stats_file)
+    got = trial_maps(movie, geo, gains_fn, svd_geo)
+    disk = read_maps(stats_file, SVD_MAPS)
+    for k in SVD_MAPS:
+        np.testing.assert_allclose(got[k], disk[k], rtol=1e-4, atol=1e-5, equal_nan=True, err_msg=k)
+    assert np.isnan(got["svd_var_share"][0, 0]) and np.isnan(got["svd_var_share"][1, 1])
+    active_share = float(np.nanmean(got["svd_var_share"][:h // 2, 2:]))
+    quiet_share = float(np.nanmean(got["svd_var_share"][h // 2:, :w // 2]))
+    assert active_share > 0.1 and active_share > 10 * quiet_share
+
+    # Cropping and rank-deficient (< 3 modes) weight_ph on disk
+    crop = read_maps(stats_file, SVD_MAPS, 0, (-1, 4, 2, 12))
+    np.testing.assert_allclose(crop["svd_w1"][1:, :8], disk["svd_w1"][:4, 2:10], equal_nan=True)
+    assert np.isnan(crop["svd_w1"][0]).all() and np.isnan(crop["svd_w1"][:, 8:]).all()
+    with h5py.File(stats_file, "r+") as f:
+        w_low = f["svd/weight_ph"][...]
+        w_low[:, 2] = np.nan  # rank-2 trial: mode 3 absent
+        f["svd/weight_ph"][...] = w_low
+    low = read_maps(stats_file, SVD_MAPS)
+    ok = np.isfinite(disk["svd_w1"])
+    assert (low["svd_w3"][ok] == 0.0).all() and np.isnan(low["svd_w3"][~ok]).all()
+    np.testing.assert_allclose(low["svd_var_share"][ok], low["svd_w1"][ok] ** 2 + low["svd_w2"][ok] ** 2)
+
+    # Length invariance: repeating a deterministic movie doubles n_bins while keeping w / sqrt(n_bins) fixed
+    clean = (base[None] * (1.0 + mode1 + mode2)).astype(np.float32)
+    a = trial_maps(clean, geo, gains_fn, svd_geo)
+    b = trial_maps(np.concatenate([clean, clean], 0), geo, gains_fn, svd_geo)
+    np.testing.assert_allclose(a["svd_var_share"], b["svd_var_share"], rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(a["svd_w1"], b["svd_w1"], rtol=1e-5, atol=1e-6)

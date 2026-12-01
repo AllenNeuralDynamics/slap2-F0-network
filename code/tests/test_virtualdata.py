@@ -6,8 +6,10 @@ import pytest
 import torch
 
 from slap2_f0.data import WindowConfig
+from slap2_f0.trialmaps import ALL_MAPS
 from slap2_f0.virtual import EventConfig, EventStats, SceneConfig
-from slap2_f0.virtualdata import MAPS, VirtualTemplate, VirtualWindowDataset, _crop, fill_missing, virtual_trial
+from slap2_f0.virtualdata import (MAPS, VirtualTemplate, VirtualWindowDataset, _crop, fill_missing, find_templates,
+                                  virtual_trial)
 from test_rawsim import make_layout
 
 N_FRAMES = 600
@@ -251,3 +253,42 @@ def test_dataset_items(tmp_path):
         VirtualWindowDataset(files, cfg, flip="left")
     with pytest.raises(ValueError, match="no templates"):
         VirtualWindowDataset([], cfg)
+
+
+@pytest.mark.filterwarnings("ignore:Mean of empty slice")
+def test_virtual_extended_maps_and_parallel_templates(tmp_path):
+    """VirtualWindowDataset produces finite count and SVD maps when requested, and multi-threaded
+    find_templates matches sequential pairing in deterministic order."""
+    from test_regmaps import write_trial
+
+    found = {}
+    lays_dir = tmp_path / "lays"
+    lays_dir.mkdir()
+    for s in range(4):
+        stem = f"E1T{s + 1}DMD1"
+        lay, st_fn, shape = write_files(lays_dir, seed=s, stem=stem)
+        with h5py.File(st_fn, "r+") as f:
+            mean = np.swapaxes(f["maps/mean"][0], 0, 1)
+            s8 = np.sqrt(np.maximum(mean, 0.0) * 75.0 * 0.12)
+            for name, arr in (("sigma8_ph", s8), ("gain_g2", np.full(shape, 75.0)), ("gain_c2", np.full(shape, 12.5))):
+                f.create_dataset(f"maps/{name}", data=np.swapaxes(arr[None].astype(np.float32), 1, 2))
+            f.attrs["spatial_factor"] = 1.25
+            f.attrs["pair_bin_factor"] = 0.05
+        if s == 3:  # one layout without pulse library: must be reported in exact order
+            with h5py.File(lay, "r+") as f:
+                del f["photon/burst_1"]
+        tr_fn = write_trial(tmp_path / "exp" / "Path1" / f"trial_{s + 1:03d}.h5", np.ones((30, 40)))
+        found[str(tr_fn)] = {"file": str(st_fn), "channel": 0, "box": [0, 20, 0, 24], "r": 1.0, "scale": 1.0}
+
+    seq_t, seq_r = find_templates(found, [lays_dir], events=False, workers=1)
+    par_t, par_r = find_templates(found, [lays_dir], events=False, workers=4)
+    assert list(par_t.keys()) == list(seq_t.keys()) and par_t == seq_t
+    assert par_r == seq_r and len(par_r) == 1 and "no photon model" in par_r[0]
+
+    cfg = WindowConfig(out_frames=32, out_px=6, t_reach=8, s_reach=3, min_valid_fraction=0.05)
+    ds = VirtualWindowDataset(list(par_t.values()), cfg, length=3, seed=2, per_trial=3, flip="none",
+                              map_names=ALL_MAPS)
+    item = ds[0]
+    assert set(ALL_MAPS) <= set(item)
+    ok = np.isfinite(item["slow_rel"].numpy()) & (item["n_fast"].numpy() >= 64)
+    assert ok.any() and np.isfinite(item["svd_var_share"].numpy()[ok]).all()

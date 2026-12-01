@@ -130,10 +130,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torch.utils.checkpoint
 
+from .trialmaps import COUNT_MAPS, MAPS, SVD_MAPS
+
 N_INPUTS = 5  # movie, valid flag, mean image, variance factor, log variance ratio
 N_FEATS = 6  # output-frame features for the fusion layers (SlabBlindSpotNet._features)
 N_EDGE = 6  # edge features (edge_features)
 N_STATS = 10  # channels of the statistics encoder's input (make_stats)
+CAMPBELL_DELTA = 0.05  # smooth cumulant-ratio floor under photon noise
 SOFTPLUS_ONE = math.log(math.e - 1)  # softplus(SOFTPLUS_ONE) = 1: where the pooling weights start
 STATS_REACH = 3  # pixels of maps around a pixel that its context reads (StatsEncoder)
 
@@ -219,6 +222,14 @@ class ModelConfig:
     # 0 = none. The model then needs ``stats`` (``make_stats``) with every input
     stats_width: int = 0
     n_stats: int = N_STATS
+    # optional extra channels for the statistics encoder (warm-started by named part in load_compatible):
+    # campbell_features: event-amplitude proxy asinh(r3 / sqrt(r2^2 + d^2)) and skewness-gated mean-activity
+    # fraction asinh((sqrt(var_ph)/M) * r2^2 * r3 / (r3^2 + d^2)), separating small dense from large sparse events
+    campbell_features: bool = False
+    # count_features: log(n_fast / 1000), log(n_blocks / 16) and their validity flags
+    count_features: bool = False
+    # svd_features: length-normalised shared-mode variance share and 3 spatial weights, plus validity flag
+    svd_features: bool = False
     # every branch also reads the movie's deviation from the mean image as a fraction of it and in photon-noise
     # units (``normalised_channels``); the first layers' new columns start at 0 when a checkpoint is loaded
     norm_channels: bool = False
@@ -229,6 +240,22 @@ class ModelConfig:
     # deviation at arm_scales (half-widths, 0 = the whole window), unweighted and with each weighting
     pool_to_arms: bool = False
     arm_scales: list[int] = field(default_factory=lambda: [16, 0])
+
+    def stats_input_parts(self) -> list[tuple[str, int]]:
+        """Input parts of ``StatsEncoder.inp`` in channel order: ``(name, count)``."""
+        return [("base", self.n_stats),
+                ("campbell", 2 if self.campbell_features else 0),
+                ("counts", 4 if self.count_features else 0),
+                ("svd", 5 if self.svd_features else 0)]
+
+    @property
+    def stats_inputs(self) -> int:
+        """Total input channels of ``StatsEncoder``."""
+        return sum(n for _, n in self.stats_input_parts())
+
+    def needed_maps(self) -> tuple[str, ...]:
+        """Trial map names required from ``regstats`` / ``trialmaps`` when ``stats_width > 0``."""
+        return MAPS + (COUNT_MAPS if self.count_features else ()) + (SVD_MAPS if self.svd_features else ())
 
     @property
     def n_pool_weighted(self) -> int:
@@ -822,7 +849,7 @@ class SlabBlindSpotNet(nn.Module):
         self.fuse_more = _pointwise(w, self.cfg, self.cfg.fuse_blocks) if self.cfg.fuse_blocks else None
         # statistics encoder (stats_width): the context of every pixel, and its modulation of the fusion blocks
         sw = self.cfg.stats_width
-        self.stats = StatsEncoder(self.cfg.n_stats, sw) if sw else None
+        self.stats = StatsEncoder(self.cfg.stats_inputs, sw) if sw else None
         self.fuse_mod = Modulation(sw, w, self.cfg.fuse_blocks) if sw and self.cfg.fuse_blocks else None
         # weighted same-frame pooling (pool_weights): the surround pixels' weights from their context, 1 at the start
         if self.cfg.pool_to_arms and not self.cfg.box:
@@ -1067,19 +1094,27 @@ def normalised_channels(x: torch.Tensor, gs: torch.Tensor) -> torch.Tensor:
 
 
 def make_stats(mean_image: torch.Tensor, scale: torch.Tensor, gain: torch.Tensor, slow_rel: torch.Tensor,
-               fast_rel: torch.Tensor, fast_skew_rel: torch.Tensor, var_ph: torch.Tensor) -> torch.Tensor:
-    """The statistics encoder's input from a batch of windows: (B, N_STATS,
-    H, W).
+               fast_rel: torch.Tensor, fast_skew_rel: torch.Tensor, var_ph: torch.Tensor, *,
+               cfg: ModelConfig | None = None, n_fast: torch.Tensor | None = None,
+               n_blocks: torch.Tensor | None = None, svd_var_share: torch.Tensor | None = None,
+               svd_w1: torch.Tensor | None = None, svd_w2: torch.Tensor | None = None,
+               svd_w3: torch.Tensor | None = None) -> torch.Tensor:
+    """The statistics encoder's input from a batch of windows: ``(B, C, H, W)``
+    where ``C == N_STATS`` by default or ``cfg.stats_inputs`` with extended
+    feature groups enabled.
 
-    mean_image, the trial maps ``slow_rel``, ``fast_rel``, ``fast_skew_rel``
-    and ``var_ph`` (``trialmaps.MAPS``): (B, H, W), NaN where a pixel has
-    none; scale and gain (B,). Channels: asinh of the three normalised maps
-    (0 under photon noise at any brightness; the tails compressed, clamped
-    to +-8); log(var_ph / (gain x mean image)), the photon variance of a
-    frame value at this pixel against the trial's typical one (its own
-    sampling), clamped to +-3; log(mean image / scale), clamped to (-7, 5);
-    then a flag for each of the four maps (1 where the pixel has it) and a
-    flag for the pixel itself (it has a mean image). Missing values are 0.
+    Base channels (10): ``asinh`` of ``slow_rel``, ``fast_rel``, ``fast_skew_rel``
+    (clamped to +-8); ``log(var_ph / (gain * mean_image))`` (clamped to +-3);
+    ``log(mean_image / scale)`` (clamped to (-7, 5)); and 5 validity flags.
+
+    Optional channel groups (in ``ModelConfig.stats_input_parts`` order):
+    * ``campbell_features`` (2): ``asinh(r3 / sqrt(r2^2 + d^2))`` (event-size
+      proxy in photon-SD units) and ``asinh((sqrt(var_ph)/M) * r2^2 * r3 /
+      (r3^2 + d^2))`` (positive-skewness-gated mean-activity fraction of M).
+    * ``count_features`` (4): ``log(n_fast / 1000)``, ``log(n_blocks / 16)``
+      (clamped to +-4) and their two validity flags.
+    * ``svd_features`` (5): ``asinh(svd_var_share)`` and ``asinh(svd_w1..3)``
+      (length-normalised shared-mode weights) plus one validity flag.
     """
     inside = torch.isfinite(mean_image)
     mi = torch.where(inside, mean_image, torch.ones_like(mean_image))
@@ -1096,4 +1131,55 @@ def make_stats(mean_image: torch.Tensor, scale: torch.Tensor, gain: torch.Tensor
     ratio = torch.where(fd, var_ph, torch.ones_like(mi)) / (gain.view(-1, 1, 1) * mi.clamp_min(1e-6)).clamp_min(1e-12)
     d = torch.where(fd, torch.log(ratio.clamp_min(1e-12)).clamp(-3, 3), zero)
     e = torch.where(inside, torch.log((mi / scale.view(-1, 1, 1)).clamp_min(1e-9)).clamp(-7, 5), zero)
-    return torch.stack([a, b, c, d, e] + [f.to(mi.dtype) for f in (fa, fb, fc, fd, inside)], 1)
+    chans = [a, b, c, d, e] + [f.to(mi.dtype) for f in (fa, fb, fc, fd, inside)]
+    if cfg is None:
+        return torch.stack(chans, 1)
+
+    if cfg.campbell_features:
+        zf = zero.float()
+        r2 = torch.where(fb, torch.where(fb, fast_rel.float(), zf).clamp_min(0.0), zf)
+        r3 = torch.where(fc, torch.where(fc, fast_skew_rel.float(), zf).clamp_min(0.0), zf)
+        d2 = CAMPBELL_DELTA * CAMPBELL_DELTA
+        fcamp = fb & fc
+        amp = torch.where(fcamp, torch.asinh(r3 / torch.sqrt(r2 * r2 + d2)).clamp(0.0, 8.0), zf)
+        ffrac = fcamp & fd
+        vph = torch.where(fd, var_ph.float(), torch.ones_like(zf)).clamp_min(0.0)
+        sigma_over_m = torch.sqrt(vph) / mi.float().clamp_min(1e-6)
+        frac = torch.where(ffrac, torch.asinh(sigma_over_m * (r2 * r2 * r3) / (r3 * r3 + d2)).clamp(0.0, 8.0), zf)
+        chans.extend([amp.to(mi.dtype), frac.to(mi.dtype)])
+
+    if cfg.count_features:
+        if n_fast is None or n_blocks is None:
+            raise ValueError("count_features needs n_fast and n_blocks maps")
+        fnf = inside & torch.isfinite(n_fast) & (n_fast > 0)
+        fnb = inside & torch.isfinite(n_blocks) & (n_blocks > 0)
+        nf_safe = (torch.where(fnf, n_fast, torch.ones_like(mi)) / 1000.0).clamp_min(1e-6)
+        nb_safe = (torch.where(fnb, n_blocks, torch.ones_like(mi)) / 16.0).clamp_min(1e-6)
+        cf = torch.where(fnf, torch.log(nf_safe).clamp(-4, 4), zero)
+        cb = torch.where(fnb, torch.log(nb_safe).clamp(-4, 4), zero)
+        chans.extend([cf, cb, fnf.to(mi.dtype), fnb.to(mi.dtype)])
+
+    if cfg.svd_features:
+        if any(x is None for x in (svd_var_share, svd_w1, svd_w2, svd_w3)):
+            raise ValueError("svd_features needs svd_var_share and svd_w1..3 maps")
+        fsvd = (inside & torch.isfinite(svd_var_share) & torch.isfinite(svd_w1)
+                & torch.isfinite(svd_w2) & torch.isfinite(svd_w3))
+        sh = torch.where(fsvd, torch.asinh(torch.where(fsvd, svd_var_share, zero).clamp_min(0.0)).clamp(0, 8), zero)
+        ws = [torch.where(fsvd, torch.asinh(torch.where(fsvd, w, zero)).clamp(-8, 8), zero)
+              for w in (svd_w1, svd_w2, svd_w3)]
+        chans.extend([sh, *ws, fsvd.to(mi.dtype)])
+
+    return torch.stack(chans, 1)
+
+
+def make_stats_from_maps(mean_image: torch.Tensor, scale: torch.Tensor, gain: torch.Tensor, maps: dict,
+                         cfg: ModelConfig | None = None) -> torch.Tensor:
+    """``make_stats`` reading the maps requested by ``cfg`` from a ``dict``."""
+    extra = {}
+    if cfg is not None:
+        if cfg.count_features:
+            extra.update(n_fast=maps["n_fast"], n_blocks=maps["n_blocks"])
+        if cfg.svd_features:
+            extra.update(svd_var_share=maps["svd_var_share"], svd_w1=maps["svd_w1"],
+                         svd_w2=maps["svd_w2"], svd_w3=maps["svd_w3"])
+    return make_stats(mean_image, scale, gain, *(maps[k] for k in MAPS), cfg=cfg, **extra)
