@@ -156,21 +156,32 @@ def find_templates(found: dict, roots: Iterable, events: bool = True) -> tuple:
         could not be read (its templates have no activity).
     """
     index = index_layouts(roots)
+    real = {p: p.resolve() for ps in index.values() for p in ps}  # once per file, not once per trial
     templates, report, stats_of = {}, [], {}
     for fn, rec in found.items():
         stats_file = Path(rec["file"])
         m = STATS_NAME.match(stats_file.name)
         pool = {}  # by resolved path: a file reached through two roots, or beside the statistics file, counts once
         if m:
+            for p in index.get(m["stem"], []):
+                pool.setdefault(real[p], p)
             beside = stats_file.with_name(f"{m['stem']}_F0LAYOUT.h5")
-            for p in index.get(m["stem"], []) + ([beside] if beside.exists() else []):
-                pool.setdefault(p.resolve(), p)
-        cands = [p for p in pool.values() if _same_trial(p, stats_file)]
+            if beside.exists():
+                pool.setdefault(beside.resolve(), beside)
+        folder = stats_file.resolve().parent
         token = SESSION.search(stats_file.as_posix()) or SESSION.search(Path(fn).as_posix())
-        for nearer in ([p for p in cands if p.resolve().parent == stats_file.resolve().parent],
-                       [p for p in cands if token and token.group(0) in p.as_posix()]):
-            if nearer:
-                cands = nearer
+        # The nearest first, and the farther ones only if none of the nearer is of this trial: a stem (E1T1DMD1)
+        # is every session's, and each check opens two files (all the sessions' files for every trial took 19
+        # minutes for 900 trials of 34 sessions on Code Ocean's data mounts).
+        same, cands = {}, []
+        for group in ([r for r in pool if r.parent == folder],
+                      [r for r, p in pool.items() if token and token.group(0) in p.as_posix()],
+                      list(pool)):
+            for r in group:
+                if r not in same:
+                    same[r] = _same_trial(pool[r], stats_file)
+            cands = [pool[r] for r in group if same[r]]
+            if cands:
                 break
         if len(cands) != 1:
             report.append(f"{fn}: {len(cands) or 'no'} layout file{'s' if len(cands) > 1 else ''} for "
