@@ -399,7 +399,8 @@ def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, e
             got[k][:, hidden] = np.nan
     geometry = {k: _crop(v, inner) for k, v in tp.geometry.items()}
     svd_geo = {k: (_crop(v, inner) if isinstance(v, np.ndarray) else v) for k, v in tp.svd_geometry.items()}
-    maps = trial_maps(got["movie"], geometry, gain_curves(got["samples"], eng.photon_next), svd_geo or None)
+    maps = trial_maps(got["movie"], geometry, gain_curves(got["samples"], eng.photon_next), svd_geo or None,
+                      names=map_tuple)
     has = np.isfinite(got["movie"])  # the mean of the activity over the frames with data, once per trial
     count = has.sum(0)
     mean_act = np.where(has, got["activity"], 0).sum(0, dtype=np.float64) / np.maximum(count, 1)

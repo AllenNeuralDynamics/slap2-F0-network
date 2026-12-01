@@ -407,6 +407,8 @@ def kind_data(args, shares: dict, train_files: list[Path], val_files: list[Path]
             found, lines = find_statistics(every, roots, workers=args.workers)
             unpaired_s = [k for k in every_keys if k not in found]
             by_st = dict(zip(unpaired_s, lines)) if len(unpaired_s) == len(lines) else {}
+            for k in ("layout_roots", "checked_templates", "templates", "templates_report_by_file"):
+                saved.pop(k, None)  # invalidate cached templates whenever statistics pairing is rebuilt
             saved.update(roots=roots, checked_stats=every_keys, found=found, stats_report_by_file=by_st)
             dirty = True
             how_s = f"in {time.time() - t0:.0f} s"
@@ -426,9 +428,11 @@ def kind_data(args, shares: dict, train_files: list[Path], val_files: list[Path]
         sensor = {str(f): found[str(f)] for f in train_files + val_files}
         l_roots = _folders(getattr(args, "layouts", "")) or roots
         t0 = time.time()
+        cached_tpl = saved.get("templates", {})
         if (saved.get("layout_roots") == l_roots
-                and set(sensor) <= set(saved.get("checked_templates", ()))):
-            raw_tpl = {k: saved["templates"][k] for k in sensor if k in saved.get("templates", {})}
+                and set(sensor) <= set(saved.get("checked_templates", ()))
+                and all(cached_tpl[k][1] == sensor[k]["file"] for k in sensor if k in cached_tpl)):
+            raw_tpl = {k: cached_tpl[k] for k in sensor if k in cached_tpl}
             templates, ev_lines = attach_event_stats(raw_tpl)
             by_tpl = saved.get("templates_report_by_file", {})
             lines = [by_tpl[k] for k in sensor if k in by_tpl] + ev_lines

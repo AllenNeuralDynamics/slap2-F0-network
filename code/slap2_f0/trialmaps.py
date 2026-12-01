@@ -451,7 +451,8 @@ def shared_modes_maps(movie: np.ndarray, mu: np.ndarray, g: dict, geometry: dict
     return _svd_from_weight_ph(dense.reshape(SVD_COMPONENTS, h, w), n_bins)
 
 
-def trial_maps(movie: np.ndarray, geometry: dict, gains, svd_geometry: Optional[dict] = None) -> dict:
+def trial_maps(movie: np.ndarray, geometry: dict, gains, svd_geometry: Optional[dict] = None,
+               names: Optional[Sequence[str]] = None) -> dict:
     """The summary maps of a movie whose frames were formed as the
     geometry's trial formed them.
 
@@ -469,6 +470,9 @@ def trial_maps(movie: np.ndarray, geometry: dict, gains, svd_geometry: Optional[
     svd_geometry : dict, optional
         ``read_svd_geometry`` of the template trial on the movie's pixels
         (without it, frames in each 8-frame bin are treated as unshared).
+    names : sequence of str, optional
+        Map names requested by the caller; when given without any entry of
+        ``SVD_MAPS``, ``shared_modes_maps`` is skipped.
 
     Returns
     -------
@@ -476,8 +480,8 @@ def trial_maps(movie: np.ndarray, geometry: dict, gains, svd_geometry: Optional[
         The moments (``moments``), the gains at each pixel's mean
         (``gain_g2`` and so on), ``var_ph``, ``slow_var_ph``,
         ``fast_var_ph``, ``fast_m3_ph``, the normalised maps ``var_rel``,
-        ``slow_rel``, ``fast_rel``, ``fast_skew_rel``, and the shared-mode
-        maps ``SVD_MAPS``.
+        ``slow_rel``, ``fast_rel``, ``fast_skew_rel``, and (when requested
+        or ``names`` is None) the shared-mode maps ``SVD_MAPS``.
     """
     out = moments(movie)
     mu = out["mean"]
@@ -493,5 +497,6 @@ def trial_maps(movie: np.ndarray, geometry: dict, gains, svd_geometry: Optional[
         out["fast_m3_ph"] = ph3
         ph2 = out["fast_var_ph"]
         out["fast_skew_rel"] = np.where(ph2 > 0, (out["fast_m3"] - ph3) / ph2**1.5, np.nan)
-    out.update(shared_modes_maps(movie, mu, g, geometry, svd_geometry))
+    if names is None or any(k in SVD_MAPS for k in names):
+        out.update(shared_modes_maps(movie, mu, g, geometry, svd_geometry))
     return out

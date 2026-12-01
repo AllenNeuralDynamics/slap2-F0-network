@@ -292,3 +292,15 @@ def test_virtual_extended_maps_and_parallel_templates(tmp_path):
     assert set(ALL_MAPS) <= set(item)
     ok = np.isfinite(item["slow_rel"].numpy()) & (item["n_fast"].numpy() >= 64)
     assert ok.any() and np.isfinite(item["svd_var_share"].numpy()[ok]).all()
+
+    # Non-SVD virtual windows skip shared_modes_maps
+    import slap2_f0.trialmaps as tm
+    orig_svd = tm.shared_modes_maps
+    called = []
+    tm.shared_modes_maps = lambda *a, **kw: called.append(1) or orig_svd(*a, **kw)
+    try:
+        ds_base = VirtualWindowDataset(list(par_t.values()), cfg, length=1, seed=2, per_trial=1, flip="none")
+        _ = ds_base[0]
+    finally:
+        tm.shared_modes_maps = orig_svd
+    assert not called

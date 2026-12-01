@@ -428,3 +428,15 @@ def test_pairing_cache_reuses_stage1_pairing(tmp_path, monkeypatch, capsys):
           "--stats_cache", str(tmp_path / "s1" / "stats")] + common)
     log2 = capsys.readouterr().out
     assert "statistics files paired from cache" in log2 and "templates found from cache" in log2
+
+    # Changing --regstats invalidates cached templates even if a non-virtual run runs in between
+    monkeypatch.undo()
+    reg2 = tmp_path / "reg2"
+    import shutil
+    shutil.copytree(reg, reg2)
+    main(["train", str(data), "--out", str(tmp_path / "s3"), "--shares", "real=1", "--activity_mask",
+          "--regstats", str(reg2), "--val_sessions", SESSIONS[3], "--steps", "1", "--val_every", "1",
+          "--pairing_cache", str(p_cache), "--stats_cache", str(tmp_path / "s1" / "stats")] + MODEL)
+    capsys.readouterr()
+    saved_after = json.loads(p_cache.read_text())
+    assert "checked_templates" not in saved_after and "templates" not in saved_after

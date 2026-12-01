@@ -177,7 +177,8 @@ def test_shared_modes_match_giant_svd_and_length_normalise(tmp_path):
     """Shared-mode maps match GIAnT-Python's registration SVD (divided by
     sqrt(n_bins)), round-trip through _REGSTATS-80Hz.h5, and stay length-invariant."""
     import torch
-    from giant_python.registration.stats.svd import shared_modes
+    svd_mod = pytest.importorskip("giant_python.registration.stats.svd")
+    shared_modes = svd_mod.shared_modes
 
     rng = np.random.default_rng(7)
     n_bins, h, w = 80, 8, 10
