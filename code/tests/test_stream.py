@@ -184,8 +184,9 @@ def test_unsupported_checkpoints_are_refused():
     check_supported(ok_stats.cfg, ok_wcfg)
     with pytest.raises(ValueError, match="s_reach"):
         check_supported(ok_stats.cfg, replace(ok_wcfg, s_reach=ok_stats.cfg.spatial_reach - 1))
-    with pytest.raises(ValueError, match="whole-window arm_scales"):
-        check_supported(ModelConfig(**{**asdict(ok_stats.cfg), "arm_scales": [2, 0]}), ok_wcfg)
+    for bad_scales in ([2, 0], [-1]):
+        with pytest.raises(ValueError, match="whole-window arm_scales"):
+            check_supported(ModelConfig(**{**asdict(ok_stats.cfg), "arm_scales": bad_scales}), ok_wcfg)
     with pytest.raises(ValueError, match="pool_to_arms reach"):
         check_supported(ModelConfig(**{**asdict(ok_stats.cfg), "arm_scales": [16]}), ok_wcfg)
     with pytest.raises(ValueError, match="window statistics"):

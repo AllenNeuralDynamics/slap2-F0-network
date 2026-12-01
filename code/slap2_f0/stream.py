@@ -141,8 +141,8 @@ def check_supported(cfg, wcfg) -> None:
         raise ValueError(f"the stream engine needs s_reach ({wcfg.s_reach}) >= spatial_reach ({cfg.spatial_reach}) "
                          "for the statistics encoder")
     if getattr(cfg, "pool_to_arms", False):
-        if 0 in cfg.arm_scales:
-            raise ValueError("the stream engine does not support whole-window arm_scales (0) with pool_to_arms")
+        if any(s <= 0 for s in cfg.arm_scales):
+            raise ValueError("the stream engine does not support whole-window arm_scales (<= 0) with pool_to_arms")
         arm_need = _causal_reach(cfg) + max(cfg.arm_scales, default=0) + (STATS_REACH if cfg.pool_weights else 0)
         if arm_need > wcfg.s_reach:
             raise ValueError(f"the stream engine needs pool_to_arms reach ({arm_need}) within s_reach ({wcfg.s_reach})")
