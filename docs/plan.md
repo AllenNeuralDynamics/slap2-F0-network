@@ -3577,14 +3577,36 @@ A short run of both stages with the statistics encoder (`--stats_width 24`, 30 s
 
 **Not measured yet**: step time and memory with the encoder, and the wait for rendered virtual trials on 16 CPUs. The probe did not reach a training step.
 
+**Second probe (code at #61, the same settings): both stages ran to their end (exit 0, 77 minutes with the machine's start).**
+- Setup before the first validation, stage 1 / stage 2: trial statistics 127 s / 21 s (stage 2 has stage 1's cache); statistics files paired in 177 s / 153 s; templates found in 1168 s / 1166 s.
+- 23 trials have no photon model (no pulses were measured in their layout file): 10 of 796 training trials and 13 of 115 validation trials. The log names 809047_2025-11-05 path 1 and 828408_2025-11-13 path 2 and 18 more.
+- GPU memory with the encoder: 19.8 GB and 19.9 GB at the peak, of 44.
+- Stage 2 started from stage 1's `best.pt` (477 tensors copied); its windows were real 30, virtual 15, gfp 15.
+- Each stage made one training step only. `--max_hours` (0.2 here) counts from the start of the process, and the setup and the first validation took 31 and 27 minutes. The single steps took 55 s (40 s of it waiting for the first rendered trial) and 21 s (4 s waiting): the step time in a running stage is still not measured.
+
+**Changed after it: the setup.**
+- The search for templates took 20 minutes because it read every layout file whole to build its photon model; on the workstation that takes 0.03 s per file, on the capsule's data mounts 1.3 s. `_no_photon_model` now reads the file's pulse counts only (the burst library's counts and examples, else the height histogram of single pulses), which are the conditions of `PhotonModel.from_layout`.
+- A trial's statistics file is looked for in the folder nearest to the trial file first, among those of its session (`regmaps.find_statistics`). The copies of a GFP recording hold ten registrations with the same stems in one session folder (the original and nine copies); before, all ten were read for every trial and the best taken, now a copy's trial takes its own copy's file after one read. For a sensor trial, whose export and registration are different assets, every candidate of the session is as near as the other, and nothing changes.
+- For the runs: `--max_hours` must leave room for the setup of each stage.
+
+**Third probe (code at #62, 60 steps and three validations per stage): both stages ran to their end (exit 0, 99 minutes with the machine's start).**
+- Setup, stage 1 / stage 2: trial statistics 127 s / 21 s; statistics files paired in 151 s / 146 s; templates found in 1126 s / 1246 s. The change of #62 to the photon check did not shorten the search for templates, so reading the layouts whole was not what took the time.
+- A training step with the encoder took 3.76 s in both stages (batch 1, two windows per step), with no wait for data after the first step: twelve loader workers keep up with the rendering of virtual trials. GPU memory 19.8 GB and 19.9 GB at the peak.
+- A validation with 8 windows per set (real and sim per validation session, tr, gfp, virtual per validation session: 112 windows, without the free and fast sets) took 237 s and 233 s, about 2.1 s per window.
+- From these: 3000 and 1700 steps take 3.1 h and 1.8 h with the encoder. A validation as in S7 (48 windows per set, with the free and fast sets: 1056 windows) would take about 37 minutes if those sets cost the same per window, which is not measured; seven per stage would cost more than the steps. With 16 windows per set and five validations per stage the validations take about 2 h per arm.
+
+**Changed after it: the search for templates.**
+- A stem (`E1T1DMD1`) is every session's. `find_templates` compared each trial's statistics file with every layout file of its stem (`_same_trial` opens both files) and only then kept the nearest. With 34 sessions a trial with a low trial number was compared with the layout files of all of them instead of one.
+- Now the candidates beside the statistics file are checked first, then those under a folder with the session's token, then the others, and a farther group only if none of the nearer is the trial's. The templates found are the same. The paths of the layout files are resolved once.
+- Not measured on Code Ocean yet: the next run's `templates found in ... s` will show it.
+
 ## Next version, model and pairing: Campbell cumulant, count and SVD statistics; parallel and cached pairing (2026-11-30)
 
-**Why.** On the size-separated GFP copies, networks infer mean synaptic activity from second-moment excess variance alone, taking small events (sizes 0.25 to 1) into the baseline while over-correcting large sparse events. In addition, the second training probe showed that sequential pairing of statistics and layout files over mounted data took 177 s + 1,168 s in stage 1 and 153 s + 1,166 s in stage 2 (about 44 minutes in all; peak GPU memory with `--stats_width 24` was 19.9 GB; 23 trial-paths without measured pulses in `809047_2025-11-05` path 1 and `828408_2025-11-13` path 2 were cleanly skipped).
+**Why.** On the size-separated GFP copies, networks infer mean synaptic activity from second-moment excess variance alone, taking small events (sizes 0.25 to 1) into the baseline while over-correcting large sparse events.
 
 **Added (all gated off by default in `ModelConfig`, warm-started by named part in `load_compatible`):**
 - **Campbell cumulant channels (`--campbell_features`, 2 channels in `make_stats`)**: from $r_2 = \max(\text{fast\_rel}, 0)$ and $r_3 = \max(\text{fast\_skew\_rel}, 0)$ with $\delta = 0.05$, an event-amplitude proxy $\operatorname{asinh}(r_3 / \sqrt{r_2^2 + \delta^2})$ in photon-SD units and a skewness-gated mean-activity share $\operatorname{asinh}((\sqrt{\text{var\_ph}}/M) \, r_2^2 r_3 / (r_3^2 + \delta^2))$ (0 under photon noise and under symmetric motion with $r_3 \le 0$).
 - **Sample-count channels (`--count_features`, 4 channels)**: $\log(n_{\text{fast}} / 1000)$, $\log(n_{\text{blocks}} / 16)$ and their validity flags.
-- **Length-normalised shared-mode SVD channels (`--svd_features`, 5 channels)**: 8-frame 2x2-binned shared-mode regression weights $\tilde{w}_{p,j} = \text{weight\_ph}_{p,j} / \sqrt{\max(N_{\text{bins}}, 1)}$ and rotation-invariant shared-variance share $\sum_{j=1}^3 \tilde{w}_{p,j}^2$ (plus validity flag), read from `svd/` of `<stem>_REGSTATS-80Hz.h5` for recorded trials and computed identically in `trialmaps.shared_modes_maps` for virtual trials.
-- **Parallel and cached pairing**: `regmaps.find_statistics` and `virtualdata.find_templates` check trials across worker threads in deterministic order, and `code/run` passes `--pairing_cache` so stage 2 reuses stage 1's pairing without reopening HDF5 mounts.
-
+- **Length-normalised shared-mode SVD channels (`--svd_features`, 5 channels)**: 8-frame 2x2-binned shared-mode regression weights $\tilde{w}_{p,j} = \text{weight\_ph}_{p,j} / \sqrt{\max(N_{\text{bins}}, 1)}$ and rotation-invariant shared-variance share $\sum_{j=1}^3 \tilde{w}_{p,j}^2$ (plus validity flag), read from `svd/` of `<stem>_REGSTATS-80Hz.h5` for recorded trials and rendered over the full field with exact 8-frame own and pair geometry (`svd_geometry_from_engine`) when requested for virtual trials.
+- **Parallel and cached pairing**: `regmaps.find_statistics` and `virtualdata.find_templates` check trials across worker threads in deterministic order, and `code/run` passes `--pairing_cache` (validated by file size and modification time) so stage 2 reuses stage 1's pairing without reopening HDF5 mounts.
 

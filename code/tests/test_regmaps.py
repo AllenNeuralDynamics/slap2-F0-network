@@ -1,6 +1,8 @@
 """Registration's maps on real windows: which statistics file belongs to an exported trial, its maps on the
 export's grid, and the windows that carry them; GFP recordings with injected events as exact targets."""
 
+from pathlib import Path
+
 import h5py
 import numpy as np
 import pytest
@@ -107,6 +109,46 @@ def test_pairing_by_stem_and_session(tmp_path):
     assert not found2 and "agrees with the mean image by r" in report2[0]  # channel 2 holds noise
     write_stats(reg / "other" / "E1T2DMD1_REGSTATS-80Hz.h5", code(0.5, 4), second=image)
     assert find_statistics([two], [reg])[0][str(two)]["channel"] == 1
+
+
+def test_the_nearest_folder_first(tmp_path, monkeypatch):
+    """A session with several registrations of the same stems (the copies of a GFP recording): a copy's trial
+    takes the statistics file of its own copy, and the others are not read; a farther one is taken only if the
+    nearer do not pass."""
+    import slap2_f0.regmaps as rm
+
+    image = code()
+    root = tmp_path / "f0gfp" / SESSION
+    files = {c: write_stats(root / c / "motion_correction" / "E1T2DMD1_REGSTATS-80Hz.h5", image)
+             for c in ("orig", "base", "small")}  # the same mean image in all three: only the folder tells
+    fn = write_trial(root / "small" / "f0_export" / "Path1" / "trial_002.h5", image, registrationStem="E1T2DMD1")
+    read = []
+    agreement = rm.agreement
+    monkeypatch.setattr(rm, "agreement", lambda tr, p: (read.append(Path(p)), agreement(tr, p))[1])
+    found, report = find_statistics([fn], [tmp_path / "f0gfp"])
+    assert not report and found[str(fn)]["file"] == str(files["small"]) and read == [files["small"]]
+    # its own copy's file is of another registration: the others of the session are tried, the best taken
+    write_stats(files["small"], code(0.5, 5))
+    read.clear()
+    found, report = find_statistics([fn], [tmp_path / "f0gfp"])
+    assert not report and found[str(fn)]["file"] in (str(files["orig"]), str(files["base"]))
+    assert read[0] == files["small"] and len(read) == 3
+    # the trial file by a relative path, the statistics under an absolute root: compared as they lie
+    write_stats(files["small"], image)
+    monkeypatch.chdir(tmp_path)
+    rel = fn.relative_to(tmp_path)
+    read.clear()
+    found, report = find_statistics([rel], [tmp_path / "f0gfp"])
+    assert not report and found[str(rel)]["file"] == str(files["small"]) and read == [files["small"]]
+    # a sensor trial, whose export and registration are different assets: every candidate of the session is as
+    # near as the other, and the best is taken as before
+    reg = tmp_path / "reg"
+    a = write_stats(reg / f"giantreg_{SESSION}_300s" / "motion_correction" / "E1T2DMD1_REGSTATS-80Hz.h5", image)
+    write_stats(reg / f"other_{SESSION}" / "E1T2DMD1_REGSTATS-80Hz.h5", code(0.5, 6))
+    sensor = write_trial(reg / f"f0v3_{SESSION}" / "f0_export" / "Path1" / "trial_002.h5", image,
+                         registrationStem="E1T2DMD1")
+    read.clear()
+    assert find_statistics([sensor], [reg])[0][str(sensor)]["file"] == str(a) and len(read) == 2
 
 
 def test_pairing_without_a_stem_and_refusals(tmp_path):

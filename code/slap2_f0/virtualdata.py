@@ -60,7 +60,8 @@ from .data import SessionShares, WindowConfig, _dilate_time
 from .io import _path_id, _scalar
 from .rawsim import FrameEngine, PhotonModel, read_layout
 from .regmaps import SESSION, STATS_NAME
-from .trialmaps import GEOMETRY, MAPS, gain_curves, read_maps, read_svd_geometry, trial_maps
+from .trialmaps import (GEOMETRY, MAPS, SVD_MAPS, gain_curves, read_maps, read_svd_geometry,
+                        svd_geometry_from_engine, trial_maps)
 from .virtual import (EventConfig, EventStats, SceneConfig, draw_scene, draw_sources, labeled_pixels, labeled_threshold,
                       render, tissue_rate)
 
@@ -98,16 +99,25 @@ def _same_trial(layout_file: Path, stats_file: Path) -> bool:
 
 
 def _no_photon_model(layout_file: Path, channel: int) -> Optional[str]:
-    """Why a layout file gives no photon model for ``channel`` (``PhotonModel.from_layout``), or None if it gives
-    one. A trial-path in which no pulses were measured has neither a burst library nor height histograms: the
-    noise of a virtual trial could not be drawn from it."""
+    """Why a layout file gives no photon model for ``channel``, or None if it gives one. A trial-path in which no
+    pulses were measured has neither a burst library nor height histograms: the noise of a virtual trial could
+    not be drawn from it. The conditions are those of ``PhotonModel.from_layout``, read from the file's pulse
+    counts alone (a burst library with counts and examples, else the height histogram of single pulses): reading
+    every layout whole to build its model took 20 minutes for 900 trials on Code Ocean's data mounts."""
     try:
-        PhotonModel.from_layout(read_layout(layout_file), channel)
-    except KeyError as e:  # a file without the pulse statistics
-        return f"no {e.args[0]}"
-    except (OSError, IndexError, ValueError) as e:
+        with h5py.File(layout_file, "r") as f:
+            if "photon/burst_counts" in f:
+                counts = np.asarray(f["photon/burst_counts"][channel], dtype=np.float64)
+                if counts.sum() > 0:  # the library: a burst length that occurred and has examples
+                    kept = np.asarray(f["photon/burst_examples"][channel])
+                    n = min(counts.size, kept.size)
+                    return None if np.any((counts[:n] > 0) & (kept[:n] > 0)) else "no pulses were measured"
+            if "photon/height_single" not in f:
+                return "no photon/height_single"
+            single = np.asarray(f["photon/height_single"][channel], dtype=np.float64)
+            return None if single.sum() > 0 else "no pulses were measured"
+    except (OSError, KeyError, IndexError, ValueError) as e:
         return str(e) or type(e).__name__
-    return None
 
 
 def find_templates(found: dict, roots: Iterable, events: bool = True, workers: int = 8) -> tuple:
@@ -117,9 +127,9 @@ def find_templates(found: dict, roots: Iterable, events: bool = True, workers: i
 
     The layout file has the statistics file's stem (``<stem>_F0LAYOUT.h5``)
     and must be of the same registered trial (grid, frames, alignment
-    file) and hold pulses of the trial's channel (a photon model,
-    ``PhotonModel.from_layout``: a trial-path without any measured pulses
-    is no template). The candidates are the files under ``roots`` and the one beside
+    file) and hold pulses of the trial's channel (what
+    ``PhotonModel.from_layout`` needs: a trial-path without any measured
+    pulses is no template). The candidates are the files under ``roots`` and the one beside
     the statistics file, whether it lies under ``roots`` or not. Of several
     the one in the statistics file's folder comes first, then the ones
     under a folder with its session token; a trial with more than one left
@@ -151,6 +161,7 @@ def find_templates(found: dict, roots: Iterable, events: bool = True, workers: i
         could not be read (its templates have no activity).
     """
     index = index_layouts(roots)
+    real = {p: p.resolve() for ps in index.values() for p in ps}  # once per file, not once per trial
 
     def check_one(entry):
         fn, rec = entry
@@ -158,15 +169,25 @@ def find_templates(found: dict, roots: Iterable, events: bool = True, workers: i
         m = STATS_NAME.match(stats_file.name)
         pool = {}  # by resolved path: a file reached through two roots, or beside the statistics file, counts once
         if m:
+            for p in index.get(m["stem"], []):
+                pool.setdefault(real[p], p)
             beside = stats_file.with_name(f"{m['stem']}_F0LAYOUT.h5")
-            for p in index.get(m["stem"], []) + ([beside] if beside.exists() else []):
-                pool.setdefault(p.resolve(), p)
-        cands = [p for p in pool.values() if _same_trial(p, stats_file)]
+            if beside.exists():
+                pool.setdefault(beside.resolve(), beside)
+        folder = stats_file.resolve().parent
         token = SESSION.search(stats_file.as_posix()) or SESSION.search(Path(fn).as_posix())
-        for nearer in ([p for p in cands if p.resolve().parent == stats_file.resolve().parent],
-                       [p for p in cands if token and token.group(0) in p.as_posix()]):
-            if nearer:
-                cands = nearer
+        # The nearest first, and the farther ones only if none of the nearer is of this trial: a stem (E1T1DMD1)
+        # is every session's, and each check opens two files (all the sessions' files for every trial took 19
+        # minutes for 900 trials of 34 sessions on Code Ocean's data mounts).
+        same, cands = {}, []
+        for group in ([r for r in pool if r.parent == folder],
+                      [r for r, p in pool.items() if token and token.group(0) in p.as_posix()],
+                      list(pool)):
+            for r in group:
+                if r not in same:
+                    same[r] = _same_trial(pool[r], stats_file)
+            cands = [pool[r] for r in group if same[r]]
+            if cands:
                 break
         if len(cands) != 1:
             return fn, None, (f"{fn}: {len(cands) or 'no'} layout file{'s' if len(cands) > 1 else ''} for "
@@ -365,9 +386,12 @@ def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, e
 
     if inner[0] >= inner[1] or inner[2] >= inner[3]:
         return nothing()
-    eng = FrameEngine(tp.layout, inner, upstream=tp.model.reach)
-    if eng.slots.size == 0:  # on the grid, but no raster pixel shows there
+    probe_eng = FrameEngine(tp.layout, inner, upstream=tp.model.reach)
+    if probe_eng.slots.size == 0:  # on the grid, but no raster pixel shows there
         return nothing()
+    svd_needed = any(k in SVD_MAPS for k in map_tuple)
+    render_box = (0, shape[0], 0, shape[1]) if svd_needed else inner
+    eng = probe_eng if render_box == inner else FrameEngine(tp.layout, render_box, upstream=tp.model.reach)
     area = eng.tissue_area()
     pad = max(0, -area[0], -area[2], area[1] - shape[0], area[3] - shape[1])
     grid = np.pad(tp.tissue, pad, mode="edge")  # motion can show tissue just beyond the grid: its edge, held
@@ -393,32 +417,40 @@ def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, e
     got = render(eng, tp.model, made["images"], origin, made["courses"], sources, made["residual"], rng,
                  keep_samples=True)
     # as in an exported trial (mask/valid), a pixel without data in most of the frames shows none at all
-    hidden = ~_crop(tp.valid, inner, False)
+    hidden = ~_crop(tp.valid, render_box, False)
     if hidden.any():
         for k in ("movie", "quiet", "truth", "activity"):
             got[k][:, hidden] = np.nan
-    geometry = {k: _crop(v, inner) for k, v in tp.geometry.items()}
-    svd_geo = {k: (_crop(v, inner) if isinstance(v, np.ndarray) else v) for k, v in tp.svd_geometry.items()}
-    maps = trial_maps(got["movie"], geometry, gain_curves(got["samples"], eng.photon_next), svd_geo or None,
+    geometry = {k: _crop(v, render_box) for k, v in tp.geometry.items()}
+    svd_geo = None
+    if svd_needed:
+        if tp.svd_geometry:
+            svd_geo = {k: (_crop(v, render_box) if isinstance(v, np.ndarray) else v)
+                       for k, v in tp.svd_geometry.items()}
+        else:
+            svd_geo = svd_geometry_from_engine(eng, np.isfinite(got["movie"]))
+    maps = trial_maps(got["movie"], geometry, gain_curves(got["samples"], eng.photon_next), svd_geo,
                       names=map_tuple)
     has = np.isfinite(got["movie"])  # the mean of the activity over the frames with data, once per trial
     count = has.sum(0)
     mean_act = np.where(has, got["activity"], 0).sum(0, dtype=np.float64) / np.maximum(count, 1)
     maps["mean_act"] = np.where(count > 0, mean_act, np.nan)
     keys = map_tuple + ("mean", "var", "mean_act")
-    if tuple(inner) == tuple(int(v) for v in box):  # the render is the box: nothing to pad
-        out.update({k: got[k] for k in ("movie", "quiet", "truth", "activity")})
-        out["maps"] = {k: maps[k] for k in keys}
+    src_sl = (slice(None), slice(inner[0] - render_box[0], inner[1] - render_box[0]),
+              slice(inner[2] - render_box[2], inner[3] - render_box[2]))
+    if tuple(inner) == tuple(int(v) for v in box):  # the box lies inside the grid: slice from render_box
+        out.update({k: got[k][src_sl] for k in ("movie", "quiet", "truth", "activity")})
+        out["maps"] = {k: maps[k][src_sl[1:]] for k in keys}
     else:
         place = (slice(None), slice(inner[0] - box[0], inner[1] - box[0]), slice(inner[2] - box[2], inner[3] - box[2]))
         for k in ("movie", "quiet", "truth", "activity"):
             full = np.full((tp.n_frames,) + size, np.nan, dtype=np.float32)
-            full[place] = got[k]
+            full[place] = got[k][src_sl]
             out[k] = full
         out["maps"] = {}
         for k in keys:
             full = np.full(size, np.nan)
-            full[place[1:]] = maps[k]
+            full[place[1:]] = maps[k][src_sl[1:]]
             out["maps"][k] = full
     out["mean_act"] = out["maps"].pop("mean_act")
     return out

@@ -274,9 +274,10 @@ def test_virtual_extended_maps_and_parallel_templates(tmp_path):
                 f.create_dataset(f"maps/{name}", data=np.swapaxes(arr[None].astype(np.float32), 1, 2))
             f.attrs["spatial_factor"] = 1.25
             f.attrs["pair_bin_factor"] = 0.05
-        if s == 3:  # one layout without pulse library: must be reported in exact order
+        if s == 3:  # one layout without measured pulses: must be reported in exact order
             with h5py.File(lay, "r+") as f:
-                del f["photon/burst_1"]
+                f["photon/burst_counts"][...] = 0
+                f["photon"].create_dataset("height_single", data=np.zeros((1, 64)))
         tr_fn = write_trial(tmp_path / "exp" / "Path1" / f"trial_{s + 1:03d}.h5", np.ones((30, 40)))
         found[str(tr_fn)] = {"file": str(st_fn), "channel": 0, "box": [0, 20, 0, 24], "r": 1.0, "scale": 1.0}
 
@@ -304,3 +305,10 @@ def test_virtual_extended_maps_and_parallel_templates(tmp_path):
     finally:
         tm.shared_modes_maps = orig_svd
     assert not called
+
+    # Full-field SVD support: overlapping crops with the same seed get identical SVD maps
+    tp = VirtualTemplate.load(par_t[next(iter(par_t))][0], par_t[next(iter(par_t))][1])
+    t_a = virtual_trial(tp, (2, 14, 4, 18), SceneConfig(), EventConfig(), np.random.default_rng(12), ALL_MAPS)
+    t_b = virtual_trial(tp, (4, 18, 6, 22), SceneConfig(), EventConfig(), np.random.default_rng(12), ALL_MAPS)
+    for k in ("svd_var_share", "svd_w1", "svd_w2", "svd_w3"):
+        np.testing.assert_allclose(t_a["maps"][k][2:12, 2:14], t_b["maps"][k][:10, :12], equal_nan=True, err_msg=k)

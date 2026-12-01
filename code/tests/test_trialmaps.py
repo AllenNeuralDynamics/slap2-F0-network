@@ -4,9 +4,9 @@ import h5py
 import numpy as np
 import pytest
 
-from slap2_f0.rawsim import PhotonModel
+from slap2_f0.rawsim import FrameEngine, PhotonModel
 from slap2_f0.trialmaps import (GEOMETRY, SVD_MAPS, gain_curves, gains_at, moments, read_geometry, read_maps,
-                                read_svd_geometry, trial_maps)
+                                read_svd_geometry, svd_geometry_from_engine, trial_maps)
 
 
 def direct_moments(x):
@@ -191,18 +191,21 @@ def test_shared_modes_match_giant_svd_and_length_normalise(tmp_path):
     movie = (base[None] * (1.0 + mode1 + mode2) + rng.normal(0.0, 2.0, (n_t, h, w))).astype(np.float32)
     movie[:, 0, 0] = np.nan  # unimaged pixel
     movie[40 * 8:, 1, 1] = np.nan  # fewer than 64 valid 8-frame bins
+    movie[0::8, 2, :] = np.nan  # 7 valid frames per bin on row 2
+    movie[1::16, 3, :] = np.nan  # alternating 7 and 8 valid frames per bin on row 3
 
     geo = {k: np.full((h, w), v) for k, v in (
         ("var_q", 0.8), ("var_qa", 0.08), ("slow_q", 0.02), ("slow_qa", 0.002),
         ("fast_q", 0.78), ("fast_qa", 0.07), ("fast_q3", 0.5), ("fast_q3a", 0.02), ("fast_q3b", 0.02))}
     gains_fn = lambda m: {k: np.full_like(m, v, dtype=np.float64)  # noqa: E731
                           for k, v in (("g2", 100.0), ("c2", 15.0), ("g3", 8000.0), ("c3a", 500.0), ("c3b", 500.0))}
-    q8 = np.full((h, w), 0.14)
+    v8_q = np.full((h, w), 0.14)
+    v8_q[2, :] = 0.16  # unequal valid-frame count raises own variance
+    v8_qa = np.full((h, w), 0.025)  # distinct from r * v8_q (0.1 * 0.14 = 0.014)
     kappa, lam = 1.35, 0.09
-    r = geo["var_qa"] / geo["var_q"]
     mu = np.nanmean(movie.astype(np.float64), 0)
-    sigma8 = np.sqrt(mu * q8 * (100.0 + 2.0 * 15.0 * r))
-    bin_var = mu * q8 * (100.0 * kappa + 2.0 * 15.0 * lam)
+    sigma8 = np.sqrt(mu * (100.0 * v8_q + 2.0 * 15.0 * v8_qa))
+    bin_var = mu * v8_q * (100.0 * kappa + 2.0 * 15.0 * lam)
 
     part = movie.reshape(n_bins, 8, h * w)
     cnt = np.isfinite(part).sum(1)
@@ -218,7 +221,8 @@ def test_shared_modes_match_giant_svd_and_length_normalise(tmp_path):
     with h5py.File(stats_file, "w") as f:
         f.attrs["spatial_factor"] = kappa
         f.attrs["pair_bin_factor"] = lam
-        for name, arr in [("mean", mu), ("sigma8_ph", sigma8), ("gain_g2", np.full((h, w), 100.0)),
+        for name, arr in [("mean", mu), ("sigma8_ph", sigma8), ("v8_q", v8_q), ("v8_qa", v8_qa),
+                          ("gain_g2", np.full((h, w), 100.0)),
                           ("gain_c2", np.full((h, w), 15.0))] + list(geo.items()):
             f.create_dataset(f"maps/{name}", data=np.swapaxes(arr[None].astype(np.float32), -1, -2))
         f.create_dataset("svd/weight_ph", data=np.swapaxes(dense_w, -1, -2))
@@ -233,6 +237,19 @@ def test_shared_modes_match_giant_svd_and_length_normalise(tmp_path):
     active_share = float(np.nanmean(got["svd_var_share"][:h // 2, 2:]))
     quiet_share = float(np.nanmean(got["svd_var_share"][h // 2:, :w // 2]))
     assert active_share > 0.1 and active_share > 10 * quiet_share
+
+    # Recompute separate v8_q and v8_qa from FrameEngine with unequal valid-frame counts
+    from test_rawsim import make_layout
+    lay = make_layout(seed=3, holes=0.0, n_frames=160)
+    at = lay["attrs"]
+    full_shape = (at["window_rows"] + 2 * at["margin"], at["window_cols"] + 2 * at["margin"])
+    eng = FrameEngine(lay, (0, full_shape[0], 0, full_shape[1]), upstream=1)
+    vm = np.ones((160,) + full_shape, dtype=bool)
+    vm[0::8, 6, :] = False  # 7 valid frames per bin on row 6 vs 8 elsewhere
+    eg_full = svd_geometry_from_engine(eng, np.ones((160,) + full_shape, dtype=bool))
+    eg = svd_geometry_from_engine(eng, vm)
+    assert np.isfinite(eg["v8_q"][5:10, 5:10]).all() and np.isfinite(eg["v8_qa"][5:10, 5:10]).all()
+    assert (eg["v8_q"][6, 5:10] > eg_full["v8_q"][6, 5:10]).all()  # fewer valid frames -> larger 8-frame variance
 
     # Cropping and rank-deficient (< 3 modes) weight_ph on disk
     crop = read_maps(stats_file, SVD_MAPS, 0, (-1, 4, 2, 12))

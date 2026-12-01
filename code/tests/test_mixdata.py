@@ -219,6 +219,11 @@ def test_find_templates(tmp_path):
     tpl, report = find_templates(both, [reg])
     assert tpl[str(two)][2] is None and tpl[str(fn)][2] is not None
     assert len(report) == 1 and "path 2: no event statistics" in report[0]
+    # the check reads the pulse counts only; it says what building the model would
+    from slap2_f0.rawsim import PhotonModel, read_layout
+    from slap2_f0.virtualdata import _no_photon_model
+    assert _no_photon_model(lay, 0) is None and PhotonModel.from_layout(read_layout(lay), 0) is not None
+    assert _no_photon_model(lay, 7) is not None and _no_photon_model(tmp_path / "none.h5", 0) is not None
     # a layout file without any measured pulses gives no photon model: no template, and the reason
     kept = lay.read_bytes()
     with h5py.File(lay, "r+") as f:
@@ -233,6 +238,14 @@ def test_find_templates(tmp_path):
     with pytest.raises(ValueError, match="template .*E1T1DMD1_F0LAYOUT.h5: no pulses were measured"):
         VirtualWindowDataset([(str(lay), str(stats))], WindowConfig(out_frames=16, out_px=4, t_reach=2, s_reach=1),
                              length=3, seed=1, per_trial=3, flip="none")[0]
+    with pytest.raises(ValueError, match="no pulses were measured"):
+        PhotonModel.from_layout(read_layout(lay), 0)
+    # a burst library whose counts have no examples is none either
+    with h5py.File(lay, "r+") as f:
+        f["photon/burst_counts"][...] = 5
+    assert _no_photon_model(lay, 0) == "no pulses were measured"
+    with pytest.raises(ValueError, match="no pulses were measured"):
+        PhotonModel.from_layout(read_layout(lay), 0)
     lay.write_bytes(kept)
     assert find_templates(found, [reg])[0][str(fn)][0] == str(lay)
     # layout files elsewhere: a second copy leaves the choice open unless one is beside the statistics file
@@ -256,6 +269,38 @@ def test_find_templates(tmp_path):
         f.attrs["window_rows"] = int(f.attrs["window_rows"]) + 1
     tpl, report = find_templates(found, [lay_root])
     assert not tpl and "no layout file for E1T1DMD1_REGSTATS-80Hz.h5" in report[0]
+
+
+def test_templates_from_the_nearest_first(tmp_path, monkeypatch):
+    """A stem is every session's: a trial's layout is looked for among its own session's files first, and the
+    other sessions' files are opened only if none of those is the trial's."""
+    from slap2_f0 import virtualdata
+    tokens = ["111111_2025-01-01_10-00-00", "222222_2025-02-02_11-00-00", "333333_2025-03-03_12-00-00"]
+    lays, trials = {}, {}
+    for k, s in enumerate(tokens):  # as on Code Ocean: a session's export, registration and layouts in three folders
+        lay, stats, image = registered(tmp_path / f"giantreg_{s}" / "motion_correction", "E1T1DMD1", seed=k)
+        lays[s] = tmp_path / f"f0layout_{s}" / lay.name
+        lays[s].parent.mkdir()
+        lay.rename(lays[s])
+        trials[s] = write_trial(tmp_path / f"f0v3_{s}" / "f0_export" / "Path1" / "trial_001.h5", image,
+                                baselineFile="E1T1DMD1_BASELINE-80Hz.h5")
+    found, report = find_statistics(list(trials.values()), [tmp_path])
+    assert not report
+    calls = []
+    check = virtualdata._same_trial
+    monkeypatch.setattr(virtualdata, "_same_trial", lambda lay, st: calls.append(lay) or check(lay, st))
+    tpl, report = find_templates(found, [tmp_path])
+    assert not report and {s: tpl[str(trials[s])][0] for s in tokens} == {s: str(lays[s]) for s in tokens}
+    assert len(calls) == 3  # one check per trial, not one per trial and session
+    # without its own session's layout the others are tried: two that could be the trial's leave it open
+    one = {str(trials[tokens[0]]): found[str(trials[tokens[0]])]}
+    lays[tokens[0]].unlink()
+    calls.clear()
+    tpl, report = find_templates(one, [tmp_path])
+    assert not tpl and "2 layout files for E1T1DMD1_REGSTATS-80Hz.h5" in report[0] and len(calls) == 2
+    lays[tokens[1]].unlink()
+    tpl, report = find_templates(one, [tmp_path])
+    assert not report and tpl[str(trials[tokens[0]])][0] == str(lays[tokens[2]])
 
 
 SESSIONS = ["111111_2025-01-01_10-00-00", "111111_2025-01-01_10-00-00", "222222_2025-02-02_11-00-00",
@@ -440,3 +485,14 @@ def test_pairing_cache_reuses_stage1_pairing(tmp_path, monkeypatch, capsys):
     capsys.readouterr()
     saved_after = json.loads(p_cache.read_text())
     assert "checked_templates" not in saved_after and "templates" not in saved_after
+
+    # Modifying a trial file in-place invalidates its cached pairing via file signature
+    import os
+    one_trial = next(data.rglob("trial_*.h5"))
+    st_now = one_trial.stat()
+    os.utime(one_trial, ns=(st_now.st_atime_ns, st_now.st_mtime_ns + 10_000_000))
+    main(["train", str(data), "--out", str(tmp_path / "s4"), "--shares", "real=1", "--activity_mask",
+          "--regstats", str(reg2), "--val_sessions", SESSIONS[3], "--steps", "1", "--val_every", "1",
+          "--pairing_cache", str(p_cache), "--stats_cache", str(tmp_path / "s1" / "stats")] + MODEL)
+    log4 = capsys.readouterr().out
+    assert "statistics files paired in " in log4

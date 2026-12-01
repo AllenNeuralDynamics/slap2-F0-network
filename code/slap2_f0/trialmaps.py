@@ -200,29 +200,288 @@ def read_geometry(path: Union[str, Path], channel: int = 0, box: Optional[Sequen
 
 def read_svd_geometry(path: Union[str, Path], channel: int = 0) -> dict:
     """Optional 8-frame bin photon-noise geometry of a statistics file for
-    ``shared_modes_maps``: ``q8`` (``v8 / n8`` per pixel, recovered from
-    ``sigma8_ph`` and the template's mean and gains), ``spatial_factor``
-    (``kappa``) and ``pair_bin_factor`` (``lam``). Empty when the statistics
-    file has no ``sigma8_ph`` (synthetic test fixtures)."""
+    ``shared_modes_maps``: ``v8_q`` (``v8 / n8``) and ``v8_qa``
+    (``(v8q + r * v8l) / n8``), plus ``spatial_factor`` (``kappa``) and
+    ``pair_bin_factor`` (``lam``). Empty when the file does not store
+    separate 8-frame own and pair maps."""
     with h5py.File(path, "r") as f:
         maps = f.get("maps")
-        if maps is None or not all(k in maps for k in ("sigma8_ph", "mean", "gain_g2", "var_q", "var_qa")):
+        if maps is None or not all(k in maps for k in ("v8_q", "v8_qa")):
             return {}
-        s8 = np.asarray(maps["sigma8_ph"][channel], dtype=np.float64).T
-        mu = np.asarray(maps["mean"][channel], dtype=np.float64).T
-        g2 = np.asarray(maps["gain_g2"][channel], dtype=np.float64).T
-        c2 = np.asarray(maps["gain_c2"][channel], dtype=np.float64).T if "gain_c2" in maps else np.zeros_like(g2)
-        vq = np.asarray(maps["var_q"][channel], dtype=np.float64).T
-        vqa = np.asarray(maps["var_qa"][channel], dtype=np.float64).T
-        with np.errstate(invalid="ignore", divide="ignore"):
-            r = np.where(vq > 0, vqa / vq, 0.0)
-            den = mu * (g2 + 2.0 * c2 * r)
-            q8 = np.where((den > 0) & np.isfinite(s8), (s8 ** 2) / den, np.nan)
+        v8_q = np.asarray(maps["v8_q"][channel], dtype=np.float64).T
+        v8_qa = np.asarray(maps["v8_qa"][channel], dtype=np.float64).T
         kappa = float(f.attrs.get("spatial_factor", 1.0))
         lam = float(f.attrs.get("pair_bin_factor", 0.0))
-        return {"q8": q8,
+        return {"v8_q": v8_q, "v8_qa": v8_qa,
                 "spatial_factor": kappa if np.isfinite(kappa) else 1.0,
                 "pair_bin_factor": lam if np.isfinite(lam) else 0.0}
+
+
+_CORNERS = ((0, 0), (0, 1), (1, 0), (1, 1))
+
+
+def svd_geometry_from_engine(eng, valid_mask: np.ndarray) -> dict:
+    """Exact 8-frame own (``v8_q = v8 / n8``) and pair
+    (``v8_qa = (v8q + r * v8l) / n8``) variance terms, ``spatial_factor`` and
+    ``pair_bin_factor`` of a ``rawsim.FrameEngine`` and its movie's
+    ``valid_mask`` ``(frames, rows, cols)`` bool, matching GIAnT-Python's
+    ``registration/stats/geometry.py``, ``accumulate.py`` and ``maps.py``."""
+    valid_mask = np.asarray(valid_mask, dtype=bool)
+    n_t, h, w = valid_mask.shape
+    n_bins = n_t // SVD_BIN
+    if n_bins == 0 or eng.slots.size == 0:
+        return {}
+    n_own = eng.slots.size
+    nxt = eng.photon_next[:n_own]
+    ok_p = (nxt >= 0) & (nxt < n_own)
+    dr_p = eng.photon_row[nxt[ok_p]] - eng.photon_row[:n_own][ok_p]
+    dc_p = eng.photon_col[nxt[ok_p]] - eng.photon_col[:n_own][ok_p]
+    near = (np.abs(dr_p) <= 1) & (np.abs(dc_p) <= 1) & ((dr_p != 0) | (dc_p != 0))
+    pi = {}
+    if near.any():
+        dirs, cnts = np.unique(np.stack([dr_p[near], dc_p[near]], 1), axis=0, return_counts=True)
+        pi = {(int(d[0]), int(d[1])): float(c) / n_own for d, c in zip(dirs, cnts)}
+    if eng.moved.any():
+        fr = eng._frac[eng.moved, 0].astype(np.float64)
+        fc = eng._frac[eng.moved, 1].astype(np.float64)
+        qr, qc = (1 - fr) ** 2 + fr ** 2, (1 - fc) ** 2 + fc ** 2
+        ar, ac = (1 - fr) ** 2 + 1 + fr ** 2, (1 - fc) ** 2 + 1 + fc ** 2
+        kappa = float(np.mean((1 + fr * (1 - fr) / qr) * (1 + fc * (1 - fc) / qc)))
+        lam_v = np.zeros_like(qr)
+        for (rd, cd), sh in pi.items():
+            lam_v += sh * (ar if rd == 0 else 1.0) * (ac if cd == 0 else 1.0) / (4.0 * qr * qc)
+        lam = float(np.mean(lam_v))
+    else:
+        kappa, lam = 1.0, 0.0
+
+    n_raw = eng._pixel_flat.size
+    raw_w = eng.raw_shape[1]
+    raw_r, raw_c = divmod(eng._pixel_flat, raw_w)
+    f2 = np.zeros((n_raw, n_t), dtype=np.float64)
+    fq: dict = {}
+    k_max = eng._weight.shape[2]
+    t_used = n_bins * SVD_BIN
+    lag_ts = {lag: np.flatnonzero((np.arange(t_used - lag) // SVD_BIN)
+                                  == ((np.arange(t_used - lag) + lag) // SVD_BIN))
+              for lag in range(1, min(SVD_BIN, t_used))}
+    fl = {lag: np.zeros((n_raw, ts.size), dtype=np.float64) for lag, ts in lag_ts.items() if ts.size}
+
+    for a, (s0_i, s1_i) in enumerate(zip(eng._runs[:-1], eng._runs[1:])):
+        cmin = eng._cycle[a, :, 0]
+        slot_nxt = eng.photon_next[s0_i:s1_i]
+        has_nxt = (slot_nxt >= s0_i) & (slot_nxt < s1_i)
+        rel_nxt = np.where(has_nxt, slot_nxt - s0_i, 0)
+        for frames, weight, dest in eng._land[a]:
+            at = dest >= 0
+            if not at.any():
+                continue
+            w_sub = weight.astype(np.float64)
+            w2 = (w_sub ** 2).sum(1)
+            if frames is None:
+                np.add.at(f2, dest[at], w2[None, :])
+            else:
+                np.add.at(f2, (dest[at][:, None], frames[None, :]), w2[None, :])
+            if has_nxt.any():
+                both = has_nxt & at & (dest[rel_nxt] >= 0)
+                if both.any():
+                    d1, d2 = dest[both], dest[rel_nxt[both]]
+                    dd = np.stack([raw_r[d2] - raw_r[d1], raw_c[d2] - raw_c[d1]], 1)
+                    ok_d = (np.abs(dd) <= 1).all(1)
+                    for idx_d in np.flatnonzero(ok_d):
+                        key = (int(dd[idx_d, 0]), int(dd[idx_d, 1]))
+                        arr = fq.setdefault(key, np.zeros((n_raw, n_t), dtype=np.float64))
+                        if frames is None:
+                            arr[d1[idx_d]] += w2
+                        else:
+                            arr[d1[idx_d], frames] += w2
+            if fl:
+                w_full = w_sub if frames is None else np.zeros((n_t, k_max), dtype=np.float64)
+                if frames is not None:
+                    w_full[frames] = w_sub
+                for lag, arr_l in fl.items():
+                    ts = lag_ts[lag]
+                    shift = cmin[ts + lag] - cmin[ts]
+                    kk = np.arange(k_max)[None, :] - shift[:, None]
+                    wb = np.where((kk >= 0) & (kk < k_max),
+                                  np.take_along_axis(w_full[ts + lag], np.clip(kk, 0, k_max - 1), 1), 0.0)
+                    wl = (w_full[ts] * wb).sum(1)
+                    np.add.at(arr_l, dest[at], wl[None, :])
+
+    vidx = np.flatnonzero(valid_mask.any(0).ravel())
+    if vidx.size == 0:
+        nan_m = np.full((h, w), np.nan)
+        return {"v8_q": nan_m, "v8_qa": nan_m.copy(), "spatial_factor": kappa, "pair_bin_factor": lam}
+    vr, vc = divmod(vidx, w)
+    n_px = vidx.size
+    r0_box, _, c0_box, _ = eng.box
+    raw_h = eng.raw_shape[0]
+    group_of = {}
+    for g_key, g_frames in eng._group:
+        for tf in g_frames:
+            group_of[int(tf)] = g_key
+
+    corner_delta = {}
+    for key in fq:
+        pairs = []
+        for k1, (ar1, ac1) in enumerate(_CORNERS):
+            ar2, ac2 = ar1 + key[0], ac1 + key[1]
+            if 0 <= ar2 <= 1 and 0 <= ac2 <= 1:
+                pairs.append((k1, 2 * ar2 + ac2))
+        if pairs:
+            corner_delta[key] = pairs
+
+    s0_acc = np.zeros(n_px, dtype=np.float64)
+    sq_acc = np.zeros(n_px, dtype=np.float64)
+    v8_acc = np.zeros(n_px, dtype=np.float64)
+    v8l_acc = np.zeros(n_px, dtype=np.float64)
+    v8q_acc = np.zeros(n_px, dtype=np.float64)
+    n8_acc = np.zeros(n_px, dtype=np.float64)
+
+    lag_pos = {}
+    for lag, ts in lag_ts.items():
+        if lag in fl:
+            mp = np.full(t_used, -1, dtype=np.int64)
+            mp[ts] = np.arange(ts.size)
+            lag_pos[lag] = mp
+
+    chunk_bins = 32
+    for b0 in range(0, n_bins, chunk_bins):
+        b1 = min(b0 + chunk_bins, n_bins)
+        nb_c = b1 - b0
+        f0, f1 = b0 * SVD_BIN, b1 * SVD_BIN
+        clen = f1 - f0
+        k_idx = np.full((4, clen, n_px), -1, dtype=np.int64)
+        alpha = np.zeros((4, clen, n_px), dtype=np.float64)
+        for tl in range(clen):
+            tf = f0 + tl
+            if tf not in group_of:
+                continue
+            ok_px = valid_mask[tf, vr, vc]
+            if not ok_px.any():
+                continue
+            lo_r, lo_c, step_r, step_c = group_of[tf]
+            fr_t = float(eng._frac[tf, 0])
+            fc_t = float(eng._frac[tf, 1])
+            coefs = ((1 - fc_t) * (1 - fr_t), fc_t * (1 - fr_t), (1 - fc_t) * fr_t, fc_t * fr_t)
+            base_r = r0_box - eng.margin + lo_r - eng.raw_r0 + vr
+            base_c = c0_box - eng.margin + lo_c - eng.raw_c0 + vc
+            offs = ((0, 0), (0, step_c), (step_r, 0), (step_r, step_c))
+            ks, f1s = [], []
+            all_ok = ok_px.copy()
+            for (dr_o, dc_o) in offs:
+                rr, cc = base_r + dr_o, base_c + dc_o
+                in_raw = (rr >= 0) & (rr < raw_h) & (cc >= 0) & (cc < raw_w)
+                ki = np.where(in_raw, eng._lookup[np.where(in_raw, rr * raw_w + cc, 0)], -1)
+                valid_k = in_raw & (ki >= 0)
+                f1_v = np.where(valid_k, eng.freshness[np.maximum(ki, 0), tf], 0.0)
+                all_ok &= valid_k & (f1_v > 0)
+                ks.append(ki)
+                f1s.append(f1_v)
+            if not all_ok.any():
+                continue
+            den = sum(c_w * f1_v for c_w, f1_v in zip(coefs, f1s))
+            all_ok &= den > 0
+            inv_d = np.where(all_ok, 1.0 / np.maximum(den, 1e-30), 0.0)
+            for ab in range(4):
+                k_idx[ab, tl] = np.where(all_ok, ks[ab], -1)
+                alpha[ab, tl] = coefs[ab] * inv_d
+
+        t_arange = np.arange(f0, f1)[:, None]
+        a2_own = np.zeros((clen, n_px), dtype=np.float64)
+        for ab in range(4):
+            valid_a = k_idx[ab] >= 0
+            a2_own += np.where(valid_a, (alpha[ab] ** 2) * f2[np.maximum(k_idx[ab], 0), t_arange], 0.0)
+        qa2 = np.zeros((clen, n_px), dtype=np.float64)
+        for key, pairs in corner_delta.items():
+            fq_k = fq[key]
+            for ab1, ab2 in pairs:
+                valid_q = (k_idx[ab1] >= 0) & (k_idx[ab2] >= 0)
+                qa2 += np.where(valid_q, alpha[ab1] * alpha[ab2] * fq_k[np.maximum(k_idx[ab1], 0), t_arange], 0.0)
+
+        s0_acc += a2_own.sum(0)
+        sq_acc += qa2.sum(0)
+
+        ok_b = valid_mask[f0:f1, vr, vc].reshape(nb_c, SVD_BIN, n_px)
+        cnt_b = ok_b.sum(1)
+        use_b = cnt_b >= SVD_BIN_VALID
+        g_b = a2_own.reshape(nb_c, SVD_BIN, n_px).sum(1)
+        qa_b = qa2.reshape(nb_c, SVD_BIN, n_px).sum(1)
+        lag_b = np.zeros((nb_c, n_px), dtype=np.float64)
+        if lag_pos:
+            k_b = k_idx.reshape(4, nb_c, SVD_BIN, n_px)
+            al_b = alpha.reshape(4, nb_c, SVD_BIN, n_px)
+            b_idx = np.arange(b0, b1)
+            for u in range(SVD_BIN):
+                for v in range(u + 1, SVD_BIN):
+                    lag = v - u
+                    if lag not in lag_pos:
+                        continue
+                    pos_u = lag_pos[lag][b_idx * SVD_BIN + u][:, None]
+                    fl_l = fl[lag]
+                    for ab1 in range(4):
+                        k1 = k_b[ab1, :, u]
+                        for ab2 in range(4):
+                            same = (k1 >= 0) & (k1 == k_b[ab2, :, v])
+                            if same.any():
+                                lag_b += 2.0 * np.where(
+                                    same,
+                                    al_b[ab1, :, u] * al_b[ab2, :, v] * fl_l[np.maximum(k1, 0), pos_u],
+                                    0.0,
+                                )
+        n2 = np.maximum(cnt_b, 1) ** 2
+        v8_acc += np.where(use_b, (g_b + lag_b) / n2, 0.0).sum(0)
+        v8l_acc += np.where(use_b, lag_b / n2, 0.0).sum(0)
+        v8q_acc += np.where(use_b, qa_b / n2, 0.0).sum(0)
+        n8_acc += use_b.sum(0)
+
+    # Include any trailing partial-bin frames in s0 and sq so r matches accumulate.py
+    if t_used < n_t:
+        for tf in range(t_used, n_t):
+            if tf not in group_of:
+                continue
+            ok_px = valid_mask[tf, vr, vc]
+            if not ok_px.any():
+                continue
+            lo_r, lo_c, step_r, step_c = group_of[tf]
+            fr_t, fc_t = float(eng._frac[tf, 0]), float(eng._frac[tf, 1])
+            coefs = ((1 - fc_t) * (1 - fr_t), fc_t * (1 - fr_t), (1 - fc_t) * fr_t, fc_t * fr_t)
+            base_r = r0_box - eng.margin + lo_r - eng.raw_r0 + vr
+            base_c = c0_box - eng.margin + lo_c - eng.raw_c0 + vc
+            offs = ((0, 0), (0, step_c), (step_r, 0), (step_r, step_c))
+            ks, f1s = [], []
+            all_ok = ok_px.copy()
+            for (dr_o, dc_o) in offs:
+                rr, cc = base_r + dr_o, base_c + dc_o
+                in_raw = (rr >= 0) & (rr < raw_h) & (cc >= 0) & (cc < raw_w)
+                ki = np.where(in_raw, eng._lookup[np.where(in_raw, rr * raw_w + cc, 0)], -1)
+                valid_k = in_raw & (ki >= 0)
+                f1_v = np.where(valid_k, eng.freshness[np.maximum(ki, 0), tf], 0.0)
+                all_ok &= valid_k & (f1_v > 0)
+                ks.append(ki)
+                f1s.append(f1_v)
+            den = sum(c_w * f1_v for c_w, f1_v in zip(coefs, f1s))
+            all_ok &= den > 0
+            inv_d = np.where(all_ok, 1.0 / np.maximum(den, 1e-30), 0.0)
+            al_t = [coefs[ab] * inv_d for ab in range(4)]
+            kt_t = [np.where(all_ok, ks[ab], -1) for ab in range(4)]
+            for ab in range(4):
+                s0_acc += np.where(kt_t[ab] >= 0, (al_t[ab] ** 2) * f2[np.maximum(kt_t[ab], 0), tf], 0.0)
+            for key, pairs in corner_delta.items():
+                fq_k = fq[key]
+                for ab1, ab2 in pairs:
+                    vq_t = (kt_t[ab1] >= 0) & (kt_t[ab2] >= 0)
+                    sq_acc += np.where(vq_t, al_t[ab1] * al_t[ab2] * fq_k[np.maximum(kt_t[ab1], 0), tf], 0.0)
+
+    with np.errstate(invalid="ignore", divide="ignore"):
+        r = np.where(s0_acc > 0, sq_acc / s0_acc, 0.0)
+        v8_q_c = np.where(n8_acc > 0, v8_acc / n8_acc, np.nan)
+        v8_qa_c = np.where(n8_acc > 0, (v8q_acc + r * v8l_acc) / n8_acc, np.nan)
+    v8_q = np.full(h * w, np.nan)
+    v8_qa = np.full(h * w, np.nan)
+    v8_q[vidx] = v8_q_c
+    v8_qa[vidx] = v8_qa_c
+    return {"v8_q": v8_q.reshape(h, w), "v8_qa": v8_qa.reshape(h, w),
+            "spatial_factor": kappa, "pair_bin_factor": lam}
 
 
 N_BINS = 16
@@ -419,18 +678,20 @@ def shared_modes_maps(movie: np.ndarray, mu: np.ndarray, g: dict, geometry: dict
     vqa = np.asarray(geometry["var_qa"], dtype=np.float64).ravel()[idx]
     with np.errstate(invalid="ignore", divide="ignore"):
         r = np.where(vq > 0, vqa / vq, 0.0)
-        if svd_geometry and "q8" in svd_geometry:
-            q8 = np.asarray(svd_geometry["q8"], dtype=np.float64).ravel()[idx]
+        if svd_geometry and "v8_q" in svd_geometry and "v8_qa" in svd_geometry:
+            v8_q = np.asarray(svd_geometry["v8_q"], dtype=np.float64).ravel()[idx]
+            v8_qa = np.asarray(svd_geometry["v8_qa"], dtype=np.float64).ravel()[idx]
             kappa = float(svd_geometry.get("spatial_factor", 1.0))
             lam = float(svd_geometry.get("pair_bin_factor", 0.0))
         else:
             inv_c = np.where(cnt[:, idx] >= SVD_BIN_VALID, 1.0 / np.maximum(cnt[:, idx], 1), np.nan)
-            q8 = np.nanmean(inv_c, axis=0)
+            v8_q = np.nanmean(inv_c, axis=0)
+            v8_qa = r * v8_q
             kappa, lam = 1.0, 0.0
         mu_i = mu_flat[idx]
-        sigma8 = np.sqrt(np.maximum(mu_i * q8 * (g2 + 2.0 * c2 * r), 0.0))
-        sigma8 = np.where(q8 > 0, sigma8, np.nan)
-        bin_var = np.where(q8 > 0, mu_i * q8 * (g2 * kappa + 2.0 * c2 * lam), np.nan)
+        sigma8 = np.sqrt(np.maximum(mu_i * (g2 * v8_q + 2.0 * c2 * v8_qa), 0.0))
+        sigma8 = np.where(v8_q > 0, sigma8, np.nan)
+        bin_var = np.where(v8_q > 0, mu_i * v8_q * (g2 * kappa + 2.0 * c2 * lam), np.nan)
     members = _bin_members(idx, (h, w))
     if members.shape[0] < SVD_COMPONENTS or n_bins <= SVD_COMPONENTS:
         return empty
