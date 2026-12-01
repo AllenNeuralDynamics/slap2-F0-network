@@ -42,6 +42,9 @@ def test_register_8bins_matches_full_movie_svd(tmp_path):
     hidden[0, :] = True
     full_movie[:, hidden] = np.nan
     svd_geo = svd_geometry_from_engine(eng, np.isfinite(full_movie))
+    svd_geo_2d = svd_geometry_from_engine(eng, ~hidden)
+    for k in ("v8_q", "v8_qa"):
+        np.testing.assert_allclose(svd_geo_2d[k], svd_geo[k], rtol=1e-5, atol=1e-6)
     from slap2_f0.trialmaps import gain_curves
     curves = gain_curves(got["samples"], eng.photon_next)
     ref = trial_maps(full_movie, tp.geometry, curves, svd_geo, names=SVD_MAPS)
@@ -51,6 +54,13 @@ def test_register_8bins_matches_full_movie_svd(tmp_path):
     np.testing.assert_allclose(mu_b, np.nanmean(full_movie.astype(np.float64), 0), rtol=1e-5, atol=1e-5)
     for k in SVD_MAPS:
         np.testing.assert_allclose(fast[k], ref[k], rtol=1e-4, atol=1e-4)
+    # VirtualTemplate caches reciprocal-summed-weight frame_varfac_ref (median ~ 1.0 on valid pixels)
+    ref_fvf = tp.ensure_frame_varfac_ref(row_strip=8)
+    assert ref_fvf > 0 and ref_fvf != pytest.approx(tp.varfac_ref)
+    v_norm = eng.register_varfac() / np.float32(ref_fvf)
+    pos = v_norm > 0
+    v_mean = np.where(pos.any(0), v_norm.sum(0) / np.maximum(pos.sum(0), 1), np.nan)
+    assert float(np.nanmedian(v_mean[tp.valid])) == pytest.approx(1.0, rel=1e-3)
 
 
 def test_subpixel_blur_and_discard_masked_trialfile_varfac(tmp_path):
@@ -193,3 +203,25 @@ def test_frame_varfac_and_subpixel_blindspot_warmstart_and_stream_parity(tmp_pat
             mu_s, var_s = sp.predict(tr, st, rows, cols, maps=reg_maps)
             np.testing.assert_allclose(mu_s, mu_ref, rtol=1e-5, atol=1e-5)
             np.testing.assert_allclose(var_s, var_ref, rtol=1e-5, atol=1e-5)
+
+    # 2-D-only varfac export with frame_varfac=True must apply frame-wise masking identically across engines
+    fn_2d = tmp_path / "trial_stream_2d.h5"
+    with h5py.File(fn_2d, "w") as f:
+        f["movie"] = mov_np[None]
+        f["activity"] = np.zeros_like(mov_np)[None]
+        f["mean_image"] = np.nanmean(mov_np[~discard], axis=0)[None].astype(np.float32)
+        f["varfac"] = np.nanmean(vf_h5[~discard], axis=0).astype(np.float32)
+        f["mask/valid"] = valid.astype(np.uint8)
+        f["mask/labeled"] = np.zeros((n_r, n_c), dtype=np.uint8)
+        f["mask/footprint_support"] = np.zeros((n_r, n_c), dtype=np.uint8)
+        f["frame/discard"] = discard.astype(np.uint8)
+    with TrialFile(fn_2d) as tr2:
+        assert not tr2.has_frame_varfac
+        rows, cols = valid_index(tr2)
+        mu_ref2, var_ref2 = predict_trial(m_grown, wcfg, tr2, st, cpu, out_frames=24, out_px=8, rows=rows, cols=cols,
+                                          maps=reg_maps)
+        for layout in ("ncdhw", "cl"):
+            sp = StreamPredictor(m_grown, wcfg, cpu, chunk=20, max_px=256, pixel_block=32, layout=layout)
+            mu_s2, var_s2 = sp.predict(tr2, st, rows, cols, maps=reg_maps)
+            np.testing.assert_allclose(mu_s2, mu_ref2, rtol=1e-5, atol=1e-5)
+            np.testing.assert_allclose(var_s2, var_ref2, rtol=1e-5, atol=1e-5)

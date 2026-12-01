@@ -642,11 +642,15 @@ class StreamPredictor:
             sub_np = np.zeros((T, 2), np.float32)
         self._sub_t = torch.from_numpy(np.ascontiguousarray(sub_np.T, dtype=np.float32)).to(dev)  # (2, T)
         self._fvf = None
-        if getattr(cfg, "frame_varfac", False) and getattr(tr, "has_frame_varfac", False):
-            fvf = np.array(tr._f["varfac"][:], np.float32) / np.float32(tr.varfac_ref)
-            fvf = np.nan_to_num(fvf, nan=0.0, posinf=0.0, neginf=0.0)
-            fvf[:, ~self._valid] = 0.0
-            fvf[self._discard] = 0.0
+        if getattr(cfg, "frame_varfac", False):
+            if getattr(tr, "has_frame_varfac", False):
+                fvf = np.array(tr._f["varfac"][:], np.float32) / np.float32(tr.varfac_ref)
+                fvf = np.nan_to_num(fvf, nan=0.0, posinf=0.0, neginf=0.0)
+                fvf[:, ~self._valid] = 0.0
+                fvf[self._discard] = 0.0
+            else:
+                v2 = np.where(self._valid, np.nan_to_num(tr.varfac), 0.0).astype(np.float32)
+                fvf = np.where(self._discard[:, None, None], np.float32(0.0), v2[None])
             self._fvf = fvf
         sR, op = w.s_reach, w.out_px
         index = np.full((R, C), -1, np.int64)

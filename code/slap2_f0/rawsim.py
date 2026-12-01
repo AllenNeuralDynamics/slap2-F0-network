@@ -672,7 +672,7 @@ class FrameEngine:
         return out
 
     def register_8bins(
-        self, sums: np.ndarray, hidden: Optional[np.ndarray] = None, chunk_bins: int = 32
+        self, sums: np.ndarray, hidden: Optional[np.ndarray] = None, chunk_bins: int = 8
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Full-field ``(mu, bins_8, cnt_8)`` accumulated in ``8 * chunk_bins``
         frame blocks without allocating a ``(frames, rows, cols)`` movie."""

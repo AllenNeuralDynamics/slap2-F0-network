@@ -317,6 +317,30 @@ class VirtualTemplate:
     n_frames: int = field(default=0)
     svd_geometry: dict = field(default_factory=dict)
     varfac_ref: float = 1.0
+    frame_varfac_ref: float = 0.0
+
+    def ensure_frame_varfac_ref(self, row_strip: int = 64) -> float:
+        """Median over ``valid`` of the retained-frame mean reciprocal summed
+        weight ``1 / D_t`` (computed once in bounded row strips and cached)."""
+        if self.frame_varfac_ref > 0:
+            return self.frame_varfac_ref
+        h, w = self.mean.shape
+        vf_mean = np.full((h, w), np.nan, dtype=np.float32)
+        for r0 in range(0, h, row_strip):
+            r1 = min(h, r0 + row_strip)
+            if not self.valid[r0:r1].any():
+                continue
+            se = FrameEngine(self.layout, (r0, r1, 0, w), upstream=self.model.reach)
+            if se.slots.size == 0 or not se.moved.any():
+                continue
+            v3 = se.register_varfac()
+            pos = v3 > 0
+            cnt = pos.sum(0)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                vf_mean[r0:r1] = np.where(cnt > 0, v3.sum(0, dtype=np.float64) / np.maximum(cnt, 1), np.nan)
+        ok = self.valid & np.isfinite(vf_mean) & (vf_mean > 0)
+        self.frame_varfac_ref = float(np.median(vf_mean[ok])) if ok.any() else 1.0
+        return self.frame_varfac_ref
 
     @classmethod
     def load(cls, layout_file, stats_file, channel: int = 0, events: Optional[EventStats] = None,
@@ -428,7 +452,8 @@ def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, e
         for k in ("movie", "quiet", "truth", "activity"):
             got[k][:, hidden_inner] = np.nan
     if frame_varfac:
-        fvf_in = eng.register_varfac(sub_box=inner) / np.float32(max(tp.varfac_ref, 1e-6))
+        ref_fvf = tp.ensure_frame_varfac_ref()
+        fvf_in = eng.register_varfac(sub_box=inner) / np.float32(max(ref_fvf, 1e-6))
         if hidden_inner.any():
             fvf_in[:, hidden_inner] = 0.0
         fvf_in[~np.isfinite(got["movie"])] = 0.0
@@ -440,16 +465,11 @@ def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, e
         movie_sums = got.pop("movie_sums")
         hidden_full = ~_crop(tp.valid, render_box, False)
         mu_full, bins_full, cnt_full = eng.register_8bins(movie_sums, hidden_full)
-        if tp.svd_geometry:
-            svd_geo = {k: (_crop(v, render_box) if isinstance(v, np.ndarray) else v)
-                       for k, v in tp.svd_geometry.items()}
-        else:
-            full_mov = eng.register(movie_sums)
-            if hidden_full.any():
-                full_mov[:, hidden_full] = np.nan
-            svd_geo = svd_geometry_from_engine(eng, np.isfinite(full_mov))
-            del full_mov
         del movie_sums
+        if not tp.svd_geometry:
+            tp.svd_geometry = svd_geometry_from_engine(eng, tp.valid)
+        svd_geo = {k: (_crop(v, render_box) if isinstance(v, np.ndarray) else v)
+                   for k, v in tp.svd_geometry.items()}
         g_full = gains_at(curves, np.nan_to_num(mu_full))
         full_geo = {k: _crop(v, render_box) for k in ("var_q", "var_qa") for v in (tp.geometry[k],)}
         svd_maps = shared_modes_from_bins(bins_full, cnt_full, mu_full, g_full, full_geo, svd_geo)
