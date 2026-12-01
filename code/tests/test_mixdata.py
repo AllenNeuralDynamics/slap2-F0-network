@@ -526,3 +526,17 @@ def test_pairing_cache_reuses_stage1_pairing(tmp_path, monkeypatch, capsys):
           "--stats_cache", str(tmp_path / "s1" / "stats")] + MODEL)
     log6 = capsys.readouterr().out
     assert "the other" not in log6 and "templates for 3 of 3 training trials" in log6
+
+    # Sub-threshold and synchrony augmentations apply only to training virtual windows, not held-out validation
+    made_v = []
+    orig_vds = train_mod.VirtualWindowDataset
+    monkeypatch.setattr(train_mod, "VirtualWindowDataset",
+                        lambda *a, **kw: (made_v.append(kw), orig_vds(*a, **kw))[1])
+    main(["train", str(data), "--out", str(tmp_path / "s7"), "--shares", "virtual=1",
+          "--sub_rate_factor", "0.5,0.5", "--sync_prob", "0.2",
+          "--regstats", str(reg), "--layouts", str(lays), "--val_sessions", SESSIONS[3],
+          "--steps", "1", "--val_every", "1", "--pairing_cache", str(p_cache2),
+          "--stats_cache", str(tmp_path / "s1" / "stats")] + MODEL)
+    capsys.readouterr()
+    assert made_v[0]["events"].sub_rate_factor == (0.5, 0.5) and made_v[0]["events"].sync_prob == 0.2
+    assert all(kv["events"].sub_rate_factor == (0.0, 0.0) and kv["events"].sync_prob == 0.0 for kv in made_v[1:])

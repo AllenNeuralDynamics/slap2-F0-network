@@ -146,6 +146,8 @@ class WindowConfig:
     real_edge_s: float = 2.0
     # real windows: target = the movie, no loss in the export's mask/activity (instead of movie - activity)
     activity_mask: bool = False
+    # with activity_mask: also zero real-window loss on footprint_support (sub-threshold events escape mask/activity)
+    mask_support: bool = False
 
 
 class SessionShares:
@@ -343,6 +345,8 @@ class WindowDataset(Dataset):
                     weight[(tt < e) | (tt >= tr.n_frames - e)] = 0
                 if masked:  # samples a source may be active in: no loss
                     weight *= ~p.activity_mask
+                    if c.mask_support:
+                        weight *= ~support.astype(bool)[None]
                 if c.event_mask > 0 and not exact:
                     rms = np.sqrt(np.maximum(_crop(st["mean_act2"], r0, ns, c0, ns, 0.0), 0))
                     ev = np.nan_to_num(p.activity) > c.event_mask * np.maximum(rms, 1e-6)[None]
