@@ -19,7 +19,13 @@ least ``min_r`` over the valid pixels. Candidates under a folder that shares
 the trial file's session token (``<mouse>_<date>_<time>`` in its path) are
 tried first, and the others only if none of those passes: a session's own
 statistics win over an equal copy elsewhere, and a session whose own are of
-another registration can still be matched. A trial whose stem is not known
+another registration can still be matched. Among the session's own, those in
+the folder nearest to the trial file (the most leading folders in common)
+are tried first, and farther ones only if none of the nearer passes: a
+session can hold several registrations with the same stems, as the copies of
+a GFP recording with injected events do (``<session>/<copy>/f0_export`` and
+``<session>/<copy>/motion_correction``), and a copy's trial then takes its
+own copy's file without the others being read. A trial whose stem is not known
 is thereby told apart from the other trials of its path, whose mean images
 differ from it by their noise. The default (0.999) also refuses another registration of
 the same trial: the maps must be on the export's grid. On GFP 847983 the
@@ -35,6 +41,8 @@ registered one (the ratio of the two mean images) gets it in its own units.
 
 from __future__ import annotations
 
+import functools
+import os
 import re
 from collections import defaultdict
 from pathlib import Path
@@ -51,6 +59,23 @@ STATS_NAME = re.compile(r"^(?P<stem>.+)_REGSTATS-\d+Hz\.h5$")
 BASELINE_NAME = re.compile(r"^(?P<stem>.+)_BASELINE-\d+Hz\.h5$")
 MIN_PIXELS = 16
 """Pixels that the comparison of two mean images needs."""
+
+
+@functools.lru_cache(maxsize=None)
+def _real_folder(folder: str) -> tuple:
+    """The parts of a folder's real path: absolute, links followed (once per folder)."""
+    return Path(os.path.realpath(folder)).parts
+
+
+def _shared_folders(a: Path, b: Path) -> int:
+    """How many leading folders two files' real paths have in common: a trial file given by a relative path and
+    a statistics file under an absolute root (or one of them reached through a link) are compared as they lie."""
+    n = 0
+    for x, y in zip(_real_folder(str(a.parent)), _real_folder(str(b.parent))):
+        if x != y:
+            break
+        n += 1
+    return n
 
 
 def index_statistics(roots: Iterable) -> dict:
@@ -151,8 +176,13 @@ def find_statistics(files: Sequence, roots: Iterable, min_r: float = 0.999, chan
             token = SESSION.search(fn.as_posix())
             near = [p for p in cands if token and token.group(0) in p.as_posix()]
             best = None
-            # the session's own candidates first; the others only if none of those passes
-            for part in (near, [p for p in cands if p not in near]):
+            # the session's own candidates first, the nearest folders before the farther ones; the others only if
+            # none of those passes
+            by_reach = defaultdict(list)
+            for p in near:
+                by_reach[_shared_folders(fn, p)].append(p)
+            parts = [by_reach[k] for k in sorted(by_reach, reverse=True)] + [[p for p in cands if p not in near]]
+            for part in parts:
                 for p in part:
                     r, scale = agreement(tr, p)
                     if r == r and (best is None or r > best[1]):

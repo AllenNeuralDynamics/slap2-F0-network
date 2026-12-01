@@ -219,6 +219,11 @@ def test_find_templates(tmp_path):
     tpl, report = find_templates(both, [reg])
     assert tpl[str(two)][2] is None and tpl[str(fn)][2] is not None
     assert len(report) == 1 and "path 2: no event statistics" in report[0]
+    # the check reads the pulse counts only; it says what building the model would
+    from slap2_f0.rawsim import PhotonModel, read_layout
+    from slap2_f0.virtualdata import _no_photon_model
+    assert _no_photon_model(lay, 0) is None and PhotonModel.from_layout(read_layout(lay), 0) is not None
+    assert _no_photon_model(lay, 7) is not None and _no_photon_model(tmp_path / "none.h5", 0) is not None
     # a layout file without any measured pulses gives no photon model: no template, and the reason
     kept = lay.read_bytes()
     with h5py.File(lay, "r+") as f:
@@ -233,6 +238,14 @@ def test_find_templates(tmp_path):
     with pytest.raises(ValueError, match="template .*E1T1DMD1_F0LAYOUT.h5: no pulses were measured"):
         VirtualWindowDataset([(str(lay), str(stats))], WindowConfig(out_frames=16, out_px=4, t_reach=2, s_reach=1),
                              length=3, seed=1, per_trial=3, flip="none")[0]
+    with pytest.raises(ValueError, match="no pulses were measured"):
+        PhotonModel.from_layout(read_layout(lay), 0)
+    # a burst library whose counts have no examples is none either
+    with h5py.File(lay, "r+") as f:
+        f["photon/burst_counts"][...] = 5
+    assert _no_photon_model(lay, 0) == "no pulses were measured"
+    with pytest.raises(ValueError, match="no pulses were measured"):
+        PhotonModel.from_layout(read_layout(lay), 0)
     lay.write_bytes(kept)
     assert find_templates(found, [reg])[0][str(fn)][0] == str(lay)
     # layout files elsewhere: a second copy leaves the choice open unless one is beside the statistics file

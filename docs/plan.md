@@ -3577,3 +3577,15 @@ A short run of both stages with the statistics encoder (`--stats_width 24`, 30 s
 
 **Not measured yet**: step time and memory with the encoder, and the wait for rendered virtual trials on 16 CPUs. The probe did not reach a training step.
 
+**Second probe (code at #61, the same settings): both stages ran to their end (exit 0, 77 minutes with the machine's start).**
+- Setup before the first validation, stage 1 / stage 2: trial statistics 127 s / 21 s (stage 2 has stage 1's cache); statistics files paired in 177 s / 153 s; templates found in 1168 s / 1166 s.
+- 23 trials have no photon model (no pulses were measured in their layout file): 10 of 796 training trials and 13 of 115 validation trials. The log names 809047_2025-11-05 path 1 and 828408_2025-11-13 path 2 and 18 more.
+- GPU memory with the encoder: 19.8 GB and 19.9 GB at the peak, of 44.
+- Stage 2 started from stage 1's `best.pt` (477 tensors copied); its windows were real 30, virtual 15, gfp 15.
+- Each stage made one training step only. `--max_hours` (0.2 here) counts from the start of the process, and the setup and the first validation took 31 and 27 minutes. The single steps took 55 s (40 s of it waiting for the first rendered trial) and 21 s (4 s waiting): the step time in a running stage is still not measured.
+
+**Changed after it: the setup.**
+- The search for templates took 20 minutes because it read every layout file whole to build its photon model; on the workstation that takes 0.03 s per file, on the capsule's data mounts 1.3 s. `_no_photon_model` now reads the file's pulse counts only (the burst library's counts and examples, else the height histogram of single pulses), which are the conditions of `PhotonModel.from_layout`.
+- A trial's statistics file is looked for in the folder nearest to the trial file first, among those of its session (`regmaps.find_statistics`). The copies of a GFP recording hold ten registrations with the same stems in one session folder (the original and nine copies); before, all ten were read for every trial and the best taken, now a copy's trial takes its own copy's file after one read. For a sensor trial, whose export and registration are different assets, every candidate of the session is as near as the other, and nothing changes.
+- For the runs: `--max_hours` must leave room for the setup of each stage.
+
