@@ -11,7 +11,7 @@ from slap2_f0.data import WindowConfig, WindowDataset
 from slap2_f0.regmaps import export_maps, find_statistics, index_statistics, trial_stem
 from slap2_f0.simulate import SimConfig
 from slap2_f0.stats import load_stats
-from slap2_f0.trialmaps import MAPS
+from slap2_f0.trialmaps import ALL_MAPS, MAPS
 
 ROWS, COLS, T = 30, 40, 120
 BOX = (4, 24, 6, 34)  # the export's box on the registered grid
@@ -257,3 +257,41 @@ def test_gfp_injected_trials_are_exact(tmp_path):
         # the trial's first or last frame lies within the loss region's ends
         starts.append(np.mean([f.size < 24 or f[0] > 0 or f[-1] < 23 for f in firsts]))
     assert starts[0] > 0.5 > starts[1]
+
+
+def test_extended_maps_and_parallel_pairing(tmp_path):
+    """Extended count and SVD maps round-trip through export_maps and WindowDataset, and multi-threaded
+    find_statistics matches sequential pairing in both records and report order."""
+    reg = tmp_path / "reg" / "motion_correction"
+    trials = []
+    for t in range(1, 6):
+        im = code(0.05, t)
+        st_fn = write_stats(reg / f"E1T{t}DMD1_REGSTATS-80Hz.h5", im)
+        with h5py.File(st_fn, "r+") as f:
+            for name, k in (("n_fast", 80.0), ("n_blocks", 12.0)):
+                full = np.stack([k * np.ones_like(im), np.ones_like(im)]).astype(np.float32)
+                f.create_dataset(f"maps/{name}", data=np.swapaxes(full, 1, 2))
+            w = np.stack([0.5 * im, -0.25 * im, 0.1 * im])[None].repeat(2, 0).astype(np.float32)
+            f.create_dataset("svd/weight_ph", data=np.swapaxes(w, -1, -2))
+            f.create_dataset("svd/n_bins", data=np.int64(100))
+        trials.append(write_trial(tmp_path / "exp" / "Path1" / f"trial_{t:03d}.h5", im))
+    trials.append(write_trial(tmp_path / "exp" / "Path3" / "trial_099.h5", code(0.1, 99)))  # missing path
+
+    seq_found, seq_rep = find_statistics(trials, [tmp_path / "reg"], workers=1)
+    par_found, par_rep = find_statistics(trials, [tmp_path / "reg"], workers=4)
+    assert list(par_found.keys()) == list(seq_found.keys()) and par_found == seq_found
+    assert par_rep == seq_rep and len(par_rep) == 1
+
+    rec = par_found[str(trials[0])]
+    ext = export_maps(rec, ALL_MAPS)
+    assert set(ext) == set(ALL_MAPS)
+    part = code(0.05, 1)[BOX[0]:BOX[1], BOX[2]:BOX[3]]
+    np.testing.assert_allclose(ext["svd_w1"], 0.05 * part, rtol=1e-5)
+    np.testing.assert_allclose(ext["svd_var_share"], (0.05 ** 2 + 0.025 ** 2 + 0.01 ** 2) * part ** 2, rtol=1e-5)
+
+    stats = load_stats(trials[:2])
+    cfg = WindowConfig(out_frames=16, out_px=8, t_reach=4, s_reach=2, real_edge_s=0.0)
+    ds = WindowDataset(trials[:2], cfg, stats, length=4, seed=2, flip="both", regstats=par_found, map_names=ALL_MAPS)
+    item = ds[0]
+    assert set(ALL_MAPS) <= set(item)
+    assert all(item[k].shape == (12, 12) for k in ALL_MAPS)

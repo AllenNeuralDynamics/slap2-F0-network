@@ -448,3 +448,81 @@ def test_real_kind_keeps_the_training_options(tmp_path, monkeypatch):
     train_sets = [k for _, k in made if k["length"] == n_train]
     assert sorted(k.get("subtract_frac", 0.0) for k in train_sets) == [0.0, 1.0]  # the real kind only
     assert all(k.get("subtract_frac", 0.0) == 0.0 for _, k in made if k["length"] != n_train)
+
+
+def test_pairing_cache_reuses_stage1_pairing(tmp_path, monkeypatch, capsys):
+    """--pairing_cache writes stats and layout pairing in stage 1 and reuses it in stage 2 without reopening
+    statistics or layout HDF5 files."""
+    from slap2_f0 import train as train_mod
+
+    data, reg, lays, gfp = make_data(tmp_path)
+    p_cache = tmp_path / "pairing.json"
+    common = ["--regstats", str(reg), "--layouts", str(lays), "--gfp_root", str(gfp), "--val_sessions", SESSIONS[3],
+              "--steps", "1", "--val_every", "1", "--pairing_cache", str(p_cache)] + MODEL
+    main(["train", str(data), "--out", str(tmp_path / "s1"), "--shares", "gfp=0.5,virtual=0.5"] + common)
+    log1 = capsys.readouterr().out
+    assert "statistics files paired in " in log1 and "templates found in " in log1 and p_cache.exists()
+
+    def forbidden(*_a, **_kw):
+        raise AssertionError("stage 2 should load from --pairing_cache")
+
+    monkeypatch.setattr(train_mod, "find_statistics", forbidden)
+    monkeypatch.setattr(train_mod, "find_templates", forbidden)
+    main(["train", str(data), "--out", str(tmp_path / "s2"), "--shares", "real=0.5,virtual=0.25,gfp=0.25",
+          "--activity_mask", "--init", str(tmp_path / "s1" / "best.pt"),
+          "--stats_cache", str(tmp_path / "s1" / "stats")] + common)
+    log2 = capsys.readouterr().out
+    assert "statistics files paired from cache" in log2 and "templates found from cache" in log2
+
+    # Changing --regstats invalidates cached templates even if a non-virtual run runs in between
+    monkeypatch.undo()
+    reg2 = tmp_path / "reg2"
+    import shutil
+    shutil.copytree(reg, reg2)
+    main(["train", str(data), "--out", str(tmp_path / "s3"), "--shares", "real=1", "--activity_mask",
+          "--regstats", str(reg2), "--val_sessions", SESSIONS[3], "--steps", "1", "--val_every", "1",
+          "--pairing_cache", str(p_cache), "--stats_cache", str(tmp_path / "s1" / "stats")] + MODEL)
+    capsys.readouterr()
+    saved_after = json.loads(p_cache.read_text())
+    assert "checked_templates" not in saved_after and "templates" not in saved_after
+
+    # Modifying one trial file in-place retries only that trial while reusing the cached rest
+    import os
+    one_trial = next(data.rglob("trial_*.h5"))
+    st_now = one_trial.stat()
+    os.utime(one_trial, ns=(st_now.st_atime_ns, st_now.st_mtime_ns + 10_000_000))
+    main(["train", str(data), "--out", str(tmp_path / "s4"), "--shares", "real=1", "--activity_mask",
+          "--regstats", str(reg2), "--val_sessions", SESSIONS[3], "--steps", "1", "--val_every", "1",
+          "--pairing_cache", str(p_cache), "--stats_cache", str(tmp_path / "s1" / "stats")] + MODEL)
+    log4 = capsys.readouterr().out
+    assert "from cache (1 retried)" in log4
+
+    # Previously unmatched statistics and layout files are retried and picked up once restored
+    shutil.rmtree(reg2)
+    p_cache2 = tmp_path / "pairing_retry.json"
+    tr3 = data / f"f0v3_{SESSIONS[2]}" / "f0_export" / "Path1" / "trial_003.h5"
+    with h5py.File(tr3, "r+") as f:
+        f.attrs["baselineFile"] = "E1T9DMD1_BASELINE-80Hz.h5"
+    one_stats = (reg / f"giantreg_{SESSIONS[2]}_300s" / "motion_correction" / "E1T3DMD1_REGSTATS-80Hz.h5")
+    one_lay = sorted((lays / f"f0layout_{SESSIONS[0]}_300s").rglob("*.h5"))[1]
+    bak_stats = tmp_path / "hidden_stats.tmp"
+    bak_lay = tmp_path / "hidden_lay.tmp"
+    one_stats.rename(bak_stats)
+    one_lay.rename(bak_lay)
+    main(["train", str(data), "--out", str(tmp_path / "s5"), "--shares", "gfp=0.5,virtual=0.5",
+          "--regstats", str(reg), "--layouts", str(lays), "--gfp_root", str(gfp), "--val_sessions", SESSIONS[3],
+          "--steps", "1", "--val_every", "1", "--pairing_cache", str(p_cache2),
+          "--stats_cache", str(tmp_path / "s1" / "stats")] + MODEL)
+    log5 = capsys.readouterr().out
+    assert "the other 1 are left out" in log5 and "templates for 1 of 2 training trials" in log5
+    restored_stats = one_stats.with_name("E1T9DMD1_REGSTATS-80Hz.h5")
+    bak_stats.rename(restored_stats)
+    lay3 = next((lays / f"f0layout_{SESSIONS[2]}_300s").glob("*.h5"))
+    lay3.rename(lay3.with_name(lay3.name.replace("E1T3", "E1T9")))
+    bak_lay.rename(one_lay)
+    main(["train", str(data), "--out", str(tmp_path / "s6"), "--shares", "gfp=0.5,virtual=0.5",
+          "--regstats", str(reg), "--layouts", str(lays), "--gfp_root", str(gfp), "--val_sessions", SESSIONS[3],
+          "--steps", "1", "--val_every", "1", "--pairing_cache", str(p_cache2),
+          "--stats_cache", str(tmp_path / "s1" / "stats")] + MODEL)
+    log6 = capsys.readouterr().out
+    assert "the other" not in log6 and "templates for 3 of 3 training trials" in log6

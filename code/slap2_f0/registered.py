@@ -38,7 +38,7 @@ import numpy as np
 import torch
 
 from .predict import load_checkpoint, movie_gain, predict_trial, prepare, tile_frames, valid_index
-from .trialmaps import MAPS, read_maps
+from .trialmaps import read_maps
 
 
 def _medfilt1_zeropad(x: np.ndarray, n: int) -> np.ndarray:
@@ -409,7 +409,7 @@ def run(args: argparse.Namespace) -> None:
                     model, wcfg, movie.shape[0], device, amp_dtype, wcfg.out_px)
                 maps = None
                 if model.cfg.stats_width:  # on the registered grid, which is the trial's own here
-                    found = read_maps(moco / f"{stem}_REGSTATS-80Hz.h5", MAPS, args.channel - 1)
+                    found = read_maps(moco / f"{stem}_REGSTATS-80Hz.h5", model.cfg.needed_maps(), args.channel - 1)
                     maps = {k: v.astype(np.float32) for k, v in found.items()}
                 mu, var = predict_trial(model, wcfg, tr, st, device, amp_dtype, tile, None, args.batch, rows, cols,
                                         maps)

@@ -45,6 +45,7 @@ import functools
 import os
 import re
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Iterable, Optional, Sequence
 
@@ -135,7 +136,8 @@ def agreement(tr: TrialFile, stats_file) -> tuple:
     return float(np.corrcoef(a, b)[0, 1]), float((a * b).sum() / (b * b).sum())
 
 
-def find_statistics(files: Sequence, roots: Iterable, min_r: float = 0.999, channel: int = 0) -> tuple:
+def find_statistics(files: Sequence, roots: Iterable, min_r: float = 0.999, channel: int = 0,
+                    workers: int = 8) -> tuple:
     """The statistics file of each exported trial (module docstring).
 
     Parameters
@@ -148,6 +150,9 @@ def find_statistics(files: Sequence, roots: Iterable, min_r: float = 0.999, chan
         The correlation of the mean images that a pairing needs.
     channel : int
         The channel of the trial files (``TrialFile``).
+    workers : int
+        Threads for checking candidate statistics files across trials (1:
+        sequential; result order matches ``files``).
 
     Returns
     -------
@@ -161,8 +166,13 @@ def find_statistics(files: Sequence, roots: Iterable, min_r: float = 0.999, chan
         One line per trial without a statistics file.
     """
     index = index_statistics(roots)
-    found, report = {}, []
-    for given in files:
+    by_path = defaultdict(list)
+    for s, fl in index.items():
+        m = re.search(r"DMD(\d+)$", s)
+        if m:
+            by_path[int(m.group(1))].extend(fl)
+
+    def pair_one(given):
         fn = Path(given)
         with TrialFile(fn, channel) as tr:
             stem = trial_stem(tr.attrs)
@@ -171,7 +181,8 @@ def find_statistics(files: Sequence, roots: Iterable, min_r: float = 0.999, chan
                 what = f"stem {stem}"
             else:
                 path = _path_id(tr.attrs.get("path"), fn.parent.name)
-                cands = [p for s, fl in index.items() if re.search(rf"DMD{path}$", s) for p in fl]
+                cands = list(by_path.get(int(path), [])) if path is not None and str(path).isdigit() else [
+                    p for s, fl in index.items() if re.search(rf"DMD{path}$", s) for p in fl]
                 what = f"path {path}"
             token = SESSION.search(fn.as_posix())
             near = [p for p in cands if token and token.group(0) in p.as_posix()]
@@ -190,15 +201,27 @@ def find_statistics(files: Sequence, roots: Iterable, min_r: float = 0.999, chan
                 if best is not None and best[1] >= min_r:
                     break
             if best is not None and best[1] >= min_r:
-                found[str(given)] = {"file": str(best[0]), "channel": statistics_channel(tr),
-                                     "box": [int(v) for v in trial_box(tr)], "r": best[1], "scale": best[2]}
-            elif not cands:
-                report.append(f"{fn}: no statistics file ({what})")
-            elif best is None:
-                report.append(f"{fn}: {len(cands)} statistics files ({what}), none on the export's grid")
-            else:
-                report.append(f"{fn}: {len(cands)} statistics files ({what}), the best ({best[0].name}) agrees "
-                              f"with the mean image by r = {best[1]:.3f} only (< {min_r:g})")
+                return str(given), {"file": str(best[0]), "channel": statistics_channel(tr),
+                                    "box": [int(v) for v in trial_box(tr)], "r": best[1], "scale": best[2]}, None
+            if not cands:
+                return str(given), None, f"{fn}: no statistics file ({what})"
+            if best is None:
+                return str(given), None, f"{fn}: {len(cands)} statistics files ({what}), none on the export's grid"
+            return str(given), None, (f"{fn}: {len(cands)} statistics files ({what}), the best ({best[0].name}) agrees "
+                                      f"with the mean image by r = {best[1]:.3f} only (< {min_r:g})")
+
+    items = list(files)
+    if workers > 1 and len(items) > 1:
+        with ThreadPoolExecutor(max_workers=min(int(workers), len(items))) as pool:
+            results = list(pool.map(pair_one, items))
+    else:
+        results = [pair_one(g) for g in items]
+    found, report = {}, []
+    for key, rec, msg in results:
+        if rec is not None:
+            found[key] = rec
+        elif msg is not None:
+            report.append(msg)
     return found, report
 
 

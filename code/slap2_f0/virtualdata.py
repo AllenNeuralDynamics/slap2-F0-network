@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Optional, Sequence
@@ -59,7 +60,8 @@ from .data import SessionShares, WindowConfig, _dilate_time
 from .io import _path_id, _scalar
 from .rawsim import FrameEngine, PhotonModel, read_layout
 from .regmaps import SESSION, STATS_NAME
-from .trialmaps import GEOMETRY, MAPS, gain_curves, read_maps, trial_maps
+from .trialmaps import (GEOMETRY, MAPS, SVD_MAPS, gain_curves, read_maps, read_svd_geometry,
+                        svd_geometry_from_engine, trial_maps)
 from .virtual import (EventConfig, EventStats, SceneConfig, draw_scene, draw_sources, labeled_pixels, labeled_threshold,
                       render, tissue_rate)
 
@@ -118,7 +120,7 @@ def _no_photon_model(layout_file: Path, channel: int) -> Optional[str]:
         return str(e) or type(e).__name__
 
 
-def find_templates(found: dict, roots: Iterable, events: bool = True) -> tuple:
+def find_templates(found: dict, roots: Iterable, events: bool = True, workers: int = 8) -> tuple:
     """The templates of exported trials: for each trial with a statistics
     file (``regmaps.find_statistics``) its layout file and, for activity,
     the event statistics of its path.
@@ -144,6 +146,9 @@ def find_templates(found: dict, roots: Iterable, events: bool = True) -> tuple:
         Folders that hold layout files, at any depth.
     events : bool
         Read the event statistics (False: templates without activity).
+    workers : int
+        Threads for checking layout and pulse models across trials (1:
+        sequential; result order matches ``found``).
 
     Returns
     -------
@@ -157,8 +162,9 @@ def find_templates(found: dict, roots: Iterable, events: bool = True) -> tuple:
     """
     index = index_layouts(roots)
     real = {p: p.resolve() for ps in index.values() for p in ps}  # once per file, not once per trial
-    templates, report, stats_of = {}, [], {}
-    for fn, rec in found.items():
+
+    def check_one(entry):
+        fn, rec = entry
         stats_file = Path(rec["file"])
         m = STATS_NAME.match(stats_file.name)
         pool = {}  # by resolved path: a file reached through two roots, or beside the statistics file, counts once
@@ -184,13 +190,50 @@ def find_templates(found: dict, roots: Iterable, events: bool = True) -> tuple:
             if cands:
                 break
         if len(cands) != 1:
-            report.append(f"{fn}: {len(cands) or 'no'} layout file{'s' if len(cands) > 1 else ''} for "
-                          f"{stats_file.name}")
-            continue
-        why = _no_photon_model(cands[0], int(rec["channel"]))
+            return fn, None, (f"{fn}: {len(cands) or 'no'} layout file{'s' if len(cands) > 1 else ''} for "
+                              f"{stats_file.name}"), None
+        ch = int(rec["channel"])
+        why = _no_photon_model(cands[0], ch)
         if why is not None:
-            report.append(f"{fn}: no photon model in {cands[0].name}, channel {int(rec['channel']) + 1} ({why})")
+            return fn, None, f"{fn}: no photon model in {cands[0].name}, channel {ch + 1} ({why})", None
+        ev_key = None
+        ev_file = Path(fn).parent.parent / "event_statistics.json"
+        if events and ev_file.exists():
+            with h5py.File(fn, "r") as h:
+                path = _path_id(_scalar(h.attrs["path"]) if "path" in h.attrs else None, Path(fn).parent.name)
+            ev_key = (str(ev_file), path)
+        return fn, (str(cands[0]), str(stats_file), ch), None, ev_key
+
+    entries = list(found.items())
+    if workers > 1 and len(entries) > 1:
+        with ThreadPoolExecutor(max_workers=min(int(workers), len(entries))) as pool:
+            checked = list(pool.map(check_one, entries))
+    else:
+        checked = [check_one(e) for e in entries]
+
+    templates, report, stats_of = {}, [], {}
+    for fn, pair, msg, ev_key in checked:
+        if msg is not None:
+            report.append(msg)
             continue
+        ev = None
+        if ev_key is not None:
+            if ev_key not in stats_of:
+                ev_file, path = ev_key
+                try:
+                    stats_of[ev_key] = EventStats.from_json(Path(ev_file), int(path))
+                except (OSError, KeyError, ValueError) as e:
+                    stats_of[ev_key] = None
+                    report.append(f"{ev_file} path {path}: no event statistics ({e})")
+            ev = stats_of[ev_key]
+        templates[fn] = (pair[0], pair[1], ev, pair[2])
+    return templates, report
+
+
+def attach_event_stats(raw: dict, events: bool = True) -> tuple:
+    """Re-attach ``EventStats`` to cached ``{trial_file: [layout_file, stats_file, channel]}`` entries."""
+    templates, report, stats_of = {}, [], {}
+    for fn, (lay, st, ch) in raw.items():
         ev = None
         ev_file = Path(fn).parent.parent / "event_statistics.json"
         if events and ev_file.exists():
@@ -204,7 +247,7 @@ def find_templates(found: dict, roots: Iterable, events: bool = True) -> tuple:
                     stats_of[key] = None
                     report.append(f"{ev_file} path {path}: no event statistics ({e})")
             ev = stats_of[key]
-        templates[fn] = (str(cands[0]), str(stats_file), ev, int(rec["channel"]))
+        templates[fn] = (str(lay), str(st), ev, int(ch))
     return templates, report
 
 
@@ -272,6 +315,7 @@ class VirtualTemplate:
     events: Optional[EventStats] = None
     name: str = ""
     n_frames: int = field(default=0)
+    svd_geometry: dict = field(default_factory=dict)
 
     @classmethod
     def load(cls, layout_file, stats_file, channel: int = 0, events: Optional[EventStats] = None,
@@ -281,6 +325,7 @@ class VirtualTemplate:
         at = layout["attrs"]
         model = PhotonModel.from_layout(layout, channel)
         maps = read_maps(stats_file, ("mean", "n_valid") + GEOMETRY, channel)
+        svd_geo = read_svd_geometry(stats_file, channel)
         mean = maps["mean"]
         n_frames = int(np.asarray(layout["frames/lines"]).size)
         valid = np.isfinite(mean) & (np.nan_to_num(maps["n_valid"]) > (1 - nan_thresh) * n_frames)
@@ -301,11 +346,11 @@ class VirtualTemplate:
                    labeled=labeled_pixels(np.where(valid, mean, np.nan), threshold=limit), geometry=geometry,
                    varfac=(geometry["var_q"] / ref).astype(np.float32), scale=float(np.median(mean[valid])), gain=gain,
                    frame_hz=float(at.get("align_hz", 80.0)), line_period_s=float(at["line_period_s"]), events=events,
-                   name=Path(str(layout_file)).name, n_frames=n_frames)
+                   name=Path(str(layout_file)).name, n_frames=n_frames, svd_geometry=svd_geo)
 
 
 def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, events: EventConfig,
-                  rng: np.random.Generator) -> dict:
+                  rng: np.random.Generator, map_names: Sequence[str] = MAPS) -> dict:
     """One virtual trial at the pixels of ``box`` (rows ``r0:r1`` and columns
     ``c0:c1`` of the registered grid; it may reach beyond the grid).
 
@@ -316,7 +361,8 @@ def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, e
         cols)`` float32 in raw units, NaN where the registered movie has no
         data, at pixels that are not valid (as an exported trial shows only
         its valid pixels) and beyond the grid; ``maps``: the trial's maps
-        (``trialmaps.trial_maps``) on the box; ``support``, ``labeled``,
+        (``map_names``, default ``trialmaps.MAPS``, plus ``mean`` and ``var``)
+        on the box; ``support``, ``labeled``,
         ``valid`` ``(rows, cols)`` bool; ``varfac`` and ``mean_act`` ``(rows,
         cols)``: the variance factor and the mean of the activity over the
         frames with data; ``sources``: how many sources were drawn. A box
@@ -328,20 +374,24 @@ def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, e
     size = (box[1] - box[0], box[3] - box[2])
     out = {"sources": 0, "labeled": _crop(tp.labeled, box, False), "valid": _crop(tp.valid, box, False),
            "varfac": _crop(tp.varfac, box), "support": np.zeros(size, dtype=bool)}
+    map_tuple = tuple(map_names)
 
     def nothing():
         """The result of a box without data."""
         blank = np.full((tp.n_frames,) + size, np.nan, dtype=np.float32)
         out.update({k: blank.copy() for k in ("movie", "quiet", "truth", "activity")})
-        out["maps"] = {k: np.full(size, np.nan) for k in MAPS + ("mean", "var")}
+        out["maps"] = {k: np.full(size, np.nan) for k in map_tuple + ("mean", "var")}
         out["mean_act"] = np.full(size, np.nan)
         return out
 
     if inner[0] >= inner[1] or inner[2] >= inner[3]:
         return nothing()
-    eng = FrameEngine(tp.layout, inner, upstream=tp.model.reach)
-    if eng.slots.size == 0:  # on the grid, but no raster pixel shows there
+    probe_eng = FrameEngine(tp.layout, inner, upstream=tp.model.reach)
+    if probe_eng.slots.size == 0:  # on the grid, but no raster pixel shows there
         return nothing()
+    svd_needed = any(k in SVD_MAPS for k in map_tuple)
+    render_box = (0, shape[0], 0, shape[1]) if svd_needed else inner
+    eng = probe_eng if render_box == inner else FrameEngine(tp.layout, render_box, upstream=tp.model.reach)
     area = eng.tissue_area()
     pad = max(0, -area[0], -area[2], area[1] - shape[0], area[3] - shape[1])
     grid = np.pad(tp.tissue, pad, mode="edge")  # motion can show tissue just beyond the grid: its edge, held
@@ -367,30 +417,42 @@ def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, e
     got = render(eng, tp.model, made["images"], origin, made["courses"], sources, made["residual"], rng,
                  keep_samples=True)
     # as in an exported trial (mask/valid), a pixel without data in most of the frames shows none at all
-    hidden = ~_crop(tp.valid, inner, False)
+    hidden = ~_crop(tp.valid, render_box, False)
     if hidden.any():
         for k in ("movie", "quiet", "truth", "activity"):
             got[k][:, hidden] = np.nan
-    geometry = {k: _crop(v, inner) for k, v in tp.geometry.items()}
-    maps = trial_maps(got["movie"], geometry, gain_curves(got["samples"], eng.photon_next))
+    geometry = {k: _crop(v, render_box) for k, v in tp.geometry.items()}
+    svd_geo = None
+    if svd_needed:
+        if tp.svd_geometry:
+            svd_geo = {k: (_crop(v, render_box) if isinstance(v, np.ndarray) else v)
+                       for k, v in tp.svd_geometry.items()}
+        else:
+            svd_geo = svd_geometry_from_engine(eng, np.isfinite(got["movie"]))
+    maps = trial_maps(got["movie"], geometry, gain_curves(got["samples"], eng.photon_next), svd_geo,
+                      names=map_tuple)
     has = np.isfinite(got["movie"])  # the mean of the activity over the frames with data, once per trial
     count = has.sum(0)
     mean_act = np.where(has, got["activity"], 0).sum(0, dtype=np.float64) / np.maximum(count, 1)
     maps["mean_act"] = np.where(count > 0, mean_act, np.nan)
-    keys = MAPS + ("mean", "var", "mean_act")
-    if tuple(inner) == tuple(int(v) for v in box):  # the render is the box: nothing to pad
-        out.update({k: got[k] for k in ("movie", "quiet", "truth", "activity")})
-        out["maps"] = {k: maps[k] for k in keys}
+    keys = map_tuple + ("mean", "var", "mean_act")
+    src_sl = (slice(None), slice(inner[0] - render_box[0], inner[1] - render_box[0]),
+              slice(inner[2] - render_box[2], inner[3] - render_box[2]))
+    need_copy = tuple(render_box) != tuple(inner)
+    if tuple(inner) == tuple(int(v) for v in box):  # the box lies inside the grid: slice from render_box
+        out.update({k: (got[k][src_sl].copy() if need_copy else got[k][src_sl])
+                    for k in ("movie", "quiet", "truth", "activity")})
+        out["maps"] = {k: (maps[k][src_sl[1:]].copy() if need_copy else maps[k][src_sl[1:]]) for k in keys}
     else:
         place = (slice(None), slice(inner[0] - box[0], inner[1] - box[0]), slice(inner[2] - box[2], inner[3] - box[2]))
         for k in ("movie", "quiet", "truth", "activity"):
             full = np.full((tp.n_frames,) + size, np.nan, dtype=np.float32)
-            full[place] = got[k]
+            full[place] = got[k][src_sl]
             out[k] = full
         out["maps"] = {}
         for k in keys:
             full = np.full(size, np.nan)
-            full[place[1:]] = maps[k]
+            full[place[1:]] = maps[k][src_sl[1:]]
             out["maps"][k] = full
     out["mean_act"] = out["maps"].pop("mean_act")
     return out
@@ -433,7 +495,7 @@ class VirtualWindowDataset(Dataset):
     def __init__(self, templates, cfg: WindowConfig, length: int = 10000, seed: int = 0,
                  scene: Optional[SceneConfig] = None, events: Optional[EventConfig] = None, per_trial: int = 3,
                  flip: str = "rows", max_open: int = 8, channel: int = 0, groups: Optional[dict] = None,
-                 group_weights: Optional[dict] = None):
+                 group_weights: Optional[dict] = None, map_names: Sequence[str] = MAPS):
         self.templates = [tuple(t) for t in templates]
         if not self.templates:
             raise ValueError("no templates")
@@ -443,6 +505,7 @@ class VirtualWindowDataset(Dataset):
         self.scene = scene or SceneConfig()
         self.events = events or EventConfig()
         self.per_trial, self.flip, self.max_open, self.channel = max(int(per_trial), 1), flip, int(max_open), channel
+        self.map_names = tuple(map_names)
         self._shares = None
         if groups is not None:
             self._shares = SessionShares({g: [int(i) for i in m] for g, m in groups.items()}, group_weights)
@@ -478,7 +541,7 @@ class VirtualWindowDataset(Dataset):
         rows, cols = np.nonzero(tp.valid)  # centred on a valid pixel, where the data are
         k = int(rng.integers(rows.size))
         r0, c0 = int(rows[k]) - ns // 2, int(cols[k]) - ns // 2
-        trial = virtual_trial(tp, (r0, r0 + ns, c0, c0 + ns), self.scene, self.events, rng)
+        trial = virtual_trial(tp, (r0, r0 + ns, c0, c0 + ns), self.scene, self.events, rng, map_names=self.map_names)
         self._last = (group, (tp, trial))
         return self._last[1]
 
@@ -516,7 +579,7 @@ class VirtualWindowDataset(Dataset):
         mean_act = np.where(np.isfinite(mean_image), trial["mean_act"], np.nan)
         planes = {"mean_image": mean_image, "var_map": maps["var"], "varfac": trial["varfac"], "mean_act": mean_act,
                   "support": trial["support"], "labeled": trial["labeled"] & trial["valid"]}
-        planes.update({k: maps[k] for k in MAPS})
+        planes.update({k: maps[k] for k in self.map_names})
         if self.flip != "none":
             axes = [ax for ax in ((1, 2) if self.flip == "both" else (1,)) if rng.random() < 0.5]
             if axes:
@@ -535,6 +598,6 @@ class VirtualWindowDataset(Dataset):
             "support": torch.from_numpy(planes["support"].astype(np.uint8)),
             "labeled": torch.from_numpy(planes["labeled"].astype(np.uint8)),
         }
-        for k in ("mean_image", "var_map", "varfac", "mean_act") + MAPS:
+        for k in ("mean_image", "var_map", "varfac", "mean_act") + self.map_names:
             item[k] = torch.from_numpy(np.asarray(planes[k], dtype=np.float32))
         return item

@@ -3600,3 +3600,13 @@ A short run of both stages with the statistics encoder (`--stats_width 24`, 30 s
 - Now the candidates beside the statistics file are checked first, then those under a folder with the session's token, then the others, and a farther group only if none of the nearer is the trial's. The templates found are the same. The paths of the layout files are resolved once.
 - Not measured on Code Ocean yet: the next run's `templates found in ... s` will show it.
 
+## Next version, model and pairing: Campbell cumulant, count and SVD statistics; parallel and cached pairing (2026-11-30)
+
+**Why.** On the size-separated GFP copies, networks infer mean synaptic activity from second-moment excess variance alone, taking small events (sizes 0.25 to 1) into the baseline while over-correcting large sparse events.
+
+**Added (all gated off by default in `ModelConfig`, warm-started by named part in `load_compatible`):**
+- **Campbell cumulant channels (`--campbell_features`, 2 channels in `make_stats`)**: from $r_2 = \max(\text{fast\_rel}, 0)$ and $r_3 = \max(\text{fast\_skew\_rel}, 0)$ with $\delta = 0.05$, an event-amplitude proxy $\operatorname{asinh}(r_3 / \sqrt{r_2^2 + \delta^2})$ in photon-SD units and a skewness-gated mean-activity share $\operatorname{asinh}((\sqrt{\text{var\_ph}}/M) \, r_2^2 r_3 / (r_3^2 + \delta^2))$ (0 under photon noise and under symmetric motion with $r_3 \le 0$).
+- **Sample-count channels (`--count_features`, 4 channels)**: $\log(n_{\text{fast}} / 1000)$, $\log(n_{\text{blocks}} / 16)$ and their validity flags.
+- **Length-normalised shared-mode SVD channels (`--svd_features`, 5 channels)**: 8-frame 2x2-binned shared-mode regression weights $\tilde{w}_{p,j} = \text{weight\_ph}_{p,j} / \sqrt{\max(N_{\text{bins}}, 1)}$ and rotation-invariant shared-variance share $\sum_{j=1}^3 \tilde{w}_{p,j}^2$ (plus validity flag), read from `svd/` of `<stem>_REGSTATS-80Hz.h5` for recorded trials and rendered over the full field with exact 8-frame own and pair geometry (`svd_geometry_from_engine`) when requested for virtual trials.
+- **Parallel and cached pairing**: `regmaps.find_statistics` and `virtualdata.find_templates` check trials across worker threads in deterministic order, and `code/run` passes `--pairing_cache` (validated by file size and modification time) so stage 2 reuses stage 1's pairing without reopening HDF5 mounts.
+

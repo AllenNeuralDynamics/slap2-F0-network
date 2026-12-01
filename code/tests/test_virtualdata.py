@@ -6,8 +6,10 @@ import pytest
 import torch
 
 from slap2_f0.data import WindowConfig
+from slap2_f0.trialmaps import ALL_MAPS
 from slap2_f0.virtual import EventConfig, EventStats, SceneConfig
-from slap2_f0.virtualdata import MAPS, VirtualTemplate, VirtualWindowDataset, _crop, fill_missing, virtual_trial
+from slap2_f0.virtualdata import (MAPS, VirtualTemplate, VirtualWindowDataset, _crop, fill_missing, find_templates,
+                                  virtual_trial)
 from test_rawsim import make_layout
 
 N_FRAMES = 600
@@ -251,3 +253,63 @@ def test_dataset_items(tmp_path):
         VirtualWindowDataset(files, cfg, flip="left")
     with pytest.raises(ValueError, match="no templates"):
         VirtualWindowDataset([], cfg)
+
+
+@pytest.mark.filterwarnings("ignore:Mean of empty slice")
+def test_virtual_extended_maps_and_parallel_templates(tmp_path):
+    """VirtualWindowDataset produces finite count and SVD maps when requested, and multi-threaded
+    find_templates matches sequential pairing in deterministic order."""
+    from test_regmaps import write_trial
+
+    found = {}
+    lays_dir = tmp_path / "lays"
+    lays_dir.mkdir()
+    for s in range(4):
+        stem = f"E1T{s + 1}DMD1"
+        lay, st_fn, shape = write_files(lays_dir, seed=s, stem=stem)
+        with h5py.File(st_fn, "r+") as f:
+            mean = np.swapaxes(f["maps/mean"][0], 0, 1)
+            s8 = np.sqrt(np.maximum(mean, 0.0) * 75.0 * 0.12)
+            for name, arr in (("sigma8_ph", s8), ("gain_g2", np.full(shape, 75.0)), ("gain_c2", np.full(shape, 12.5))):
+                f.create_dataset(f"maps/{name}", data=np.swapaxes(arr[None].astype(np.float32), 1, 2))
+            f.attrs["spatial_factor"] = 1.25
+            f.attrs["pair_bin_factor"] = 0.05
+        if s == 3:  # one layout without measured pulses: must be reported in exact order
+            with h5py.File(lay, "r+") as f:
+                f["photon/burst_counts"][...] = 0
+                f["photon"].create_dataset("height_single", data=np.zeros((1, 64)))
+        tr_fn = write_trial(tmp_path / "exp" / "Path1" / f"trial_{s + 1:03d}.h5", np.ones((30, 40)))
+        found[str(tr_fn)] = {"file": str(st_fn), "channel": 0, "box": [0, 20, 0, 24], "r": 1.0, "scale": 1.0}
+
+    seq_t, seq_r = find_templates(found, [lays_dir], events=False, workers=1)
+    par_t, par_r = find_templates(found, [lays_dir], events=False, workers=4)
+    assert list(par_t.keys()) == list(seq_t.keys()) and par_t == seq_t
+    assert par_r == seq_r and len(par_r) == 1 and "no photon model" in par_r[0]
+
+    cfg = WindowConfig(out_frames=32, out_px=6, t_reach=8, s_reach=3, min_valid_fraction=0.05)
+    ds = VirtualWindowDataset(list(par_t.values()), cfg, length=3, seed=2, per_trial=3, flip="none",
+                              map_names=ALL_MAPS)
+    item = ds[0]
+    assert set(ALL_MAPS) <= set(item)
+    ok = np.isfinite(item["slow_rel"].numpy()) & (item["n_fast"].numpy() >= 64)
+    assert ok.any() and np.isfinite(item["svd_var_share"].numpy()[ok]).all()
+
+    # Non-SVD virtual windows skip shared_modes_maps
+    import slap2_f0.trialmaps as tm
+    orig_svd = tm.shared_modes_maps
+    called = []
+    tm.shared_modes_maps = lambda *a, **kw: called.append(1) or orig_svd(*a, **kw)
+    try:
+        ds_base = VirtualWindowDataset(list(par_t.values()), cfg, length=1, seed=2, per_trial=1, flip="none")
+        _ = ds_base[0]
+    finally:
+        tm.shared_modes_maps = orig_svd
+    assert not called
+
+    # Full-field SVD support: overlapping crops with the same seed get identical SVD maps
+    tp = VirtualTemplate.load(par_t[next(iter(par_t))][0], par_t[next(iter(par_t))][1])
+    t_a = virtual_trial(tp, (2, 14, 4, 18), SceneConfig(), EventConfig(), np.random.default_rng(12), ALL_MAPS)
+    t_b = virtual_trial(tp, (4, 18, 6, 22), SceneConfig(), EventConfig(), np.random.default_rng(12), ALL_MAPS)
+    for k in ("svd_var_share", "svd_w1", "svd_w2", "svd_w3"):
+        np.testing.assert_allclose(t_a["maps"][k][2:12, 2:14], t_b["maps"][k][:10, :12], equal_nan=True, err_msg=k)
+    assert t_a["movie"].base is None and t_a["maps"]["svd_w1"].base is None  # cropped copies release full-field buffers
