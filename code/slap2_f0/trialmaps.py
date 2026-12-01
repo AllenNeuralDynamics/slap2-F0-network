@@ -652,28 +652,21 @@ def _regression_weights(y: np.ndarray, u: np.ndarray) -> np.ndarray:
     return out
 
 
-def shared_modes_maps(movie: np.ndarray, mu: np.ndarray, g: dict, geometry: dict,
-                      svd_geometry: Optional[dict] = None) -> dict:
-    """Length-normalised shared-mode maps (``SVD_MAPS``) of a movie
-    ``(frames, rows, cols)``, matching GIAnT-Python's
-    ``registration/stats/svd.py`` divided by ``sqrt(n_bins)``."""
-    movie = np.asarray(movie)
-    n_t, h, w = movie.shape
-    n_bins = n_t // SVD_BIN
+def shared_modes_from_bins(bins: np.ndarray, cnt: Optional[np.ndarray], mu: np.ndarray, g: dict, geometry: dict,
+                           svd_geometry: Optional[dict] = None) -> dict:
+    """Length-normalised shared-mode maps (``SVD_MAPS``) from 8-frame bin means
+    ``bins`` ``(n_bins, rows * cols)`` and frame mean ``mu`` ``(rows, cols)``."""
+    h, w = mu.shape
+    n_bins = bins.shape[0]
     empty = {k: np.full((h, w), np.nan) for k in SVD_MAPS}
     if n_bins < SVD_MIN_BINS:
         return empty
-    part = movie[: n_bins * SVD_BIN].reshape(n_bins, SVD_BIN, h * w)
-    valid = np.isfinite(part)
-    cnt = valid.sum(1)
-    has_bin = cnt >= SVD_BIN_VALID
-    with np.errstate(invalid="ignore", divide="ignore"):
-        bins = np.where(has_bin, np.where(valid, part, 0.0).astype(np.float64).sum(1) / np.maximum(cnt, 1), np.nan)
+    has_bin = np.isfinite(bins)
     mu_flat = np.asarray(mu, dtype=np.float64).ravel()
     idx = np.flatnonzero(has_bin.any(0) & np.isfinite(mu_flat) & (mu_flat > 0))
     if idx.size == 0:
         return empty
-    full = bins[:, idx]
+    full = bins[:, idx].astype(np.float64, copy=False)
     g2 = np.asarray(g["g2"], dtype=np.float64).ravel()[idx]
     c2 = np.asarray(g["c2"], dtype=np.float64).ravel()[idx]
     vq = np.asarray(geometry["var_q"], dtype=np.float64).ravel()[idx]
@@ -686,7 +679,8 @@ def shared_modes_maps(movie: np.ndarray, mu: np.ndarray, g: dict, geometry: dict
             kappa = float(svd_geometry.get("spatial_factor", 1.0))
             lam = float(svd_geometry.get("pair_bin_factor", 0.0))
         else:
-            inv_c = np.where(cnt[:, idx] >= SVD_BIN_VALID, 1.0 / np.maximum(cnt[:, idx], 1), np.nan)
+            c_sub = cnt[:, idx] if cnt is not None else np.where(np.isfinite(full), SVD_BIN, 0)
+            inv_c = np.where(c_sub >= SVD_BIN_VALID, 1.0 / np.maximum(c_sub, 1), np.nan)
             v8_q = np.nanmean(inv_c, axis=0)
             v8_qa = r * v8_q
             kappa, lam = 1.0, 0.0
@@ -712,6 +706,25 @@ def shared_modes_maps(movie: np.ndarray, mu: np.ndarray, g: dict, geometry: dict
     with np.errstate(invalid="ignore", divide="ignore"):
         dense[: s.size, idx] = (wts / sigma8[:, None]).T
     return _svd_from_weight_ph(dense.reshape(SVD_COMPONENTS, h, w), n_bins)
+
+
+def shared_modes_maps(movie: np.ndarray, mu: np.ndarray, g: dict, geometry: dict,
+                      svd_geometry: Optional[dict] = None) -> dict:
+    """Length-normalised shared-mode maps (``SVD_MAPS``) of a movie
+    ``(frames, rows, cols)``, matching GIAnT-Python's
+    ``registration/stats/svd.py`` divided by ``sqrt(n_bins)``."""
+    movie = np.asarray(movie)
+    n_t, h, w = movie.shape
+    n_bins = n_t // SVD_BIN
+    if n_bins < SVD_MIN_BINS:
+        return {k: np.full((h, w), np.nan) for k in SVD_MAPS}
+    part = movie[: n_bins * SVD_BIN].reshape(n_bins, SVD_BIN, h * w)
+    valid = np.isfinite(part)
+    cnt = valid.sum(1)
+    has_bin = cnt >= SVD_BIN_VALID
+    with np.errstate(invalid="ignore", divide="ignore"):
+        bins = np.where(has_bin, np.where(valid, part, 0.0).astype(np.float64).sum(1) / np.maximum(cnt, 1), np.nan)
+    return shared_modes_from_bins(bins, cnt, mu, g, geometry, svd_geometry)
 
 
 def trial_maps(movie: np.ndarray, geometry: dict, gains, svd_geometry: Optional[dict] = None,

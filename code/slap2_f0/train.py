@@ -549,7 +549,7 @@ def _forward(model, b, device, amp_dtype, region, aux=False):
                              "maps (--regstats)")
         stats = make_stats_from_maps(b["mean_image"], b["scale"], b["gain"], b, cfg)
     with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
-        out = model(x, b["scale"], b["gain"], region, aux=aux, stats=stats)
+        out = model(x, b["scale"], b["gain"], region, aux=aux, stats=stats, subpixel=b.get("subpixel"))
     if aux:
         return b, out[0].float(), out[1].float(), out[2]
     return b, out[0].float(), out[1].float()
@@ -835,6 +835,8 @@ def _model_config(args) -> ModelConfig:
     mcfg.mask_branch_inputs = getattr(args, "mask_branch_inputs", False)
     mcfg.hp_mod_in = getattr(args, "hp_mod_in", False)
     mcfg.quiet_pool_weight = getattr(args, "quiet_pool_weight", False)
+    mcfg.frame_varfac = getattr(args, "frame_varfac", False)
+    mcfg.subpixel_features = getattr(args, "subpixel_features", False)
     if args.hp_temporal_dilations:
         mcfg.hp_temporal_dilations = [int(d) for d in args.hp_temporal_dilations.split(",")]
     if args.hp_spatial_dilations:
@@ -1117,7 +1119,8 @@ def train(args) -> None:
         raise SystemExit("window_reach must not exceed the temporal reach + 1 (the window would run out)")
     wcfg = WindowConfig(out_frames=args.out_frames, out_px=args.out_px,
                         t_reach=mcfg.gap + 1 + mcfg.temporal_reach, s_reach=mcfg.spatial_reach,
-                        w_unfitted=args.w_unfitted, real_edge_s=args.real_edge_s)
+                        w_unfitted=args.w_unfitted, real_edge_s=args.real_edge_s,
+                        frame_varfac=mcfg.frame_varfac, subpixel_features=mcfg.subpixel_features)
     # event masking only in training windows, so validation metrics stay comparable across runs
     act_mask = args.activity_mask and ("real" in shares if shares is not None else args.data != "sim")
     wcfg_train = replace(wcfg, event_mask=args.event_mask, event_margin=args.event_margin,
@@ -1234,7 +1237,8 @@ def train(args) -> None:
                     events_cfg=ev_cfg if train else EventConfig())
             return parts
 
-        keys = ITEM_KEYS + (map_names if found is not None else ())
+        keys = (ITEM_KEYS + (("subpixel",) if mcfg.subpixel_features else ())
+                + (map_names if found is not None else ()))
 
         def mixed(seed, n, cfg, flip, train=False):
             parts = kind_parts(train_files, kd["gfp_train"], cfg, seed, n, flip, train)
@@ -1706,7 +1710,9 @@ def probe(args) -> None:
                            pool_to_arms=args.pool_to_arms,
                            mask_branch_inputs=getattr(args, "mask_branch_inputs", False),
                            hp_mod_in=getattr(args, "hp_mod_in", False),
-                           quiet_pool_weight=getattr(args, "quiet_pool_weight", False))
+                           quiet_pool_weight=getattr(args, "quiet_pool_weight", False),
+                           frame_varfac=getattr(args, "frame_varfac", False),
+                           subpixel_features=getattr(args, "subpixel_features", False))
         T = args.out_frames + 2 * (mcfg.gap + 1 + mcfg.temporal_reach)
         S = args.out_px + 2 * mcfg.spatial_reach
         region = (slice(T // 2 - args.out_frames // 2, T // 2 + args.out_frames // 2),
@@ -1721,7 +1727,8 @@ def probe(args) -> None:
             opt = torch.optim.AdamW(model.parameters(), lr=1e-4)
             movie = torch.rand(b, T, S, S, device=device) * 20
             mean = torch.full((b, S, S), 10.0, device=device)
-            vf = torch.ones(b, S, S, device=device)
+            vf = torch.ones((b, T, S, S) if mcfg.frame_varfac else (b, S, S), device=device)
+            sub = torch.zeros(b, T, 2, device=device) if mcfg.subpixel_features else None
             scale = torch.full((b,), 10.0, device=device)
             y = torch.rand(b, args.out_frames, args.out_px, args.out_px, device=device)
             w8 = torch.ones_like(y)
@@ -1734,7 +1741,7 @@ def probe(args) -> None:
                 t1 = time.time()
                 x = make_inputs(movie, mean, vf, scale)
                 with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
-                    mu, var = model(x, scale, region=region, stats=stats)
+                    mu, var = model(x, scale, region=region, stats=stats, subpixel=sub)
                 loss = student_t_nll(y, mu.float(), var.float(), w8)
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
@@ -1778,6 +1785,8 @@ def add_probe_arguments(p) -> None:
     p.add_argument("--mask_branch_inputs", action="store_true", help="zero branch inputs on invalid frames")
     p.add_argument("--hp_mod_in", action="store_true", help="pre-conv input modulation in HalfPlaneBranch")
     p.add_argument("--quiet_pool_weight", action="store_true", help="analytical inverse-excess surround pooling")
+    p.add_argument("--frame_varfac", action="store_true", help="3-D per-frame varfac in make_inputs")
+    p.add_argument("--subpixel_features", action="store_true", help="frame-level subpixel blur channels in fusion")
     p.add_argument("--hp_width", type=int, default=24)
     p.add_argument("--out_frames", type=int, default=64)
     p.add_argument("--out_px", type=int, default=32)
@@ -1989,6 +1998,12 @@ def add_arguments(p) -> None:
     p.add_argument("--quiet_pool_weight", action="store_true",
                    help="add analytical inverse-excess surround pooling 1 / (1 + r2 + r3) to suppress active "
                         "synapses during synchronous barrages (ModelConfig.quiet_pool_weight); starts out as --init")
+    p.add_argument("--frame_varfac", action="store_true",
+                   help="pass 3-D per-frame varfac (frame, row, col) into make_inputs instead of trial-mean 2-D "
+                        "varfac (ModelConfig.frame_varfac); compatible with 2-D exports via broadcasting")
+    p.add_argument("--subpixel_features", action="store_true",
+                   help="add 2 frame-level subpixel bilinear blur channels [4*fr*(1-fr), 4*fc*(1-fc)] to fusion "
+                        "(ModelConfig.subpixel_features); starts out exactly as --init")
     p.add_argument("--pointwise_init", choices=["rezero", "zero_out"], default="zero_out",
                    help="how --fuse_blocks/--branch_mlp blocks start: rezero (scale 0; their weights get no gradient "
                         "until the scale moves, and warm-started they stayed off in S4's deep arm) or zero_out "

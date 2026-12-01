@@ -4,7 +4,7 @@ A blind-spot network that estimates the baseline (F0) and the noise of SLAP2 glu
 
 The network is pretrained on simulated trials with a known baseline, built on real trials as templates, then fine-tuned on residuals: the 80 Hz registered movie minus the activity GIAnT fitted. It is integrated into GIAnT as a Python step after registration that writes baseline and noise files next to the registered movies.
 
-The design, measurements and phases are in [docs/plan.md](docs/plan.md).
+The design, measurements and phases are in [docs/plan.md](docs/plan.md), and the physics of SLAP2 registration variance factors (`varFacDS`), spatial ROI pooling, subpixel interpolation, and motion-aware network inputs (`--frame_varfac`, `--subpixel_features`) are documented in [docs/variance_and_interpolation.md](docs/variance_and_interpolation.md).
 
 ## Released checkpoints
 

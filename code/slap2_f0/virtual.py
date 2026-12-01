@@ -126,7 +126,9 @@ def tissue_rate(image: np.ndarray, model: PhotonModel) -> np.ndarray:
 
 def render(engine: FrameEngine, model: PhotonModel, images: np.ndarray, origin: Sequence[int], courses=None,
            sources: Sequence[Source] = (), residual: Optional[np.ndarray] = None,
-           rng: Optional[np.random.Generator] = None, keep_samples: bool = False) -> dict:
+           rng: Optional[np.random.Generator] = None, keep_samples: bool = False,
+           sub_box: tuple[int, int, int, int] | None = None,
+           return_movie_sums: bool = False) -> dict:
     """The movies of one virtual trial.
 
     Parameters
@@ -173,23 +175,29 @@ def render(engine: FrameEngine, model: PhotonModel, images: np.ndarray, origin: 
     nxt = engine.photon_next
     rate = np.maximum(engine.tissue_series(images, origin, courses, motion), 0.0)
     out = {"moved": engine.moved.copy()}
-    out["truth"] = engine.frames(model.expected(rate, nxt).astype(np.float32))
+    out["truth"] = engine.frames(model.expected(rate, nxt).astype(np.float32), sub_box=sub_box)
     samples = model.draw(rate, nxt, rng)
-    out["quiet"] = engine.frames(samples)
+    quiet_sums = engine.pixel_sums(samples)
+    out["quiet"] = engine.register(quiet_sums, sub_box=sub_box)
     per_sample = [float(rate.mean()), 0.0]
     if len(sources):
+        del quiet_sums
         rate = np.zeros_like(rate)
         for src in sources:
             engine.add_source(rate, src.footprint, src.origin, src.course, motion)
         np.maximum(rate, 0.0, out=rate)
         per_sample[1] = float(rate.mean())
-        out["activity"] = engine.frames(model.expected(rate, nxt, background=False).astype(np.float32))
+        out["activity"] = engine.frames(model.expected(rate, nxt, background=False).astype(np.float32), sub_box=sub_box)
         samples += model.draw(rate, nxt, rng, background=False)
-        out["movie"] = engine.frames(samples)
+        movie_sums = engine.pixel_sums(samples)
+        out["movie"] = engine.register(movie_sums, sub_box=sub_box)
     else:
+        movie_sums = quiet_sums
         out["movie"] = out["quiet"].copy()
         out["activity"] = np.where(np.isfinite(out["quiet"]), np.float32(0), np.float32(np.nan))
     out["events_per_sample"] = tuple(per_sample)
+    if return_movie_sums:
+        out["movie_sums"] = movie_sums
     if keep_samples:
         out["samples"] = samples
     return out
