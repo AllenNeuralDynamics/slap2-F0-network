@@ -438,9 +438,11 @@ def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, e
     keys = map_tuple + ("mean", "var", "mean_act")
     src_sl = (slice(None), slice(inner[0] - render_box[0], inner[1] - render_box[0]),
               slice(inner[2] - render_box[2], inner[3] - render_box[2]))
+    need_copy = tuple(render_box) != tuple(inner)
     if tuple(inner) == tuple(int(v) for v in box):  # the box lies inside the grid: slice from render_box
-        out.update({k: got[k][src_sl] for k in ("movie", "quiet", "truth", "activity")})
-        out["maps"] = {k: maps[k][src_sl[1:]] for k in keys}
+        out.update({k: (got[k][src_sl].copy() if need_copy else got[k][src_sl])
+                    for k in ("movie", "quiet", "truth", "activity")})
+        out["maps"] = {k: (maps[k][src_sl[1:]].copy() if need_copy else maps[k][src_sl[1:]]) for k in keys}
     else:
         place = (slice(None), slice(inner[0] - box[0], inner[1] - box[0]), slice(inner[2] - box[2], inner[3] - box[2]))
         for k in ("movie", "quiet", "truth", "activity"):

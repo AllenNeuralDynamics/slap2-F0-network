@@ -312,3 +312,4 @@ def test_virtual_extended_maps_and_parallel_templates(tmp_path):
     t_b = virtual_trial(tp, (4, 18, 6, 22), SceneConfig(), EventConfig(), np.random.default_rng(12), ALL_MAPS)
     for k in ("svd_var_share", "svd_w1", "svd_w2", "svd_w3"):
         np.testing.assert_allclose(t_a["maps"][k][2:12, 2:14], t_b["maps"][k][:10, :12], equal_nan=True, err_msg=k)
+    assert t_a["movie"].base is None and t_a["maps"]["svd_w1"].base is None  # cropped copies release full-field buffers

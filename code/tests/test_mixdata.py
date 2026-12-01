@@ -486,7 +486,7 @@ def test_pairing_cache_reuses_stage1_pairing(tmp_path, monkeypatch, capsys):
     saved_after = json.loads(p_cache.read_text())
     assert "checked_templates" not in saved_after and "templates" not in saved_after
 
-    # Modifying a trial file in-place invalidates its cached pairing via file signature
+    # Modifying one trial file in-place retries only that trial while reusing the cached rest
     import os
     one_trial = next(data.rglob("trial_*.h5"))
     st_now = one_trial.stat()
@@ -495,4 +495,34 @@ def test_pairing_cache_reuses_stage1_pairing(tmp_path, monkeypatch, capsys):
           "--regstats", str(reg2), "--val_sessions", SESSIONS[3], "--steps", "1", "--val_every", "1",
           "--pairing_cache", str(p_cache), "--stats_cache", str(tmp_path / "s1" / "stats")] + MODEL)
     log4 = capsys.readouterr().out
-    assert "statistics files paired in " in log4
+    assert "from cache (1 retried)" in log4
+
+    # Previously unmatched statistics and layout files are retried and picked up once restored
+    shutil.rmtree(reg2)
+    p_cache2 = tmp_path / "pairing_retry.json"
+    tr3 = data / f"f0v3_{SESSIONS[2]}" / "f0_export" / "Path1" / "trial_003.h5"
+    with h5py.File(tr3, "r+") as f:
+        f.attrs["baselineFile"] = "E1T9DMD1_BASELINE-80Hz.h5"
+    one_stats = (reg / f"giantreg_{SESSIONS[2]}_300s" / "motion_correction" / "E1T3DMD1_REGSTATS-80Hz.h5")
+    one_lay = sorted((lays / f"f0layout_{SESSIONS[0]}_300s").rglob("*.h5"))[1]
+    bak_stats = tmp_path / "hidden_stats.tmp"
+    bak_lay = tmp_path / "hidden_lay.tmp"
+    one_stats.rename(bak_stats)
+    one_lay.rename(bak_lay)
+    main(["train", str(data), "--out", str(tmp_path / "s5"), "--shares", "gfp=0.5,virtual=0.5",
+          "--regstats", str(reg), "--layouts", str(lays), "--gfp_root", str(gfp), "--val_sessions", SESSIONS[3],
+          "--steps", "1", "--val_every", "1", "--pairing_cache", str(p_cache2),
+          "--stats_cache", str(tmp_path / "s1" / "stats")] + MODEL)
+    log5 = capsys.readouterr().out
+    assert "the other 1 are left out" in log5 and "templates for 1 of 2 training trials" in log5
+    restored_stats = one_stats.with_name("E1T9DMD1_REGSTATS-80Hz.h5")
+    bak_stats.rename(restored_stats)
+    lay3 = next((lays / f"f0layout_{SESSIONS[2]}_300s").glob("*.h5"))
+    lay3.rename(lay3.with_name(lay3.name.replace("E1T3", "E1T9")))
+    bak_lay.rename(one_lay)
+    main(["train", str(data), "--out", str(tmp_path / "s6"), "--shares", "gfp=0.5,virtual=0.5",
+          "--regstats", str(reg), "--layouts", str(lays), "--gfp_root", str(gfp), "--val_sessions", SESSIONS[3],
+          "--steps", "1", "--val_every", "1", "--pairing_cache", str(p_cache2),
+          "--stats_cache", str(tmp_path / "s1" / "stats")] + MODEL)
+    log6 = capsys.readouterr().out
+    assert "the other" not in log6 and "templates for 3 of 3 training trials" in log6

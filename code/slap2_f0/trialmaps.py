@@ -289,7 +289,9 @@ def svd_geometry_from_engine(eng, valid_mask: np.ndarray) -> dict:
                     ok_d = (np.abs(dd) <= 1).all(1)
                     for idx_d in np.flatnonzero(ok_d):
                         key = (int(dd[idx_d, 0]), int(dd[idx_d, 1]))
-                        arr = fq.setdefault(key, np.zeros((n_raw, n_t), dtype=np.float64))
+                        arr = fq.get(key)
+                        if arr is None:
+                            arr = fq[key] = np.zeros((n_raw, n_t), dtype=np.float64)
                         if frames is None:
                             arr[d1[idx_d]] += w2
                         else:

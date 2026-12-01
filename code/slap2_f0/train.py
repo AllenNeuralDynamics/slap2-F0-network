@@ -411,27 +411,27 @@ def kind_data(args, shares: dict, train_files: list[Path], val_files: list[Path]
         every = train_files + val_files + gfp_train + gfp_val
         every_keys = [str(f) for f in every]
         t0 = time.time()
-        cached_found = saved.get("found", {})
-        paired_stats = [cached_found[k]["file"] for k in every_keys if k in cached_found]
-        if (saved.get("roots") == roots
-                and set(every_keys) <= set(saved.get("checked_stats", ()))
-                and _sigs_match(saved.get("stats_sigs", {}), every_keys + paired_stats)):
-            found = {k: cached_found[k] for k in every_keys if k in cached_found}
-            by_st = saved.get("stats_report_by_file", {})
-            lines = [by_st[k] for k in every_keys if k in by_st]
+        cached_found = saved.get("found", {}) if saved.get("roots") == roots else {}
+        stats_sigs = saved.get("stats_sigs", {}) if saved.get("roots") == roots else {}
+        valid_s = {k: cached_found[k] for k in every_keys
+                   if k in cached_found and _sigs_match(stats_sigs, (k, cached_found[k]["file"]))}
+        todo_s = [f for f in every if str(f) not in valid_s]
+        if not todo_s:
+            found, lines = valid_s, []
             how_s = f"from cache in {time.time() - t0:.1f} s"
         else:
-            found, lines = find_statistics(every, roots, workers=args.workers)
-            unpaired_s = [k for k in every_keys if k not in found]
-            by_st = dict(zip(unpaired_s, lines)) if len(unpaired_s) == len(lines) else {}
-            sigs = {k: _file_sig(k) for k in every_keys}
+            if saved.get("roots") != roots:
+                for k in ("layout_roots", "templates", "template_sigs"):
+                    saved.pop(k, None)
+            new_s, lines = find_statistics(todo_s, roots, workers=args.workers)
+            found = {k: (valid_s[k] if k in valid_s else new_s[k])
+                     for k in every_keys if k in valid_s or k in new_s}
+            sigs = {k: _file_sig(k) for k in found}
             sigs.update({rec["file"]: _file_sig(rec["file"]) for rec in found.values()})
-            for k in ("layout_roots", "checked_templates", "templates", "templates_report_by_file", "template_sigs"):
-                saved.pop(k, None)  # invalidate cached templates whenever statistics pairing is rebuilt
-            saved.update(roots=roots, checked_stats=every_keys, found=found, stats_report_by_file=by_st,
-                         stats_sigs=sigs)
+            saved.update(roots=roots, found=found, stats_sigs=sigs)
             dirty = True
-            how_s = f"in {time.time() - t0:.0f} s"
+            how_s = (f"from cache ({len(todo_s)} retried) in {time.time() - t0:.1f} s" if valid_s
+                     else f"in {time.time() - t0:.0f} s")
         print(f"registration's statistics files for {len(found)} of {len(every)} trials"
               + (f"; the other {len(lines)} are left out" if lines else ""), flush=True)
         _report("no maps", lines)
@@ -448,31 +448,30 @@ def kind_data(args, shares: dict, train_files: list[Path], val_files: list[Path]
         sensor = {str(f): found[str(f)] for f in train_files + val_files}
         l_roots = _folders(getattr(args, "layouts", "")) or roots
         t0 = time.time()
-        cached_tpl = saved.get("templates", {})
-        tpl_files = [p for k in sensor if k in cached_tpl for p in cached_tpl[k][:2]]
-        if (saved.get("layout_roots") == l_roots
-                and set(sensor) <= set(saved.get("checked_templates", ()))
-                and all(cached_tpl[k][1] == sensor[k]["file"] for k in sensor if k in cached_tpl)
-                and _sigs_match(saved.get("template_sigs", {}), list(sensor) + tpl_files)):
-            raw_tpl = {k: cached_tpl[k] for k in sensor if k in cached_tpl}
-            templates, ev_lines = attach_event_stats(raw_tpl)
-            by_tpl = saved.get("templates_report_by_file", {})
-            lines = [by_tpl[k] for k in sensor if k in by_tpl] + ev_lines
+        same_l = saved.get("layout_roots") == l_roots
+        cached_tpl = saved.get("templates", {}) if same_l else {}
+        tpl_sigs = saved.get("template_sigs", {}) if same_l else {}
+        valid_t = {k: cached_tpl[k] for k in sensor
+                   if k in cached_tpl and cached_tpl[k][1] == sensor[k]["file"]
+                   and _sigs_match(tpl_sigs, (k, cached_tpl[k][0], cached_tpl[k][1]))}
+        todo_t = {k: sensor[k] for k in sensor if k not in valid_t}
+        if not todo_t:
+            raw_tpl, tpl_lines = valid_t, []
             how_t = f"from cache in {time.time() - t0:.1f} s"
         else:
-            templates, lines = find_templates(sensor, l_roots, workers=args.workers)
-            tpl_only = [ln for ln in lines if ": no event statistics (" not in ln]
-            unpaired_t = [k for k in sensor if k not in templates]
-            by_tpl = dict(zip(unpaired_t, tpl_only)) if len(unpaired_t) == len(tpl_only) else {}
-            tsigs = {k: _file_sig(k) for k in sensor}
-            for v in templates.values():
+            new_t, tpl_lines = find_templates(todo_t, l_roots, events=False, workers=args.workers)
+            raw_tpl = {k: (valid_t[k] if k in valid_t else [new_t[k][0], new_t[k][1], new_t[k][3]])
+                       for k in sensor if k in valid_t or k in new_t}
+            tsigs = {k: _file_sig(k) for k in raw_tpl}
+            for v in raw_tpl.values():
                 tsigs[v[0]] = _file_sig(v[0])
                 tsigs[v[1]] = _file_sig(v[1])
-            saved.update(layout_roots=l_roots, checked_templates=list(sensor),
-                         templates={k: [v[0], v[1], v[3]] for k, v in templates.items()},
-                         templates_report_by_file=by_tpl, template_sigs=tsigs)
+            saved.update(layout_roots=l_roots, templates=raw_tpl, template_sigs=tsigs)
             dirty = True
-            how_t = f"in {time.time() - t0:.0f} s"
+            how_t = (f"from cache ({len(todo_t)} retried) in {time.time() - t0:.1f} s" if valid_t
+                     else f"in {time.time() - t0:.0f} s")
+        templates, ev_lines = attach_event_stats(raw_tpl)
+        lines = tpl_lines + ev_lines
         n_train = sum(str(f) in templates for f in train_files)
         quiet = sum(t[2] is None for t in templates.values())
         print(f"virtual trials: templates for {n_train} of {len(train_files)} training trials and "
