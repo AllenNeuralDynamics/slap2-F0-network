@@ -28,15 +28,16 @@ where $Q(f) = (1 - f)^2 + f^2 = 1 - 2 f (1 - f) \in [0.5,\, 1]$.
 
 ### Why `varFacDS` intentionally omits $Q(f_r)\,Q(f_c)$
 
-Bilinear interpolation attenuates each **individual** pixel's variance by $Q(f) = 1 - 2f(1-f)$, but simultaneously introduces positive nearest-neighbor covariance $f(1-f)$ with adjacent pixels. When pixels are summed or smoothed across a multi-pixel synaptic ROI (such as the $\sigma = 1.33\text{ px}$ Gaussian spatial filter in `localize_sources`), the diagonal attenuation and off-diagonal covariances **cancel**:
+Bilinear interpolation attenuates each **individual** pixel's variance by $Q(f) = 1 - 2f(1-f)$, but simultaneously introduces positive nearest-neighbor covariance $f(1-f)$ with adjacent pixels. For 1D footprint weights $w_p$ over independent unit-variance raw pixels, the exact pooled variance is:
 
 $$
-\underbrace{[(1 - f)^2 + f^2]}_{\text{diagonal } Q(f)} + \underbrace{2 f(1 - f)}_{\text{neighbor covariance}} = [(1 - f) + f]^2 = 1.
+\sum_p w_p^2 Q(f) + 2 \sum_p w_p w_{p+1}\, f(1 - f) = \sum_p w_p^2 - f(1 - f) \sum_p (w_{p+1} - w_p)^2.
 $$
 
-Consequently:
-- **Single-voxel variance** (what `slap2-F0-network`'s `var` / `sd` head learns via Gaussian NLL on individual registered voxels!) contains $Q(f_r)\,Q(f_c) \in [0.25,\, 1]$.
-- **Spatially pooled ROI variance** (what `GIAnT-Python`'s `localize_sources` and NMF subproblem weights require!) is conserved and independent of $(f_r, f_c)$.
+In the interior of a uniform ROI ($w_{p+1} = w_p$) the diagonal attenuation and off-diagonal covariances cancel identically ($Q(f) + 2f(1-f) = 1$); for a finite, smoothly varying footprint such as the separable $\sigma = 1.33\text{ px}$ Gaussian filter in `localize_sources`, the gradient residual $-f(1-f)\sum_p(w_{p+1}-w_p)^2$ leaves only a mild $\approx 0.873\times$ 2D reduction at half-pixel shifts ($f_r = f_c = 0.5$), compared to the $0.25\times$ single-voxel drop:
+
+- **Single-voxel variance** (what `slap2-F0-network`'s `var` / `sd` head learns via Gaussian NLL on individual registered voxels!) contains the full $Q(f_r)\,Q(f_c) \in [0.25,\, 1]$.
+- **Spatially pooled ROI variance** retains nearly unit variance across $(f_r, f_c)$ (`~0.87–1.0x` for $\sigma = 1.33\text{ px}$; residual nonuniform-footprint covariance is captured empirically by $\alpha$ in `localize_sources` and by per-frame WLS projection in `snr_mode='projected'`).
 
 ---
 
