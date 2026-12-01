@@ -325,6 +325,13 @@ def test_draw_sources():
     near = np.abs(ev[:, 1][:, None] - shared[None, :]).min(1) < 0.005
     joined = near.sum() / (shared.size * len(act["sources"]))
     assert 0.7 < joined < 1.0  # 0.8, plus the events that fall there by chance
+    # sub-threshold small events: rate scales with sub_rate_factor and sizes sit in sub_size_scale * q10
+    sub_cfg = EventConfig(density_factor=(1.0, 1.0), rate_factor=(1.0, 1.0), size_factor=(1.0, 1.0),
+                          sub_rate_factor=(2.0, 2.0), sub_size_scale=(0.1, 0.25))
+    sub_act = draw_sources(eng, tissue, (r0, c0), stats, sub_cfg, line_s, np.random.default_rng(19))
+    base_act = draw_sources(eng, tissue, (r0, c0), stats, cfg, line_s, np.random.default_rng(19))
+    assert sub_act["events"].shape[0] > 2.2 * base_act["events"].shape[0]
+    assert np.quantile(sub_act["events"][:, 2], 0.25) < 0.5 * np.quantile(base_act["events"][:, 2], 0.25)
     # nothing to draw: no sources in the statistics, or no labeled tissue
     none = EventStats(np.zeros(0), np.zeros(0), np.zeros((0, 5)))
     assert draw_sources(eng, tissue, (r0, c0), none, cfg, line_s, rng)["sources"] == []

@@ -87,6 +87,7 @@ from .model import (ModelConfig, SlabBlindSpotNet, blind_window_stats, config_fr
 from .regmaps import find_statistics
 from .simulate import SimConfig, excess_summary
 from .stats import load_stats
+from .virtual import EventConfig
 from .virtualdata import VirtualWindowDataset, attach_event_stats, find_templates
 
 KINDS = ("real", "virtual", "gfp")
@@ -1118,10 +1119,11 @@ def train(args) -> None:
                         t_reach=mcfg.gap + 1 + mcfg.temporal_reach, s_reach=mcfg.spatial_reach,
                         w_unfitted=args.w_unfitted, real_edge_s=args.real_edge_s)
     # event masking only in training windows, so validation metrics stay comparable across runs
+    act_mask = args.activity_mask and ("real" in shares if shares is not None else args.data != "sim")
     wcfg_train = replace(wcfg, event_mask=args.event_mask, event_margin=args.event_margin,
                          sim_event_weight=args.sim_event_weight, edge_frac=args.edge_frac,
-                         activity_mask=args.activity_mask and ("real" in shares if shares is not None
-                                                               else args.data != "sim"))
+                         activity_mask=act_mask,
+                         mask_support=getattr(args, "mask_support", False) and act_mask)
     device = torch.device(args.device if args.device != "auto" else ("cuda" if torch.cuda.is_available() else "cpu"))
     amp_dtype = None
     if device.type == "cuda" and not args.no_amp:
@@ -1200,13 +1202,19 @@ def train(args) -> None:
                 groups[label[str(f)]].append(m)
             return dict(groups)
 
-        def virtual_set(fl, cfg, seed, n, per_trial, flip):
+        ev_kw = {"sync_prob": float(getattr(args, "sync_prob", 0.0))}
+        if hasattr(EventConfig, "sub_rate_factor"):
+            ev_kw["sub_rate_factor"] = tuple(float(v) for v in getattr(args, "sub_rate_factor", "0,0").split(","))
+            ev_kw["sub_size_scale"] = tuple(float(v) for v in getattr(args, "sub_size_scale", "0.1,0.5").split(","))
+        ev_cfg = EventConfig(**ev_kw)
+
+        def virtual_set(fl, cfg, seed, n, per_trial, flip, events_cfg=ev_cfg):
             """Windows of virtual trials rendered from these trials' templates (None without any)."""
             have = [f for f in fl if str(f) in kd["templates"]]
             if not have:
                 return None
             return VirtualWindowDataset([kd["templates"][str(f)] for f in have], cfg, length=n, seed=seed,
-                                        per_trial=per_trial, flip=flip, map_names=map_names,
+                                        events=events_cfg, per_trial=per_trial, flip=flip, map_names=map_names,
                                         groups=by_session(range(len(have)), have) if equal else None)
 
         def kind_parts(fl, gfp, cfg, seed, n, flip, train):
@@ -1807,6 +1815,17 @@ def add_arguments(p) -> None:
                    help="real training windows: the target is the movie, with no loss in the export's mask/activity "
                         "(GIAnT-Python giant export-f0 --activity-mask: samples a source may be active in), instead of "
                         "movie - activity; validation is unchanged")
+    p.add_argument("--mask_support", action="store_true",
+                   help="with --activity_mask: also zero real-window loss on footprint_support so unmasked "
+                        "sub-threshold events at fitted sources do not bias the baseline; GFP and virtual keep all")
+    p.add_argument("--sub_rate_factor", default="0,0",
+                   help="lo,hi: virtual kind sub-threshold event rate as a uniform multiple of each source's rate "
+                        "(EventConfig.sub_rate_factor; 0,0 = off)")
+    p.add_argument("--sub_size_scale", default="0.1,0.5",
+                   help="lo,hi: virtual kind sub-threshold event sizes relative to each source's 10th percentile "
+                        "(EventConfig.sub_size_scale)")
+    p.add_argument("--sync_prob", type=float, default=0.0,
+                   help="virtual kind probability of shared synchronous onsets across sources (EventConfig.sync_prob)")
     p.add_argument("--real_edge_s", type=float, default=2.0,
                    help="real windows: no loss within this many seconds of a trial's first or last frame, where "
                         "GIAnT's baseline (so the target) is biased; also in validation (0 = keep the edges)")

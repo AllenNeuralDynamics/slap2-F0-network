@@ -399,6 +399,10 @@ class EventConfig:
     sync_rate_hz: tuple = (0.2, 2.0)  # shared onsets, log-uniform per trial
     sync_share: tuple = (0.3, 1.0)  # share of the sources at each shared onset, uniform per trial
     sync_jitter_s: float = 0.002  # SD of a source's delay at a shared onset
+    # sub-threshold events below SILo's 6-SD detection limit (absent from event_statistics.json):
+    # rate as a uniform multiple of each source's detected rate (0,0 = off), sizes log-uniform relative to q10
+    sub_rate_factor: tuple = (0.0, 0.0)
+    sub_size_scale: tuple = (0.1, 0.5)
     # labeled: above this times the 25th percentile of the smoothed tissue. Used only where draw_sources is
     # not given the recording's labeled pixels (see there: the percentile belongs to the whole field)
     labeled_factor: float = 3.0
@@ -525,6 +529,7 @@ def draw_sources(engine: FrameEngine, tissue: np.ndarray, origin: Sequence[int],
     width = np.clip(stats.width[like], 0.5, cfg.max_width)
     rate = stats.rate_hz[like] * np.exp(rng.uniform(*np.log(cfg.rate_factor)))
     size_factor = rng.uniform(*cfg.size_factor)
+    sub_mult = rng.uniform(*cfg.sub_rate_factor) if cfg.sub_rate_factor[1] > 0 else 0.0
     shared = np.zeros(0)
     share = 0.0
     if rng.random() < cfg.sync_prob:
@@ -539,6 +544,15 @@ def draw_sources(engine: FrameEngine, tissue: np.ndarray, origin: Sequence[int],
             joins = shared[rng.random(shared.size) < share]
             onsets = np.concatenate([onsets, joins + rng.normal(0, cfg.sync_jitter_s, joins.size)])
         sizes = stats.sizes(int(like[i]), onsets.size, rng) * size_factor
+        if sub_mult > 0 and rate[i] > 0:
+            q10 = float(stats.size_q[int(like[i]), 0])
+            if np.isfinite(q10) and q10 > 0:
+                n_sub = int(rng.poisson(sub_mult * rate[i] * (seconds + lead)))
+                if n_sub > 0:
+                    sub_on = rng.uniform(-lead, seconds, n_sub)
+                    sub_sz = q10 * size_factor * np.exp(rng.uniform(*np.log(cfg.sub_size_scale), n_sub))
+                    onsets = np.concatenate([onsets, sub_on])
+                    sizes = np.concatenate([sizes, sub_sz])
         onsets, sizes = onsets[sizes > 0], sizes[sizes > 0]
         half = int(np.ceil(3 * width[i]))
         r_int, c_int = int(np.round(centre[i, 0])), int(np.round(centre[i, 1]))

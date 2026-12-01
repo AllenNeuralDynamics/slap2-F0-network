@@ -295,3 +295,34 @@ def test_extended_maps_and_parallel_pairing(tmp_path):
     item = ds[0]
     assert set(ALL_MAPS) <= set(item)
     assert all(item[k].shape == (12, 12) for k in ALL_MAPS)
+
+
+def test_mask_support_zeros_real_support_only(tmp_path):
+    """WindowConfig.mask_support with activity_mask zeros loss weight on footprint_support in real sensor
+    windows while keeping background/unfitted pixels and leaving exact GFP-injected windows at weight 1."""
+    image = code()
+    sensor = write_trial(tmp_path / "sensor" / "Path1" / "trial_001.h5", image)
+    with h5py.File(sensor, "r+") as f:
+        act_m = np.zeros((T, 20, 28), np.uint8)
+        act_m[40:46, 3:6, 3:6] = 1
+        f["mask/activity"] = act_m
+        f["mask/labeled"][10:14, 10:14] = 1  # labeled outside footprint_support
+    gfp = write_trial(tmp_path / "gfp" / "Path1" / "trial_001.h5", image, kind="gfp_injected")
+    stats = load_stats([sensor, gfp])
+    cfg_keep = WindowConfig(out_frames=2 * T, out_px=64, t_reach=0, s_reach=0, activity_mask=True, mask_support=False,
+                            real_edge_s=0.0)
+    cfg_drop = WindowConfig(out_frames=2 * T, out_px=64, t_reach=0, s_reach=0, activity_mask=True, mask_support=True,
+                            real_edge_s=0.0)
+    it_keep = WindowDataset([sensor], cfg_keep, stats, length=1, seed=0, flip="none")[0]
+    it_drop = WindowDataset([sensor], cfg_drop, stats, length=1, seed=0, flip="none")[0]
+    sup = it_drop["support"].numpy().astype(bool)
+    lab_out = it_drop["labeled"].numpy().astype(bool) & ~sup
+    inside_s = np.isfinite(it_drop["movie"].numpy())
+    assert sup.any() and lab_out.any()
+    assert it_keep["weight"].numpy()[:, sup].sum() > 0  # quiet frames on support had weight without mask_support
+    assert it_drop["weight"].numpy()[:, sup].sum() == 0  # zeroed everywhere on footprint_support
+    assert (it_drop["weight"].numpy()[inside_s & lab_out[None]] == 1).all()  # labeled outside support kept
+
+    it_gfp = WindowDataset([gfp], cfg_drop, stats, length=1, seed=0, flip="none")[0]
+    inside = np.isfinite(it_gfp["movie"].numpy())
+    assert (it_gfp["weight"].numpy()[inside] == 1).all()  # exact GFP-injected trials keep support loss
