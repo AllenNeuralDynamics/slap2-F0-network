@@ -133,6 +133,13 @@ def test_the_nearest_folder_first(tmp_path, monkeypatch):
     found, report = find_statistics([fn], [tmp_path / "f0gfp"])
     assert not report and found[str(fn)]["file"] in (str(files["orig"]), str(files["base"]))
     assert read[0] == files["small"] and len(read) == 3
+    # the trial file by a relative path, the statistics under an absolute root: compared as they lie
+    write_stats(files["small"], image)
+    monkeypatch.chdir(tmp_path)
+    rel = fn.relative_to(tmp_path)
+    read.clear()
+    found, report = find_statistics([rel], [tmp_path / "f0gfp"])
+    assert not report and found[str(rel)]["file"] == str(files["small"]) and read == [files["small"]]
     # a sensor trial, whose export and registration are different assets: every candidate of the session is as
     # near as the other, and the best is taken as before
     reg = tmp_path / "reg"

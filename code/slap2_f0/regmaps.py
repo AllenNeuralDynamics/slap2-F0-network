@@ -41,6 +41,8 @@ registered one (the ratio of the two mean images) gets it in its own units.
 
 from __future__ import annotations
 
+import functools
+import os
 import re
 from collections import defaultdict
 from pathlib import Path
@@ -59,10 +61,17 @@ MIN_PIXELS = 16
 """Pixels that the comparison of two mean images needs."""
 
 
+@functools.lru_cache(maxsize=None)
+def _real_folder(folder: str) -> tuple:
+    """The parts of a folder's real path: absolute, links followed (once per folder)."""
+    return Path(os.path.realpath(folder)).parts
+
+
 def _shared_folders(a: Path, b: Path) -> int:
-    """How many leading folders two files' paths have in common."""
+    """How many leading folders two files' real paths have in common: a trial file given by a relative path and
+    a statistics file under an absolute root (or one of them reached through a link) are compared as they lie."""
     n = 0
-    for x, y in zip(a.parts[:-1], b.parts[:-1]):
+    for x, y in zip(_real_folder(str(a.parent)), _real_folder(str(b.parent))):
         if x != y:
             break
         n += 1
