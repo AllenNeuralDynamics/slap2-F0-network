@@ -1229,7 +1229,9 @@ def train(args) -> None:
                                              map_names=map_names,
                                              groups=by_session([str(f) for f in members], members) if equal else None)
             if "virtual" in shares:
-                parts["virtual"] = virtual_set(fl, cfg, seed + 2, n, args.per_trial, flip)
+                parts["virtual"] = virtual_set(
+                    fl, cfg, seed + 2, n, args.per_trial, flip,
+                    events_cfg=ev_cfg if train else EventConfig())
             return parts
 
         keys = ITEM_KEYS + (map_names if found is not None else ())
@@ -1268,7 +1270,8 @@ def train(args) -> None:
         if kd["gfp_val"]:  # the held-out trials of the GFP recordings: exact targets
             evals["gfp"] = {"all": mk(kd["gfp_val"], args.val_windows, 80_000 + args.seed, None)}
         if "virtual" in shares:  # virtual trials of the validation sessions; every batch is one rendered trial
-            vsets = {g: virtual_set(fl, wcfg, 60_000 + args.seed, args.val_windows, max(args.batch, 1), "none")
+            vsets = {g: virtual_set(fl, wcfg, 60_000 + args.seed, args.val_windows, max(args.batch, 1), "none",
+                                    events_cfg=EventConfig())
                      for g, fl in vgroups.items()} if val_files else {}
             vsets = {g: DataLoader(ds, batch_size=args.batch, persistent_workers=False, **kw)
                      for g, ds in vsets.items() if ds is not None}
