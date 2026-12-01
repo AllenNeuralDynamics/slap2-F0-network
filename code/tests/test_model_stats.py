@@ -756,3 +756,74 @@ def test_campbell_count_and_svd_stats_and_warm_start(tmp_path):
         mu1, var1 = predict_trial(m_f32, wcfg, tr, st, torch.device("cpu"), out_frames=16, out_px=8, maps=tmaps)
         mu2, var2 = predict_trial(m_f32, wcfg, tr, st, torch.device("cpu"), out_frames=160, out_px=26, maps=tmaps)
     assert np.allclose(mu1, mu2, rtol=1e-4, atol=1e-4) and np.allclose(var1, var2, rtol=1e-4, atol=1e-4)
+
+
+def test_mask_branch_inputs_hp_mod_in_and_quiet_pool():
+    """mask_branch_inputs zeroes static maps on invalid frames before feeding branches; hp_mod_in and
+    quiet_pool_weight warm-start identically, preserve the box blind spot and window halo, and downweight
+    active surround pixels."""
+    from slap2_f0.model import quiet_pool_weights
+
+    torch.manual_seed(17)
+    x, stats = inputs(T=36, H=17, W=18)
+    x[:, 1, :6] = 0.0  # first 6 frames invalid
+    x[:, 0, :6] = 0.0
+    x_pert = x.clone()
+    x_pert[:, 2:, :6] = 9.0  # perturb static channels (mi, vf, vr) on invalid frames only
+
+    unmasked = SlabBlindSpotNet(ModelConfig(**KW, **BOX, mask_branch_inputs=False)).double().eval()
+    activate(unmasked, stats=False)
+    masked = SlabBlindSpotNet(ModelConfig(**KW, **BOX, mask_branch_inputs=True)).double().eval()
+    masked.load_state_dict(unmasked.state_dict())
+    assert (unmasked(x)[0][:, 6:] - unmasked(x_pert)[0][:, 6:]).abs().max() > 1e-4
+    assert torch.allclose(masked(x)[0][:, 6:], masked(x_pert)[0][:, 6:], atol=1e-12)
+
+    # quiet_pool_weights: 1 under photon noise (or missing maps), small on high-excess synaptic pixels
+    st_q = torch.zeros(1, N_STATS, 2, 2)
+    st_q[0, 6:8] = 1.0  # fast_rel and fast_skew_rel flags valid
+    st_q[0, 1, 0, 1] = torch.asinh(torch.tensor(3.0))
+    st_q[0, 2, 0, 1] = torch.asinh(torch.tensor(6.0))
+    st_q[0, 6, 1, 0] = 0.0  # missing fast_rel flag -> treated as 0 excess
+    st_q[0, 1, 1, 0] = 5.0
+    wq = quiet_pool_weights(st_q)
+    assert wq.shape == (1, 1, 2, 2)
+    assert abs(float(wq[0, 0, 0, 0]) - 1.0) < 1e-6 and abs(float(wq[0, 0, 1, 0]) - 1.0) < 1e-6
+    assert abs(float(wq[0, 0, 0, 1]) - 0.1) < 1e-6  # 1 / (1 + 3 + 6)
+
+    # Warm-start from box + stats_width (without hp_mod_in / quiet_pool_weight) -> with both + pool_to_arms
+    base_cfg = ModelConfig(**KW, **BOX, stats_width=8, pool_weights=2, pool_to_arms=True)
+    m_old = SlabBlindSpotNet(base_cfg).double().eval()
+    activate(m_old)
+    ext_cfg = ModelConfig(**KW, **BOX, stats_width=8, pool_weights=2, pool_to_arms=True,
+                          hp_mod_in=True, quiet_pool_weight=True)
+    m_new = SlabBlindSpotNet(ext_cfg).double().eval()
+    msg = load_compatible(m_new, m_old.state_dict(), m_old.cfg)
+    assert "fuse.0.weight" in msg and "past.inp.weight" in msg
+    a, b = m_old(x, stats=stats), m_new(x, stats=stats)
+    assert torch.allclose(a[0], b[0], atol=1e-12) and torch.allclose(a[1], b[1], atol=1e-12)
+
+    # Activate new paths and verify blind-spot exactness + gradients to hp_views.*.mod_in
+    activate(m_new)
+    xg = x.clone().requires_grad_(True)
+    sg = stats.clone().requires_grad_(True)
+    t0, r0, c0 = 18, 8, 9
+    mu, var = m_new(xg, stats=sg)
+    (mu[0, t0, r0, c0] + var[0, t0, r0, c0]).backward()
+    g = xg.grad[0, :2].abs().sum(0)
+    gap, rho = ext_cfg.gap, ext_cfg.box_radius
+    assert torch.count_nonzero(g[t0 - gap: t0 + gap + 1, r0 - rho: r0 + rho + 1, c0 - rho: c0 + rho + 1]) == 0
+    assert all(v.mod_in.layers[0].weight.grad.abs().sum() > 0 for v in m_new.hp_views)
+
+    # Window halo covers hp_mod_in with zero border dependence
+    halo_cfg = ModelConfig(**{**KW, **BOX, "pool_scales": [3], "spatial_dilations": [1, 2, 4]},
+                           stats_width=8, hp_mod_in=True, quiet_pool_weight=True, mask_branch_inputs=True)
+    R = halo_cfg.spatial_reach
+    m_halo = SlabBlindSpotNet(halo_cfg).double().eval()
+    activate(m_halo)
+    xw, sw = inputs(T=24, H=2 * R + 20, W=2 * R + 22)
+    region = (slice(8, 16), slice(R + 4, R + 12), slice(R + 6, R + 14))
+    wide = m_halo(xw, region=region, stats=sw)
+    crop = (slice(None), slice(None), slice(None), slice(4, 2 * R + 12), slice(6, 2 * R + 14))
+    inner = (region[0], slice(R, R + 8), slice(R, R + 8))
+    tight = m_halo(xw[crop], region=inner, stats=sw[crop[:2] + crop[3:]])
+    assert torch.allclose(wide[0], tight[0], atol=1e-6) and torch.allclose(wide[1], tight[1], atol=1e-6)
