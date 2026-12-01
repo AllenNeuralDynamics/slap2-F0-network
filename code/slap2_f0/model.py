@@ -249,6 +249,10 @@ class ModelConfig:
     # analytical inverse-excess surround pooling weight 1 / (1 + max(fast_rel, 0) + max(fast_skew_rel, 0)) so
     # active surround synapses are downweighted from step 0 during synchronous barrages (box + stats_width > 0)
     quiet_pool_weight: bool = False
+    # pass 3D per-frame varfac (frame, row, col) into make_inputs instead of the trial-mean 2D varfac
+    frame_varfac: bool = False
+    # pass 2 frame-level subpixel bilinear blur channels [4*fr*(1-fr), 4*fc*(1-fc)] into fusion
+    subpixel_features: bool = False
 
     def stats_input_parts(self) -> list[tuple[str, int]]:
         """Input parts of ``StatsEncoder.inp`` in channel order: ``(name, count)``."""
@@ -373,6 +377,10 @@ class ModelConfig:
     def n_edge(self) -> int:
         return N_EDGE if self.edge_features else 0
 
+    @property
+    def n_subpixel(self) -> int:
+        return 2 if self.subpixel_features else 0
+
     def fusion_inputs(self) -> list[tuple[str, int]]:
         """The first fusion layer's input channels, in order: (name, count),
         counts of 0 for parts the model does not have. ``train.load_compatible``
@@ -381,7 +389,8 @@ class ModelConfig:
         return [("past", self.width), ("future", self.width), ("window", N_FEATS),
                 ("half_planes", 4 * self.hp_width if box else 0), ("pooled", self.n_pool),
                 ("motion", self.n_motion), ("edge", self.n_edge), ("stats", self.stats_width),
-                ("pooled_weighted", self.n_pool_weighted), ("pooled_quiet", self.n_pool_quiet)]
+                ("pooled_weighted", self.n_pool_weighted), ("pooled_quiet", self.n_pool_quiet),
+                ("subpixel", self.n_subpixel)]
 
 
 def _residual(x: torch.Tensor, alpha: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
@@ -934,20 +943,22 @@ class SlabBlindSpotNet(nn.Module):
 
     def forward(self, x: torch.Tensor, scale: torch.Tensor | None = None, gain: torch.Tensor | None = None,
                 region: tuple[slice, slice, slice] | None = None, aux: bool = False,
-                stats: torch.Tensor | None = None):
+                stats: torch.Tensor | None = None, subpixel: torch.Tensor | None = None):
         """x: (B, n_inputs, T, H, W) from ``make_inputs``; stats: (B, n_stats,
         H, W) from ``make_stats``, for a model with a statistics encoder
-        (``stats_width``) and ignored by one without; scale (B,) the trial
+        (``stats_width``) and ignored by one without; subpixel: (B, T, 2)
+        frame-level subpixel blur for ``subpixel_features``; scale (B,) the trial
         scale the inputs were divided by; gain (B,) the trial's variance/mean
         ratio in counts; region (frames, rows, cols) limits the output to that
         part of the window (training needs only the loss region, and the
         pointwise layers then run only there). Returns mu and var, each (B, T',
         H', W'), in units of the trial scale, and with aux=True a dict with the
         window mean, the base and the mix."""
-        return self.head(self.parts(x, scale, gain, region, stats), aux)
+        return self.head(self.parts(x, scale, gain, region, stats, subpixel), aux)
 
     def parts(self, x: torch.Tensor, scale: torch.Tensor | None = None, gain: torch.Tensor | None = None,
-              region: tuple[slice, slice, slice] | None = None, stats: torch.Tensor | None = None) -> dict:
+              region: tuple[slice, slice, slice] | None = None, stats: torch.Tensor | None = None,
+              subpixel: torch.Tensor | None = None) -> dict:
         """Everything the pointwise fusion layers get, on the region: the past
         and future branches (hp, hf), the window statistics (wm, wv, n), the
         same-frame context (extra: half-planes, pooled and motion features),
@@ -1016,13 +1027,20 @@ class SlabBlindSpotNet(nn.Module):
             tr = None if region is None else region[0].indices(T)[:2]
             edge, gates = edge_features(xs[:, 0], xs[:, 1], xs[:, 2, 0], self.cfg.gap, self.cfg.window_reach,
                                         self.cfg.edge_near, tr)
+        sub = None
+        if self.cfg.subpixel_features:
+            sp_in = (torch.zeros((B, T, 2), dtype=x.dtype, device=x.device)
+                     if subpixel is None else subpixel.to(device=x.device, dtype=x.dtype))
+            if region is not None:
+                sp_in = sp_in[:, region[0]]
+            sub = sp_in.permute(0, 2, 1)[:, :, :, None, None]  # (B, 2, T', 1, 1)
         if region is not None:
             x = x[sel]
             wm, wv, n = (a[(slice(None),) + tuple(region)] for a in (wm, wv, n))
             if ctx is not None:
                 ctx = ctx[(slice(None), slice(None)) + tuple(region[1:])]
         return {"hp": hp, "hf": hf, "wm": wm, "wv": wv, "n": n, "extra": extra, "edge": edge, "gates": gates,
-                "x": x, "s": s, "g": g, "ctx": ctx, "pooled_w": pooled_w, "pooled_q": pooled_q}
+                "x": x, "s": s, "g": g, "ctx": ctx, "pooled_w": pooled_w, "pooled_q": pooled_q, "subpixel": sub}
 
     def head(self, p: dict, aux: bool = False):
         """mu and var (and with aux the window mean, base and mix) from ``parts``."""
@@ -1036,6 +1054,8 @@ class SlabBlindSpotNet(nn.Module):
             tail.append(p["pooled_w"])
         if p.get("pooled_q") is not None:
             tail.append(p["pooled_q"])
+        if p.get("subpixel") is not None:
+            tail.append(p["subpixel"].expand(-1, -1, hp.shape[2], hp.shape[3], hp.shape[4]))
         # in the order of ModelConfig.fusion_inputs (load_compatible matches columns by it)
         h = self.fuse(torch.cat([hp, hf, feats] + [e.to(hp.dtype) for e in extra + edge + tail], 1))
         for i, b in enumerate(self.fuse_more or ()):
@@ -1070,7 +1090,7 @@ def config_from_dict(d: dict) -> ModelConfig:
 
 def make_inputs(movie: torch.Tensor, mean_image: torch.Tensor, varfac: torch.Tensor, scale: torch.Tensor,
                 var_map: torch.Tensor | None = None, gain: torch.Tensor | None = None,
-                varfac_norm: str = "trial") -> torch.Tensor:
+                varfac_norm: str = "trial", frame_varfac: bool = False) -> torch.Tensor:
     """Network inputs from a batch of windows.
 
     movie (B, T, H, W) in counts with NaN where there is no data; mean_image,
@@ -1091,7 +1111,8 @@ def make_inputs(movie: torch.Tensor, mean_image: torch.Tensor, varfac: torch.Ten
     m = torch.where(valid, movie, torch.zeros_like(movie)) / s
     mi = torch.nan_to_num(mean_image / s.squeeze(1), nan=0.0)
     if varfac_norm == "window":
-        vf = varfac / varfac.flatten(1).median(1).values.clamp_min(1e-6).view(-1, 1, 1)
+        med = varfac.flatten(1).median(1).values.clamp_min(1e-6).view((B,) + (1,) * (varfac.ndim - 1))
+        vf = varfac / med
         vf = torch.nan_to_num(torch.log(vf.clamp_min(1e-3)), nan=0.0).clamp(-3, 3)
     elif varfac_norm == "trial":
         ok = torch.isfinite(varfac) & (varfac > 0)
@@ -1105,7 +1126,11 @@ def make_inputs(movie: torch.Tensor, mean_image: torch.Tensor, varfac: torch.Ten
         g = torch.full((B,), 10.0, device=movie.device) if gain is None else gain
         ratio = var_map / (g.view(-1, 1, 1) * mean_image.clamp_min(1e-3))
         vr = torch.nan_to_num(torch.log(ratio.clamp_min(1e-3)), nan=0.0).clamp(-3, 5)
-    return torch.stack([m, valid.float()] + [a.unsqueeze(1).expand(-1, T, -1, -1) for a in (mi, vf, vr)], 1)
+    vf4 = vf if vf.ndim == 4 else vf.unsqueeze(1).expand(-1, T, -1, -1)
+    if vf.ndim == 4 or frame_varfac:
+        vf4 = torch.where(valid, vf4, torch.zeros_like(vf4))
+    return torch.stack([m, valid.float(), mi.unsqueeze(1).expand(-1, T, -1, -1), vf4,
+                        vr.unsqueeze(1).expand(-1, T, -1, -1)], 1)
 
 
 def normalised_channels(x: torch.Tensor, gs: torch.Tensor) -> torch.Tensor:

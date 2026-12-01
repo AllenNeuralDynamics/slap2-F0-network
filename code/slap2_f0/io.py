@@ -38,13 +38,56 @@ class Patch:
     movie: np.ndarray  # (frame, row, col) float32, NaN = no data
     activity: np.ndarray  # (frame, row, col) float32
     mean_image: np.ndarray  # (row, col) float32, NaN outside the trial
-    varfac: np.ndarray  # (row, col) float32
+    varfac: np.ndarray  # (row, col) or (frame, row, col) float32
     labeled: np.ndarray  # (row, col) bool
     support: np.ndarray  # (row, col) bool
     origin: tuple[int, int, int]  # (frame, row, col) of the window's corner
     # (frame, row, col) bool, the export's mask/activity when read (TrialFile.read(activity_mask=True)); False
     # outside the trial
     activity_mask: np.ndarray | None = None
+    # (frame, 2) float32, subpixel bilinear blur [4*fr*(1-fr), 4*fc*(1-fc)] in [0, 1]; 0 on discarded/outside frames
+    subpixel: np.ndarray | None = None
+
+
+def subpixel_blur(motion_r: np.ndarray, motion_c: np.ndarray,
+                  discard: np.ndarray | None = None) -> np.ndarray:
+    """Frame-level subpixel bilinear blur ``[4*fr*(1-fr), 4*fc*(1-fc)]``:
+    ``(T, 2)`` float32 in ``[0, 1]``, 0 at integer shifts and on non-finite or
+    discarded frames, 1 at half-pixel shifts where single-voxel shot-noise
+    variance drops to 0.25x along both axes."""
+    mr = np.asarray(motion_r, np.float64).ravel()
+    mc = np.asarray(motion_c, np.float64).ravel()
+    ok = np.isfinite(mr) & np.isfinite(mc)
+    if discard is not None:
+        ok = ok & ~np.asarray(discard, bool).ravel()[: mr.size]
+    fr = np.mod(np.where(ok, mr, 0.0), 1.0)
+    fc = np.mod(np.where(ok, mc, 0.0), 1.0)
+    out = np.stack([4.0 * fr * (1.0 - fr), 4.0 * fc * (1.0 - fc)], axis=-1).astype(np.float32)
+    out[~ok] = 0.0
+    return out
+
+
+def _discard_masked_varfac(ds, discard: np.ndarray, n_max: int | None = None,
+                           chunk: int = 256) -> np.ndarray:
+    """Mean of a 3-D ``varfac`` dataset ``(frame, ...)`` over ``~discard``
+    frames in ``chunk``-frame blocks (falls back to all frames if all are
+    discarded), avoiding full-movie copies and motion-spike contamination."""
+    n = int(ds.shape[0]) if n_max is None else min(int(ds.shape[0]), int(n_max))
+    disc = np.asarray(discard, bool).ravel()[:n]
+    use_keep = (~disc).any()
+    tot = np.zeros(ds.shape[1:], np.float64)
+    cnt = np.zeros(ds.shape[1:], np.int64)
+    for t0 in range(0, n, chunk):
+        t1 = min(t0 + chunk, n)
+        keep = ~disc[t0:t1] if use_keep else np.ones(t1 - t0, bool)
+        if not keep.any():
+            continue
+        blk = np.asarray(ds[t0:t1], np.float64)[keep]
+        fin = np.isfinite(blk)
+        tot += np.where(fin, blk, 0.0).sum(0)
+        cnt += fin.sum(0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.where(cnt > 0, tot / cnt, np.nan).astype(np.float32)
 
 
 def read_mean_image(f: h5py.File, channel: int = 0) -> np.ndarray:
@@ -78,14 +121,19 @@ class TrialFile:
         self.activity_mask_tau_s = float(tau) if tau is not None and self.has_activity_mask else None
         self.discard = self._f["frame/discard"][:].astype(bool)
         self.mean_image = read_mean_image(self._f, channel).astype(np.float32)
-        vf = self._f["varfac"]
-        vf = (vf[:] if vf.ndim == 2 else np.nanmean(vf[:], axis=0)).astype(np.float32)
+        vf_ds = self._f["varfac"]
+        self.has_frame_varfac = vf_ds.ndim == 3
+        vf = vf_ds[:].astype(np.float32) if vf_ds.ndim == 2 else _discard_masked_varfac(vf_ds, self.discard)
         # relative to its median over the imaged pixels, so the network input
         # does not depend on the window (idempotent: a simulated trial saved
         # from this keeps it)
         ok = self.valid & np.isfinite(vf) & (vf > 0)
         self.varfac_ref = float(np.median(vf[ok])) if ok.any() else 1.0
         self.varfac = vf / np.float32(self.varfac_ref)
+        if "frame/motion_row" in self._f and "frame/motion_col" in self._f:
+            self.subpixel = subpixel_blur(self._f["frame/motion_row"][:], self._f["frame/motion_col"][:], self.discard)
+        else:
+            self.subpixel = np.zeros((self.n_frames, 2), np.float32)
         good = self.valid & np.isfinite(self.mean_image)
         # one scale per trial, so inputs and outputs are O(1)
         self.scale = float(np.nanmedian(self.mean_image[good])) if good.any() else 1.0
@@ -99,20 +147,23 @@ class TrialFile:
     def __exit__(self, *exc) -> None:
         self.close()
 
-    def read(self, t0: int, nt: int, r0: int, nr: int, c0: int, nc: int, activity_mask: bool = False) -> Patch:
+    def read(self, t0: int, nt: int, r0: int, nr: int, c0: int, nc: int, activity_mask: bool = False,
+             frame_varfac: bool = False) -> Patch:
         """Window starting at (t0, r0, c0) of size (nt, nr, nc); may extend past
         the trial on any side, where it is filled with NaN (movie) or 0.
-        ``activity_mask`` also reads ``mask/activity`` (KeyError without it)."""
+        ``activity_mask`` also reads ``mask/activity`` (KeyError without it);
+        ``frame_varfac`` returns ``varfac`` as ``(nt, nr, nc)``."""
         if activity_mask and not self.has_activity_mask:
             raise KeyError(f"{self.path}: no mask/activity (export with giant export-f0 --activity-mask)")
         movie = np.full((nt, nr, nc), np.nan, np.float32)
         activity = np.zeros((nt, nr, nc), np.float32)
         am = np.zeros((nt, nr, nc), bool) if activity_mask else None
+        sub = np.zeros((nt, 2), np.float32)
         ts, te = max(t0, 0), min(t0 + nt, self.n_frames)
         rs, re = max(r0, 0), min(r0 + nr, self.n_rows)
         cs, ce = max(c0, 0), min(c0 + nc, self.n_cols)
         mean = np.full((nr, nc), np.nan, np.float32)
-        vf = np.zeros((nr, nc), np.float32)
+        vf = np.zeros((nt, nr, nc) if frame_varfac else (nr, nc), np.float32)
         lab = np.zeros((nr, nc), bool)
         sup = np.zeros((nr, nc), bool)
         if ts < te and rs < re and cs < ce:
@@ -123,13 +174,26 @@ class TrialFile:
             if am is not None:
                 am[dt, dr, dc] = self._f["mask/activity"][ts:te, rs:re, cs:ce] > 0
             valid = self.valid[rs:re, cs:ce]
+            disc_t = self.discard[ts:te]
             movie[dt, dr, dc][:, ~valid] = np.nan
-            movie[dt, dr, dc][self.discard[ts:te]] = np.nan
+            movie[dt, dr, dc][disc_t] = np.nan
             mean[dr, dc] = np.where(valid, self.mean_image[rs:re, cs:ce], np.nan)
-            vf[dr, dc] = np.nan_to_num(self.varfac[rs:re, cs:ce])
+            sub[dt] = self.subpixel[ts:te]
+            if frame_varfac:
+                if self.has_frame_varfac:
+                    v3 = self._f["varfac"][ts:te, rs:re, cs:ce].astype(np.float32) / np.float32(self.varfac_ref)
+                    v3 = np.nan_to_num(v3, nan=0.0, posinf=0.0, neginf=0.0)
+                    v3[:, ~valid] = 0.0
+                    v3[disc_t] = 0.0
+                    vf[dt, dr, dc] = v3
+                else:
+                    v2 = np.where(valid, np.nan_to_num(self.varfac[rs:re, cs:ce]), 0.0)
+                    vf[dt, dr, dc] = np.where(disc_t[:, None, None], 0.0, v2[None])
+            else:
+                vf[dr, dc] = np.nan_to_num(self.varfac[rs:re, cs:ce])
             lab[dr, dc] = self.labeled[rs:re, cs:ce] & valid
             sup[dr, dc] = self.support[rs:re, cs:ce] & valid
-        return Patch(movie, activity, mean, vf, lab, sup, (t0, r0, c0), am)
+        return Patch(movie, activity, mean, vf, lab, sup, (t0, r0, c0), am, sub)
 
 
 def _scalar(v):

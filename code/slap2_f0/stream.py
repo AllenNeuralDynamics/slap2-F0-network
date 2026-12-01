@@ -587,15 +587,28 @@ class StreamPredictor:
             out[a - f0:b - f0, ra - r0:rb - r0, ca - c0:cb - c0] = movie[a:b, ra:rb, ca:cb]
         return out
 
-    def _x(self, movie_np, maps, rect_rc, pad, scale, gain):
+    def _vf_rect(self, fvf, f0, f1, r0, r1, c0, c1):
+        """fvf[f0:f1, r0:r1, c0:c1] with 0.0 outside the trial."""
+        T, R, C = fvf.shape
+        out = np.zeros((f1 - f0, r1 - r0, c1 - c0), np.float32)
+        a, b = max(f0, 0), min(f1, T)
+        ra, rb, ca, cb = max(r0, 0), min(r1, R), max(c0, 0), min(c1, C)
+        if a < b and ra < rb and ca < cb:
+            out[a - f0:b - f0, ra - r0:rb - r0, ca - c0:cb - c0] = fvf[a:b, ra:rb, ca:cb]
+        return out
+
+    def _x(self, movie_np, maps, rect_rc, pad, scale, gain, f0=None, f1=None):
         """make_inputs of a movie block (L, H, W) over rows/cols rect_rc."""
         r0, r1, c0, c1 = rect_rc
         mean_p, vf_p, var_p, _ = maps
         dev = self.device
         sl = (slice(r0 + pad, r1 + pad), slice(c0 + pad, c1 + pad))
         t = lambda a: torch.from_numpy(np.ascontiguousarray(a)).to(dev)[None]  # noqa: E731
-        return make_inputs(t(movie_np), t(mean_p[sl]), t(vf_p[sl]), scale, t(var_p[sl]), gain,
-                           varfac_norm=self.cfg.varfac_norm)
+        vf_t = (t(self._vf_rect(self._fvf, f0, f1, r0, r1, c0, c1))
+                if self._fvf is not None and f0 is not None and f1 is not None else t(vf_p[sl]))
+        return make_inputs(t(movie_np), t(mean_p[sl]), vf_t, scale, t(var_p[sl]), gain,
+                           varfac_norm=self.cfg.varfac_norm,
+                           frame_varfac=bool(getattr(self.cfg, "frame_varfac", False)))
 
     # ----------------------------------------------------------- predict
     @torch.no_grad()
@@ -625,6 +638,17 @@ class StreamPredictor:
         elif movie.dtype != np.float32:
             movie = movie.astype(np.float32)
         T, R, C = movie.shape
+        sub_np = getattr(tr, "subpixel", None)
+        if sub_np is None:
+            sub_np = np.zeros((T, 2), np.float32)
+        self._sub_t = torch.from_numpy(np.ascontiguousarray(sub_np.T, dtype=np.float32)).to(dev)  # (2, T)
+        self._fvf = None
+        if getattr(cfg, "frame_varfac", False) and getattr(tr, "has_frame_varfac", False):
+            fvf = np.array(tr._f["varfac"][:], np.float32) / np.float32(tr.varfac_ref)
+            fvf = np.nan_to_num(fvf, nan=0.0, posinf=0.0, neginf=0.0)
+            fvf[:, ~self._valid] = 0.0
+            fvf[self._discard] = 0.0
+            self._fvf = fvf
         sR, op = w.s_reach, w.out_px
         index = np.full((R, C), -1, np.int64)
         index[rows, cols] = np.arange(len(rows))
@@ -718,9 +742,11 @@ class StreamPredictor:
         Bs = max(64, int(Bs * self._shrink))  # halved on each retry
         tim["stats_block"] = Bs
         # the rectangle's movie on the GPU once when it fits; inputs are then sliced there
-        rmov = None
+        rmov = rvf = None
         if dev.type == "cuda" and (T + 2 * tR) * rect.area * 4 < 0.15 * torch.cuda.mem_get_info()[0]:
             rmov = tt(self._movie_rect(movie, -tR, T + tR, *rc))
+            if self._fvf is not None:
+                rvf = tt(self._vf_rect(self._fvf, -tR, T + tR, *rc))
         rsl = (slice(rect.r0 + pad, rect.r1 + pad), slice(rect.c0 + pad, rect.c1 + pad))
         rmaps = [tt(q[rsl]) for q in (mean_p, vf_p, var_p)]
 
@@ -730,13 +756,17 @@ class StreamPredictor:
             mp = rmaps
             if rmov is not None:
                 mv_ = rmov[f0 + tR:f1 + tR]
+                vf_ = rvf[f0 + tR:f1 + tR] if rvf is not None else mp[1]
                 if win is not None:
                     a0, a1, b0, b1 = win[0] - rect.r0, win[1] - rect.r0, win[2] - rect.c0, win[3] - rect.c0
-                    mv_, mp = mv_[:, a0:a1, b0:b1], [q[a0:a1, b0:b1] for q in rmaps]
-                return make_inputs(mv_[None], mp[0][None], mp[1][None], scale, mp[2][None], gain,
-                                   varfac_norm=cfg.varfac_norm)
+                    mv_ = mv_[:, a0:a1, b0:b1]
+                    mp = [q[a0:a1, b0:b1] for q in rmaps]
+                    vf_ = vf_[:, a0:a1, b0:b1] if rvf is not None else mp[1]
+                return make_inputs(mv_[None], mp[0][None], vf_[None], scale, mp[2][None], gain,
+                                   varfac_norm=cfg.varfac_norm,
+                                   frame_varfac=bool(getattr(cfg, "frame_varfac", False)))
             w_ = win or rc
-            return self._x(self._movie_rect(movie, f0, f1, *w_), maps, w_, pad, scale, gain)
+            return self._x(self._movie_rect(movie, f0, f1, *w_), maps, w_, pad, scale, gain, f0=f0, f1=f1)
 
         # 0. per-pixel temporal statistics over the whole trial (window stats, edge features)
         t0 = time.time()
@@ -945,14 +975,24 @@ class StreamPredictor:
                     tail.append(ctx_px[:, None, k0:k1].expand(-1, n, -1))
                 if tpf_p is not None:
                     tail.append(tpf_p[:, :, k0:k1])
+                if cfg.subpixel_features:
+                    tail.append(self._sub_t[:, out_t:t1, None].expand(-1, -1, k1 - k0))
                 fgb_k = (None if fuse_gb is None
                          else [(g_i[:, k0:k1], b_i[:, k0:k1]) for g_i, b_i in fuse_gb])
+                if getattr(cfg, "frame_varfac", False):
+                    mv_f = movie[out_t:t1, rr[k0:k1], cc[k0:k1]]
+                    vf_f = (tt(self._fvf[out_t:t1, rr[k0:k1], cc[k0:k1]])[None, :, :, None]
+                            if self._fvf is not None else vf[:, k0:k1])
+                    x_piece = make_inputs(tt(mv_f)[None, :, :, None], mi[:, k0:k1], vf_f, scale, vm[:, k0:k1], gain,
+                                          varfac_norm=cfg.varfac_norm, frame_varfac=True)
+                else:
+                    x_piece = xpx[:, :, :, k0:k1].expand(-1, -1, n, -1, -1)
                 with self._autocast():
                     mu, var = self._head_cl(
                         hp_c[:, :, k0:k1], hf_p[:, :, k0:k1], [e[:, :, k0:k1] for e in extra],
                         None if est_p is None else est_p[:, :, k0:k1],
                         None if gst_p is None else gst_p[:, :, k0:k1],
-                        [w[:, k0:k1] for w in ws_p], xpx[:, :, :, k0:k1].expand(-1, -1, n, -1, -1),
+                        [w[:, k0:k1] for w in ws_p], x_piece,
                         scale.float(), gain.float(), tail=tail, fuse_gb=fgb_k)
                 mus.append(mu.float().cpu().numpy())
                 vars_.append(var.float().cpu().numpy())
@@ -1027,7 +1067,7 @@ class StreamPredictor:
             lo = max(hi - L, shift)
             ti = time.time()
             xm = self._movie_rect(movie, lo, hi, *rc)
-            x = self._branch_in(self._x(xm, maps, rc, pad, scale, gain), gs_val, r_wk_all, arms=True)
+            x = self._branch_in(self._x(xm, maps, rc, pad, scale, gain, f0=lo, f1=hi), gs_val, r_wk_all, arms=True)
             tim["inputs"] += time.time() - ti
             with self._autocast():
                 g = self._branch(fut, x, pr, pc, flip=True)  # (C, frames lo..hi-1, N)
@@ -1054,7 +1094,8 @@ class StreamPredictor:
                 fe = min(f_in + L, t1 - shift)
                 ti = time.time()
                 xm = self._movie_rect(movie, f_in, fe, *rc)
-                x = self._branch_in(self._x(xm, maps, rc, pad, scale, gain), gs_val, r_wk_all, arms=True)
+                x = self._branch_in(self._x(xm, maps, rc, pad, scale, gain, f0=f_in, f1=fe), gs_val, r_wk_all,
+                                    arms=True)
                 tim["inputs"] += time.time() - ti
                 with self._autocast():
                     g = self._branch(past, x, pr, pc)
@@ -1113,7 +1154,7 @@ class StreamPredictor:
         if cfg.box:
             R = max(cfg.hp_temporal_reach, 4)  # the half-planes' reach; the pooled features need t-3..t+4
             xm = self._movie_rect(movie, t0 - R, t1 + R, *rc)
-            x = self._x(xm, maps, rc, pad, scale, gain)  # (1, 5, n + 2R, H, W)
+            x = self._x(xm, maps, rc, pad, scale, gain, f0=t0 - R, f1=t1 + R)  # (1, 5, n + 2R, H, W)
             xb = self._branch_in(x, gain.float() / scale.float(), arms=False)
             with self._autocast():
                 if self.cl:
@@ -1169,16 +1210,23 @@ class StreamPredictor:
         mv = np.full((b - a, N), np.nan, np.float32)
         aa, bb = max(a, 0), min(b, T)
         mv[aa - a:bb - a] = movie[aa:bb, rr, cc]  # (masked: NaN on discarded frames)
+        fvf_span = None
+        if self._fvf is not None:
+            fvf_span = np.zeros((b - a, N), np.float32)
+            fvf_span[aa - a:bb - a] = self._fvf[aa:bb, rr, cc]
         mean_p, vf_p, var_p, _ = maps
         t = lambda q: torch.from_numpy(np.ascontiguousarray(q)).to(dev)  # noqa: E731
         mi, vf, vm = (t(q[rr + pad, cc + pad])[None, :, None] for q in (mean_p, vf_p, var_p))
         ctx_px = None if r_ctx is None else r_ctx[:, :, prt, pct][..., None]  # (1, sw, N, 1)
+        sub_chunk = self._sub_t[None, :, t0:t1, None, None] if cfg.subpixel_features else None
         mus, vars_ = [], []
         B = max(1, self.pixel_block)
         for k0 in range(0, N, B):
             k1 = min(k0 + B, N)
-            x = make_inputs(t(mv[:, k0:k1])[None, :, :, None], mi[:, k0:k1], vf[:, k0:k1], scale, vm[:, k0:k1], gain,
-                            varfac_norm=cfg.varfac_norm)  # (1, 5, b - a, n_px, 1)
+            vf_k = t(fvf_span[:, k0:k1])[None, :, :, None] if fvf_span is not None else vf[:, k0:k1]
+            x = make_inputs(t(mv[:, k0:k1])[None, :, :, None], mi[:, k0:k1], vf_k, scale, vm[:, k0:k1], gain,
+                            varfac_norm=cfg.varfac_norm,
+                            frame_varfac=bool(getattr(cfg, "frame_varfac", False)))  # (1, 5, b - a, n_px, 1)
             wm, wv, nn_ = blind_window_stats(x[:, 0], x[:, 1], cfg.gap, cfg.window_reach)
             core = slice(span, span + n)
             edge = gates = None
@@ -1191,7 +1239,8 @@ class StreamPredictor:
                  "x": x[:, :, core], "s": scale.float(), "g": gain.float(),
                  "ctx": None if ctx_px is None else ctx_px[:, :, k0:k1],
                  "pooled_w": None if pw is None else pw[:, :, :, k0:k1].to(hp.dtype),
-                 "pooled_q": None if pq is None else pq[:, :, :, k0:k1].to(hp.dtype)}
+                 "pooled_q": None if pq is None else pq[:, :, :, k0:k1].to(hp.dtype),
+                 "subpixel": None if sub_chunk is None else sub_chunk.to(hp.dtype)}
             if extra:
                 p["extra"] = [e.to(extra[0].dtype) for e in p["extra"]]
             with self._autocast():

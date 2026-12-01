@@ -57,11 +57,11 @@ import torch
 from torch.utils.data import Dataset
 
 from .data import SessionShares, WindowConfig, _dilate_time
-from .io import _path_id, _scalar
+from .io import _path_id, _scalar, subpixel_blur
 from .rawsim import FrameEngine, PhotonModel, read_layout
 from .regmaps import SESSION, STATS_NAME
-from .trialmaps import (GEOMETRY, MAPS, SVD_MAPS, gain_curves, read_maps, read_svd_geometry,
-                        svd_geometry_from_engine, trial_maps)
+from .trialmaps import (GEOMETRY, MAPS, SVD_MAPS, gain_curves, gains_at, read_maps, read_svd_geometry,
+                        shared_modes_from_bins, svd_geometry_from_engine, trial_maps)
 from .virtual import (EventConfig, EventStats, SceneConfig, draw_scene, draw_sources, labeled_pixels, labeled_threshold,
                       render, tissue_rate)
 
@@ -316,6 +316,31 @@ class VirtualTemplate:
     name: str = ""
     n_frames: int = field(default=0)
     svd_geometry: dict = field(default_factory=dict)
+    varfac_ref: float = 1.0
+    frame_varfac_ref: float = 0.0
+
+    def ensure_frame_varfac_ref(self, row_strip: int = 64) -> float:
+        """Median over ``valid`` of the retained-frame mean reciprocal summed
+        weight ``1 / D_t`` (computed once in bounded row strips and cached)."""
+        if self.frame_varfac_ref > 0:
+            return self.frame_varfac_ref
+        h, w = self.mean.shape
+        vf_mean = np.full((h, w), np.nan, dtype=np.float32)
+        for r0 in range(0, h, row_strip):
+            r1 = min(h, r0 + row_strip)
+            if not self.valid[r0:r1].any():
+                continue
+            se = FrameEngine(self.layout, (r0, r1, 0, w), upstream=self.model.reach)
+            if se.slots.size == 0 or not se.moved.any():
+                continue
+            v3 = se.register_varfac()
+            pos = v3 > 0
+            cnt = pos.sum(0)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                vf_mean[r0:r1] = np.where(cnt > 0, v3.sum(0, dtype=np.float64) / np.maximum(cnt, 1), np.nan)
+        ok = self.valid & np.isfinite(vf_mean) & (vf_mean > 0)
+        self.frame_varfac_ref = float(np.median(vf_mean[ok])) if ok.any() else 1.0
+        return self.frame_varfac_ref
 
     @classmethod
     def load(cls, layout_file, stats_file, channel: int = 0, events: Optional[EventStats] = None,
@@ -346,11 +371,12 @@ class VirtualTemplate:
                    labeled=labeled_pixels(np.where(valid, mean, np.nan), threshold=limit), geometry=geometry,
                    varfac=(geometry["var_q"] / ref).astype(np.float32), scale=float(np.median(mean[valid])), gain=gain,
                    frame_hz=float(at.get("align_hz", 80.0)), line_period_s=float(at["line_period_s"]), events=events,
-                   name=Path(str(layout_file)).name, n_frames=n_frames, svd_geometry=svd_geo)
+                   name=Path(str(layout_file)).name, n_frames=n_frames, svd_geometry=svd_geo, varfac_ref=ref)
 
 
 def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, events: EventConfig,
-                  rng: np.random.Generator, map_names: Sequence[str] = MAPS) -> dict:
+                  rng: np.random.Generator, map_names: Sequence[str] = MAPS,
+                  frame_varfac: bool = False) -> dict:
     """One virtual trial at the pixels of ``box`` (rows ``r0:r1`` and columns
     ``c0:c1`` of the registered grid; it may reach beyond the grid).
 
@@ -373,13 +399,16 @@ def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, e
     inner = (max(box[0], 0), min(box[1], shape[0]), max(box[2], 0), min(box[3], shape[1]))
     size = (box[1] - box[0], box[3] - box[2])
     out = {"sources": 0, "labeled": _crop(tp.labeled, box, False), "valid": _crop(tp.valid, box, False),
-           "varfac": _crop(tp.varfac, box), "support": np.zeros(size, dtype=bool)}
+           "varfac": _crop(tp.varfac, box), "support": np.zeros(size, dtype=bool),
+           "subpixel": np.zeros((tp.n_frames, 2), dtype=np.float32)}
     map_tuple = tuple(map_names)
 
     def nothing():
         """The result of a box without data."""
         blank = np.full((tp.n_frames,) + size, np.nan, dtype=np.float32)
         out.update({k: blank.copy() for k in ("movie", "quiet", "truth", "activity")})
+        if frame_varfac:
+            out["frame_varfac"] = np.zeros((tp.n_frames,) + size, dtype=np.float32)
         out["maps"] = {k: np.full(size, np.nan) for k in map_tuple + ("mean", "var")}
         out["mean_act"] = np.full(size, np.nan)
         return out
@@ -414,45 +443,67 @@ def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, e
             support[rows[ok], cols[ok]] = True
         out["support"] = _crop(support, box, False)
         out["sources"] = len(sources)
+    out["subpixel"] = subpixel_blur(eng.motion[:, 0], eng.motion[:, 1], ~eng.moved)
     got = render(eng, tp.model, made["images"], origin, made["courses"], sources, made["residual"], rng,
-                 keep_samples=True)
+                 keep_samples=True, sub_box=inner, return_movie_sums=svd_needed)
     # as in an exported trial (mask/valid), a pixel without data in most of the frames shows none at all
-    hidden = ~_crop(tp.valid, render_box, False)
-    if hidden.any():
+    hidden_inner = ~_crop(tp.valid, inner, False)
+    if hidden_inner.any():
         for k in ("movie", "quiet", "truth", "activity"):
-            got[k][:, hidden] = np.nan
-    geometry = {k: _crop(v, render_box) for k, v in tp.geometry.items()}
-    svd_geo = None
+            got[k][:, hidden_inner] = np.nan
+    if frame_varfac:
+        ref_fvf = tp.ensure_frame_varfac_ref()
+        fvf_in = eng.register_varfac(sub_box=inner) / np.float32(max(ref_fvf, 1e-6))
+        if hidden_inner.any():
+            fvf_in[:, hidden_inner] = 0.0
+        fvf_in[~np.isfinite(got["movie"])] = 0.0
+    curves = gain_curves(got.pop("samples"), eng.photon_next)
+    non_svd = tuple(k for k in map_tuple if k not in SVD_MAPS)
+    crop_geometry = {k: _crop(v, inner) for k, v in tp.geometry.items()}
+    maps = trial_maps(got["movie"], crop_geometry, curves, None, names=non_svd)
     if svd_needed:
-        if tp.svd_geometry:
-            svd_geo = {k: (_crop(v, render_box) if isinstance(v, np.ndarray) else v)
-                       for k, v in tp.svd_geometry.items()}
-        else:
-            svd_geo = svd_geometry_from_engine(eng, np.isfinite(got["movie"]))
-    maps = trial_maps(got["movie"], geometry, gain_curves(got["samples"], eng.photon_next), svd_geo,
-                      names=map_tuple)
+        movie_sums = got.pop("movie_sums")
+        hidden_full = ~_crop(tp.valid, render_box, False)
+        mu_full, bins_full, cnt_full = eng.register_8bins(movie_sums, hidden_full)
+        del movie_sums
+        if not tp.svd_geometry:
+            tp.svd_geometry = svd_geometry_from_engine(eng, tp.valid)
+        svd_geo = {k: (_crop(v, render_box) if isinstance(v, np.ndarray) else v)
+                   for k, v in tp.svd_geometry.items()}
+        g_full = gains_at(curves, np.nan_to_num(mu_full))
+        full_geo = {k: _crop(v, render_box) for k in ("var_q", "var_qa") for v in (tp.geometry[k],)}
+        svd_maps = shared_modes_from_bins(bins_full, cnt_full, mu_full, g_full, full_geo, svd_geo)
+        del mu_full, bins_full, cnt_full
+        sl2 = (slice(inner[0] - render_box[0], inner[1] - render_box[0]),
+               slice(inner[2] - render_box[2], inner[3] - render_box[2]))
+        for k in SVD_MAPS:
+            if k in map_tuple:
+                maps[k] = svd_maps[k][sl2].copy()
+        del svd_maps
     has = np.isfinite(got["movie"])  # the mean of the activity over the frames with data, once per trial
     count = has.sum(0)
     mean_act = np.where(has, got["activity"], 0).sum(0, dtype=np.float64) / np.maximum(count, 1)
     maps["mean_act"] = np.where(count > 0, mean_act, np.nan)
     keys = map_tuple + ("mean", "var", "mean_act")
-    src_sl = (slice(None), slice(inner[0] - render_box[0], inner[1] - render_box[0]),
-              slice(inner[2] - render_box[2], inner[3] - render_box[2]))
-    need_copy = tuple(render_box) != tuple(inner)
-    if tuple(inner) == tuple(int(v) for v in box):  # the box lies inside the grid: slice from render_box
-        out.update({k: (got[k][src_sl].copy() if need_copy else got[k][src_sl])
-                    for k in ("movie", "quiet", "truth", "activity")})
-        out["maps"] = {k: (maps[k][src_sl[1:]].copy() if need_copy else maps[k][src_sl[1:]]) for k in keys}
+    if tuple(inner) == tuple(int(v) for v in box):  # the box lies inside the grid: got and maps are on inner
+        out.update({k: got[k] for k in ("movie", "quiet", "truth", "activity")})
+        if frame_varfac:
+            out["frame_varfac"] = fvf_in
+        out["maps"] = {k: maps[k] for k in keys}
     else:
         place = (slice(None), slice(inner[0] - box[0], inner[1] - box[0]), slice(inner[2] - box[2], inner[3] - box[2]))
         for k in ("movie", "quiet", "truth", "activity"):
             full = np.full((tp.n_frames,) + size, np.nan, dtype=np.float32)
-            full[place] = got[k][src_sl]
+            full[place] = got[k]
             out[k] = full
+        if frame_varfac:
+            full_vf = np.zeros((tp.n_frames,) + size, dtype=np.float32)
+            full_vf[place] = fvf_in
+            out["frame_varfac"] = full_vf
         out["maps"] = {}
         for k in keys:
             full = np.full(size, np.nan)
-            full[place[1:]] = maps[k][src_sl[1:]]
+            full[place[1:]] = maps[k]
             out["maps"][k] = full
     out["mean_act"] = out["maps"].pop("mean_act")
     return out
@@ -541,7 +592,8 @@ class VirtualWindowDataset(Dataset):
         rows, cols = np.nonzero(tp.valid)  # centred on a valid pixel, where the data are
         k = int(rng.integers(rows.size))
         r0, c0 = int(rows[k]) - ns // 2, int(cols[k]) - ns // 2
-        trial = virtual_trial(tp, (r0, r0 + ns, c0, c0 + ns), self.scene, self.events, rng, map_names=self.map_names)
+        trial = virtual_trial(tp, (r0, r0 + ns, c0, c0 + ns), self.scene, self.events, rng, map_names=self.map_names,
+                              frame_varfac=c.frame_varfac)
         self._last = (group, (tp, trial))
         return self._last[1]
 
@@ -570,6 +622,14 @@ class VirtualWindowDataset(Dataset):
                 if ts < te:
                     a[ts - t0:te - t0] = trial[k][ts:te]
                 cut[k] = a
+            if c.frame_varfac:
+                vf_cut = np.zeros((nt,) + trial["movie"].shape[1:], dtype=np.float32)
+                if ts < te:
+                    vf_cut[ts - t0:te - t0] = trial["frame_varfac"][ts:te]
+                cut["frame_varfac"] = vf_cut
+            subpixel = np.zeros((nt, 2), dtype=np.float32)
+            if ts < te:
+                subpixel[ts - t0:te - t0] = trial["subpixel"][ts:te]
             weight = np.isfinite(cut["movie"]).astype(np.float32)
             if c.sim_event_weight != 1:  # before the cut is accepted: events may leave it without loss
                 ev = _dilate_time(np.nan_to_num(cut["activity"]) > 0.5 * sd[None], c.event_margin)
@@ -577,8 +637,10 @@ class VirtualWindowDataset(Dataset):
             if weight[sl].mean() >= c.min_valid_fraction:
                 break
         mean_act = np.where(np.isfinite(mean_image), trial["mean_act"], np.nan)
-        planes = {"mean_image": mean_image, "var_map": maps["var"], "varfac": trial["varfac"], "mean_act": mean_act,
+        planes = {"mean_image": mean_image, "var_map": maps["var"], "mean_act": mean_act,
                   "support": trial["support"], "labeled": trial["labeled"] & trial["valid"]}
+        if not c.frame_varfac:
+            planes["varfac"] = trial["varfac"]
         planes.update({k: maps[k] for k in self.map_names})
         if self.flip != "none":
             axes = [ax for ax in ((1, 2) if self.flip == "both" else (1,)) if rng.random() < 0.5]
@@ -588,8 +650,10 @@ class VirtualWindowDataset(Dataset):
                 planes = {k: np.ascontiguousarray(np.flip(v, [ax - 1 for ax in axes])) for k, v in planes.items()}
         s = np.float32(tp.scale)
         target, noisy = cut["truth"], cut["quiet"]
+        vf_out = cut["frame_varfac"] if c.frame_varfac else planes.pop("varfac")
         item = {
             "movie": torch.from_numpy(cut["movie"]),
+            "varfac": torch.from_numpy(np.asarray(vf_out, dtype=np.float32)),
             "scale": torch.tensor(s),
             "gain": torch.tensor(np.float32(tp.gain)),
             "target": torch.from_numpy(np.nan_to_num(target / s).astype(np.float32)),
@@ -598,6 +662,8 @@ class VirtualWindowDataset(Dataset):
             "support": torch.from_numpy(planes["support"].astype(np.uint8)),
             "labeled": torch.from_numpy(planes["labeled"].astype(np.uint8)),
         }
-        for k in ("mean_image", "var_map", "varfac", "mean_act") + self.map_names:
+        if c.subpixel_features:
+            item["subpixel"] = torch.from_numpy(subpixel)
+        for k in ("mean_image", "var_map", "mean_act") + self.map_names:
             item[k] = torch.from_numpy(np.asarray(planes[k], dtype=np.float32))
         return item

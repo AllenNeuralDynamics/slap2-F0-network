@@ -220,14 +220,20 @@ def read_svd_geometry(path: Union[str, Path], channel: int = 0) -> dict:
 _CORNERS = ((0, 0), (0, 1), (1, 0), (1, 1))
 
 
-def svd_geometry_from_engine(eng, valid_mask: np.ndarray) -> dict:
+def svd_geometry_from_engine(eng, valid_mask: np.ndarray, chunk_bins: int = 8) -> dict:
     """Exact 8-frame own (``v8_q = v8 / n8``) and pair
     (``v8_qa = (v8q + r * v8l) / n8``) variance terms, ``spatial_factor`` and
-    ``pair_bin_factor`` of a ``rawsim.FrameEngine`` and its movie's
-    ``valid_mask`` ``(frames, rows, cols)`` bool, matching GIAnT-Python's
-    ``registration/stats/geometry.py``, ``accumulate.py`` and ``maps.py``."""
+    ``pair_bin_factor`` of a ``rawsim.FrameEngine`` and either a 3-D
+    ``(frames, rows, cols)`` or 2-D ``(rows, cols)`` bool ``valid_mask``,
+    matching GIAnT-Python's ``registration/stats/geometry.py``,
+    ``accumulate.py`` and ``maps.py`` without allocating a full-FOV movie."""
     valid_mask = np.asarray(valid_mask, dtype=bool)
-    n_t, h, w = valid_mask.shape
+    mask_2d = valid_mask.ndim == 2
+    if mask_2d:
+        n_t = int(eng.shape[0])
+        h, w = valid_mask.shape
+    else:
+        n_t, h, w = valid_mask.shape
     n_bins = n_t // SVD_BIN
     if n_bins == 0 or eng.slots.size == 0:
         return {}
@@ -257,14 +263,14 @@ def svd_geometry_from_engine(eng, valid_mask: np.ndarray) -> dict:
     n_raw = eng._pixel_flat.size
     raw_w = eng.raw_shape[1]
     raw_r, raw_c = divmod(eng._pixel_flat, raw_w)
-    f2 = np.zeros((n_raw, n_t), dtype=np.float64)
+    f2 = np.zeros((n_raw, n_t), dtype=np.float32)
     fq: dict = {}
     k_max = eng._weight.shape[2]
     t_used = n_bins * SVD_BIN
     lag_ts = {lag: np.flatnonzero((np.arange(t_used - lag) // SVD_BIN)
                                   == ((np.arange(t_used - lag) + lag) // SVD_BIN))
               for lag in range(1, min(SVD_BIN, t_used))}
-    fl = {lag: np.zeros((n_raw, ts.size), dtype=np.float64) for lag, ts in lag_ts.items() if ts.size}
+    fl = {lag: np.zeros((n_raw, ts.size), dtype=np.float32) for lag, ts in lag_ts.items() if ts.size}
 
     for a, (s0_i, s1_i) in enumerate(zip(eng._runs[:-1], eng._runs[1:])):
         cmin = eng._cycle[a, :, 0]
@@ -276,7 +282,7 @@ def svd_geometry_from_engine(eng, valid_mask: np.ndarray) -> dict:
             if not at.any():
                 continue
             w_sub = weight.astype(np.float64)
-            w2 = (w_sub ** 2).sum(1)
+            w2 = (w_sub ** 2).sum(1).astype(np.float32)
             if frames is None:
                 np.add.at(f2, dest[at], w2[None, :])
             else:
@@ -291,7 +297,7 @@ def svd_geometry_from_engine(eng, valid_mask: np.ndarray) -> dict:
                         key = (int(dd[idx_d, 0]), int(dd[idx_d, 1]))
                         arr = fq.get(key)
                         if arr is None:
-                            arr = fq[key] = np.zeros((n_raw, n_t), dtype=np.float64)
+                            arr = fq[key] = np.zeros((n_raw, n_t), dtype=np.float32)
                         if frames is None:
                             arr[d1[idx_d]] += w2
                         else:
@@ -306,10 +312,10 @@ def svd_geometry_from_engine(eng, valid_mask: np.ndarray) -> dict:
                     kk = np.arange(k_max)[None, :] - shift[:, None]
                     wb = np.where((kk >= 0) & (kk < k_max),
                                   np.take_along_axis(w_full[ts + lag], np.clip(kk, 0, k_max - 1), 1), 0.0)
-                    wl = (w_full[ts] * wb).sum(1)
+                    wl = (w_full[ts] * wb).sum(1).astype(np.float32)
                     np.add.at(arr_l, dest[at], wl[None, :])
 
-    vidx = np.flatnonzero(valid_mask.any(0).ravel())
+    vidx = np.flatnonzero((valid_mask if mask_2d else valid_mask.any(0)).ravel())
     if vidx.size == 0:
         nan_m = np.full((h, w), np.nan)
         return {"v8_q": nan_m, "v8_qa": nan_m.copy(), "spatial_factor": kappa, "pair_bin_factor": lam}
@@ -346,19 +352,19 @@ def svd_geometry_from_engine(eng, valid_mask: np.ndarray) -> dict:
             mp[ts] = np.arange(ts.size)
             lag_pos[lag] = mp
 
-    chunk_bins = 32
+    chunk_bins = max(1, int(chunk_bins))
     for b0 in range(0, n_bins, chunk_bins):
         b1 = min(b0 + chunk_bins, n_bins)
         nb_c = b1 - b0
         f0, f1 = b0 * SVD_BIN, b1 * SVD_BIN
         clen = f1 - f0
-        k_idx = np.full((4, clen, n_px), -1, dtype=np.int64)
-        alpha = np.zeros((4, clen, n_px), dtype=np.float64)
+        k_idx = np.full((4, clen, n_px), -1, dtype=np.int32)
+        alpha = np.zeros((4, clen, n_px), dtype=np.float32)
         for tl in range(clen):
             tf = f0 + tl
             if tf not in group_of:
                 continue
-            ok_px = valid_mask[tf, vr, vc]
+            ok_px = np.ones(n_px, dtype=bool) if mask_2d else valid_mask[tf, vr, vc]
             if not ok_px.any():
                 continue
             lo_r, lo_c, step_r, step_c = group_of[tf]
@@ -403,7 +409,7 @@ def svd_geometry_from_engine(eng, valid_mask: np.ndarray) -> dict:
         s0_acc += a2_own.sum(0)
         sq_acc += qa2.sum(0)
 
-        ok_b = valid_mask[f0:f1, vr, vc].reshape(nb_c, SVD_BIN, n_px)
+        ok_b = (k_idx[0] >= 0).reshape(nb_c, SVD_BIN, n_px) if mask_2d else valid_mask[f0:f1, vr, vc].reshape(nb_c, SVD_BIN, n_px)
         cnt_b = ok_b.sum(1)
         use_b = cnt_b >= SVD_BIN_VALID
         g_b = a2_own.reshape(nb_c, SVD_BIN, n_px).sum(1)
@@ -441,7 +447,7 @@ def svd_geometry_from_engine(eng, valid_mask: np.ndarray) -> dict:
         for tf in range(t_used, n_t):
             if tf not in group_of:
                 continue
-            ok_px = valid_mask[tf, vr, vc]
+            ok_px = np.ones(n_px, dtype=bool) if mask_2d else valid_mask[tf, vr, vc]
             if not ok_px.any():
                 continue
             lo_r, lo_c, step_r, step_c = group_of[tf]
@@ -630,50 +636,50 @@ def _svd_components(y: np.ndarray, k: int) -> tuple:
     return u * sign, s
 
 
-def _regression_weights(y: np.ndarray, u: np.ndarray) -> np.ndarray:
+def _regression_weights(y: np.ndarray, u: np.ndarray, col_chunk: int = 32768) -> np.ndarray:
     """Least-squares coefficients of ``u`` ``(n_bins, k)`` (with an intercept)
-    for every pixel's 8-frame bin means ``y`` ``(n_bins, n_px)``."""
+    for every pixel's 8-frame bin means ``y`` ``(n_bins, n_px)``, evaluated in
+    column chunks to avoid full-field float64 copies."""
     nb, k = u.shape
-    out = np.full((y.shape[1], k), np.nan)
+    n_px = y.shape[1]
+    out = np.full((n_px, k), np.nan)
     if k == 0 or not np.isfinite(u).all():
         return out
     d = np.concatenate([np.ones((nb, 1)), u], 1)
-    m = np.isfinite(y).astype(np.float64)
     prod = (d[:, :, None] * d[:, None, :]).reshape(nb, -1)
-    gram = (m.T @ prod).reshape(-1, k + 1, k + 1)
-    rhs = np.where(m > 0, y, 0.0).T @ d
-    ok = m.sum(0) >= SVD_MIN_BINS
-    if ok.any():
-        sv = np.linalg.svd(gram[ok], compute_uv=False)
-        ok[ok] = sv[:, -1] > sv[:, 0] / SVD_MAX_CONDITION
-    if ok.any():
-        sol = np.linalg.solve(gram[ok], rhs[ok][:, :, None])[:, :, 0]
-        out[ok] = sol[:, 1:]
+    for c0 in range(0, n_px, col_chunk):
+        c1 = min(n_px, c0 + col_chunk)
+        yc = y[:, c0:c1].astype(np.float64, copy=False)
+        m = np.isfinite(yc).astype(np.float64)
+        gram = (m.T @ prod).reshape(-1, k + 1, k + 1)
+        rhs = np.where(m > 0, yc, 0.0).T @ d
+        ok = m.sum(0) >= SVD_MIN_BINS
+        if ok.any():
+            sv = np.linalg.svd(gram[ok], compute_uv=False)
+            ok[ok] = sv[:, -1] > sv[:, 0] / SVD_MAX_CONDITION
+        if ok.any():
+            sol = np.linalg.solve(gram[ok], rhs[ok][:, :, None])[:, :, 0]
+            out_c = np.full((c1 - c0, k), np.nan)
+            out_c[ok] = sol[:, 1:]
+            out[c0:c1] = out_c
     return out
 
 
-def shared_modes_maps(movie: np.ndarray, mu: np.ndarray, g: dict, geometry: dict,
-                      svd_geometry: Optional[dict] = None) -> dict:
-    """Length-normalised shared-mode maps (``SVD_MAPS``) of a movie
-    ``(frames, rows, cols)``, matching GIAnT-Python's
-    ``registration/stats/svd.py`` divided by ``sqrt(n_bins)``."""
-    movie = np.asarray(movie)
-    n_t, h, w = movie.shape
-    n_bins = n_t // SVD_BIN
+def shared_modes_from_bins(bins: np.ndarray, cnt: Optional[np.ndarray], mu: np.ndarray, g: dict, geometry: dict,
+                           svd_geometry: Optional[dict] = None) -> dict:
+    """Length-normalised shared-mode maps (``SVD_MAPS``) from 8-frame bin means
+    ``bins`` ``(n_bins, rows * cols)`` and frame mean ``mu`` ``(rows, cols)``."""
+    h, w = mu.shape
+    n_bins = bins.shape[0]
     empty = {k: np.full((h, w), np.nan) for k in SVD_MAPS}
     if n_bins < SVD_MIN_BINS:
         return empty
-    part = movie[: n_bins * SVD_BIN].reshape(n_bins, SVD_BIN, h * w)
-    valid = np.isfinite(part)
-    cnt = valid.sum(1)
-    has_bin = cnt >= SVD_BIN_VALID
-    with np.errstate(invalid="ignore", divide="ignore"):
-        bins = np.where(has_bin, np.where(valid, part, 0.0).astype(np.float64).sum(1) / np.maximum(cnt, 1), np.nan)
+    has_bin = np.isfinite(bins)
     mu_flat = np.asarray(mu, dtype=np.float64).ravel()
     idx = np.flatnonzero(has_bin.any(0) & np.isfinite(mu_flat) & (mu_flat > 0))
     if idx.size == 0:
         return empty
-    full = bins[:, idx]
+    full = bins[:, idx]  # keep original dtype (float32 from register_8bins) to bound RAM
     g2 = np.asarray(g["g2"], dtype=np.float64).ravel()[idx]
     c2 = np.asarray(g["c2"], dtype=np.float64).ravel()[idx]
     vq = np.asarray(geometry["var_q"], dtype=np.float64).ravel()[idx]
@@ -686,7 +692,8 @@ def shared_modes_maps(movie: np.ndarray, mu: np.ndarray, g: dict, geometry: dict
             kappa = float(svd_geometry.get("spatial_factor", 1.0))
             lam = float(svd_geometry.get("pair_bin_factor", 0.0))
         else:
-            inv_c = np.where(cnt[:, idx] >= SVD_BIN_VALID, 1.0 / np.maximum(cnt[:, idx], 1), np.nan)
+            c_sub = cnt[:, idx] if cnt is not None else np.where(np.isfinite(full), SVD_BIN, 0)
+            inv_c = np.where(c_sub >= SVD_BIN_VALID, 1.0 / np.maximum(c_sub, 1), np.nan)
             v8_q = np.nanmean(inv_c, axis=0)
             v8_qa = r * v8_q
             kappa, lam = 1.0, 0.0
@@ -697,7 +704,11 @@ def shared_modes_maps(movie: np.ndarray, mu: np.ndarray, g: dict, geometry: dict
     members = _bin_members(idx, (h, w))
     if members.shape[0] < SVD_COMPONENTS or n_bins <= SVD_COMPONENTS:
         return empty
-    b = full[:, members].mean(-1)
+    n_sp = members.shape[0]
+    b = np.empty((n_bins, n_sp), dtype=np.float64)
+    for m0 in range(0, n_sp, 8192):
+        m1 = min(n_sp, m0 + 8192)
+        b[:, m0:m1] = full[:, members[m0:m1]].mean(-1, dtype=np.float64)
     with np.errstate(invalid="ignore"):
         sd = np.sqrt(bin_var[members].sum(-1) / 16.0)
     use = np.isfinite(b).all(0) & np.isfinite(sd) & (sd > 0)
@@ -712,6 +723,25 @@ def shared_modes_maps(movie: np.ndarray, mu: np.ndarray, g: dict, geometry: dict
     with np.errstate(invalid="ignore", divide="ignore"):
         dense[: s.size, idx] = (wts / sigma8[:, None]).T
     return _svd_from_weight_ph(dense.reshape(SVD_COMPONENTS, h, w), n_bins)
+
+
+def shared_modes_maps(movie: np.ndarray, mu: np.ndarray, g: dict, geometry: dict,
+                      svd_geometry: Optional[dict] = None) -> dict:
+    """Length-normalised shared-mode maps (``SVD_MAPS``) of a movie
+    ``(frames, rows, cols)``, matching GIAnT-Python's
+    ``registration/stats/svd.py`` divided by ``sqrt(n_bins)``."""
+    movie = np.asarray(movie)
+    n_t, h, w = movie.shape
+    n_bins = n_t // SVD_BIN
+    if n_bins < SVD_MIN_BINS:
+        return {k: np.full((h, w), np.nan) for k in SVD_MAPS}
+    part = movie[: n_bins * SVD_BIN].reshape(n_bins, SVD_BIN, h * w)
+    valid = np.isfinite(part)
+    cnt = valid.sum(1)
+    has_bin = cnt >= SVD_BIN_VALID
+    with np.errstate(invalid="ignore", divide="ignore"):
+        bins = np.where(has_bin, np.where(valid, part, 0.0).astype(np.float64).sum(1) / np.maximum(cnt, 1), np.nan)
+    return shared_modes_from_bins(bins, cnt, mu, g, geometry, svd_geometry)
 
 
 def trial_maps(movie: np.ndarray, geometry: dict, gains, svd_geometry: Optional[dict] = None,

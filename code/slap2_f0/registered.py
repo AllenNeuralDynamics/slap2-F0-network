@@ -37,6 +37,7 @@ import h5py
 import numpy as np
 import torch
 
+from .io import _discard_masked_varfac, subpixel_blur
 from .predict import load_checkpoint, movie_gain, predict_trial, prepare, tile_frames, valid_index
 from .trialmaps import read_maps
 
@@ -88,7 +89,8 @@ class ArrayTrial:
     (as ``io.TrialFile``): movie (frame, row, col) in counts, NaN where not imaged."""
 
     def __init__(self, movie: np.ndarray, valid: np.ndarray, discard: np.ndarray, varfac: np.ndarray,
-                 valid_only: bool = False):
+                 valid_only: bool = False, subpixel: np.ndarray | None = None,
+                 frame_varfac: np.ndarray | None = None):
         self.n_frames, self.n_rows, self.n_cols = movie.shape
         self.channel = 0
         self._f = {"movie": movie[None]}
@@ -106,6 +108,12 @@ class ArrayTrial:
         okv = valid & (vf > 0)
         self.varfac_ref = float(np.median(vf[okv])) if okv.any() else 1.0
         self.varfac = vf / np.float32(self.varfac_ref)
+        self.subpixel = (np.zeros((self.n_frames, 2), np.float32)
+                         if subpixel is None else np.asarray(subpixel, np.float32))
+        self.has_frame_varfac = frame_varfac is not None
+        if frame_varfac is not None:
+            self._f["varfac"] = np.asarray(frame_varfac, np.float32)
+            # TrialFile._f["varfac"] is unnormalized (divided by varfac_ref when read)
 
 
 def movie_stats(movie: np.ndarray, valid: np.ndarray, discard: np.ndarray, block: int = 32,
@@ -212,11 +220,12 @@ def load_registered(movie_path: Path, adata: Path, channel: int = 0, nan_thresh:
         n_ch = int(np.asarray(f["numChannels"]).ravel()[0])
         align_hz = float(np.asarray(f["alignHz"]).ravel()[0])
         rne = np.asarray(f["recNegErr"]).ravel()
-        vf = np.nanmean(f["slap2/varFacDS"][:], axis=0) if "slap2/varFacDS" in f else None
     movie = _read_channel(Path(movie_path), n_ch, channel, fast=fast_read)
     n = movie.shape[0]
     movie = np.ascontiguousarray(movie.transpose(0, 2, 1))  # pages are (MATLAB col, row)
     discard = discard_frames(rne[:n], align_hz, motion_thresh, discard_initial_s)
+    with h5py.File(adata, "r") as f:
+        vf = _discard_masked_varfac(f["slap2/varFacDS"], discard, n_max=n) if "slap2/varFacDS" in f else None
     movie[discard] = np.nan
     valid = np.isnan(movie).mean(0) < nan_thresh
     movie[:, ~valid] = np.nan
@@ -242,15 +251,24 @@ def _report(path: str, entry: dict) -> None:
 
 def prepare_unit(movie_path: Path, adata: Path, channel: int = 0, nan_thresh: float = 0.33,
                  motion_thresh: float = 2.0, discard_initial_s: float = 0.0, valid_only: bool = False,
-                 fast_read: bool = False) -> dict:
+                 fast_read: bool = False, frame_varfac: bool = False) -> dict:
     """Load and prepare one trial-path (``load_registered``, ``ArrayTrial``,
     ``movie_stats``) with the seconds of each step. Picklable, so that a worker
     process can prepare the next trial-paths while the GPU works (--prefetch)."""
     t0 = time.time()
     movie, valid, discard, varfac, hz = load_registered(movie_path, adata, channel, nan_thresh, motion_thresh,
                                                         discard_initial_s, fast_read)
+    n = movie.shape[0]
+    sub, fvf = None, None
+    with h5py.File(adata, "r") as f:
+        if "motionDSr" in f and "motionDSc" in f:
+            mr = np.asarray(f["motionDSr"]).ravel()[:n]
+            mc = np.asarray(f["motionDSc"]).ravel()[:n]
+            sub = subpixel_blur(mr, mc, discard)
+        if frame_varfac and "slap2/varFacDS" in f and f["slap2/varFacDS"].ndim == 3:
+            fvf = np.ascontiguousarray(f["slap2/varFacDS"][:n].transpose(0, 2, 1), dtype=np.float32)
     t1 = time.time()
-    tr = ArrayTrial(movie, valid, discard, varfac, valid_only=valid_only)
+    tr = ArrayTrial(movie, valid, discard, varfac, valid_only=valid_only, subpixel=sub, frame_varfac=fvf)
     st = movie_stats(movie, valid, discard, valid_only=valid_only)
     return {"tr": tr, "st": st, "hz": hz, "load_s": t1 - t0, "stats_s": time.time() - t1}
 
@@ -365,7 +383,8 @@ def run(args: argparse.Namespace) -> None:
 
     def prep_args(movie_path, stem):
         return (movie_path, moco / f"{stem}_ALIGNMENTDATA.h5", args.channel - 1, args.nan_thresh,
-                args.motion_thresh, args.discard_initial_s, bool(args.valid_stats), bool(args.fast_read))
+                args.motion_thresh, args.discard_initial_s, bool(args.valid_stats), bool(args.fast_read),
+                bool(getattr(model.cfg, "frame_varfac", False)))
 
     loaders, writer = _pool(args.prefetch), _pool(1 if args.async_write else 0)
     prepared = {}

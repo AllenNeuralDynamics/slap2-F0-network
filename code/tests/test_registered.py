@@ -101,6 +101,7 @@ def test_load_registered_reads_tif_and_h5(tmp_path, fmt):
     rne = -0.5 + 0.001 * rng.standard_normal(T)
     rne[200:202] += 0.05
     vf = rng.uniform(1, 2, (T, C, R)).astype(np.float32)  # h5py order of MATLAB rows x cols x frames
+    vf[200:202] = 100.0  # motion spike on discarded frames must be excluded from varfac
     adata = tmp_path / "E1T1DMD1_ALIGNMENTDATA.h5"
     with h5py.File(adata, "w") as f:
         f["numChannels"] = np.array([[2.0]])
@@ -113,7 +114,7 @@ def test_load_registered_reads_tif_and_h5(tmp_path, fmt):
     keep = ~discard
     np.testing.assert_array_equal(movie[keep][:, valid], act[keep][:, valid])
     assert np.isnan(movie[discard]).all()
-    np.testing.assert_allclose(varfac, np.nanmean(vf, axis=0).T)
+    np.testing.assert_allclose(varfac, np.nanmean(vf[keep].astype(np.float64), axis=0).T, rtol=1e-6)
     assert np.allclose(load_registered(path, adata, channel=1)[0][keep][:, valid], 100)
 
 

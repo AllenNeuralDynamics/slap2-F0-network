@@ -595,50 +595,121 @@ class FrameEngine:
         img[:, self._pixel_flat] = values[:, frames].T
         return img.reshape(frames.size, *self.raw_shape)
 
-    def register(self, sums: np.ndarray) -> np.ndarray:
-        """Registered frames from the raw pixels' sample sums.
-
-        Parameters
-        ----------
-        sums : ndarray
-            ``(pixels, frames)`` (``pixel_sums``).
-
-        Returns
-        -------
-        ndarray of float32
-            ``(frames, rows, cols)`` of the engine's box: NaN where one of
-            the four raw pixels a registered pixel reads is not on the
-            raster, and in frames without motion.
-        """
-        n, h, w = self.shape
-        out = np.full((n, h, w), np.nan, dtype=np.float32)
+    def register(
+        self,
+        sums: np.ndarray,
+        sub_box: Optional[Tuple[int, int, int, int]] = None,
+        frame_range: Optional[Tuple[int, int]] = None,
+        frame_chunk: int = 256,
+    ) -> np.ndarray:
+        """Registered frames from the raw pixels' sample sums onto ``self.box``
+        (or ``sub_box`` within it) for all frames (or ``frame_range``), chunked
+        in time to bound full-field temporaries."""
+        n_total = self.shape[0]
+        f0, f1 = (0, n_total) if frame_range is None else (int(frame_range[0]), int(frame_range[1]))
+        r0, r1, c0, c1 = self.box if sub_box is None else tuple(int(v) for v in sub_box)
+        h, w = r1 - r0, c1 - c0
+        out = np.full((f1 - f0, h, w), np.nan, dtype=np.float32)
+        if f1 <= f0 or h <= 0 or w <= 0:
+            return out
         if self._stale.any():  # a raw pixel without samples has no value
             sums = np.where(self._stale, np.nan, sums)
-        r0, _, c0, _ = self.box
-        for (lo_r, lo_c, step_r, step_c), frames in self._group:
-            num = self._images(sums, frames)
-            den = self._images(self.freshness, frames)
+        for (lo_r, lo_c, step_r, step_c), grp_frames in self._group:
+            in_rng = (grp_frames >= f0) & (grp_frames < f1)
+            if not in_rng.any():
+                continue
+            frames_all = grp_frames[in_rng]
             a = r0 - self.margin + lo_r - self.raw_r0
             b = c0 - self.margin + lo_c - self.raw_c0
-            fr = self._frac[frames, 0][:, None, None]
-            fc = self._frac[frames, 1][:, None, None]
             top, bottom = slice(a, a + h), slice(a + step_r, a + step_r + h)
             left, right = slice(b, b + w), slice(b + step_c, b + step_c + w)
-            total = np.zeros((frames.size, h, w), dtype=np.float32)
-            weight = np.zeros((frames.size, h, w), dtype=np.float32)
-            for rows, cols, coef in ((top, left, (1 - fc) * (1 - fr)), (top, right, fc * (1 - fr)),
-                                     (bottom, left, (1 - fc) * fr), (bottom, right, fc * fr)):
-                total += coef * num[:, rows, cols]
-                weight += coef * den[:, rows, cols]
-            with np.errstate(invalid="ignore", divide="ignore"):
-                out[frames] = total / weight
+            for k0 in range(0, frames_all.size, frame_chunk):
+                frames = frames_all[k0:k0 + frame_chunk]
+                num = self._images(sums, frames)
+                den = self._images(self.freshness, frames)
+                fr = self._frac[frames, 0][:, None, None]
+                fc = self._frac[frames, 1][:, None, None]
+                total = np.zeros((frames.size, h, w), dtype=np.float32)
+                weight = np.zeros((frames.size, h, w), dtype=np.float32)
+                for rows, cols, coef in ((top, left, (1 - fc) * (1 - fr)), (top, right, fc * (1 - fr)),
+                                         (bottom, left, (1 - fc) * fr), (bottom, right, fc * fr)):
+                    total += coef * num[:, rows, cols]
+                    weight += coef * den[:, rows, cols]
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    out[frames - f0] = total / weight
         out[~np.isfinite(out)] = np.nan
         return out
 
-    def frames(self, samples: np.ndarray) -> np.ndarray:
+    def register_varfac(
+        self, sub_box: Optional[Tuple[int, int, int, int]] = None, frame_chunk: int = 256
+    ) -> np.ndarray:
+        """Per-frame ``varFacDS = 1 / weight`` ``(frames, rows, cols)`` float32
+        on ``self.box`` (or ``sub_box`` within it)."""
+        n_total = self.shape[0]
+        r0, r1, c0, c1 = self.box if sub_box is None else tuple(int(v) for v in sub_box)
+        h, w = r1 - r0, c1 - c0
+        out = np.zeros((n_total, h, w), dtype=np.float32)
+        if h <= 0 or w <= 0:
+            return out
+        fresh = np.where(self._stale, np.nan, self.freshness) if self._stale.any() else self.freshness
+        for (lo_r, lo_c, step_r, step_c), grp_frames in self._group:
+            a = r0 - self.margin + lo_r - self.raw_r0
+            b = c0 - self.margin + lo_c - self.raw_c0
+            top, bottom = slice(a, a + h), slice(a + step_r, a + step_r + h)
+            left, right = slice(b, b + w), slice(b + step_c, b + step_c + w)
+            for k0 in range(0, grp_frames.size, frame_chunk):
+                frames = grp_frames[k0:k0 + frame_chunk]
+                den = self._images(fresh, frames)
+                fr = self._frac[frames, 0][:, None, None]
+                fc = self._frac[frames, 1][:, None, None]
+                weight = np.zeros((frames.size, h, w), dtype=np.float32)
+                for rows, cols, coef in ((top, left, (1 - fc) * (1 - fr)), (top, right, fc * (1 - fr)),
+                                         (bottom, left, (1 - fc) * fr), (bottom, right, fc * fr)):
+                    weight += coef * den[:, rows, cols]
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    vf = np.where(weight > 0, 1.0 / weight, 0.0)
+                out[frames] = np.nan_to_num(vf, nan=0.0, posinf=0.0, neginf=0.0)
+        return out
+
+    def register_8bins(
+        self, sums: np.ndarray, hidden: Optional[np.ndarray] = None, chunk_bins: int = 8
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Full-field ``(mu, bins_8, cnt_8)`` accumulated in ``8 * chunk_bins``
+        frame blocks without allocating a ``(frames, rows, cols)`` movie."""
+        n, h, w = self.shape
+        n_bins = n // 8
+        mu_sum = np.zeros((h, w), dtype=np.float64)
+        mu_cnt = np.zeros((h, w), dtype=np.int32)
+        bins = np.full((n_bins, h * w), np.nan, dtype=np.float32)
+        cnt_8 = np.zeros((n_bins, h * w), dtype=np.uint8)
+        step = max(8, 8 * int(chunk_bins))
+        for f0 in range(0, n, step):
+            f1 = min(n, f0 + step)
+            part = self.register(sums, frame_range=(f0, f1), frame_chunk=step)
+            if hidden is not None and hidden.any():
+                part[:, hidden] = np.nan
+            fin = np.isfinite(part)
+            mu_sum += np.where(fin, part, 0.0).sum(0, dtype=np.float64)
+            mu_cnt += fin.sum(0, dtype=np.int32)
+            f1_bin = min(f1, n_bins * 8)
+            nb_c = (f1_bin - f0) // 8
+            if nb_c > 0:
+                sub = part[:nb_c * 8].reshape(nb_c, 8, h * w)
+                fin_b = fin[:nb_c * 8].reshape(nb_c, 8, h * w)
+                c_b = fin_b.sum(1, dtype=np.uint8)
+                s_b = np.where(fin_b, sub, 0.0).sum(1, dtype=np.float64)
+                b_idx = slice(f0 // 8, f0 // 8 + nb_c)
+                cnt_8[b_idx] = c_b
+                bins[b_idx] = np.where(c_b >= 6, s_b / np.maximum(c_b, 1), np.nan).astype(np.float32)
+            del part
+        with np.errstate(invalid="ignore", divide="ignore"):
+            mu = np.where(mu_cnt > 0, mu_sum / np.maximum(mu_cnt, 1), np.nan)
+        return mu, bins, cnt_8
+
+    def frames(self, samples: np.ndarray, sub_box: Optional[Tuple[int, int, int, int]] = None) -> np.ndarray:
         """Registered frames ``(frames, rows, cols)`` of ``samples``, one row
         per slot (or per photon slot) and one column per cycle."""
-        return self.register(self.pixel_sums(samples))
+        return self.register(self.pixel_sums(samples), sub_box=sub_box)
 
 
 class _Bursts:

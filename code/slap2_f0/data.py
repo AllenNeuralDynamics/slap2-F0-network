@@ -148,6 +148,10 @@ class WindowConfig:
     activity_mask: bool = False
     # with activity_mask: also zero real-window loss on footprint_support (sub-threshold events escape mask/activity)
     mask_support: bool = False
+    # read 3-D per-frame varfac (nt, nr, nc) instead of trial-mean 2-D varfac (nr, nc)
+    frame_varfac: bool = False
+    # include subpixel (nt, 2) blur channels in dataset items
+    subpixel_features: bool = False
 
 
 class SessionShares:
@@ -308,6 +312,9 @@ class WindowDataset(Dataset):
                 w = window(tp, draw(tp, self.sim, rng), t0, nt, r0, ns, c0, ns, rng)
                 movie, target, noisy = w["movie"], w["truth"], w["noisy"]
                 mean_image, var_map, varfac, mean_act = w["mean_image"], w["var_map"], w["varfac"], w["mean_act"]
+                if c.frame_varfac:
+                    varfac = np.where(np.isfinite(movie), varfac[None], 0.0).astype(np.float32)
+                subpixel = np.zeros((nt, 2), np.float32)
                 labeled, support = w["labeled"], w["support"]
                 gain = float(w.get("gain", gain))  # the virtual trial's (SimConfig.photon_gain)
                 weight = np.isfinite(movie).astype(np.float32)
@@ -317,8 +324,9 @@ class WindowDataset(Dataset):
                     weight *= np.where(ev, np.float32(c.sim_event_weight), np.float32(1.0))
             else:
                 masked = c.activity_mask and not exact
-                p = tr.read(t0, nt, r0, ns, c0, ns, activity_mask=masked)
+                p = tr.read(t0, nt, r0, ns, c0, ns, activity_mask=masked, frame_varfac=c.frame_varfac)
                 movie, mean_image, varfac = p.movie, p.mean_image, p.varfac
+                subpixel = p.subpixel if p.subpixel is not None else np.zeros((nt, 2), np.float32)
                 labeled, support = p.labeled, p.support
                 # the movie itself where the activity mask leaves the loss; movie - activity otherwise
                 target = noisy = p.movie.copy() if masked else p.movie - p.activity
@@ -368,11 +376,12 @@ class WindowDataset(Dataset):
                 f3 = lambda a: np.ascontiguousarray(np.flip(a, axes))  # noqa: E731
                 f2 = lambda a: np.ascontiguousarray(np.flip(a, [ax - 1 for ax in axes]))  # noqa: E731
                 movie, target, noisy, weight = f3(movie), f3(target), f3(noisy), f3(weight)
-                mean_image, var_map, varfac, mean_act, labeled, support = (
-                    f2(a) for a in (mean_image, var_map, varfac, mean_act, labeled, support))
+                varfac = f3(varfac) if varfac.ndim == 3 else f2(varfac)
+                mean_image, var_map, mean_act, labeled, support = (
+                    f2(a) for a in (mean_image, var_map, mean_act, labeled, support))
                 maps = {k: f2(v) for k, v in maps.items()}
         s = np.float32(tr.scale)
-        return {
+        out = {
             **{k: torch.from_numpy(v) for k, v in maps.items()},
             "movie": torch.from_numpy(movie.astype(np.float32)),
             "mean_image": torch.from_numpy(mean_image.astype(np.float32)),
@@ -387,6 +396,9 @@ class WindowDataset(Dataset):
             "support": torch.from_numpy(support.astype(np.uint8)),
             "labeled": torch.from_numpy(labeled.astype(np.uint8)),
         }
+        if c.subpixel_features:
+            out["subpixel"] = torch.from_numpy(subpixel.astype(np.float32))
+        return out
 
 
 def _dilate_time(m: np.ndarray, k: int) -> np.ndarray:

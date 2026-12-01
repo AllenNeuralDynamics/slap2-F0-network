@@ -181,10 +181,12 @@ def tile_frames(model: SlabBlindSpotNet, wcfg: WindowConfig, T: int, device: tor
         base = torch.cuda.memory_allocated()
         # after the baseline, so that the maps' own memory counts
         stats = torch.randn(1, model.cfg.stats_inputs, ns, ns, device=device) if model.cfg.stats_width else None
+        sub = torch.zeros(1, nf + 2 * tR, 2, device=device) if model.cfg.subpixel_features else None
         with torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=amp_dtype is not None):
-            model(x, one, 10 * one, (slice(tR, tR + nf), slice(sR, sR + op), slice(sR, sR + op)), stats=stats)
+            model(x, one, 10 * one, (slice(tR, tR + nf), slice(sR, sR + op), slice(sR, sR + op)), stats=stats,
+                  subpixel=sub)
         peaks.append(torch.cuda.max_memory_allocated() - base)
-        del x, stats
+        del x, stats, sub
     slope = margin * max((peaks[1] - peaks[0]) / (sizes[1] - sizes[0]), 1.0)
     fixed = max(peaks[1] - slope * (sizes[1] + 2 * tR), 0.0)
     torch.cuda.empty_cache()
@@ -244,6 +246,11 @@ def predict_trial(model: SlabBlindSpotNet, wcfg: WindowConfig, tr: TrialFile, st
             maps_p[k] = np.full_like(mean_p, np.nan)
             maps_p[k][pr0:pr0 + R, pc0:pc0 + C] = np.where(tr.valid, maps[k], np.nan)
     pt0, pt1 = tR, tR + out_frames
+    sub_p = np.zeros((T + pt0 + pt1, 2), np.float32)
+    if getattr(tr, "subpixel", None) is not None:
+        sub_p[pt0:pt0 + T] = tr.subpixel
+    use_fvf = bool(getattr(model.cfg, "frame_varfac", False))
+    has_3d_vf = use_fvf and bool(getattr(tr, "has_frame_varfac", False))
     for r0, cs in tile_origins(index >= 0, op):  # one band of rows at a time: each compressed chunk is read about twice
         band = np.full((T + pt0 + pt1, ns, C + pc0 + pc1), np.nan, np.float32)
         rs, re = max(r0 - sR, 0), min(r0 - sR + ns, R)
@@ -252,6 +259,15 @@ def predict_trial(model: SlabBlindSpotNet, wcfg: WindowConfig, tr: TrialFile, st
         m[tr.discard] = np.nan
         band[pt0:pt0 + T, rs - (r0 - sR): re - (r0 - sR), pc0:pc0 + C] = m
         del m
+        vf_band = None
+        if has_3d_vf:
+            vf_band = np.zeros((T + pt0 + pt1, ns, C + pc0 + pc1), np.float32)
+            v_raw = tr._f["varfac"][:, rs:re, :].astype(np.float32) / np.float32(tr.varfac_ref)
+            v_raw = np.nan_to_num(v_raw, nan=0.0, posinf=0.0, neginf=0.0)
+            v_raw[:, ~tr.valid[rs:re]] = 0.0
+            v_raw[tr.discard] = 0.0
+            vf_band[pt0:pt0 + T, rs - (r0 - sR): re - (r0 - sR), pc0:pc0 + C] = v_raw
+            del v_raw
         sp = lambda a, c0: a[r0:r0 + ns, c0:c0 + ns]  # noqa: E731
 
         def infer(chunk):
@@ -261,6 +277,8 @@ def predict_trial(model: SlabBlindSpotNet, wcfg: WindowConfig, tr: TrialFile, st
             nf = chunk[0][1]
             try:
                 movie = np.stack([band[t0:t0 + nf + 2 * tR, :, c0:c0 + ns] for t0, _, c0 in chunk])
+                vf_np = (np.stack([vf_band[t0:t0 + nf + 2 * tR, :, c0:c0 + ns] for t0, _, c0 in chunk])
+                         if vf_band is not None else np.stack([sp(vf_p, c0) for *_, c0 in chunk]))
                 scale = torch.full((len(chunk),), float(s), device=device)
                 gain = torch.full((len(chunk),), float(st["gain"]), device=device)
                 mean_t = torch.from_numpy(np.stack([sp(mean_p, c0) for *_, c0 in chunk])).to(device)
@@ -269,21 +287,23 @@ def predict_trial(model: SlabBlindSpotNet, wcfg: WindowConfig, tr: TrialFile, st
                     tile_maps = {k: torch.from_numpy(np.stack([sp(maps_p[k], c0) for *_, c0 in chunk])).to(device)
                                  for k in need}
                     stats = make_stats_from_maps(mean_t, scale, gain, tile_maps, model.cfg)
+                sub_in = (torch.from_numpy(np.stack([sub_p[t0:t0 + nf + 2 * tR] for t0, _, _ in chunk])).to(device)
+                          if model.cfg.subpixel_features else None)
                 x = make_inputs(torch.from_numpy(movie).to(device), mean_t,
-                                torch.from_numpy(np.stack([sp(vf_p, c0) for *_, c0 in chunk])).to(device), scale,
+                                torch.from_numpy(vf_np).to(device), scale,
                                 torch.from_numpy(np.stack([sp(var_p, c0) for *_, c0 in chunk])).to(device), gain,
-                                varfac_norm=model.cfg.varfac_norm)
-                del movie
+                                varfac_norm=model.cfg.varfac_norm, frame_varfac=use_fvf)
+                del movie, vf_np
                 region = (slice(tR, tR + nf), slice(sR, sR + op), slice(sR, sR + op))
                 with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
-                    mu, var = model(x, scale, gain, region, stats=stats)
+                    mu, var = model(x, scale, gain, region, stats=stats, subpixel=sub_in)
                 return (mu.float() * s).cpu().numpy(), (var.float() * s * s).cpu().numpy()
             except (torch.OutOfMemoryError, RuntimeError) as e:
                 if not _is_oom(e):
                     raise
             # retry outside the except block: the exception's traceback holds the
             # failed pass's tensors, so memory is only freed once it is gone
-            x = mu = var = stats = None
+            x = mu = var = stats = sub_in = None
             torch.cuda.empty_cache()
             if len(chunk) > 1:
                 h = len(chunk) // 2
