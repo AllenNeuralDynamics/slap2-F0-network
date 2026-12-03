@@ -2,7 +2,7 @@
 
 A blind-spot network that estimates the baseline (F0) and the noise of SLAP2 glutamate (iGluSnFR4) movies. It is meant to replace the moving-median baseline that GIAnT's SiLo uses to localize sources. The baseline it predicts at a pixel and frame never sees that pixel's own recent frames, so an event cannot push the baseline up. Its noise estimate Z-scores events.
 
-The network is pretrained on simulated trials with a known baseline, built on real trials as templates, then fine-tuned on residuals: the 80 Hz registered movie minus the activity GIAnT fitted. It is integrated into GIAnT as a Python step after registration that writes baseline and noise files next to the registered movies.
+The network is trained and evaluated on **in vivo GFP control recordings with known synaptic events injected directly into the raw photon-counting stream** (`--mode gfp_copies`, kind `gfp`), alongside virtual trials rendered through real recordings' raw raster layouts (`virtual`) and activity-masked iGluSnFR4f sensor movies (`real`). Because a GFP brain expresses no glutamate sensor, every photon in the original recording is true baseline under real in vivo SLAP2 shot noise, PMT pulse-height variability, charge splitting, brain motion, registration, and sub-pixel interpolation—giving an exact event-free target (`movie − injected activity`) where real glutamate recordings have no ground truth. The network is integrated into GIAnT-Python (`giant silo --f0-ckpt` / `--baseline-dir`), writing 80 Hz baseline (`/baseline`) and noise SD (`/sd`) files next to the registered movies.
 
 The design, measurements and phases are in [docs/plan.md](docs/plan.md), and the physics of SLAP2 registration variance factors (`varFacDS`), spatial ROI pooling, subpixel interpolation, and motion-aware network inputs (`--frame_varfac`, `--subpixel_features`) are documented in [docs/variance_and_interpolation.md](docs/variance_and_interpolation.md).
 
@@ -12,7 +12,7 @@ The trained weights are assets of the GitHub releases [`s8_ft`](https://github.c
 
 | name | file | what | sha256 |
 |---|---|---|---|
-| `s8_ft` | `slap2_f0_s8_ft.pt` | **the current model** (locked in 2026-12-03): run `enc_v2`, Stage-2 step 800, with the per-trial registration statistics encoder (`--stats_width 24`: Campbell cumulant, sample-count and 8-frame shared-mode SVD maps), valid-frame branch masking, pre-convolution half-plane modulation, quiet-weighted surround pooling, and sub-pixel alignment blur features (docs/plan.md, S8) | `c7b17ed845d92c5aa5ffe79db7b815c80d65c6e210c35793a31dba1e9b48df22` |
+| `s8_ft` | `slap2_f0_s8_ft.pt` | **the current model** (locked in 2026-12-03): run `enc_v2`, Stage-2 step 800, trained on GFP recordings with injected events (`gfp`), raw-layout virtual trials (`virtual`) and masked sensor movies (`real`), with the per-trial registration statistics encoder (`--stats_width 24`: Campbell cumulant, sample-count and 8-frame shared-mode SVD maps), valid-frame branch masking, pre-convolution half-plane modulation, quiet-weighted surround pooling, and sub-pixel alignment blur features (docs/plan.md, S8) | `c7b17ed845d92c5aa5ffe79db7b815c80d65c6e210c35793a31dba1e9b48df22` |
 | `s7_ft` | `slap2_f0_s7_ft.pt` | the model before it (locked in 2026-11-30): run S7_mask, fine-tuned for 1700 steps with the loss masked during activity (docs/plan.md, S7); kept for recordings without `*_REGSTATS-80Hz.h5` sidecars and to reproduce results made with it | `196353df71c591e811eb1b69b76dee7398d0e0e71e28eb9ef98c08e9667b8e51` |
 | `s6_ft` | `slap2_f0_s6_ft.pt` | earlier model (locked in 2026-11-26): run S6_full, fine-tuned for 1700 steps (docs/plan.md, S6); kept to reproduce results made with it | `7f0658ef51e4c32a0332586bfa495a97bd13c44f3a62fbc9ef35fab731fb543d` |
 
@@ -39,38 +39,57 @@ The blind window only keeps events out of the baseline while they are shorter th
 
 | Piece | State |
 |---|---|
-| Training-data export (`code/matlab/exportF0TrainingData.m`) | Working. Tested on four 780125 trials: after the per-trial gain (0.83–0.97), the movie-on-activity slope is 0.98–1.03 |
-| Code Ocean data capsule ("SLAP2 F0 network - training data", `run --mode export`) | First 180 s runs in progress (780125, 885233) |
-| Code Ocean training capsule (`run --mode train`) | GPU capsule running. The first network (v1, Student-t loss on real residuals) lost to the plain mean image on a held-out session; see docs/plan.md "Results" |
-| Session list (`sessions/slap2_iglusnfr4_sessions.csv`) | 142 iGluSnFR4 multiROI sessions on `aind-open-data`; start with the 4 integration-test sessions |
-| Python package (`code/slap2_f0`) | v2: whole-trial stats, simulator, model with blind window statistics and a mean-image start, unbiased loss, sim/real training, ceiling analysis, tests |
+| Ground-truth GFP + injected-events pipeline (`code/gfp_copies.py`, `run --mode gfp_copies`) | Production: 41-trial GFP control recording with 9 injected-event copies (`base`, `sparse`, `busy`, `small`, `large`, `dense`, `dense_busy`, `small_busy`, `sync`); trials 4 & 5 held out for `tools/injection_invariance.py` |
+| Sensor & layout training-data export (`giant export-f0`, `giant export-f0-layout`, `code/matlab/exportF0TrainingData.m`) | Production: 38 re-extracted iGluSnFR4f sessions (`f0v3`), paired `*_REGSTATS-80Hz.h5` statistics, and raw-sample `*_F0LAYOUT.h5` pulse/raster templates |
+| Released F0 network (`s8_ft`, `code/slap2_f0`) | Released (`slap2_f0_s8_ft.pt`): 3-kind curriculum (`gfp` + `virtual` + `real`), registration-statistics encoder, sub-pixel blur features, and ~3× faster streaming prediction (`--fast`) |
 | Integration into GIAnT | Integrated into GIAnT-Python (`giant silo --f0-ckpt` / `--baseline-dir`, using `/baseline` and `/sd` in localization and NMF extraction) |
 
 ## Repository layout
 
-The repository is laid out as a Code Ocean capsule. Two capsules run its code: the data capsule (linked to this repository; MATLAB environment, large-memory CPU machine) runs the export, and a GPU capsule (PyTorch starter environment, GPU machine; code pushed to it, see Training) runs training.
+The repository is laid out as a Code Ocean capsule. Two capsules run its code: the data capsule (linked to this repository; MATLAB environment, large-memory CPU machine) runs the MATLAB export, and a GPU capsule (PyTorch starter environment, GPU machine; code fetched via `--f0_ref` or pushed to it) runs GFP copy generation, registration, training, evaluation, and baseline prediction.
 
 ```
 code/
-  run                  capsule entry point: --mode export (default), train, eval, predict or probe
+  run                  capsule entry point: --mode export (default), gfp_copies, layout, register, predict_registered, train, eval, predict or probe
+  gfp_copies.py        in vivo GFP control + raw-sample event injection, re-registration, and exact ground-truth export
   run_export.m         per session: trial table -> trim -> MultiRoiRegistration -> SILo -> export
   startup.m            MATLAB path for the capsule (SLAP2 reader, NoRMCorre, Fast_Tiff_Write)
   matlab/              exportF0TrainingData.m, trimTrialTableSLAP2.m
-  slap2_f0/            Python package: io, stats, simulate, rawsim, virtual, trialmaps, virtualdata, regmaps, data, mixdata, model, losses, train, ceiling, predict, view, cli
-  tests/               pytest (blind-spot exactness, simulator, likelihoods, reader, ceiling, training smoke tests)
+  slap2_f0/            Python package: io, stats, simulate, rawsim, virtual, trialmaps, virtualdata, regmaps, data, mixdata, model, losses, train, ceiling, predict, stream, registered, checkpoints, view, cli
+  tests/               pytest (blind-spot exactness, GFP copies, virtual renderer, streaming parity, likelihoods, reader, training smoke tests)
 environment/           Dockerfile and postInstall (MATLAB R2023b, Slap2DataReader, GIAnT-MATLAB, PyTorch)
 .codeocean/            the capsule's machine (each capsule keeps its own; see below)
 metadata/              Code Ocean capsule metadata
 sessions/              list of qualifying sessions and the survey scripts that made it
-tools/measure/         one-off MATLAB scripts behind the measurements in docs/plan.md
-docs/plan.md           design and plan
+tools/                 ground-truth and held-out benchmarks (injection_invariance.py, trusted_scores.py, gfp_check.py, gfp_mse.py, measure/)
+docs/                  plan.md (design, phases, S6–S8 results) and variance_and_interpolation.md
 ```
 
 ## Training data
 
-### Running the export
+### Ground truth with realistic noise: GFP recordings with injected events (`--mode gfp_copies`)
 
-- **On Code Ocean**, the `run` parameters are:
+In real iGluSnFR4f recordings the true baseline beneath active synapses is unobserved: subtracting GIAnT's fitted activity leaves behind unextracted sub-threshold release and solver biases, while purely synthetic movies miss real in vivo nuisance fluctuations.
+
+A SLAP2 recording of a **GFP mouse** solves both problems at once. Because GFP has no glutamate response, the uninjected recording has **zero synaptic activity** while retaining every physical source of real SLAP2 noise and drift: single-photon PMT pulse-height distributions, charge splitting between consecutive line samples, online and offline brain motion, out-of-focus fluctuations, DMD-curtain edge masking, and sub-pixel registration variance changes.
+
+`code/run --mode gfp_copies` (`code/gfp_copies.py`, calling GIAnT-Python) turns a raw GFP session into exact ground-truth training and evaluation data:
+
+1. **Original registration (`orig`).** Builds the trial table, registers the uninjected raw `.dat` files on the GPU with online motion compensation (`giant register --compensate-online`, writing `*_REGSTATS-80Hz.h5`), and exports the raw raster layouts (`giant export-f0-layout`).
+2. **Raw-sample event injection across regimes (`COPIES`).** For each copy, known synaptic events (iGluSnFR4f kinetics, $\tau = 24\text{ ms}$, footprint $\sigma = 1.33\text{ px}$) are injected directly into a copy of the raw photon-counting `.dat` stream (`python -m giant_python.simulation.injection inject`), spanning nine regimes of event rate, amplitude, source density, and synchrony:
+   - `base` (1 Hz, sizes 0.25–8, 60 sources/path, ≥6 px apart), `sparse` (0.3 Hz), and `busy` (3 Hz);
+   - `small` (sizes 0.25–1 at 1 Hz) and `small_busy` (3 Hz), where faint events add little excess variance relative to a bright spine's shot noise;
+   - `large` (sizes 2–16 at 1 Hz);
+   - `dense` (150 sources/path, ≥3 px apart, 1 Hz) and `dense_busy` (3 Hz);
+   - `sync` (1 Hz with ~50% of events at path-wide synchronous onsets, testing resistance to field-wide flashes).
+3. **Independent re-registration and exact target export.** Each injected raw copy is registered from scratch the same way as a real session (so registration itself experiences the injected activity), compared against the original grid (`injection compare` → `injection_truth.h5`), and exported with `giant export-f0-injected --expected` (kind `gfp_injected`). Each trial file's **`movie − activity` is the exact event-free GFP movie** under the recording's real noise, motion, and sampling.
+4. **Held-out ground-truth trials (`--keep_movie_trials 4,5`, `--gfp_holdout 4,5`).** Every copy injects all trials of the session, while training holds out trials 4 and 5 (`--gfp_holdout 4,5`): the held-out `gfp_injected` trial files score exact 8-frame MSE and `/sd` calibration (`gfp_mse8`, `gfp_z_var`), and their kept registered movies and alignment files let `tools/injection_invariance.py` measure baseline bias, activity leak, temporal event following, control stability, and copy-vs-original `/sd` variance invariance against the uninjected `orig` movie.
+
+### Sensor exports and raw-layout templates
+
+- **GIAnT-Python exports (current, S7/S8):** `giant export-f0 RUN OUT --activity-mask` exports each trial's registered 80 Hz movie, fitted activity rendered through the exact 80 Hz `getImages` kernel, and `mask/activity` (`f0v3` assets); `giant register` (or `giant reg-stats`) writes `<stem>_REGSTATS-80Hz.h5`; and `giant export-f0-layout` (`code/run --mode layout`) writes `<stem>_F0LAYOUT.h5` (raster sample geometry, motion, and measured single-photon pulse-height histograms) so `slap2_f0/virtual.py` renders virtual trials through the recording's true scan.
+- **Legacy MATLAB export (S0–S6):**
+  - **On Code Ocean**, the `run --mode export` parameters are:
   - `giant_ref` (GIAnT commit; default `main`);
   - `max_duration_s` (seconds kept from the start of each session; default 900; 0 keeps everything);
   - `datasets` (`all`, or comma-separated mount names);
@@ -124,10 +143,15 @@ Older exports (without `activitySlope`) also scaled the activity by the disk-flu
 
 - **Architecture** (`docs/figures/network_architecture.svg`): the deep architecture by default. Pointwise residual blocks follow every dilated block (`--branch_mlp 1`) and the fusion (`--fuse_blocks 4`), starting as the identity (`--pointwise_init zero_out`); `--fuse_blocks 0 --branch_mlp 0` gives the shallow model (v9, the S4 control). A shallow `--init` checkpoint gets the new blocks as identities, so it starts out computing what it did.
 
-- **Data** (`--data`):
-  - `sim` (default): simulated windows with the true baseline as the target (`slap2_f0/simulate.py`), for pretraining.
-  - `real`: real windows with movie − activity as the target, for fine-tuning a pretrained checkpoint (`--init best.pt`).
-- **Simulation.** Each training window is a new virtual trial built on a random real trial:
+- **Data and the three-kind curriculum (`--shares` vs legacy `--data`):**
+  - **Three-kind training (`--shares`, used for `s8_ft`):** mixes windows from three complementary sources (`slap2_f0/mixdata.py`), with Stage 1 pretraining on exact-target kinds (`--shares gfp=0.4,virtual=0.6`) and Stage 2 fine-tuning on all three (`--shares real=0.5,virtual=0.25,gfp=0.25 --activity_mask --mask_support`):
+    - **`gfp` (`--gfp_root`, `--gfp_holdout 4,5`):** in vivo GFP recordings with events injected into raw samples (`gfp_injected`). Every valid pixel—at active injected synapses and on quiet dendrite alike—has an exact event-free ground-truth target under real SLAP2 noise, motion, and registration.
+    - **`virtual` (`--layouts`, `--regstats`):** virtual trials rendered on the fly from real sensor sessions' raster layouts, motion trajectories, and measured pulse-height models (`slap2_f0/virtual.py`, `virtualdata.py`), including unannotated sub-threshold background release (`--sub_rate_factor`) and synchronous bursts (`--sync_prob`), with exact baseline targets across 30 diverse brains.
+    - **`real` (`--activity_mask`, `--mask_support`):** exported iGluSnFR4f sensor movies trained directly against the movie on quiet frames outside active footprint supports, anchoring real-sensor quiet-frame baseline and `/sd` calibration while leaving active-synapse supervision to `gfp` and `virtual`.
+  - **Legacy two-stage mode (`--data`, used up to `s7_ft`):**
+    - `sim` (default): simulated windows built from exported trials (`slap2_f0/simulate.py`), for pretraining.
+    - `real`: real windows with movie − activity as the target (or movie alone with `--activity_mask`, S7), for fine-tuning (`--init best.pt`).
+- **Simulation (`simulate.py` and `virtual.py`).** In the movie-level simulator (`simulate.py`, used by `--data sim` and the `sim`/`free`/`fast`/`motion` evaluation sets), each window is built on a random real trial:
   - **Baseline:** its whole-trial mean minus its mean activity, times a slow drift (bleaching up to 5%, fluctuations up to 2%).
   - **Events:** its own fitted activity, shifted in time and rescaled.
   - **Noise:** photon noise matched to the trial's measured gain, temporal and spatial correlations, long-average inflation and skew (`slap2_f0/stats.py`).
@@ -135,10 +159,10 @@ Older exports (without `activitySlope`) also scaled the activity by the disk-flu
   - **Check:** `slap2-f0 simcheck <folder>` compares the simulated noise statistics with the real ones.
 - **Model.** The branches see the movie and three whole-trial maps:
   - the mean image;
-  - SiLo's variance factor;
+  - SiLo's variance factor (masked to non-discarded frames);
   - the trial's variance relative to photon noise, which marks pixels with events.
 
-  The fusion layers also get the blind window mean and variance at the output frame. The baseline is the mean image, plus a learned mix toward the window mean (bounded to ±1) and a learned correction (a factor of 0.5–2). Both start at zero, so the untrained network predicts the mean image.
+  In `s8_ft`, a 2-D registration-statistics encoder (`--stats_width 24`, reading `<stem>_REGSTATS-80Hz.h5`) adds slow/fast excess-variance and skewness maps, Campbell cumulant amplitude/activity proxies (`--campbell_features`), sample-count maps (`--count_features`), and length-normalised 8-frame shared-mode SVD weights (`--svd_features`), modulating both the half-plane branches (`--hp_mod_in`) and the pointwise fusion; frame-by-frame sub-pixel alignment blur features (`--subpixel_features`) also feed the fusion and `/sd` head. The fusion layers get the blind window mean and variance at the output frame plus quiet-weighted surround pools (`--quiet_pool_weight`). The baseline is the mean image, plus a learned mix toward the window mean (bounded to ±1) and a learned correction (a factor of 0.5–2). Both start at zero, so the untrained network predicts the mean image.
 - **Loss.** For the baseline: squared error weighted by 1 / photon variance, which is minimized by the mean, so it is unbiased at any brightness. For the noise: a Gaussian likelihood around the detached baseline, weighted by `--w_var`.
 - **Where real windows have loss:** every valid pixel, labeled pixels outside every footprint included (`--w_unfitted`, default 1). GIAnT fits no activity there, so the target is the movie itself. Runs up to S4 used 0. No loss at GIAnT fit artifacts, in the first and last `--real_edge_s` seconds of a trial, or on discarded frames.
 - **Validation split:** whole sessions are held out when there are at least 3, otherwise whole trials.
@@ -155,7 +179,7 @@ Older exports (without `activitySlope`) also scaled the activity by the disk-flu
   - `--w_unfitted` (default 1) applies to every checkpoint, whatever it was trained with, so old and new checkpoints are scored on the same pixels.
   - `--w_unfitted 0` reproduces evaluations made before 2026-11-25: their windows, and their all-pixel numbers on real windows (`mse*_*`, `bias_*`, `loss`, calibration). Checkpoints up to S4 store 0; a negative value uses each checkpoint's own.
   - The support and background classes (`sup_`, `bg_`), and with them the balanced scores, count the same pixels either way. Their numbers are identical on identical windows, but a window with under 5% weighted pixels is drawn again, so the weights can change the windows. The balanced selectors also fall back to the all-pixel ratio when a validation set has neither class.
-- **Controls without activity:** a session where SiLo finds no sources, such as a GFP mouse without a glutamate sensor, is exported with zero activity. All its valid pixels are exact targets with loss weight 1, so any bias on its labeled pixels (`lab_bias_*`) is spurious ΔF.
+- **Ground-truth evaluation on GFP (`tools/injection_invariance.py`):** on held-out trials of a GFP control recording (`orig`) and an independently registered copy with known injected events (`copy`), `tools/injection_invariance.py --truth` measures baseline bias against the true event-free movie, the share of injected mean activity absorbed into the baseline (`leak`), 8-frame temporal event following, control stability, and event-invariance of the predicted `/sd` noise variance. An uninjected GFP session exported directly has zero activity everywhere, so all its valid pixels also have exact targets with loss weight 1 (`lab_bias_*` measures spurious ΔF).
 - **Ceiling:** `slap2-f0 ceiling <folder> --smooth 8` measures how much any baseline could gain over the mean image, using oracle references.
 
 ### Viewing the training data and baselines
