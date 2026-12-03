@@ -1,8 +1,8 @@
 """The released checkpoints of the F0 network, by name.
 
-The weights are assets of this repository's GitHub release ``s7_ft``. A
-``--ckpt`` value that is not an existing file but a released name (``s7_ft``,
-``s6_ft``) is downloaded once into the cache folder
+The weights are assets of this repository's GitHub releases ``s8_ft`` and
+``s7_ft``. A ``--ckpt`` value that is not an existing file but a released name
+(``s8_ft``, ``s7_ft``, ``s6_ft``) is downloaded once into the cache folder
 (``$SLAP2_F0_CKPT_CACHE``, default ``~/.cache/slap2_f0/checkpoints``), its
 sha256 is checked, and the cached file is used from then on.
 ``slap2-f0 checkpoint NAME`` does the same and prints the file's path, for
@@ -25,9 +25,10 @@ RELEASE_URL = "https://github.com/AllenNeuralDynamics/slap2-F0-network/releases/
 # torch.load(weights_only=True) keeps crafted files from running code only from torch 2.6 on
 # (CVE-2025-32434); the Code Ocean images still have 2.4, so older versions are allowed, with a warning
 SAFE_LOAD_TORCH = (2, 6)
-CURRENT = "s7_ft"
+CURRENT = "s8_ft"
 # name -> (release tag, file name, sha256)
 RELEASED = {
+    "s8_ft": ("s8_ft", "slap2_f0_s8_ft.pt", "c7b17ed845d92c5aa5ffe79db7b815c80d65c6e210c35793a31dba1e9b48df22"),
     "s7_ft": ("s7_ft", "slap2_f0_s7_ft.pt", "196353df71c591e811eb1b69b76dee7398d0e0e71e28eb9ef98c08e9667b8e51"),
     "s6_ft": ("s7_ft", "slap2_f0_s6_ft.pt", "7f0658ef51e4c32a0332586bfa495a97bd13c44f3a62fbc9ef35fab731fb543d"),
 }

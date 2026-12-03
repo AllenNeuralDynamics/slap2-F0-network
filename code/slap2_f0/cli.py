@@ -56,7 +56,7 @@ def main(argv=None) -> None:
                         help="network baselines for GIAnT's registered 80 Hz movies (*_BASELINE-80Hz.h5 for SiLo)")
     registered_mod.add_arguments(pg)
     pg.set_defaults(func=registered_mod.run)
-    pk = sub.add_parser("checkpoint", help="download a released checkpoint (s7_ft, s6_ft) once, check it, "
+    pk = sub.add_parser("checkpoint", help="download a released checkpoint (s8_ft, s7_ft, s6_ft) once, check it, "
                                            "and print its local path")
     checkpoints_mod.add_arguments(pk)
     pk.set_defaults(func=checkpoints_mod.run)

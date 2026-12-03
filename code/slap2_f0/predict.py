@@ -71,8 +71,8 @@ FRAME_RATE = 80.0  # exported trials are on an 80 Hz grid (see io.py)
 
 
 def load_checkpoint(path: str | Path, device: torch.device) -> tuple[SlabBlindSpotNet, WindowConfig, dict]:
-    """A saved checkpoint, a released one by name (``s7_ft``, ``s6_ft``:
-    downloaded once and checked, ``checkpoints.resolve``), or
+    """A saved checkpoint, a released one by name (``s8_ft``, ``s7_ft``,
+    ``s6_ft``: downloaded once and checked, ``checkpoints.resolve``), or
     ``avg:SPEC;SPEC;...``: a weighted average of checkpoints made in memory
     (``train.averaged_checkpoint``, as in ``evaluate``), e.g. a WiSE-FT blend
     of a fine-tuning run's kept steps. A file or released name is read with
@@ -489,7 +489,7 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("root", help="folder with exported trial files (any depth)")
     p.add_argument("--ckpt", nargs="*", default=[],
                    help="name=path of each checkpoint, best first; the path can be a released checkpoint's name "
-                        "(s7_ft, s6_ft: downloaded once) or avg:SPEC;SPEC;... for a weighted "
+                        "(s8_ft, s7_ft, s6_ft: downloaded once) or avg:SPEC;SPEC;... for a weighted "
                         "average made in memory (SPEC: path, path=weight or a glob, as in evaluate)")
     p.add_argument("--out", required=True, help="output folder (one file per trial, same relative paths)")
     p.add_argument("--files", default="", help="comma-separated parts of trial paths to keep "
