@@ -8,30 +8,32 @@ The design, measurements and phases are in [docs/plan.md](docs/plan.md), and the
 
 ## Released checkpoints
 
-The trained weights are assets of the GitHub release [`s7_ft`](https://github.com/AllenNeuralDynamics/slap2-F0-network/releases/tag/s7_ft), under this repository's MIT licence:
+The trained weights are assets of the GitHub releases [`s8_ft`](https://github.com/AllenNeuralDynamics/slap2-F0-network/releases/tag/s8_ft) and [`s7_ft`](https://github.com/AllenNeuralDynamics/slap2-F0-network/releases/tag/s7_ft), under this repository's MIT licence:
 
 | name | file | what | sha256 |
 |---|---|---|---|
-| `s7_ft` | `slap2_f0_s7_ft.pt` | **the current model** (locked in 2026-11-30): run S7_mask, fine-tuned for 1700 steps with the loss masked during activity (docs/plan.md, S7) | `196353df71c591e811eb1b69b76dee7398d0e0e71e28eb9ef98c08e9667b8e51` |
-| `s6_ft` | `slap2_f0_s6_ft.pt` | the model before it (locked in 2026-11-26): run S6_full, fine-tuned for 1700 steps (docs/plan.md, S6); kept to reproduce results made with it | `7f0658ef51e4c32a0332586bfa495a97bd13c44f3a62fbc9ef35fab731fb543d` |
+| `s8_ft` | `slap2_f0_s8_ft.pt` | **the current model** (locked in 2026-12-03): run `enc_v2`, Stage-2 step 800, with the per-trial registration statistics encoder (`--stats_width 24`: Campbell cumulant, sample-count and 8-frame shared-mode SVD maps), valid-frame branch masking, pre-convolution half-plane modulation, quiet-weighted surround pooling, and sub-pixel alignment blur features (docs/plan.md, S8) | `c7b17ed845d92c5aa5ffe79db7b815c80d65c6e210c35793a31dba1e9b48df22` |
+| `s7_ft` | `slap2_f0_s7_ft.pt` | the model before it (locked in 2026-11-30): run S7_mask, fine-tuned for 1700 steps with the loss masked during activity (docs/plan.md, S7); kept for recordings without `*_REGSTATS-80Hz.h5` sidecars and to reproduce results made with it | `196353df71c591e811eb1b69b76dee7398d0e0e71e28eb9ef98c08e9667b8e51` |
+| `s6_ft` | `slap2_f0_s6_ft.pt` | earlier model (locked in 2026-11-26): run S6_full, fine-tuned for 1700 steps (docs/plan.md, S6); kept to reproduce results made with it | `7f0658ef51e4c32a0332586bfa495a97bd13c44f3a62fbc9ef35fab731fb543d` |
 
-Each file (1.9 MB) holds the weights, the model configuration and the window settings, with no optimizer state.
+Each file (1.9–2.2 MB) holds the weights, the model configuration and the window settings, with no optimizer state.
 
 How to use them:
-- **By name:** `--ckpt` takes the name in place of a path, for example `slap2-f0 predict-registered MOCO_DIR --ckpt s7_ft --out DIR`. The first use downloads the file into `$SLAP2_F0_CKPT_CACHE` (default `~/.cache/slap2_f0/checkpoints`) and checks its sha256; later uses take the cached file.
-- **As a path:** `slap2-f0 checkpoint s7_ft` downloads it the same way and prints the path, for programs that need a file, such as `giant silo TABLE --f0-ckpt "$(slap2-f0 checkpoint s7_ft)"`.
+- **By name:** `--ckpt` takes the name in place of a path, for example `slap2-f0 predict-registered MOCO_DIR --ckpt s8_ft --out DIR --sd --fast`. The first use downloads the file into `$SLAP2_F0_CKPT_CACHE` (default `~/.cache/slap2_f0/checkpoints`) and checks its sha256; later uses take the cached file.
+- **As a path:** `slap2-f0 checkpoint s8_ft` downloads it the same way and prints the path, for programs that need a file, such as `giant silo TABLE --f0-ckpt "$(slap2-f0 checkpoint s8_ft)"`.
+- **Registration statistics sidecar (`s8_ft`):** `s8_ft` reads each trial's `<stem>_REGSTATS-80Hz.h5` beside the registered movie (`giant register` writes it automatically; `giant reg-stats TABLE` computes it for earlier registrations). For movies without registration statistics, use `s7_ft`.
 - **Loading:** prediction (`predict`, `predict-registered`) loads a checkpoint file or released name with `torch.load(..., weights_only=True)`: tensors and plain values only, so with torch 2.6 or later such a file from elsewhere cannot run code when it is loaded. Older torch (the Code Ocean images have 2.4) has a hole in that check (CVE-2025-32434). A released name is still safe there, because its sha256 is checked; a file given by path gets a warning. `avg:` specs and the training and evaluation commands (`train --init`, `evaluate`, `average`) still use full pickle loading, so give them only checkpoints you trust.
 
 ### What they are built for
 
-Both checkpoints were trained for one indicator, one frame rate and one blind window. Use them only on recordings that match all three:
+All three checkpoints were trained for one indicator, one frame rate and one blind window. Use them only on recordings that match all three:
 
-- **Indicator: iGluSnFR4f.** Every training session is a SLAP2 multi-ROI raster recording of iGluSnFR4f. s6_ft was trained on the 40 exported sessions (`sessions/export_phase1.csv`, `export_phase2.csv`), all of which are in `sessions/slap2_iglusnfr4f_multiroi.csv`. s7_ft was trained on the re-extraction's 38 exports of such sessions (docs/plan.md, S7). The pretraining simulations are built on these trials as templates. The red channel (jRGECO1a, RCaMP3 or none) is not used.
+- **Indicator: iGluSnFR4f.** Every training session is a SLAP2 multi-ROI raster recording of iGluSnFR4f. s6_ft was trained on the 40 exported sessions (`sessions/export_phase1.csv`, `export_phase2.csv`), all of which are in `sessions/slap2_iglusnfr4f_multiroi.csv`. s7_ft was trained on the re-extraction's 38 exports of such sessions (docs/plan.md, S7), and s8_ft adds virtual trials rendered from their raster layouts plus a 41-trial GFP control recording with nine injected-event copies (docs/plan.md, S8). The red channel (jRGECO1a, RCaMP3 or none) is not used.
 - **Frame rate: 80 Hz.** The network reads GIAnT's registered 80 Hz movies (`*_REGISTERED_DOWNSAMPLED-80Hz`), 12.5 ms per frame.
-- **Blind window: 8 frames on each side, within a 9 × 9 pixel box** (`ModelConfig.gap` = 8, `box_radius` = 4). The baseline at a pixel and frame t never sees the movie at that pixel, or at the pixels within 4 rows and columns of it, in frames t − 8 to t + 8: 17 frames, 212.5 ms, ±100 ms around the output frame. Pixels further away are seen in every frame, the output frame included. The whole-trial maps among the inputs (mean image, variance) contain every frame with weight 1/T, a negligible leak for trials of thousands of frames.
-- **Context:** 263 frames (3.3 s) on each side (`t_reach`); the blind window statistics cover 8 < |dt| ≤ 262 frames. In space, the convolutions reach 23 pixels (`s_reach`, the halo each tile carries around its 48 × 48 output pixels). The pooled same-frame features use squares of half-width 8, 16 and 32 and the whole 94 × 94 window.
+- **Blind window: 8 frames on each side, within a 9 × 9 pixel box** (`ModelConfig.gap` = 8, `box_radius` = 4). The baseline at a pixel and frame t never sees the movie at that pixel, or at the pixels within 4 rows and columns of it, in frames t − 8 to t + 8: 17 frames, 212.5 ms, ±100 ms around the output frame. Pixels further away are seen in every frame, the output frame included. The whole-trial maps among the inputs (mean image, variance, registration statistics) contain every frame with weight 1/T, a negligible temporal leak for trials of thousands of frames.
+- **Context:** 263 frames (3.3 s) on each side (`t_reach`); the blind window statistics cover 8 < |dt| ≤ 262 frames. In space, the convolutions reach 27 pixels in `s8_ft` (`STATS_REACH` = 27) and 23 pixels in `s7_ft` / `s6_ft` (`s_reach`, the halo each tile carries around its 48 × 48 output pixels). The pooled same-frame features use squares of half-width 8, 16 and 32 and the whole window.
 
-The blind window only keeps events out of the baseline while they are shorter than it; its size was chosen for iGluSnFR4f's kinetics. With a slower indicator (iGluSnFR4s, RCaMP3) the events outlast the window and leak into the baseline, so such recordings need their own checkpoint (issue #32). The two checkpoints share these windows and the architecture.
+The blind window only keeps events out of the baseline while they are shorter than it; its size was chosen for iGluSnFR4f's kinetics. With a slower indicator (iGluSnFR4s, RCaMP3) the events outlast the window and leak into the baseline, so such recordings need their own checkpoint (issue #32).
 
 ## Status
 
@@ -42,7 +44,7 @@ The blind window only keeps events out of the baseline while they are shorter th
 | Code Ocean training capsule (`run --mode train`) | GPU capsule running. The first network (v1, Student-t loss on real residuals) lost to the plain mean image on a held-out session; see docs/plan.md "Results" |
 | Session list (`sessions/slap2_iglusnfr4_sessions.csv`) | 142 iGluSnFR4 multiROI sessions on `aind-open-data`; start with the 4 integration-test sessions |
 | Python package (`code/slap2_f0`) | v2: whole-trial stats, simulator, model with blind window statistics and a mean-image start, unbiased loss, sim/real training, ceiling analysis, tests |
-| Integration into GIAnT | Not started |
+| Integration into GIAnT | Integrated into GIAnT-Python (`giant silo --f0-ckpt` / `--baseline-dir`, using `/baseline` and `/sd` in localization and NMF extraction) |
 
 ## Repository layout
 

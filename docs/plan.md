@@ -3610,3 +3610,54 @@ A short run of both stages with the statistics encoder (`--stats_width 24`, 30 s
 - **Length-normalised shared-mode SVD channels (`--svd_features`, 5 channels)**: 8-frame 2x2-binned shared-mode regression weights $\tilde{w}_{p,j} = \text{weight\_ph}_{p,j} / \sqrt{\max(N_{\text{bins}}, 1)}$ and rotation-invariant shared-variance share $\sum_{j=1}^3 \tilde{w}_{p,j}^2$ (plus validity flag), read from `svd/` of `<stem>_REGSTATS-80Hz.h5` for recorded trials and rendered over the full field with exact 8-frame own and pair geometry (`svd_geometry_from_engine`) when requested for virtual trials.
 - **Parallel and cached pairing**: `regmaps.find_statistics` and `virtualdata.find_templates` check trials across worker threads in deterministic order, and `code/run` passes `--pairing_cache` (validated by file size and modification time) so stage 2 reuses stage 1's pairing without reopening HDF5 mounts.
 
+## S8: statistics-encoder network with GFP ground-truth copies, virtual trials and sub-pixel features; s8_ft is locked in (2026-12-03)
+
+**In short.** Two full arms were trained from `s7_pre` on the three-kind curriculum (41-trial GFP control with nine injected-event copies, virtual trials rendered from the 30 training sensor sessions' raster layouts, and activity-masked real sensor exports): a control arm (`ctrl`, S7's deep architecture) and the upgraded encoder arm (`enc_v2`, adding `--stats_width 24` with Campbell, count and 8-frame shared-mode SVD maps, valid-frame branch masking, pre-convolution half-plane modulation, quiet-weighted surround pooling, sub-pixel alignment blur features, virtual sub-threshold and synchronous events, and `--mask_support` in Stage 2; PRs #64–#68). On the held-out GFP trials with known injected events (`tools/injection_invariance.py`, trials 4 and 5), `ctrl` nearly doubled `s7_ft`'s activity leak (`+0.310` vs `+0.174`), whereas `enc_v2` at Stage-2 step 800 (`s8_ft`) cut `ctrl`'s leak in half (`+0.161`), eliminated `s7_ft`'s 1.7% systematic baseline underestimation on uninjected GFP (`-0.14%` at sources, `-0.17%` at controls), tripled the 8-frame error reduction over the mean image on uninjected GFP (`-0.86%` vs `-0.27%`, `z_var = 0.996`), and cut spurious event-induced variance inflation threefold (`1.053` vs `1.153`). `s8_ft` (`enc_v2` Stage-2 step 800) is locked in as the current model.
+
+**What changed before the runs (PRs #64–#68).**
+- **Per-trial registration maps and Campbell / SVD features (#64):** `--stats_width 24` with `--campbell_features`, `--count_features` and `--svd_features` (21 map channels in all, spatial reach `STATS_REACH = 27` px).
+- **Blind-spot branch and surround conditioning (#65):** `--mask_branch_inputs` zeroes discarded/NaN movie frames before temporal convolutions while supplying an explicit per-frame valid-observation channel; `--hp_mod_in` applies learned trial-map scale-and-shift modulation inside `HalfPlaneBranch` before spatial downsampling; `--quiet_pool_weight` down-weights active surround pixels ($1/(1 + \max(\text{fast\_rel}, 0))$) in `pooled_features`.
+- **Sub-threshold virtual events and support masking (#66):** `--sub_rate_factor 0.5,0.5 --sync_prob 0.1` adds unannotated sub-threshold background release and synchronous bursts in virtual trials; `--mask_support` zeroes real-window loss on `mask/footprint_support` during Stage 2 so unfitted sub-threshold events at active synapses cannot pull the fine-tuned baseline up, leaving exact supervision to GFP and virtual windows.
+- **Streaming inference and motion-blur covariates (#67, #68):** `StreamPredictor` (`predict-registered --fast`) supports all encoder and branch options; `load_registered` masks discarded frames out of `varFacDS`; `--subpixel_features` feeds frame-by-frame linear interpolation variance attenuation $[4 f_r(1-f_r),\, 4 f_c(1-f_c)]$ from `motionDSr`/`motionDSc` into both the baseline fusion and the `/sd` variance head (`docs/variance_and_interpolation.md`). Low-RAM 8-frame bin accumulation (`FrameEngine.register_8bins`, 2D-mask `svd_geometry_from_engine` caching and column-chunked `shared_modes_from_bins`) keeps peak GPU memory at 19.9 GB with 8 loader workers.
+
+**Training runs (`ctrl` and `enc_v2`).**
+- **Data:** the 30 training and 4 validation sensor sessions of S7 (`f0v3` exports, `giantreg` registration statistics, `f0layout` pulse/raster layouts), plus all nine injected-event copies (`base`, `sparse`, `busy`, `small`, `large`, `dense`, `dense_busy`, `small_busy`, `sync`) of the 41-trial GFP 847983 recording with trials 4 and 5 held out (`--gfp_holdout 4,5`). The 4 held-out sensor mice (`776270`, `810196`, `829704`, `876767`) were not attached during training.
+- **Stage 1:** from `s7_pre`, `--shares gfp=0.4,virtual=0.6`, selecting on `gfp:1,virtual:1` (`ctrl`: 1,501 steps, `gfp+virtual_balanced = 0.9195`; `enc_v2`: 1,319 steps, `gfp+virtual_balanced = 0.8716`).
+- **Stage 2:** from Stage 1's `best.pt`, `--shares real=0.5,virtual=0.25,gfp=0.25 --activity_mask --lr 1e-4`, selecting on `real:1,gfp:1,virtual:1` (`ctrl`: 1,700 steps, `0.9359`; `enc_v2`: 1,276 steps with `--mask_support`, `0.9052` at step 0 and `0.9199` at step 850, `gfp_mse8 = 0.9692`, `gfp_var_loss = 0.5412` vs `0.5570` in `ctrl`).
+
+**Ground truth: GFP 847983 held-out trials 4 and 5** (`base` against `orig`, 4 trial-paths, 216 sources, 48 displaced controls, mean injected activity `+4.268%`; `tools/injection_invariance.py` and 8-frame MSE on `orig`):
+
+| measure | s6_ft | s7_ft | ctrl | enc_v2_s1 | enc_v2_500 | **s8_ft (`enc_v2_800`)** | enc_v2_1200 | enc_v2_wise |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| baseline below truth, original at sources (%) | +2.183 | +1.692 | +0.753 | +0.297 | +1.930 | **−0.141** | +0.073 | +0.041 |
+| baseline below truth, original at controls (%) | +2.190 | +1.691 | +0.626 | +0.116 | +1.676 | **−0.173** | −0.054 | −0.085 |
+| baseline below truth, copy at sources (%) | +2.539 | +0.948 | −0.569 | −0.785 | +1.514 | **−0.826** | −0.978 | −0.836 |
+| 8-frame error vs mean image, original all pixels (%) | −0.081 | −0.268 | −0.691 | −0.702 | −0.319 | **−0.864** | −0.892 | −0.818 |
+| noise calibration `z_var` on original (`1.000` = exact) | 1.006 | 1.015 | 1.024 | 1.020 | 0.951 | **0.996** | 1.000 | 0.998 |
+| leak: share of injected mean activity in baseline | −0.084 | +0.174 | +0.310 | +0.253 | +0.097 | **+0.161** | +0.246 | +0.206 |
+| leak, least / middle / most active third | +0.38 / −0.26 / −0.32 | +0.52 / +0.08 / −0.03 | +0.61 / +0.27 / +0.09 | +0.53 / +0.22 / +0.06 | +0.43 / +0.04 / −0.13 | **+0.51 / +0.12 / −0.10** | +0.53 / +0.21 / +0.04 | +0.51 / +0.17 / −0.02 |
+| following the events' time course | +0.005 | +0.005 | +0.005 | +0.004 | +0.004 | **+0.005** | +0.004 | +0.004 |
+| control baseline change (%) | +0.013 | +0.019 | +0.032 | +0.026 | +0.026 | **+0.014** | +0.003 | +0.021 |
+| predicted variance ratio (copy / orig), event frames | 1.146 | 1.153 | 1.127 | 1.094 | 1.034 | **1.053** | 1.063 | 1.074 |
+| predicted variance ratio (copy / orig), quiet frames | 1.134 | 1.141 | 1.115 | 1.082 | 1.027 | **1.042** | 1.052 | 1.062 |
+
+- **Mean baseline on GFP:** `s8_ft` removes the ~1.7–2.2% downward bias of `s7_ft` and `s6_ft` (`-0.14%` at sources, `-0.17%` at controls) and reduces 8-frame MSE relative to the mean image on every held-out trial-path (`-0.864%` mean vs `-0.268%` for `s7_ft`).
+- **Activity leak:** without the statistics encoder, `ctrl` absorbed 31% of the mean injected activity (`+0.310`); `s8_ft` cuts that in half (`+0.161`, slightly below `s7_ft`'s `+0.174`). Small 1–2% events remain the hardest class (`+0.68` leak across models), while bright/frequent `>8%` sources are near zero (`-0.088`).
+- **Predicted variance (`/sd`):** `s8_ft` tracks frame-to-frame sub-pixel alignment blur (`orig_z_var = 0.996`) while cutting spurious variance inflation at active sources threefold (`+5.3%` on event frames vs `+15.3%` in `s7_ft` and `+86.7%` under naive photon scaling).
+
+**Held-out sensor evaluation** (8 sessions' `f0v3` exports: 4 held-out `776270, 810196, 829704, 876767` and 4 validation `878030, 794237, 834788, 804730`, 192 windows per session and kind; `tools/trusted_scores.py`, mean over all 8 mice; simulated kinds of `simulate.py` carry no registration-statistics maps, `flags = 0`):
+
+| measure | s6_ft | s7_ft | ctrl | **s8_ft (`enc_v2_800`)** | enc_v2_wise |
+|---|---:|---:|---:|---:|---:|
+| real labeled pixels outside footprints, error (%) | −2.42 | −2.64 | −2.95 | **−2.40** | −2.57 |
+| real background pixels, error (%) | −0.77 | −0.76 | −0.88 | **−0.83** | −0.78 |
+| activity-free sims (`flags=0`): footprints / labeled / background | −35 / −38 / −23 | −39 / −41 / −30 | −41 / −44 / −4 | **−39 / −31 / −28** | −41 / −34 / −29 |
+| dim activity-free sims (`flags=0`): footprints / background | −22 / −22 | −24 / −29 | −25 / +12 | **−30 / −23** | −33 / −25 |
+| bias (%): real labeled / real background | +1.71 / +1.05 | +1.23 / −0.04 | +0.52 / −0.73 | **−0.61 / −2.05** | +0.16 / −2.10 |
+| bias (%): activity-free / dim activity-free | +2.00 / +2.70 | +1.39 / +2.19 | +0.56 / +0.84 | **−0.03 / +0.14** | +0.27 / +0.60 |
+
+- On `lab real`, `s8_ft` beats `s7_ft` in 4 of 8 mice (3 of the 4 untouched held-out mice: `810196`, `829704`, and `878030`/`804730`; paired difference `+0.24` pts), beats `s7_ft` on `bg real` (`-0.83%` vs `-0.76%`) and dim activity-free support (`-29.98%` vs `-24.17%`, where `ctrl` degraded background to `+11.98%`), and eliminates the activity-free low-count bias (`-0.03%` and `+0.14%`). Quiet-frame calibration on the 4 held-out sensor mice is `z_var = 0.972`.
+
+**Locked in (2026-12-03): `s8_ft`** = `enc_v2` Stage-2 step 800 (`slap2_f0_s8_ft.pt`, 2,180,322 B, 507,276 parameters, sha256 `c7b17ed845d92c5aa5ffe79db7b815c80d65c6e210c35793a31dba1e9b48df22`, published on GitHub release `s8_ft`). `s7_ft` and `s6_ft` remain available by name.
+
+

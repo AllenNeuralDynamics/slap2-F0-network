@@ -32,7 +32,7 @@ def fake_release(monkeypatch, tmp_path):
 
 
 def test_released_names_point_at_the_release():
-    assert C.CURRENT in C.RELEASED
+    assert C.CURRENT == "s8_ft" and C.CURRENT in C.RELEASED
     for name, (tag, fname, digest) in C.RELEASED.items():
         assert fname == f"slap2_f0_{name}.pt" and len(digest) == 64
         assert C.url(name) == f"{C.RELEASE_URL}/{tag}/{fname}"
