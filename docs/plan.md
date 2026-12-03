@@ -3656,7 +3656,7 @@ A short run of both stages with the statistics encoder (`--stats_width 24`, 30 s
 | bias (%): real labeled / real background | +1.71 / +1.05 | +1.23 / −0.04 | +0.52 / −0.73 | **−0.61 / −2.05** | +0.16 / −2.10 |
 | bias (%): activity-free / dim activity-free | +2.00 / +2.70 | +1.39 / +2.19 | +0.56 / +0.84 | **−0.03 / +0.14** | +0.27 / +0.60 |
 
-- On `lab real`, `s8_ft` beats `s7_ft` in 4 of 8 mice (3 of the 4 untouched held-out mice: `810196`, `829704`, and `878030`/`804730`; paired difference `+0.24` pts), beats `s7_ft` on `bg real` (`-0.83%` vs `-0.76%`) and dim activity-free support (`-29.98%` vs `-24.17%`, where `ctrl` degraded background to `+11.98%`), and eliminates the activity-free low-count bias (`-0.03%` and `+0.14%`). Quiet-frame calibration on the 4 held-out sensor mice is `z_var = 0.972`.
+- On `lab real`, `s8_ft` beats `s7_ft` in 4 of 8 mice (2 of the 4 held-out test mice, `810196` and `829704`, and 2 of the 4 validation mice, `878030` and `804730`; paired difference `+0.24` pts), beats `s7_ft` on `bg real` (`-0.83%` vs `-0.76%`) and dim activity-free support (`-29.98%` vs `-24.17%`, where `ctrl` degraded background to `+11.98%`), and eliminates the activity-free low-count bias (`-0.03%` and `+0.14%`). Quiet-frame calibration on the 4 held-out sensor mice is `z_var = 0.972`.
 
 **Locked in (2026-12-03): `s8_ft`** = `enc_v2` Stage-2 step 800 (`slap2_f0_s8_ft.pt`, 2,180,322 B, 507,276 parameters, sha256 `c7b17ed845d92c5aa5ffe79db7b815c80d65c6e210c35793a31dba1e9b48df22`, published on GitHub release `s8_ft`). `s7_ft` and `s6_ft` remain available by name.
 
