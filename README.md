@@ -50,8 +50,9 @@ The repository is laid out as a Code Ocean capsule. Two capsules run its code: t
 
 ```
 code/
-  run                  capsule entry point: --mode export (default), gfp_copies, layout, register, predict_registered, train, eval, predict or probe
+  run                  capsule entry point: --mode export (default), gfp_copies, qc_inject, layout, register, predict_registered, train, eval, predict or probe
   gfp_copies.py        in vivo GFP control + raw-sample event injection, re-registration, and exact ground-truth export
+  qc_inject.py         GIAnT source-extraction QC's injected ground-truth sets, rebuilt from raw recordings (recipes vendored in qc_inject/)
   run_export.m         per session: trial table -> trim -> MultiRoiRegistration -> SILo -> export
   startup.m            MATLAB path for the capsule (SLAP2 reader, NoRMCorre, Fast_Tiff_Write)
   matlab/              exportF0TrainingData.m, trimTrialTableSLAP2.m

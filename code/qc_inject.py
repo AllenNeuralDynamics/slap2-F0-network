@@ -1,0 +1,423 @@
+"""Injected ground-truth sets for GIAnT source-extraction QC, built on the stage capsule (``code/run --mode qc_inject``).
+
+The QC sets of giant-integration-tests-prototype (code/qc_datasets.csv) were first made on one workstation from
+local registrations. This mode makes them again on Code Ocean from the raw recordings, with the scripts that made
+them (``code/qc_inject/``, vendored with their local paths turned into environment variables) and current
+GIAnT-Python, whose registration compensates the online correction and writes statistics files by default
+(GIAnT-Python#113).
+
+For every set named with ``--recipes``:
+
+1. its original (``ORIGINALS``): the session's raw files of the chosen trials linked into a folder of their own
+   (whole trials under their own numbers: the lowest trial numbers, or the numbers named), its trial table
+   (``giant trial-table``) and registration (``giant register --compensate-online``); for the sets injected into
+   recordings with activity also a SILo plan (``giant silo-localize`` + ``silo-plan``, median baseline), whose
+   sources the injected ones keep 8 px away from;
+2. the design, for the sets that have one (pairs, dim and ext: positions chosen in the path frame of the
+   ``gfp_inj60`` copy, which is made first), and the injection;
+3. the copy registered the same way and its registration recorded in the truth file (``injection compare``).
+
+Outputs (one data asset per run: the folder OUT)::
+
+    OUT/<set>/trial_table.h5, motion_correction/   the copy's trial table and registration (movies, alignment
+                                                   and statistics files)
+    OUT/<set>/raw/                                 the copy's raw files (the injected samples)
+    OUT/<set>/injection_truth.h5                   the injected sources and events
+    OUT/<set>/sources.csv, design.json, ...        the recipe's design files, where it has them
+    OUT/<set>/recipe.json, build.log               steps, exit codes, times, versions; the steps' output
+    OUT/<original>/trial_table.h5, motion_correction/, original.json
+                                                   each original used, registered (its raw files are the
+                                                   session's own: the table's datadr is the run's link folder)
+    OUT/summary.json, OUT/stage_asset.json         every set; what the folder is as an asset (kind "qc_inject")
+
+A failed set's folder keeps only recipe.json and build.log. OUT is meant to be a fresh results folder (a Code
+Ocean run's is): sets of an earlier run that this one does not make again are left as they were.
+
+The trial tables' folders (``datadr``, ``savedr``) are those of the run: a reader of the asset takes ``raw/`` and
+``motion_correction/`` beside the table (and the session's own ``slap2/dynamic_data`` for an original).
+``predict_registered`` finds every set and original in the asset (folders with a trial table and alignment files).
+The work (the originals and their link folders) is done in OUT/_work, on the results disk, and removed at the end.
+
+usage: qc_inject.py DATA OUT --recipes gfp_inj60,gfp_pairs,... [--device auto] [--keep_work 0]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from gfp_copies import TRIAL_FILE, _link, raw_bytes
+from predict_registered import _git_commit
+from register_gpu import _sessions
+
+STAGE_FORMAT = 1
+"""Version of the asset's layout (stage_asset.json)."""
+GIANT = [sys.executable, "-m", "giant_python.cli"]
+INJECTION = [sys.executable, "-m", "giant_python.simulation.injection"]
+SCRIPTS = Path(__file__).resolve().parent / "qc_inject"
+
+GFP = "847983_2026-02-24_08-47-45"
+R780 = "780125_2025-03-14_09-30-06"
+R885 = "885233_2026-10-02_14-34-25"
+
+ORIGINALS = {
+    # session (folder under DATA), trials (the lowest `first` trial numbers, or the trial `numbers`), the SILo
+    # activity channel (one-based) and whether the recipe needs the original's own sources (a SILo plan)
+    "gfp_orig": dict(session=GFP, first=5, channel=1, plan=False),
+    "inj5_orig": dict(session=R780, numbers=[2, 3, 4, 5, 6], channel=1, plan=True),
+    "inj5b_orig": dict(session=R780, numbers=[20, 21, 22, 23, 24], channel=1, plan=True),
+    "i885_orig": dict(session=R885, first=5, channel=1, plan=True),
+}
+"""The originals the sets are injected into. The local sets used: 847983's five trials (all it holds locally);
+780125's trials 2-6 (inj5: the first five of its MATLAB-built table) and 20-24 (inj5b); and 885233's one local
+file per path, cut by hand (i885, 20.5 s and 83.4 s), where this mode takes its first five trials."""
+
+RECIPES = {
+    # the 847983 GFP family: the local recipes (D:/GIAnT_testdata/siloref/{injection,detect,wp6}/scripts)
+    "gfp_inj60": dict(original="gfp_orig", steps=[["inject_gfp.py", "{out}"]]),
+    "gfp_pairs": dict(original="gfp_orig", needs="gfp_inj60", env={"N_RESTARTS": "10"},  # as the local design
+                      steps=[["design_pairs_847983.py", "{design}"], ["inject_pairs_847983.py", "{design}", "{out}"]]),
+    "gfp_dim": dict(original="gfp_orig", needs="gfp_inj60",
+                    steps=[["design_dim_847983.py", "{design}"], ["inject_dim_847983.py", "{design}", "{out}"]]),
+    "gfp_ext": dict(original="gfp_orig", needs="gfp_inj60",
+                    steps=[["design_ext_847983.py", "{design}"], ["inject_ext_847983.py", "{design}", "{out}"]]),
+    "gfp_footprints": dict(original="gfp_orig", steps=[["inject_fp_847983.py", "{out}"]]),
+    # gfp_copies' copy 'sync': 60 sources, about half of each source's events at onsets common to the path
+    "gfp_sync": dict(original="gfp_orig", cli=["--n-sources", "60", "--sync-share", "0.5", "--seed", "20261138"]),
+    # recordings with activity: the event settings of injection/780125_5tr_inj (sdeval's xset_inject.py)
+    "inj5": dict(original="inj5_orig", xset=True),
+    "inj5b": dict(original="inj5b_orig", xset=True),
+    "i885": dict(original="i885_orig", xset=True),
+}
+"""The sets. ``steps``: vendored scripts and their arguments ({out}: the set's folder, {design}: its design folder);
+``cli``: options of the injection tool's ``inject``; ``xset``: ``qc_inject/xset_inject.py <set>``. ``needs``: a set
+whose truth the design reads (QC_TRUTH0), made first. ``env``: settings the scripts read from the environment (the
+pairs design ran locally with 10 restarts, not its default 20: with them and the local truth the vendored scripts
+write the local designs byte for byte)."""
+
+ROOM_FACTOR = 3.0
+"""Room a set needs on the results disk, in units of its original's raw data: the copy's raw files (1) and its
+registration (about 1.25), with a margin."""
+
+
+def run(cmd: list, log: Path, steps: list, name: str, env: dict | None = None) -> bool:
+    """One step with its output appended to ``log``, recorded in ``steps``; True if it exited 0."""
+    t0 = time.time()
+    with open(log, "a") as f:
+        f.write("\n$ " + " ".join(str(c) for c in cmd) + "\n")
+        f.flush()
+        code = subprocess.run([str(c) for c in cmd], stdout=f, stderr=subprocess.STDOUT, env=env).returncode
+    steps.append({"step": name, "exit_code": code, "seconds": round(time.time() - t0, 1)})
+    print(f"  {name}: exit {code} ({time.time() - t0:.0f} s)", flush=True)
+    return code == 0
+
+
+def pick_trials(raw: Path, dest: Path, first: int | None = None, numbers: list | None = None) -> list:
+    """A folder ``dest`` with the raw files of the chosen trials of ``raw`` (every path, under their own trial
+    numbers) and every file that is not a trial's: the lowest ``first`` trial numbers, or ``numbers``. Folders are
+    made anew (the trial table's reference-stack search does not enter linked folders) and files linked. Returns
+    the trial numbers kept."""
+    raw = Path(raw)
+    have = sorted({int(m.group(1)) for f in raw.rglob("*") for m in [TRIAL_FILE.search(f.name)] if m})
+    if numbers:
+        missing = sorted(set(int(n) for n in numbers) - set(have))
+        if missing:
+            raise ValueError(f"{raw} has no trial(s) {missing}")
+        keep = sorted(int(n) for n in numbers)
+    else:
+        keep = have[: int(first)]
+    if not keep:
+        raise ValueError(f"no trial files in {raw}")
+    for f in sorted(raw.rglob("*")):
+        to = dest / f.relative_to(raw)
+        if f.is_dir():
+            to.mkdir(parents=True, exist_ok=True)
+            continue
+        m = TRIAL_FILE.search(f.name)
+        if m and int(m.group(1)) not in keep:
+            continue
+        to.parent.mkdir(parents=True, exist_ok=True)
+        _link(f, to)
+    return keep
+
+
+def dir_link(target: Path, link: Path) -> None:
+    """``link`` as a link to the folder ``target``: symbolic, or a junction where symbolic links need a right
+    the user lacks (Windows)."""
+    try:
+        link.symlink_to(Path(target).resolve(), target_is_directory=True)
+    except OSError:
+        if os.name != "nt":
+            raise
+        import _winapi
+
+        _winapi.CreateJunction(str(Path(target).resolve()), str(link))
+
+
+def remove_link(link: Path) -> None:
+    """Remove the link (symbolic or junction) ``link`` if there is one, never what it points to."""
+    if link.is_symlink():
+        link.unlink()
+    elif getattr(os.path, "isjunction", lambda _: False)(link):
+        os.rmdir(link)
+
+
+def _is_link(path: Path) -> bool:
+    return path.is_symlink() or getattr(os.path, "isjunction", lambda _: False)(path)
+
+
+def blocked_original(out: Path, name: str) -> str:
+    """What stands in the place of the original ``name`` in ``out`` and is neither a link nor an original an earlier
+    run published (a folder with ``original.json``): an error message, else "". Changes nothing."""
+    slot = out / name
+    if not os.path.lexists(slot) or _is_link(slot) or (slot.is_dir() and (slot / "original.json").is_file()):
+        return ""
+    return f"{slot} is in the way of the original {name}"
+
+
+def clear_original(out: Path, name: str) -> None:
+    """Remove a link in the place of the original ``name``, or its folder from an earlier run (check with
+    ``blocked_original`` first)."""
+    slot = out / name
+    remove_link(slot)
+    if slot.is_dir() and (slot / "original.json").is_file():
+        shutil.rmtree(slot)
+
+
+def prepare_original(name: str, data: Path, work: Path, device: str) -> dict:
+    """Trial table, registration (and SILo plan) of one original, in ``work/<name>``."""
+    spec = ORIGINALS[name]
+    dest = work / name
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True)
+    log, steps = dest / "original.log", []
+    rep = {"original": name, **spec, "steps": steps}
+    t0 = time.time()
+    sessions = dict(_sessions(data, spec["session"]))
+    if spec["session"] not in sessions:
+        rep["error"] = f"session {spec['session']} is not attached under {data}"
+        return rep
+    try:
+        rep["trial_numbers"] = pick_trials(sessions[spec["session"]], work / f"{name}_raw", spec.get("first"),
+                                           spec.get("numbers"))
+    except (ValueError, OSError) as e:
+        rep["error"] = f"trial selection failed: {e}"
+        return rep
+    ok = run(GIANT + ["trial-table", work / f"{name}_raw", "--save-dir", dest], log, steps, "trial_table")
+    ok = ok and run(GIANT + ["register", dest / "trial_table.h5", "--compensate-online", "--device", device],
+                    log, steps, "register")
+    if ok and spec.get("plan"):
+        env = dict(os.environ, OMP_NUM_THREADS="1")
+        common = ["--moco-dir", dest / "motion_correction", "--work-dir", dest / "silo" / "work",
+                  "--out-dir", dest / "silo" / "source_extraction", "--activity-channel", str(spec["channel"]),
+                  "--verbose"]
+        ok = run(GIANT + ["silo-localize", dest / "trial_table.h5", "--workers", "4"] + common, log, steps,
+                 "silo_localize", env)
+        ok = ok and run(GIANT + ["silo-plan", dest / "trial_table.h5", "--workers", "2"] + common, log, steps,
+                        "silo_plan", env)
+    rep["registered_trial_paths"] = len(list((dest / "motion_correction").glob("*_ALIGNMENTDATA.h5")))
+    rep["raw_gb"] = round(raw_bytes(dest / "trial_table.h5") / 1e9, 2)
+    rep["seconds"] = round(time.time() - t0, 1)
+    if not ok:
+        rep["error"] = f"{steps[-1]['step']} failed (exit {steps[-1]['exit_code']}); see {name}/original.log"
+    print(f"original {name}: {rep.get('error', 'done')} (trials {rep.get('trial_numbers')}, {rep['raw_gb']} GB raw, "
+          f"{rep['seconds'] / 60:.1f} min)", flush=True)
+    return rep
+
+
+def make_set(name: str, out: Path, work: Path, device: str, done: dict) -> dict:
+    """One injected set in ``out/<name>``: design, injection, registration, compare."""
+    recipe = RECIPES[name]
+    orig = work / recipe["original"]
+    dest = out / name
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True)
+    log, steps = dest / "build.log", []
+    rep = {"set": name, "original": recipe["original"], "recipe": recipe, "steps": steps}
+    t0 = time.time()
+    need = ROOM_FACTOR * raw_bytes(orig / "trial_table.h5")
+    free = shutil.disk_usage(out).free
+    if need > free:
+        rep["error"] = f"not enough room: about {need / 1e9:.1f} GB needed, {free / 1e9:.1f} GB free"
+        return finish(rep, dest, t0)
+    env = dict(os.environ, QC_ORIG_TABLE=str(orig / "trial_table.h5"), INJ_DEVICE=device, **recipe.get("env", {}))
+    if recipe.get("needs"):
+        if done.get(recipe["needs"], {"error": "not made"}).get("error"):
+            rep["error"] = f"needs {recipe['needs']}, which was not made"
+            return finish(rep, dest, t0)
+        env["QC_TRUTH0"] = str(out / recipe["needs"] / "injection_truth.h5")
+    design = work / f"{name}_design"
+    if design.exists():
+        shutil.rmtree(design)
+    if recipe.get("xset"):
+        # xset_inject.py reads QC_SETS/<set>_orig (registration and SILo plan) and writes QC_SETS/<set>: here
+        # QC_SETS is OUT, with <set>_orig a link to the original's work folder for the step
+        link = out / recipe["original"]
+        why = blocked_original(out, recipe["original"])  # checked and cleared before the run; this is a guard
+        if why:
+            rep["error"] = why
+            return finish(rep, dest, t0)
+        clear_original(out, recipe["original"])
+        dir_link(orig, link)
+        try:
+            ok = run([sys.executable, SCRIPTS / "xset_inject.py", name], log, steps, "inject",
+                     dict(env, QC_SETS=str(out)))
+        finally:
+            remove_link(link)
+    elif recipe.get("cli"):
+        ok = run(INJECTION + ["inject", orig / "trial_table.h5", dest, "--device", device] + recipe["cli"],
+                 log, steps, "inject", env)
+    else:
+        for step in recipe["steps"]:
+            args = [a.format(out=dest, design=design) for a in step[1:]]
+            ok = run([sys.executable, SCRIPTS / step[0]] + args, log, steps, step[0].removesuffix(".py"), env)
+            if not ok:
+                break
+    if not ok:
+        rep["error"] = f"{steps[-1]['step']} failed (exit {steps[-1]['exit_code']}); see {name}/build.log"
+        return finish(rep, dest, t0)
+    if design.is_dir():  # the design's files beside the copy, where the injection did not copy them itself
+        for f in design.iterdir():
+            if f.is_file() and not (dest / f.name).exists():
+                shutil.copy2(f, dest / f.name)
+    if not run(GIANT + ["register", dest / "trial_table.h5", "--compensate-online", "--device", device],
+               log, steps, "register"):
+        rep["error"] = f"registration of the copy failed; see {name}/build.log"
+        return finish(rep, dest, t0)
+    if not run(INJECTION + ["compare", dest], log, steps, "compare"):
+        rep["error"] = f"injection compare failed; see {name}/build.log"
+        return finish(rep, dest, t0)
+    moco = dest / "motion_correction"
+    rep["registered_trial_paths"] = len(list(moco.glob("*_ALIGNMENTDATA.h5")))
+    rep["statistics_files"] = len(list(moco.glob("*_REGSTATS-*.h5")))
+    if not rep["registered_trial_paths"]:
+        rep["error"] = "no alignment files written"
+    return finish(rep, dest, t0)
+
+
+def finish(rep: dict, dest: Path, t0: float) -> dict:
+    """Record a set's report in its folder. A failed set keeps only its report and log: none of its files (a trial
+    table and alignment files, say) is left for predict_registered or the QC to take for a set."""
+    rep["seconds"] = round(time.time() - t0, 1)
+    if rep.get("error"):
+        for item in dest.iterdir():
+            if item.name not in ("recipe.json", "build.log"):
+                shutil.rmtree(item) if item.is_dir() and not item.is_symlink() else item.unlink()
+    (dest / "recipe.json").write_text(json.dumps(rep, indent=1, default=str))
+    print(f"set {rep['set']}: {rep.get('error', 'done')} ({rep['seconds'] / 60:.1f} min)", flush=True)
+    return rep
+
+
+def publish_original(rep: dict, work: Path, out: Path) -> None:
+    """An original's trial table and registration (not its SILo work or linked raw files) to ``out/<name>``; of a
+    failed original only its log, which its error points to."""
+    src, dest = work / rep["original"], out / rep["original"]
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True)
+    items = ("original.log",) if rep.get("error") else ("trial_table.h5", "motion_correction", "original.log")
+    for item in items:
+        if (src / item).exists():
+            shutil.move(str(src / item), str(dest / item))
+    (dest / "original.json").write_text(json.dumps(rep, indent=1, default=str))
+
+
+def order_of(names: list) -> list:
+    """The sets in the order they are made: one a design needs comes before it (and is made too)."""
+    order = []
+    for r in names:
+        need = RECIPES[r].get("needs")
+        if need and need not in order:
+            order.append(need)
+        if r not in order:
+            order.append(r)
+    return order
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    p.add_argument("data", type=Path, help="the attached data assets (/root/capsule/data)")
+    p.add_argument("out", type=Path, help="results folder (OUT): one folder per set and original")
+    p.add_argument("--recipes", required=True, help=f"comma-separated sets: {', '.join(RECIPES)}")
+    p.add_argument("--device", default="auto", help="registration and injection device (auto: cuda if present)")
+    p.add_argument("--keep_work", type=int, default=0, help="1: keep OUT/_work (the originals' work folders)")
+    args = p.parse_args(argv)
+    names = [r.strip() for r in args.recipes.split(",") if r.strip()]
+    unknown = [r for r in names if r not in RECIPES]
+    if unknown or not names:
+        print(f"unknown or no sets {unknown} (there are {', '.join(RECIPES)})", flush=True)
+        return 2
+    order = order_of(names)
+    if args.device == "auto":
+        try:
+            import torch
+
+            args.device = "cuda" if torch.cuda.is_available() else "cpu"
+        except ImportError:
+            args.device = "cpu"
+    info = {"giant_python_ref": os.environ.get("GIANT_PYTHON_REF", ""),
+            "giant_python_commit": os.environ.get("GIANT_PYTHON_COMMIT", ""),
+            "slap2_f0_network_commit": _git_commit(Path(__file__).resolve().parent),
+            "online_compensation": True}
+    args.out.mkdir(parents=True, exist_ok=True)
+    # room for each original: every place checked before any is cleared (an earlier run's originals are
+    # replaced; anything else stops the run before anything is made or deleted)
+    used = list(dict.fromkeys(RECIPES[n]["original"] for n in order))
+    blocked = [w for w in (blocked_original(args.out, o) for o in used) if w]
+    if blocked:
+        print("; ".join(blocked), flush=True)
+        return 2
+    for o in used:
+        clear_original(args.out, o)
+    work = args.out / "_work"
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir()
+    print(f"sets {', '.join(order)}; device {args.device}; GIAnT-Python {info['giant_python_ref']} -> "
+          f"{info['giant_python_commit']}", flush=True)
+    t0 = time.time()
+    originals, done = {}, {}
+    for name in order:
+        oname = RECIPES[name]["original"]
+        if oname not in originals:
+            originals[oname] = prepare_original(oname, args.data, work, args.device)
+        if originals[oname].get("error"):
+            # the set's folder is made anew with only its report, as for any failed set: a complete set of an
+            # earlier run in its place would be taken for this run's
+            dest = args.out / name
+            if dest.exists():
+                shutil.rmtree(dest)
+            dest.mkdir(parents=True)
+            done[name] = finish({"set": name, "original": oname, "recipe": RECIPES[name], "steps": [],
+                                 "error": f"original {oname}: {originals[oname]['error']}"}, dest, time.time())
+            continue
+        done[name] = make_set(name, args.out, work, args.device, done)
+    for rep in originals.values():  # after every set: the copies read the originals where they were made
+        publish_original(rep, work, args.out)
+    good = [n for n, r in done.items() if not r.get("error")]
+    summary = {"sets": done, "originals": originals, "seconds": round(time.time() - t0, 1), **info}
+    (args.out / "summary.json").write_text(json.dumps(summary, indent=1, default=str))
+    (args.out / "stage_asset.json").write_text(json.dumps(
+        {"kind": "qc_inject", "format": STAGE_FORMAT, "made": time.strftime("%Y-%m-%dT%H:%M:%S"),
+         "sets": good, "originals": [o for o, r in originals.items() if not r.get("error")],
+         "layout": "<set>/{trial_table.h5, motion_correction/, raw/, injection_truth.h5, recipe.json}; "
+                   "<original>/{trial_table.h5, motion_correction/, original.json} (raw: the session's own)",
+         **info}, indent=1))
+    if not args.keep_work:
+        shutil.rmtree(work, ignore_errors=True)
+    bad = [n for n in done if n not in good]
+    print(f"made {len(good)} of {len(done)} sets in {(time.time() - t0) / 60:.1f} min"
+          + (f"; failed: {', '.join(bad)}" if bad else ""), flush=True)
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

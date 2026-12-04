@@ -132,6 +132,17 @@
 #   /root/capsule/scratch is on the 5 GB system disk. datasets must name
 #   the GFP recordings (events go into each one named).
 #
+# qc_inject: the injected ground-truth sets of GIAnT's source-extraction QC
+# (giant-integration-tests-prototype, code/qc_datasets.csv), made from the
+# raw recordings with the scripts that made them locally (code/qc_inject/)
+# and registered with online compensation. GPU for the registrations.
+#   ./run --mode qc_inject --qc_recipes gfp_inj60,gfp_pairs,gfp_dim,gfp_ext,
+#         gfp_footprints,gfp_sync  [--giant_python_ref fc1d72e]
+#   (847983 attached), or --qc_recipes inj5,inj5b (780125), i885 (885233).
+#   Results in results/qc_inject: one folder per set and per original used
+#   (see code/qc_inject.py), one data asset per run. giant_python_ref
+#   defaults here to GIAnT-Python dev fc1d72e (#113: compensation default).
+#
 # Code from GitHub in place of the capsule's (any mode):
 #   ./run --f0_ref <commit, branch or tag of slap2-F0-network> --mode ...
 #   The run goes on in that checkout's code/run with the same parameters,
@@ -192,6 +203,7 @@ gfp_spec=""  # gfp_copies: a JSON file {label: settings} in place of the built-i
 keep_movie_trials=4,5  # gfp_copies: trials whose registered movies are kept
 gfp_seed=20261130  # gfp_copies: the first copy's seed
 gfp_max_trials=0  # gfp_copies: use only the recording's first trials (0: all)
+qc_recipes=""  # qc_inject: the sets to make (names in code/qc_inject.py)
 f0_ref=""  # any mode: run slap2-F0-network's code at this commit, branch or tag in place of the capsule's
 args=("$@")
 
@@ -202,7 +214,7 @@ while [[ $# -gt 0 ]]; do
         *) shift; continue ;;
     esac
     case $name in
-        mode|giant_ref|max_duration_s|datasets|n_workers|export_workers|channels|keep_giant_outputs|compensate_online|save_tif|peak_method|wmf_peakth|stats|disk_gb|train_args|finetune_args|eval_args|predict_args|giant_python_ref|ckpt|keep_registered|ckpt_label|trial_paths|out_frames|asset_ids|f0_args|layout_jobs|layout_threads|copies|gfp_spec|keep_movie_trials|gfp_seed|gfp_max_trials|f0_ref) printf -v "$name" '%s' "$value" ;;
+        mode|giant_ref|max_duration_s|datasets|n_workers|export_workers|channels|keep_giant_outputs|compensate_online|save_tif|peak_method|wmf_peakth|stats|disk_gb|train_args|finetune_args|eval_args|predict_args|giant_python_ref|ckpt|keep_registered|ckpt_label|trial_paths|out_frames|asset_ids|f0_args|layout_jobs|layout_threads|copies|gfp_spec|keep_movie_trials|gfp_seed|gfp_max_trials|qc_recipes|f0_ref) printf -v "$name" '%s' "$value" ;;
         *) echo "Ignoring unknown parameter --$name" ;;
     esac
 done
@@ -236,6 +248,8 @@ if [[ -z "$giant_python_ref" ]]; then
         giant_python_ref=a673714  # dev with #82: layout version 4 (online compensation)
     elif [[ "$mode" == "gfp_copies" ]]; then
         giant_python_ref=72664df  # dev with #83 (events at common onsets) and #84 (sources moved, not fatal)
+    elif [[ "$mode" == "qc_inject" ]]; then
+        giant_python_ref=fc1d72e4ee101afa2f9ad61a2575e59746da6ea8  # dev with #113 (compensation by default)
     else
         giant_python_ref=slap2-trial-table
     fi
@@ -273,7 +287,7 @@ if [[ "$mode" == "selfcheck" ]]; then
         echo "commit: $(git -C "$CODE" rev-parse HEAD 2>/dev/null || echo "none (the capsule's own code)")"
         echo "f0_ref: ${f0_ref:-none}"
         echo "slap2_f0: $(package_origin)"
-        echo "features: f0_ref, selfcheck, gfp_max_trials (gfp_copies works on the results disk)"
+        echo "features: f0_ref, selfcheck, gfp_max_trials (gfp_copies works on the results disk), qc_inject"
         df -h / "$RESULTS" 2>/dev/null
     } | tee "$RESULTS/logs/selfcheck.txt"
     exit 0
@@ -347,7 +361,7 @@ elif [[ "$mode" == "disktest" ]]; then
     rmdir "$RESULTS/_disktest"
     df -BG /root/capsule/results | tee -a "$RESULTS/logs/disktest.txt"
     exit 0
-elif [[ "$mode" == "register" || "$mode" == "predict_registered" || "$mode" == "layout" || "$mode" == "gfp_copies" ]]; then
+elif [[ "$mode" == "register" || "$mode" == "predict_registered" || "$mode" == "layout" || "$mode" == "gfp_copies" || "$mode" == "qc_inject" ]]; then
     nvidia-smi 2>&1 | tee "$RESULTS/logs/nvidia-smi.txt" || true
     work="$SCRATCH/${mode}_env"
     rm -rf "$work" && mkdir -p "$work"
@@ -391,6 +405,11 @@ elif [[ "$mode" == "register" || "$mode" == "predict_registered" || "$mode" == "
             --keep_movie_trials "$keep_movie_trials" --seed "$gfp_seed" \
             --max_trials "$gfp_max_trials" 2>&1 | tee "$RESULTS/logs/gfp_copies.log"
         status="${PIPESTATUS[0]}"
+    elif [[ "$mode" == "qc_inject" ]]; then
+        # the work (originals, their linked raw files) goes to results/qc_inject/_work and is removed at the end
+        PYTHONPATH="$pypath" python3 -u "$CODE/qc_inject.py" \
+            "$DATA" "$RESULTS/qc_inject" --recipes "$qc_recipes" 2>&1 | tee "$RESULTS/logs/qc_inject.log"
+        status="${PIPESTATUS[0]}"
     elif [[ "$mode" == "register" ]]; then
         PYTHONPATH="$pypath" python3 -u "$CODE/register_gpu.py" \
             "$DATA" "$RESULTS/register" --datasets "$datasets" --max_duration_s "$max_duration_s" \
@@ -407,7 +426,7 @@ elif [[ "$mode" == "register" || "$mode" == "predict_registered" || "$mode" == "
     kill "$monitor" 2>/dev/null
     exit "$status"
 elif [[ "$mode" != "export" ]]; then
-    echo "Unknown mode: $mode (use export, register, predict_registered, layout, gfp_copies, train, eval, predict, probe, bench, stats, disktest or selfcheck)"
+    echo "Unknown mode: $mode (use export, register, predict_registered, layout, gfp_copies, qc_inject, train, eval, predict, probe, bench, stats, disktest or selfcheck)"
     exit 2
 fi
 

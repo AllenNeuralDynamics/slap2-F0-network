@@ -1,0 +1,311 @@
+"""code/qc_inject.py (code/run --mode qc_inject) on fake recordings, with stubs in place of GIAnT-Python's commands
+and of the vendored recipe scripts: each original is made once from its chosen trials and registered with online
+compensation, a set a design needs is made first, the sets of recordings with activity get the original's SILo
+plan, every copy is registered and compared, and failures are reported per set."""
+import json
+import shlex
+import shutil
+import sys
+import textwrap
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # code/, for qc_inject.py
+import qc_inject as qi  # noqa: E402
+
+TOOLS = textwrap.dedent('''
+    """Stands in for `python -m giant_python.cli ...` ("giant") and `python -m giant_python.simulation.injection
+    ...` ("injection"): each command writes the files the real one would."""
+    import json, os, re, sys
+    from pathlib import Path
+    tool, cmd, a = sys.argv[1], sys.argv[2], sys.argv[3:]
+
+    if tool == "giant" and cmd == "trial-table":
+        raw, out = Path(a[0]), Path(a[2])
+        assert a[1] == "--save-dir"
+        assert (raw / "reference_stack" / "ref_DMD1-REFERENCE.tif").is_file()  # a real folder, searched
+        trials = sorted({int(m.group(1)) for f in raw.iterdir() for m in [re.search(r"TRIAL(\\d+)", f.name)] if m})
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "trial_table.h5").write_text(json.dumps({"datadr": str(raw), "trials": trials}))
+    elif tool == "giant" and cmd == "register":
+        table = Path(a[0])
+        assert a[1:] == ["--compensate-online", "--device", "cpu"]
+        if os.environ.get("STUB_FAIL_REGISTER") == table.parent.name:
+            sys.exit(4)
+        moco = table.parent / "motion_correction"
+        moco.mkdir(exist_ok=True)
+        for t in range(1, 6):
+            for k in (1, 2):
+                for tail in ("_ALIGNMENTDATA.h5", "_REGISTERED_DOWNSAMPLED-80Hz.h5", "_REGSTATS-80Hz.h5"):
+                    (moco / f"E1T{t}DMD{k}{tail}").write_bytes(b"x")
+    elif tool == "giant" and cmd in ("silo-localize", "silo-plan"):
+        assert os.environ["OMP_NUM_THREADS"] == "1"
+        work = Path(a[a.index("--work-dir") + 1])
+        assert a[a.index("--activity-channel") + 1] == "1"
+        if cmd == "silo-plan":
+            assert (work / "localized").is_file()
+            (work / "plan").mkdir(parents=True)
+            for p in (1, 2):
+                (work / "plan" / f"path{p}.h5").write_text("plan")
+        else:
+            work.mkdir(parents=True)
+            (work / "localized").write_text("x")
+    elif tool == "injection" and cmd == "inject":
+        table, out = Path(a[0]), Path(a[1])
+        assert (table.parent / "motion_correction").is_dir()  # the original, registered
+        (out / "raw").mkdir(parents=True)
+        (out / "raw" / "rec.dat").write_bytes(b"x")
+        (out / "trial_table.h5").write_text("copy")
+        (out / "injection_truth.h5").write_text(json.dumps({"args": a[2:]}))
+    elif tool == "injection" and cmd == "compare":
+        if os.environ.get("STUB_FAIL_COMPARE") == Path(a[0]).name:
+            sys.exit(6)
+        truth = Path(a[0], "injection_truth.h5")
+        where = json.loads(truth.read_text()).get("alignment_dir")
+        assert where is None or Path(where).is_dir(), where  # compare reopens the original's alignment files
+        truth.write_text(json.dumps(dict(json.loads(truth.read_text()), compared=True)))
+    else:
+        sys.exit(f"unexpected command {tool} {cmd}")
+''')
+
+SCRIPT = textwrap.dedent('''
+    """Stands in for a vendored recipe script (its own file name says which)."""
+    import json, os, sys
+    from pathlib import Path
+    me = Path(__file__).stem
+    if os.environ.get("STUB_FAIL_SCRIPT") == me:
+        sys.exit(5)
+
+    def copy(out, what):
+        out = Path(out)
+        assert Path(os.environ["QC_ORIG_TABLE"]).is_file()
+        (out / "raw").mkdir(parents=True, exist_ok=True)
+        (out / "raw" / "rec.dat").write_bytes(b"x")
+        (out / "trial_table.h5").write_text("copy")
+        (out / "injection_truth.h5").write_text(json.dumps({"by": me, **what}))
+
+    if me.startswith("design_"):
+        assert json.loads(Path(os.environ["QC_TRUTH0"]).read_text())["compared"]  # the gfp_inj60 copy, finished
+        assert os.environ.get("N_RESTARTS") == ("10" if me == "design_pairs_847983" else None)  # the local setting
+        out = Path(sys.argv[1])
+        out.mkdir(parents=True)
+        (out / "design.json").write_text("{}")
+        (out / "sources.csv").write_text("path,source")
+    elif me == "xset_inject":
+        name, sets = sys.argv[1], Path(os.environ["QC_SETS"])
+        orig = (sets / f"{name}_orig").resolve()  # as the vendored script: the truth keeps this path
+        assert (orig / "silo" / "work" / "plan" / "path1.h5").is_file()
+        os.environ["QC_ORIG_TABLE"] = str(orig / "trial_table.h5")
+        copy(sets / name, {"name": name, "alignment_dir": str(orig / "motion_correction")})
+        (sets / name / "sources.csv").write_text("path,source")
+    elif len(sys.argv) == 3:  # inject_<design>.py DESIGN OUT
+        assert (Path(sys.argv[1]) / "design.json").is_file()
+        copy(sys.argv[2], {"design": sys.argv[1]})
+        (Path(sys.argv[2]) / "design.json").write_text("{\\"copied\\": 1}")  # the script's own copy
+    else:  # inject_<name>.py OUT
+        copy(sys.argv[1], {})
+''')
+
+
+def _session(data, name, trials):
+    dyn = data / name / "slap2" / "dynamic_data"
+    (dyn / "reference_stack").mkdir(parents=True)
+    (dyn / "reference_stack" / "ref_DMD1-REFERENCE.tif").write_bytes(b"r")
+    for t in trials:
+        for k in (1, 2):
+            (dyn / f"activity_DMD{k}-TRIAL{t:06d}.dat").write_bytes(b"d")
+    for k in (1, 2):
+        (dyn / f"activity_DMD{k}.meta").write_text("m")
+    return dyn
+
+
+@pytest.fixture
+def stubbed(tmp_path, monkeypatch):
+    """Fake 847983 and 780125 recordings under data/; stubs for the tools and the recipe scripts."""
+    data = tmp_path / "data"
+    _session(data, qi.GFP, range(1, 8))
+    _session(data, qi.R780, list(range(2, 12)) + list(range(20, 25)))
+    tools = tmp_path / "tools.py"
+    tools.write_text(TOOLS)
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    names = {s[0] for r in qi.RECIPES.values() for s in r.get("steps", [])} | {"xset_inject.py"}
+    for n in names:
+        (scripts / n).write_text(SCRIPT)
+    monkeypatch.setattr(qi, "GIANT", [sys.executable, str(tools), "giant"])
+    monkeypatch.setattr(qi, "INJECTION", [sys.executable, str(tools), "injection"])
+    monkeypatch.setattr(qi, "SCRIPTS", scripts)
+    monkeypatch.setenv("GIANT_PYTHON_REF", "fc1d72e")
+    monkeypatch.setenv("GIANT_PYTHON_COMMIT", "fc1d72e" + "0" * 33)
+    return data, tmp_path / "results" / "qc_inject"
+
+
+def _names(folder):
+    return sorted(p.name for p in Path(folder).iterdir())
+
+
+def test_pick_trials(tmp_path):
+    raw = _session(tmp_path / "data", "rec", list(range(2, 12)) + list(range(20, 25)))
+    assert qi.pick_trials(raw, tmp_path / "first", first=5) == [2, 3, 4, 5, 6]
+    files = _names(tmp_path / "first")
+    assert [f for f in files if f.endswith(".dat")] == [f"activity_DMD{k}-TRIAL{t:06d}.dat"
+                                                        for k in (1, 2) for t in (2, 3, 4, 5, 6)]
+    assert "activity_DMD1.meta" in files and (tmp_path / "first" / "reference_stack").is_dir()
+    assert not (tmp_path / "first" / "reference_stack").is_symlink()  # a real folder: the table's search enters it
+    assert qi.pick_trials(raw, tmp_path / "named", numbers=[24, 20, 21]) == [20, 21, 24]
+    with pytest.raises(ValueError, match=r"no trial\(s\) \[1\]"):
+        qi.pick_trials(raw, tmp_path / "bad", numbers=[1, 2])
+
+
+def test_order_puts_a_needed_set_first():
+    assert qi.order_of(["gfp_dim", "gfp_sync"]) == ["gfp_inj60", "gfp_dim", "gfp_sync"]
+    assert qi.order_of(["gfp_inj60", "gfp_pairs", "gfp_dim"]) == ["gfp_inj60", "gfp_pairs", "gfp_dim"]
+
+
+def test_sets_and_originals(stubbed):
+    data, out = stubbed
+    rc = qi.main([str(data), str(out), "--recipes", "gfp_pairs,gfp_sync,inj5,inj5b", "--device", "cpu"])
+    assert rc == 0
+    assert _names(out) == ["gfp_inj60", "gfp_orig", "gfp_pairs", "gfp_sync", "inj5", "inj5_orig", "inj5b",
+                           "inj5b_orig", "stage_asset.json", "summary.json"]
+    for s in ("gfp_inj60", "gfp_pairs", "gfp_sync", "inj5", "inj5b"):
+        rep = json.loads((out / s / "recipe.json").read_text())
+        assert "error" not in rep and rep["registered_trial_paths"] == 10 and rep["statistics_files"] == 10
+        assert [x["step"] for x in rep["steps"]][-2:] == ["register", "compare"]
+        assert json.loads((out / s / "injection_truth.h5").read_text())["compared"]
+        assert (out / s / "raw" / "rec.dat").is_file()
+    # the design's files beside the copy, the injection's own copy kept
+    assert (out / "gfp_pairs" / "sources.csv").is_file()
+    assert json.loads((out / "gfp_pairs" / "design.json").read_text()) == {"copied": 1}
+    sync = json.loads((out / "gfp_sync" / "injection_truth.h5").read_text())["args"]
+    assert sync[sync.index("--sync-share") + 1] == "0.5" and sync[sync.index("--seed") + 1] == "20261138"
+    # originals: their chosen trials, a table and registration each (no SILo work, no raw links)
+    origs = json.loads((out / "summary.json").read_text())["originals"]
+    assert origs["gfp_orig"]["trial_numbers"] == [1, 2, 3, 4, 5]
+    assert origs["inj5_orig"]["trial_numbers"] == [2, 3, 4, 5, 6]
+    assert origs["inj5b_orig"]["trial_numbers"] == [20, 21, 22, 23, 24]
+    assert [x["step"] for x in origs["inj5_orig"]["steps"]] == ["trial_table", "register", "silo_localize",
+                                                                "silo_plan"]
+    assert [x["step"] for x in origs["gfp_orig"]["steps"]] == ["trial_table", "register"]
+    for o in ("gfp_orig", "inj5_orig", "inj5b_orig"):
+        assert _names(out / o) == ["motion_correction", "original.json", "original.log", "trial_table.h5"]
+        assert not (out / o).is_symlink()
+    record = json.loads((out / "stage_asset.json").read_text())
+    assert record["kind"] == "qc_inject" and record["sets"] == ["gfp_inj60", "gfp_pairs", "gfp_sync", "inj5",
+                                                                "inj5b"]
+    assert record["giant_python_commit"].startswith("fc1d72e") and record["online_compensation"]
+
+
+def test_failures_are_per_set(stubbed, monkeypatch):
+    data, out = stubbed
+    monkeypatch.setenv("STUB_FAIL_SCRIPT", "inject_gfp")  # gfp_inj60 fails: the designs that need it are not made
+    rc = qi.main([str(data), str(out), "--recipes", "gfp_dim,gfp_sync", "--device", "cpu"])
+    assert rc == 1
+    sets = json.loads((out / "summary.json").read_text())["sets"]
+    assert "inject_gfp failed (exit 5)" in sets["gfp_inj60"]["error"]
+    assert sets["gfp_dim"]["error"] == "needs gfp_inj60, which was not made"
+    assert "error" not in sets["gfp_sync"]
+    # failed sets keep their report and log only: nothing there for predict_registered to find
+    for s in ("gfp_inj60", "gfp_dim"):
+        assert set(_names(out / s)) <= {"build.log", "recipe.json"} and "recipe.json" in _names(out / s)
+    assert json.loads((out / "stage_asset.json").read_text())["sets"] == ["gfp_sync"]
+
+
+def test_set_failing_after_its_registration_is_pruned(stubbed, monkeypatch):
+    data, out = stubbed
+    monkeypatch.setenv("STUB_FAIL_COMPARE", "gfp_sync")  # registered, then compare fails
+    assert qi.main([str(data), str(out), "--recipes", "gfp_sync,gfp_footprints", "--device", "cpu"]) == 1
+    rep = json.loads((out / "gfp_sync" / "recipe.json").read_text())
+    assert rep["error"].startswith("injection compare failed") and [x["step"] for x in rep["steps"]][-1] == "compare"
+    assert _names(out / "gfp_sync") == ["build.log", "recipe.json"]  # no table or alignment files left behind
+    assert (out / "gfp_footprints" / "trial_table.h5").is_file()
+
+
+def test_failed_original_skips_its_sets(stubbed, monkeypatch):
+    data, out = stubbed
+    monkeypatch.setenv("STUB_FAIL_REGISTER", "inj5_orig")
+    rc = qi.main([str(data), str(out), "--recipes", "inj5,gfp_sync", "--device", "cpu"])
+    assert rc == 1
+    summary = json.loads((out / "summary.json").read_text())
+    assert summary["sets"]["inj5"]["error"].startswith("original inj5_orig: register failed (exit 4)")
+    assert "see inj5_orig/original.log" in summary["sets"]["inj5"]["error"]
+    assert "error" not in summary["sets"]["gfp_sync"]
+    # the failed original's log is where its error points; its table and registration are not published
+    assert _names(out / "inj5_orig") == ["original.json", "original.log"]
+    assert "register" in (out / "inj5_orig" / "original.log").read_text()
+    assert (out / "gfp_orig" / "trial_table.h5").is_file()
+    assert json.loads((out / "stage_asset.json").read_text())["originals"] == ["gfp_orig"]
+
+
+def test_rerun_replaces_an_earlier_run(stubbed, monkeypatch):
+    data, out = stubbed
+    monkeypatch.setenv("STUB_FAIL_REGISTER", "inj5_orig")
+    assert qi.main([str(data), str(out), "--recipes", "inj5", "--device", "cpu"]) == 1  # leaves inj5_orig's log
+    monkeypatch.delenv("STUB_FAIL_REGISTER")
+    for _ in range(2):  # then a whole run, made again into the same folder
+        assert qi.main([str(data), str(out), "--recipes", "inj5", "--device", "cpu"]) == 0
+        assert _names(out / "inj5_orig") == ["motion_correction", "original.json", "original.log", "trial_table.h5"]
+        assert "error" not in json.loads((out / "inj5" / "recipe.json").read_text())
+    # a failed rerun leaves nothing of the earlier complete set to be taken for this run's
+    monkeypatch.setenv("STUB_FAIL_REGISTER", "inj5_orig")
+    assert qi.main([str(data), str(out), "--recipes", "inj5", "--device", "cpu"]) == 1
+    assert _names(out / "inj5") == ["recipe.json"]
+    assert json.loads((out / "inj5" / "recipe.json").read_text())["error"].startswith("original inj5_orig")
+    assert _names(out / "inj5_orig") == ["original.json", "original.log"]
+
+
+def test_something_else_in_an_originals_place(stubbed):
+    data, out = stubbed
+    assert qi.main([str(data), str(out), "--recipes", "inj5,gfp_sync", "--device", "cpu"]) == 0
+    shutil.rmtree(out / "inj5_orig")
+    (out / "inj5_orig").mkdir()
+    (out / "inj5_orig" / "notes.txt").write_text("not an original")
+    # refused before anything is made or deleted: the earlier sets, the earlier gfp_orig (replaceable, but checked
+    # together with inj5_orig's place) and the folder are kept
+    assert qi.main([str(data), str(out), "--recipes", "gfp_sync,inj5", "--device", "cpu"]) == 2
+    assert (out / "inj5_orig" / "notes.txt").is_file() and (out / "inj5" / "recipe.json").is_file()
+    assert (out / "gfp_orig" / "trial_table.h5").is_file() and (out / "gfp_sync" / "recipe.json").is_file()
+
+
+def test_session_not_attached_and_unknown_set(stubbed):
+    data, out = stubbed
+    assert qi.main([str(data), str(out), "--recipes", "gfp_sync,nope"]) == 2
+    rc = qi.main([str(data), str(out), "--recipes", "i885", "--device", "cpu"])
+    assert rc == 1
+    err = json.loads((out / "summary.json").read_text())["sets"]["i885"]["error"]
+    assert err == f"original i885_orig: session {qi.R885} is not attached under {data}"
+
+
+def test_run_script_passes_the_mode_its_arguments():
+    """code/run's qc_inject command, continuation lines joined as bash joins them: DATA, OUT and --recipes only."""
+    text = (Path(__file__).resolve().parents[1] / "run").read_text()
+    assert "|qc_recipes|" in text  # a parameter code/run takes
+    # the last branch of that name is the command's (the first sets giant_python_ref's default)
+    block = text.rsplit('elif [[ "$mode" == "qc_inject" ]]; then', 1)[1].split('status="${PIPESTATUS[0]}"', 1)[0]
+    command = block.replace("\\\n", " ").split("2>&1", 1)[0]
+    words = shlex.split(" ".join(line for line in command.splitlines() if not line.strip().startswith("#")))
+    assert words == ["PYTHONPATH=$pypath", "python3", "-u", "$CODE/qc_inject.py", "$DATA", "$RESULTS/qc_inject",
+                     "--recipes", "$qc_recipes"]
+
+
+@pytest.mark.parametrize("script", ["design_dim_847983", "design_pairs_847983", "xset_inject"])
+def test_brightness_near_the_edge(script, monkeypatch, tmp_path):
+    """The recipes' brightness under a footprint: patches running over any edge of the image are clipped (they
+    failed or wrapped), and inside the image the value is the footprint-weighted mean as before."""
+    pytest.importorskip("giant_python")
+    import importlib
+    import numpy as np
+
+    monkeypatch.setenv("QC_TRUTH0", str(tmp_path / "truth.h5"))  # read at import, not used here
+    monkeypatch.setenv("QC_SETS", str(tmp_path))
+    monkeypatch.syspath_prepend(str(qi.SCRIPTS))
+    mod = importlib.import_module(script)
+    img = np.arange(40 * 50, dtype=float).reshape(40, 50)
+    inside = mod.brightness(img, np.array([20.3, 25.6]))
+    fp = mod.inj.GaussianFootprint(1.33, 4.0)
+    patch, (r0, c0) = mod.inj.footprint_patch(fp, np.array([20.3, 25.6]), 6)
+    assert inside == pytest.approx(float(np.sum(patch * img[r0:r0 + 13, c0:c0 + 13]) / patch.sum()))
+    for pos in ([2.2, 3.4], [37.6, 47.9], [1.0, 48.5], [38.7, 0.4]):  # within 6 px of the corners
+        b = mod.brightness(img, np.array(pos))
+        assert np.isfinite(b) and img.min() <= b <= img.max()
