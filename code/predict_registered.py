@@ -379,7 +379,9 @@ def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("data", type=Path, help="folder with the attached registration assets")
     p.add_argument("out", type=Path, help="where the baselines go (OUT/<session>/...)")
-    p.add_argument("--ckpt", type=Path, required=True, help="the slap2-f0 checkpoint")
+    p.add_argument("--ckpt", type=Path, required=True,
+                   help="the slap2-f0 checkpoint file, or a released one by name (s8_ft, s7_ft, s6_ft: downloaded "
+                        "once and checked)")
     p.add_argument("--ckpt_label", default="", help="the checkpoint's name in the asset names (e.g. s6_ft)")
     p.add_argument("--sessions", default="all", help="'all' or comma-separated session names")
     p.add_argument("--trial_paths", default="", help="comma-separated stems (E1T1DMD1,...); default all kept")
@@ -417,9 +419,15 @@ def main(argv=None) -> int:
         "args": {k: str(v) for k, v in vars(args).items()},
     }
     print(json.dumps(env, indent=1), flush=True)
-    if not args.ckpt.is_file():
-        print(f"no checkpoint {args.ckpt}")
+    from slap2_f0.checkpoints import RELEASED, resolve
+    name = str(args.ckpt)
+    try:
+        args.ckpt = resolve(name)  # a file as it is; a released name is fetched (and its SHA-256 checked)
+    except (FileNotFoundError, OSError) as e:
+        print(f"no checkpoint {name}: {e}")
         return 1
+    if not args.ckpt_label and name in RELEASED:
+        args.ckpt_label = name
     wanted = None if args.sessions in ("", "all") else {s.strip() for s in args.sessions.split(",")}
     sessions = [(n, f) for n, f in find_sessions(args.data) if wanted is None or n in wanted]
     if wanted is not None and wanted - {n for n, _ in sessions}:
