@@ -64,7 +64,7 @@
 # registers it (MultiRoiRegistration), then the network computes the
 # localization baselines of the registered movies if a checkpoint is given.
 #   ./run --mode register [--giant_python_ref slap2-trial-table]
-#         [--max_duration_s 180] [--datasets all] [--compensate_online 0]
+#         [--max_duration_s 180] [--datasets all] [--compensate_online 1]
 #         [--ckpt /root/capsule/data/<run>/finetune/best.pt]
 #         [--predict_args "..."] [--keep_registered 0]
 #   GIAnT-Python (giant_python_ref), SLAP2_Utils and GIAnT-Python's
@@ -80,6 +80,7 @@
 # attached as a data asset), GIAnT-Python's predict_baselines (what
 # `giant silo --f0-ckpt` runs) predicts every kept trial-path with SILo's
 # trial preparation; no MATLAB, no raw data.
+#   ./run --mode predict_registered --ckpt s8_ft   (a released checkpoint by name, or a file:)
 #   ./run --mode predict_registered --ckpt /root/capsule/data/<ckpt asset>/<file>.pt
 #         [--ckpt_label s6_ft] [--giant_python_ref <ref>] [--datasets all]
 #         [--trial_paths E1T1DMD1,...] [--out_frames 0] [--asset_ids mount=id,...]

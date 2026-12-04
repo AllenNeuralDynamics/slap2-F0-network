@@ -254,3 +254,17 @@ def test_f0_args_take_speed_options_only(tmp_path):
             pr.speed_args(bad)
     exe = pr.write_wrapper(tmp_path / "bin", tmp_path / "r.jsonl", "--engine stream --async_write")
     assert "--engine stream --async_write" in exe.read_text().replace('"', "")
+
+
+def test_released_checkpoint_by_name(tmp_path, ckpt, monkeypatch):
+    """--ckpt s8_ft fetches the released checkpoint (stubbed here) and labels the run with its name."""
+    import slap2_f0.checkpoints as C
+    monkeypatch.setattr(C, "fetch", lambda name, dest=None: Path(ckpt))
+    data = tmp_path / "data"
+    make_registered(data / "a" / "s1", n_trials=1)
+    out = tmp_path / "out"
+    rc = pr.main([str(data), str(out), "--ckpt", "s8_ft", "--device", "cpu", "--out_frames", "64",
+                  "--scratch", str(tmp_path / "scratch")])
+    assert rc == 0
+    info = json.loads((out / "s1" / "run_info.json").read_text())
+    assert info["checkpoint"]["label"] == "s8_ft"
