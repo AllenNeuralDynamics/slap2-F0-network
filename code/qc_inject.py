@@ -390,8 +390,14 @@ def main(argv=None) -> int:
         if oname not in originals:
             originals[oname] = prepare_original(oname, args.data, work, args.device)
         if originals[oname].get("error"):
-            done[name] = {"set": name, "error": f"original {oname}: {originals[oname]['error']}"}
-            print(f"set {name}: skipped ({done[name]['error']})", flush=True)
+            # the set's folder is made anew with only its report, as for any failed set: a complete set of an
+            # earlier run in its place would be taken for this run's
+            dest = args.out / name
+            if dest.exists():
+                shutil.rmtree(dest)
+            dest.mkdir(parents=True)
+            done[name] = finish({"set": name, "original": oname, "recipe": RECIPES[name], "steps": [],
+                                 "error": f"original {oname}: {originals[oname]['error']}"}, dest, time.time())
             continue
         done[name] = make_set(name, args.out, work, args.device, done)
     for rep in originals.values():  # after every set: the copies read the originals where they were made

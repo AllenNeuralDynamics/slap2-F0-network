@@ -247,6 +247,12 @@ def test_rerun_replaces_an_earlier_run(stubbed, monkeypatch):
         assert qi.main([str(data), str(out), "--recipes", "inj5", "--device", "cpu"]) == 0
         assert _names(out / "inj5_orig") == ["motion_correction", "original.json", "original.log", "trial_table.h5"]
         assert "error" not in json.loads((out / "inj5" / "recipe.json").read_text())
+    # a failed rerun leaves nothing of the earlier complete set to be taken for this run's
+    monkeypatch.setenv("STUB_FAIL_REGISTER", "inj5_orig")
+    assert qi.main([str(data), str(out), "--recipes", "inj5", "--device", "cpu"]) == 1
+    assert _names(out / "inj5") == ["recipe.json"]
+    assert json.loads((out / "inj5" / "recipe.json").read_text())["error"].startswith("original inj5_orig")
+    assert _names(out / "inj5_orig") == ["original.json", "original.log"]
 
 
 def test_something_else_in_an_originals_place(stubbed):
