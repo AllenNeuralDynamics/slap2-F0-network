@@ -1,4 +1,4 @@
-"""Vendored for the stage capsule's qc_inject mode (code/qc_inject.py) from D:/GIAnT_testdata/siloref/sdeval/scripts/xset_inject.py: SETS is now QC_SETS (holding <name>_orig with the original's registration and SILo plan, and <name> for the copy), a path whose plan has no sources gives a spread of 0 (it raised), the original's folder is resolved (QC_SETS may hold a link to it that is gone by the time `injection compare` reopens the alignment paths the truth file records), inj5 (780125 trials 2-6, the local inj5's trials and seed) joins the sets, and the originals are now registered with online compensation (GIAnT-Python's default since #113; the local originals were not) and their trials are the ones qc_inject.py's ORIGINALS names (i885: 885233's first five trials, where the local set had one file per path).
+"""Vendored for the stage capsule's qc_inject mode (code/qc_inject.py) from D:/GIAnT_testdata/siloref/sdeval/scripts/xset_inject.py: SETS is now QC_SETS (holding <name>_orig with the original's registration and SILo plan, and <name> for the copy), a path whose plan has no sources gives a spread of 0 (it raised), the brightness patch is clipped to the image on every side (it was clipped on two), the original's folder is resolved (QC_SETS may hold a link to it that is gone by the time `injection compare` reopens the alignment paths the truth file records), inj5 (780125 trials 2-6, the local inj5's trials and seed) joins the sets, and the originals are now registered with online compensation (GIAnT-Python's default since #113; the local originals were not) and their trials are the ones qc_inject.py's ORIGINALS names (i885: 885233's first five trials, where the local set had one file per path).
 
 Inject one of the extra sets (inj5b, i885, wisc) with the event settings of injection/780125_5tr_inj.
 
@@ -51,9 +51,15 @@ def brightness(mean_image, pos, sigma=1.33):
     """Mean image under a Gaussian footprint (weights summing to 1), as design_780125_5tr.py."""
     fp = inj.GaussianFootprint(sigma, 4.0)
     patch, (r0, c0) = inj.footprint_patch(fp, pos, 6)
-    img = mean_image[r0: r0 + patch.shape[0], c0: c0 + patch.shape[1]]
-    patch = patch[: img.shape[0], : img.shape[1]]
+    # the patch's part inside the image (qc_inject: it ran over the top or left edge as a wrapped slice and over the
+    # bottom or right edge as an index error; inside the image nothing changes)
+    ra, ca = max(r0, 0), max(c0, 0)
+    rb, cb = min(r0 + patch.shape[0], mean_image.shape[0]), min(c0 + patch.shape[1], mean_image.shape[1])
+    img = mean_image[ra:rb, ca:cb]
+    patch = patch[ra - r0: rb - r0, ca - c0: cb - c0]
     ok = np.isfinite(img)
+    if not ok.any():
+        return float("nan")
     return float(np.sum(patch[ok] * img[ok]) / np.sum(patch[ok]))
 
 

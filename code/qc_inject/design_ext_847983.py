@@ -1,4 +1,4 @@
-"""Vendored for the stage capsule's qc_inject mode (code/qc_inject.py) from D:/GIAnT_testdata/siloref/detect/scripts/design_ext_847983.py: unchanged (TRUTH0 comes from design_dim_847983).
+"""Vendored for the stage capsule's qc_inject mode (code/qc_inject.py) from D:/GIAnT_testdata/siloref/detect/scripts/design_ext_847983.py: unchanged (TRUTH0 and the brightness patch come from design_dim_847983).
 
 Design the extended-source GFP copy (847983_ext): are large spots one source or many?
 

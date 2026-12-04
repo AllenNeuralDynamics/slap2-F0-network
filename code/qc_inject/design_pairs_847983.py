@@ -1,4 +1,4 @@
-"""Vendored for the stage capsule's qc_inject mode (code/qc_inject.py) from D:/GIAnT_testdata/siloref/injection/scripts/design_pairs_847983.py: unchanged but for TRUTH0, now QC_TRUTH0 (the gfp_inj60 copy's injection_truth.h5).
+"""Vendored for the stage capsule's qc_inject mode (code/qc_inject.py) from D:/GIAnT_testdata/siloref/injection/scripts/design_pairs_847983.py: unchanged but for TRUTH0, now QC_TRUTH0 (the gfp_inj60 copy's injection_truth.h5), and the brightness patch is clipped to the image (a source within 6 px of its edge made it fail; inside, the same values).
 
 Design the close-pair GFP copy (WP7a stage 2, dataset 1): source positions
 in the path frame of 847983_inj (same trials, registration and trial shifts).
@@ -145,8 +145,15 @@ def brightness(mean_image, pos, sigma=1.33):
     """Mean image under a Gaussian footprint (weights summing to 1)."""
     fp = inj.GaussianFootprint(sigma, 4.0)
     patch, (r0, c0) = inj.footprint_patch(fp, pos, 6)
-    img = mean_image[r0 : r0 + patch.shape[0], c0 : c0 + patch.shape[1]]
+    # the patch's part inside the image (qc_inject: it ran over the top or left edge as a wrapped slice and over the
+    # bottom or right edge as an index error; inside the image nothing changes)
+    ra, ca = max(r0, 0), max(c0, 0)
+    rb, cb = min(r0 + patch.shape[0], mean_image.shape[0]), min(c0 + patch.shape[1], mean_image.shape[1])
+    img = mean_image[ra:rb, ca:cb]
+    patch = patch[ra - r0: rb - r0, ca - c0: cb - c0]
     ok = np.isfinite(img)
+    if not ok.any():
+        return float("nan")
     return float(np.sum(patch[ok] * img[ok]) / np.sum(patch[ok]))
 
 

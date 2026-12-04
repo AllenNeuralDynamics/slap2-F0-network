@@ -59,6 +59,8 @@ TOOLS = textwrap.dedent('''
         (out / "trial_table.h5").write_text("copy")
         (out / "injection_truth.h5").write_text(json.dumps({"args": a[2:]}))
     elif tool == "injection" and cmd == "compare":
+        if os.environ.get("STUB_FAIL_COMPARE") == Path(a[0]).name:
+            sys.exit(6)
         truth = Path(a[0], "injection_truth.h5")
         where = json.loads(truth.read_text()).get("alignment_dir")
         assert where is None or Path(where).is_dir(), where  # compare reopens the original's alignment files
@@ -204,7 +206,20 @@ def test_failures_are_per_set(stubbed, monkeypatch):
     assert "inject_gfp failed (exit 5)" in sets["gfp_inj60"]["error"]
     assert sets["gfp_dim"]["error"] == "needs gfp_inj60, which was not made"
     assert "error" not in sets["gfp_sync"]
+    # failed sets keep their report and log only: nothing there for predict_registered to find
+    for s in ("gfp_inj60", "gfp_dim"):
+        assert set(_names(out / s)) <= {"build.log", "recipe.json"} and "recipe.json" in _names(out / s)
     assert json.loads((out / "stage_asset.json").read_text())["sets"] == ["gfp_sync"]
+
+
+def test_set_failing_after_its_registration_is_pruned(stubbed, monkeypatch):
+    data, out = stubbed
+    monkeypatch.setenv("STUB_FAIL_COMPARE", "gfp_sync")  # registered, then compare fails
+    assert qi.main([str(data), str(out), "--recipes", "gfp_sync,gfp_footprints", "--device", "cpu"]) == 1
+    rep = json.loads((out / "gfp_sync" / "recipe.json").read_text())
+    assert rep["error"].startswith("injection compare failed") and [x["step"] for x in rep["steps"]][-1] == "compare"
+    assert _names(out / "gfp_sync") == ["build.log", "recipe.json"]  # no table or alignment files left behind
+    assert (out / "gfp_footprints" / "trial_table.h5").is_file()
 
 
 def test_failed_original_skips_its_sets(stubbed, monkeypatch):
@@ -266,3 +281,25 @@ def test_run_script_passes_the_mode_its_arguments():
     words = shlex.split(" ".join(line for line in command.splitlines() if not line.strip().startswith("#")))
     assert words == ["PYTHONPATH=$pypath", "python3", "-u", "$CODE/qc_inject.py", "$DATA", "$RESULTS/qc_inject",
                      "--recipes", "$qc_recipes"]
+
+
+@pytest.mark.parametrize("script", ["design_dim_847983", "design_pairs_847983", "xset_inject"])
+def test_brightness_near_the_edge(script, monkeypatch, tmp_path):
+    """The recipes' brightness under a footprint: patches running over any edge of the image are clipped (they
+    failed or wrapped), and inside the image the value is the footprint-weighted mean as before."""
+    pytest.importorskip("giant_python")
+    import importlib
+    import numpy as np
+
+    monkeypatch.setenv("QC_TRUTH0", str(tmp_path / "truth.h5"))  # read at import, not used here
+    monkeypatch.setenv("QC_SETS", str(tmp_path))
+    monkeypatch.syspath_prepend(str(qi.SCRIPTS))
+    mod = importlib.import_module(script)
+    img = np.arange(40 * 50, dtype=float).reshape(40, 50)
+    inside = mod.brightness(img, np.array([20.3, 25.6]))
+    fp = mod.inj.GaussianFootprint(1.33, 4.0)
+    patch, (r0, c0) = mod.inj.footprint_patch(fp, np.array([20.3, 25.6]), 6)
+    assert inside == pytest.approx(float(np.sum(patch * img[r0:r0 + 13, c0:c0 + 13]) / patch.sum()))
+    for pos in ([2.2, 3.4], [37.6, 47.9], [1.0, 48.5], [38.7, 0.4]):  # within 6 px of the corners
+        b = mod.brightness(img, np.array(pos))
+        assert np.isfinite(b) and img.min() <= b <= img.max()

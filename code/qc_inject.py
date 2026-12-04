@@ -30,6 +30,9 @@ Outputs (one data asset per run: the folder OUT)::
                                                    session's own: the table's datadr is the run's link folder)
     OUT/summary.json, OUT/stage_asset.json         every set; what the folder is as an asset (kind "qc_inject")
 
+A failed set's folder keeps only recipe.json and build.log. OUT is meant to be a fresh results folder (a Code
+Ocean run's is): sets of an earlier run that this one does not make again are left as they were.
+
 The trial tables' folders (``datadr``, ``savedr``) are those of the run: a reader of the asset takes ``raw/`` and
 ``motion_correction/`` beside the table (and the session's own ``slap2/dynamic_data`` for an original).
 ``predict_registered`` finds every set and original in the asset (folders with a trial table and alignment files).
@@ -301,8 +304,13 @@ def make_set(name: str, out: Path, work: Path, device: str, done: dict) -> dict:
 
 
 def finish(rep: dict, dest: Path, t0: float) -> dict:
-    """Record a set's report in its folder."""
+    """Record a set's report in its folder. A failed set keeps only its report and log: none of its files (a trial
+    table and alignment files, say) is left for predict_registered or the QC to take for a set."""
     rep["seconds"] = round(time.time() - t0, 1)
+    if rep.get("error"):
+        for item in dest.iterdir():
+            if item.name not in ("recipe.json", "build.log"):
+                shutil.rmtree(item) if item.is_dir() and not item.is_symlink() else item.unlink()
     (dest / "recipe.json").write_text(json.dumps(rep, indent=1, default=str))
     print(f"set {rep['set']}: {rep.get('error', 'done')} ({rep['seconds'] / 60:.1f} min)", flush=True)
     return rep
