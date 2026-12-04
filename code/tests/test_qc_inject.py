@@ -81,6 +81,7 @@ SCRIPT = textwrap.dedent('''
 
     if me.startswith("design_"):
         assert json.loads(Path(os.environ["QC_TRUTH0"]).read_text())["compared"]  # the gfp_inj60 copy, finished
+        assert os.environ.get("N_RESTARTS") == ("10" if me == "design_pairs_847983" else None)  # the local setting
         out = Path(sys.argv[1])
         out.mkdir(parents=True)
         (out / "design.json").write_text("{}")

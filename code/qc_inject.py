@@ -78,7 +78,7 @@ file per path, cut by hand (i885, 20.5 s and 83.4 s), where this mode takes its 
 RECIPES = {
     # the 847983 GFP family: the local recipes (D:/GIAnT_testdata/siloref/{injection,detect,wp6}/scripts)
     "gfp_inj60": dict(original="gfp_orig", steps=[["inject_gfp.py", "{out}"]]),
-    "gfp_pairs": dict(original="gfp_orig", needs="gfp_inj60",
+    "gfp_pairs": dict(original="gfp_orig", needs="gfp_inj60", env={"N_RESTARTS": "10"},  # as the local design
                       steps=[["design_pairs_847983.py", "{design}"], ["inject_pairs_847983.py", "{design}", "{out}"]]),
     "gfp_dim": dict(original="gfp_orig", needs="gfp_inj60",
                     steps=[["design_dim_847983.py", "{design}"], ["inject_dim_847983.py", "{design}", "{out}"]]),
@@ -94,7 +94,9 @@ RECIPES = {
 }
 """The sets. ``steps``: vendored scripts and their arguments ({out}: the set's folder, {design}: its design folder);
 ``cli``: options of the injection tool's ``inject``; ``xset``: ``qc_inject/xset_inject.py <set>``. ``needs``: a set
-whose truth the design reads (QC_TRUTH0), made first."""
+whose truth the design reads (QC_TRUTH0), made first. ``env``: settings the scripts read from the environment (the
+pairs design ran locally with 10 restarts, not its default 20: with them and the local truth the vendored scripts
+write the local designs byte for byte)."""
 
 ROOM_FACTOR = 3.0
 """Room a set needs on the results disk, in units of its original's raw data: the copy's raw files (1) and its
@@ -221,7 +223,7 @@ def make_set(name: str, out: Path, work: Path, device: str, done: dict) -> dict:
     if need > free:
         rep["error"] = f"not enough room: about {need / 1e9:.1f} GB needed, {free / 1e9:.1f} GB free"
         return finish(rep, dest, t0)
-    env = dict(os.environ, QC_ORIG_TABLE=str(orig / "trial_table.h5"), INJ_DEVICE=device)
+    env = dict(os.environ, QC_ORIG_TABLE=str(orig / "trial_table.h5"), INJ_DEVICE=device, **recipe.get("env", {}))
     if recipe.get("needs"):
         if done.get(recipe["needs"], {"error": "not made"}).get("error"):
             rep["error"] = f"needs {recipe['needs']}, which was not made"
