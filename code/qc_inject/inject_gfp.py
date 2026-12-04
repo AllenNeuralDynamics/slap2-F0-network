@@ -1,4 +1,4 @@
-"""Vendored for the stage capsule's qc_inject mode (code/qc_inject.py) from D:/GIAnT_testdata/siloref/injection/scripts/inject_847983.py: unchanged but for the local paths, now QC_ORIG_TABLE (the original's registered trial table).
+"""Vendored for the stage capsule's qc_inject mode (code/qc_inject.py) from D:/GIAnT_testdata/siloref/injection/scripts/inject_847983.py: unchanged but for the local paths, now QC_ORIG_TABLE (the original's registered trial table), and the injection device, now INJ_DEVICE (default auto, as before).
 
 Inject events into the GFP control 847983 (5 trials x 2 paths): the first
 SLAP2 ground-truth dataset of WP6a.
@@ -18,7 +18,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 out = sys.argv[1]
 rate = float(sys.argv[2]) if len(sys.argv) > 2 else 1.0
 n_src = int(sys.argv[3]) if len(sys.argv) > 3 else 60
-settings = inj.InjectionSettings(rate_hz=rate, seed=847983,
+settings = inj.InjectionSettings(rate_hz=rate, seed=847983, device=os.environ.get("INJ_DEVICE", "auto"),
     # no events: nothing to calibrate or render
     **({} if rate > 0 else dict(size_reference="tissue", frame_traces=False)))
 t0 = time.time()

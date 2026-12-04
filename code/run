@@ -407,7 +407,8 @@ elif [[ "$mode" == "register" || "$mode" == "predict_registered" || "$mode" == "
         status="${PIPESTATUS[0]}"
     elif [[ "$mode" == "qc_inject" ]]; then
         # the work (originals, their linked raw files) goes to results/qc_inject/_work and is removed at the end
-        PYTHONPATH="$pypath" python3 -u "$CODE/qc_inject.py" \n            "$DATA" "$RESULTS/qc_inject" --recipes "$qc_recipes" 2>&1 | tee "$RESULTS/logs/qc_inject.log"
+        PYTHONPATH="$pypath" python3 -u "$CODE/qc_inject.py" \
+            "$DATA" "$RESULTS/qc_inject" --recipes "$qc_recipes" 2>&1 | tee "$RESULTS/logs/qc_inject.log"
         status="${PIPESTATUS[0]}"
     elif [[ "$mode" == "register" ]]; then
         PYTHONPATH="$pypath" python3 -u "$CODE/register_gpu.py" \

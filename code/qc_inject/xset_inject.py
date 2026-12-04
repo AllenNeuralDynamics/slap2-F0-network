@@ -1,4 +1,4 @@
-"""Vendored for the stage capsule's qc_inject mode (code/qc_inject.py) from D:/GIAnT_testdata/siloref/sdeval/scripts/xset_inject.py: SETS is now QC_SETS (holding <name>_orig with the original's registration and SILo plan, and <name> for the copy), inj5 (780125 trials 2-6, the local inj5's trials and seed) joins the sets, and the originals are now registered with online compensation (GIAnT-Python's default since #113; the local originals were not) and their trials are the ones qc_inject.py's ORIGINALS names (i885: 885233's first five trials, where the local set had one file per path).
+"""Vendored for the stage capsule's qc_inject mode (code/qc_inject.py) from D:/GIAnT_testdata/siloref/sdeval/scripts/xset_inject.py: SETS is now QC_SETS (holding <name>_orig with the original's registration and SILo plan, and <name> for the copy), a path whose plan has no sources gives a spread of 0 (it raised), inj5 (780125 trials 2-6, the local inj5's trials and seed) joins the sets, and the originals are now registered with online compensation (GIAnT-Python's default since #113; the local originals were not) and their trials are the ones qc_inject.py's ORIGINALS names (i885: 885233's first five trials, where the local set had one file per path).
 
 Inject one of the extra sets (inj5b, i885, wisc) with the event settings of injection/780125_5tr_inj.
 
@@ -70,7 +70,8 @@ def own_sources(orig, p, trials, aligns, settings, placement):
             est.append(np.column_stack([r, c]) - ts[k][None])
     est = np.stack(est)
     pos = est.mean(0)
-    spread = float(np.max(np.hypot(*(est - pos[None]).transpose(2, 0, 1)))) if len(est) > 1 else 0.0
+    spread = (float(np.max(np.hypot(*(est - pos[None]).transpose(2, 0, 1))))
+              if len(est) > 1 and est.shape[1] else 0.0)
     return pos, ts, dict(n_plan_sources=int(plan.n_sources), aligned_trials=int(len(est)), spread_max_px=spread,
                          plan_shifts=np.asarray(plan.shifts).tolist())
 

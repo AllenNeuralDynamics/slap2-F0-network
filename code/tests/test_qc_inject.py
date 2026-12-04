@@ -3,6 +3,8 @@ and of the vendored recipe scripts: each original is made once from its chosen t
 compensation, a set a design needs is made first, the sets of recordings with activity get the original's SILo
 plan, every copy is registered and compared, and failures are reported per set."""
 import json
+import shlex
+import shutil
 import sys
 import textwrap
 from pathlib import Path
@@ -210,8 +212,35 @@ def test_failed_original_skips_its_sets(stubbed, monkeypatch):
     assert rc == 1
     summary = json.loads((out / "summary.json").read_text())
     assert summary["sets"]["inj5"]["error"].startswith("original inj5_orig: register failed (exit 4)")
+    assert "see inj5_orig/original.log" in summary["sets"]["inj5"]["error"]
     assert "error" not in summary["sets"]["gfp_sync"]
-    assert not (out / "inj5_orig").exists() and (out / "gfp_orig").is_dir()
+    # the failed original's log is where its error points; its table and registration are not published
+    assert _names(out / "inj5_orig") == ["original.json", "original.log"]
+    assert "register" in (out / "inj5_orig" / "original.log").read_text()
+    assert (out / "gfp_orig" / "trial_table.h5").is_file()
+    assert json.loads((out / "stage_asset.json").read_text())["originals"] == ["gfp_orig"]
+
+
+def test_rerun_replaces_an_earlier_run(stubbed, monkeypatch):
+    data, out = stubbed
+    monkeypatch.setenv("STUB_FAIL_REGISTER", "inj5_orig")
+    assert qi.main([str(data), str(out), "--recipes", "inj5", "--device", "cpu"]) == 1  # leaves inj5_orig's log
+    monkeypatch.delenv("STUB_FAIL_REGISTER")
+    for _ in range(2):  # then a whole run, made again into the same folder
+        assert qi.main([str(data), str(out), "--recipes", "inj5", "--device", "cpu"]) == 0
+        assert _names(out / "inj5_orig") == ["motion_correction", "original.json", "original.log", "trial_table.h5"]
+        assert "error" not in json.loads((out / "inj5" / "recipe.json").read_text())
+
+
+def test_something_else_in_an_originals_place(stubbed):
+    data, out = stubbed
+    assert qi.main([str(data), str(out), "--recipes", "inj5", "--device", "cpu"]) == 0
+    shutil.rmtree(out / "inj5_orig")
+    (out / "inj5_orig").mkdir()
+    (out / "inj5_orig" / "notes.txt").write_text("not an original")
+    # refused before anything is made or deleted: the earlier set and the folder are kept
+    assert qi.main([str(data), str(out), "--recipes", "inj5", "--device", "cpu"]) == 2
+    assert (out / "inj5_orig" / "notes.txt").is_file() and (out / "inj5" / "recipe.json").is_file()
 
 
 def test_session_not_attached_and_unknown_set(stubbed):
@@ -221,3 +250,15 @@ def test_session_not_attached_and_unknown_set(stubbed):
     assert rc == 1
     err = json.loads((out / "summary.json").read_text())["sets"]["i885"]["error"]
     assert err == f"original i885_orig: session {qi.R885} is not attached under {data}"
+
+
+def test_run_script_passes_the_mode_its_arguments():
+    """code/run's qc_inject command, continuation lines joined as bash joins them: DATA, OUT and --recipes only."""
+    text = (Path(__file__).resolve().parents[1] / "run").read_text()
+    assert "|qc_recipes|" in text  # a parameter code/run takes
+    # the last branch of that name is the command's (the first sets giant_python_ref's default)
+    block = text.rsplit('elif [[ "$mode" == "qc_inject" ]]; then', 1)[1].split('status="${PIPESTATUS[0]}"', 1)[0]
+    command = block.replace("\\\n", " ").split("2>&1", 1)[0]
+    words = shlex.split(" ".join(line for line in command.splitlines() if not line.strip().startswith("#")))
+    assert words == ["PYTHONPATH=$pypath", "python3", "-u", "$CODE/qc_inject.py", "$DATA", "$RESULTS/qc_inject",
+                     "--recipes", "$qc_recipes"]

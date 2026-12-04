@@ -165,6 +165,16 @@ def remove_link(link: Path) -> None:
         os.rmdir(link)
 
 
+def clear_original(out: Path, name: str) -> str:
+    """Make room for the original ``name`` in ``out``: a link to it, or its folder from an earlier run (one with an
+    ``original.json``), is removed; anything else there is reported (an error message, else "")."""
+    slot = out / name
+    remove_link(slot)
+    if slot.is_dir() and (slot / "original.json").is_file():
+        shutil.rmtree(slot)
+    return f"{slot} is in the way of the original {name}" if os.path.lexists(slot) else ""
+
+
 def prepare_original(name: str, data: Path, work: Path, device: str) -> dict:
     """Trial table, registration (and SILo plan) of one original, in ``work/<name>``."""
     spec = ORIGINALS[name]
@@ -236,9 +246,9 @@ def make_set(name: str, out: Path, work: Path, device: str, done: dict) -> dict:
         # xset_inject.py reads QC_SETS/<set>_orig (registration and SILo plan) and writes QC_SETS/<set>: here
         # QC_SETS is OUT, with <set>_orig a link to the original's work folder for the step
         link = out / recipe["original"]
-        remove_link(link)
-        if link.exists():
-            rep["error"] = f"{link} is in the way of the link to the original"
+        why = clear_original(out, recipe["original"])  # cleared before the run starts; this is a guard
+        if why:
+            rep["error"] = why
             return finish(rep, dest, t0)
         dir_link(orig, link)
         try:
@@ -286,12 +296,14 @@ def finish(rep: dict, dest: Path, t0: float) -> dict:
 
 
 def publish_original(rep: dict, work: Path, out: Path) -> None:
-    """An original's trial table and registration (not its SILo work or linked raw files) to ``out/<name>``."""
+    """An original's trial table and registration (not its SILo work or linked raw files) to ``out/<name>``; of a
+    failed original only its log, which its error points to."""
     src, dest = work / rep["original"], out / rep["original"]
     if dest.exists():
         shutil.rmtree(dest)
     dest.mkdir(parents=True)
-    for item in ("trial_table.h5", "motion_correction", "original.log"):
+    items = ("original.log",) if rep.get("error") else ("trial_table.h5", "motion_correction", "original.log")
+    for item in items:
         if (src / item).exists():
             shutil.move(str(src / item), str(dest / item))
     (dest / "original.json").write_text(json.dumps(rep, indent=1, default=str))
@@ -335,6 +347,12 @@ def main(argv=None) -> int:
             "slap2_f0_network_commit": _git_commit(Path(__file__).resolve().parent),
             "online_compensation": True}
     args.out.mkdir(parents=True, exist_ok=True)
+    # room for each original before anything is made or deleted (an earlier run's are replaced)
+    blocked = [w for w in (clear_original(args.out, o) for o in dict.fromkeys(RECIPES[n]["original"] for n in order))
+               if w]
+    if blocked:
+        print("; ".join(blocked), flush=True)
+        return 2
     work = args.out / "_work"
     if work.exists():
         shutil.rmtree(work)
@@ -353,8 +371,7 @@ def main(argv=None) -> int:
             continue
         done[name] = make_set(name, args.out, work, args.device, done)
     for rep in originals.values():  # after every set: the copies read the originals where they were made
-        if not rep.get("error"):
-            publish_original(rep, work, args.out)
+        publish_original(rep, work, args.out)
     good = [n for n, r in done.items() if not r.get("error")]
     summary = {"sets": done, "originals": originals, "seconds": round(time.time() - t0, 1), **info}
     (args.out / "summary.json").write_text(json.dumps(summary, indent=1, default=str))
