@@ -1,0 +1,171 @@
+"""Vendored for the stage capsule's qc_inject mode (code/qc_inject.py) from D:/GIAnT_testdata/siloref/sdeval/scripts/xset_inject.py: SETS is now QC_SETS (holding <name>_orig with the original's registration and SILo plan, and <name> for the copy), inj5 (780125 trials 2-6, the local inj5's trials and seed) joins the sets, and the originals are now registered with online compensation (GIAnT-Python's default since #113; the local originals were not) and their trials are the ones qc_inject.py's ORIGINALS names (i885: 885233's first five trials, where the local set had one file per path).
+
+Inject one of the extra sets (inj5b, i885, wisc) with the event settings of injection/780125_5tr_inj.
+
+Recipe of 780125_5tr_inj (design_780125_5tr.py, inject_780125_5tr.py): 40 isolated sources per path, >= 6 px apart,
+>= 8 px from the recording's own sources (MATLAB SILo's sources before the kinetics test), on labeled pixels with
+data in every trial and >= 5 px from pixels without data; rate 1 Hz, sizes 0.25-8 (default event settings), a seed
+of its own, sizes calibrated to 200 Hz frame peaks.
+
+What differs, because no MATLAB plan dump exists for these trials (as inject_847983.py, the frame is made on the
+Python side): the path frame is the registered frame of the path's first trial in a Python registration of the
+original trials (sets/<name>_orig/motion_correction, giant register, no online compensation, as 780125_orig5);
+trial shifts are the injection module's own estimate (align_images of the trials' mean images, plan_path's default);
+the recording's own sources are the sources of a Python SILo plan of the original trials (giant silo-localize +
+silo-plan, defaults with the moving-median baseline as MATLAB's, i.e. before the kinetics test), mapped from the
+plan's consensus frame into the path frame through each aligned trial's map minus that trial's injection shift
+(mean over trials); positions are placed by inject_session itself (place_sources, its own seed stream).
+
+usage: xset_inject.py NAME   (env INJ_DEVICE cpu (default) | cuda)
+Writes sets/NAME: raw/, trial_table.h5, injection_truth.h5 (inject_session), exclude.h5, design.json, sources.csv,
+realised.md, inject_summary.json.
+"""
+import csv
+import json
+import logging
+import os
+import sys
+import time
+from pathlib import Path
+
+import h5py
+import numpy as np
+from scipy import ndimage
+from scipy.spatial import cKDTree
+
+from giant_python.extraction.raster.plan import read_plan
+from giant_python.io.hdf5 import load_struct_h5
+from giant_python.simulation import injection as inj
+
+SETS = Path(os.environ["QC_SETS"])
+N_SRC = 40
+CFG = {  # seed and zero-based injected channel
+    "inj5": dict(seed=780125, channel=0, what="780125 trials 2-6 (files TRIAL000002-06; the inj5 set, made again with a Python plan)"),
+    "inj5b": dict(seed=780126, channel=0, what="780125 trials 20-24 (files TRIAL000020-24)"),
+    "i885": dict(seed=885233, channel=0, what="885233, its first five trials"),
+    "wisc": dict(seed=20250911, channel=1, what="WISC2 external rig, the 40 s held locally (3 trials), channel 2"),
+}
+
+
+def brightness(mean_image, pos, sigma=1.33):
+    """Mean image under a Gaussian footprint (weights summing to 1), as design_780125_5tr.py."""
+    fp = inj.GaussianFootprint(sigma, 4.0)
+    patch, (r0, c0) = inj.footprint_patch(fp, pos, 6)
+    img = mean_image[r0: r0 + patch.shape[0], c0: c0 + patch.shape[1]]
+    patch = patch[: img.shape[0], : img.shape[1]]
+    ok = np.isfinite(img)
+    return float(np.sum(patch[ok] * img[ok]) / np.sum(patch[ok]))
+
+
+def own_sources(orig, p, trials, aligns, settings, placement):
+    """The original's SILo plan sources of path p in the injection's path frame, and the spread over trials."""
+    plan = read_plan(orig / "silo" / "work" / "plan" / f"path{p}.h5")
+    ts = inj.plan_path(aligns, 0, settings, placement, np.random.default_rng(0),
+                       positions=np.zeros((0, 2))).trial_shift
+    cr, cc = plan.source_rows.astype(float), plan.source_cols.astype(float)
+    est = []
+    for k in range(len(trials)):
+        if plan.warp.aligned[k]:
+            r, c = plan.warp.coords(k, cr, cc)
+            est.append(np.column_stack([r, c]) - ts[k][None])
+    est = np.stack(est)
+    pos = est.mean(0)
+    spread = float(np.max(np.hypot(*(est - pos[None]).transpose(2, 0, 1)))) if len(est) > 1 else 0.0
+    return pos, ts, dict(n_plan_sources=int(plan.n_sources), aligned_trials=int(len(est)), spread_max_px=spread,
+                         plan_shifts=np.asarray(plan.shifts).tolist())
+
+
+def main():
+    name = sys.argv[1]
+    cfg = CFG[name]
+    orig, out = SETS / f"{name}_orig", SETS / name
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+    table = load_struct_h5(orig / "trial_table.h5")
+    names = np.atleast_2d(np.asarray(table["filename"], dtype=object))
+    adata = np.atleast_2d(np.asarray(table["motion_correction"]["fn_adata"], dtype=object))
+    trials = list(range(1, names.shape[1] + 1))
+    moco = orig / "motion_correction"
+    data_dir = Path(str(table["datadr"]))
+    settings = inj.InjectionSettings(rate_hz=1.0, seed=cfg["seed"], channel=cfg["channel"],
+                                     device=os.environ.get("INJ_DEVICE", "cpu"))
+    placement = inj.PlacementSettings(exclude_px=8.0)
+    exclude, ex_info = {}, {}
+    for p in (1, 2):
+        aligns = [inj.read_alignment(moco / str(adata[p - 1, t - 1])) for t in trials]
+        exclude[p], _, ex_info[p] = own_sources(orig, p, trials, aligns, settings, placement)
+        print(f"path {p}: {len(exclude[p])} own sources to keep 8 px from; {ex_info[p]}", flush=True)
+    t0 = time.time()
+    summary = inj.inject_session(orig / "trial_table.h5", out, trials=trials, paths=(1, 2), n_sources=N_SRC,
+                                 settings=settings, placement=placement, exclude=exclude, data_dir=data_dir,
+                                 moco_dir=moco)
+    summary["wall_s"] = time.time() - t0
+    (out / "inject_summary.json").write_text(json.dumps(summary, indent=1, default=str))
+    with h5py.File(out / "exclude.h5", "w") as f:
+        f.attrs["what"] = ("the original's own sources (Python SILo plan, median baseline, before the kinetics test) "
+                           "in the path frame, zero-based (row, col); the --exclude format of the injection CLI")
+        for p in (1, 2):
+            f[f"path{p}"] = exclude[p]
+    truth = inj.read_truth(out / inj.TRUTH_NAME)
+    rows, design, real = [], {}, []
+    for p in (1, 2):
+        q = truth["paths"][p]
+        pos = np.asarray(q["positions_rc"], float)
+        m = np.where(q["valid"], q["mean_image"], np.nan)
+        edge = ndimage.distance_transform_edt(np.pad(q["valid"], 1))[1:-1, 1:-1]
+        cand = inj.labeled_pixels(m, placement.label_factor) & q["valid"] & (edge >= placement.edge_px)
+        cand_rc = np.argwhere(cand).astype(float)
+        if len(exclude[p]):
+            d_ex, _ = cKDTree(exclude[p]).query(cand_rc)
+            cand_rc = cand_rc[d_ex >= placement.exclude_px]
+        cand_b = np.array([brightness(q["mean_image"], x) for x in cand_rc[:: max(1, len(cand_rc) // 3000)]])
+        g = float(q["raw_per_photon"])
+        bright = []
+        for j, x in enumerate(pos):
+            b = brightness(q["mean_image"], x)
+            bright.append(b)
+            dd = np.delete(np.hypot(*(pos - x).T), j)
+            rows.append(dict(path=p, source=j, r=float(x[0]), c=float(x[1]), local_brightness=round(b, 4),
+                             photons_per_sample=round(b / g, 5),
+                             brightness_percentile=round(float(np.mean(cand_b < b) * 100), 1),
+                             frame_peak=round(float(q["frame_peak"][j]), 4),
+                             nearest_injected_px=round(float(dd.min()), 3) if dd.size else np.nan,
+                             nearest_own_source_px=round(float(cKDTree(exclude[p]).query(x)[0]), 3)
+                             if len(exclude[p]) else np.nan))
+        bright = np.array(bright)
+        ev = q["events"]
+        per_class = [int(np.sum(ev["size_class"] == k)) for k in range(len(settings.size_classes))]
+        design[str(p)] = dict(positions_rc=pos.tolist(), trial_shift_rc=np.asarray(q["trial_shift_rc"]).tolist(),
+                              n_candidates=int(q["n_candidates"]), n_own_sources=int(len(exclude[p])),
+                              own_sources=ex_info[p], raw_per_photon=g)
+        real.append(f"| {p} | {len(pos)} | {len(ev['source'])} | {' / '.join(map(str, per_class))} | "
+                    f"{np.median(bright):.1f} ({bright.min():.1f}-{bright.max():.1f}) | "
+                    f"{np.median(bright / g):.3f} ({(bright / g).min():.3f}-{(bright / g).max():.3f}) | "
+                    f"{np.median([r['brightness_percentile'] for r in rows if r['path'] == p]):.0f} | "
+                    f"{np.median(q['frame_peak']):.2f} | {g:.1f} |")
+    meta = dict(name=name, what=cfg["what"], seed=cfg["seed"], trials=trials, n_sources=N_SRC, exclude_px=8.0,
+                channel_zero_based=cfg["channel"], settings=truth["settings"], placement=truth["placement"],
+                original_table=str(orig / "trial_table.h5"), original_registration=str(moco),
+                original_data=str(data_dir),
+                frame="registered frame of each path's first trial in the Python registration of the original "
+                      "trials (sets/%s_orig/motion_correction); trial shifts by injection.align_images" % name,
+                exclusion="Python SILo plan sources (median baseline, defaults, before the kinetics test) of the "
+                          "original trials, mapped into the path frame",
+                local_brightness="path mean image (injected channel, raw per sample) under a Gaussian sigma 1.33 "
+                                 "footprint, weights sum to 1; percentile among candidate pixels; "
+                                 "photons_per_sample = local_brightness / raw_per_photon")
+    (out / "design.json").write_text(json.dumps(dict(meta=meta, paths=design), indent=1, default=str))
+    with open(out / "sources.csv", "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        w.writeheader()
+        w.writerows(rows)
+    (out / "realised.md").write_text(
+        f"# {name}: realised sources\n\n"
+        "| DMD | sources | events | events per class (0.25/0.5/1/2/4/8) | local brightness median (range), raw per "
+        "sample | photons per sample median (range) | percentile median | frame_peak median | raw per photon |\n"
+        "|---|---|---|---|---|---|---|---|---|\n" + "\n".join(real) + "\n")
+    print(json.dumps({k: v for k, v in summary.items() if k != "paths"}, indent=1, default=str))
+    print("\n".join(real))
+
+
+if __name__ == "__main__":
+    main()
