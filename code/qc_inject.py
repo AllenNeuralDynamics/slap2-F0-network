@@ -165,14 +165,26 @@ def remove_link(link: Path) -> None:
         os.rmdir(link)
 
 
-def clear_original(out: Path, name: str) -> str:
-    """Make room for the original ``name`` in ``out``: a link to it, or its folder from an earlier run (one with an
-    ``original.json``), is removed; anything else there is reported (an error message, else "")."""
+def _is_link(path: Path) -> bool:
+    return path.is_symlink() or getattr(os.path, "isjunction", lambda _: False)(path)
+
+
+def blocked_original(out: Path, name: str) -> str:
+    """What stands in the place of the original ``name`` in ``out`` and is neither a link nor an original an earlier
+    run published (a folder with ``original.json``): an error message, else "". Changes nothing."""
+    slot = out / name
+    if not os.path.lexists(slot) or _is_link(slot) or (slot.is_dir() and (slot / "original.json").is_file()):
+        return ""
+    return f"{slot} is in the way of the original {name}"
+
+
+def clear_original(out: Path, name: str) -> None:
+    """Remove a link in the place of the original ``name``, or its folder from an earlier run (check with
+    ``blocked_original`` first)."""
     slot = out / name
     remove_link(slot)
     if slot.is_dir() and (slot / "original.json").is_file():
         shutil.rmtree(slot)
-    return f"{slot} is in the way of the original {name}" if os.path.lexists(slot) else ""
 
 
 def prepare_original(name: str, data: Path, work: Path, device: str) -> dict:
@@ -246,10 +258,11 @@ def make_set(name: str, out: Path, work: Path, device: str, done: dict) -> dict:
         # xset_inject.py reads QC_SETS/<set>_orig (registration and SILo plan) and writes QC_SETS/<set>: here
         # QC_SETS is OUT, with <set>_orig a link to the original's work folder for the step
         link = out / recipe["original"]
-        why = clear_original(out, recipe["original"])  # cleared before the run starts; this is a guard
+        why = blocked_original(out, recipe["original"])  # checked and cleared before the run; this is a guard
         if why:
             rep["error"] = why
             return finish(rep, dest, t0)
+        clear_original(out, recipe["original"])
         dir_link(orig, link)
         try:
             ok = run([sys.executable, SCRIPTS / "xset_inject.py", name], log, steps, "inject",
@@ -347,12 +360,15 @@ def main(argv=None) -> int:
             "slap2_f0_network_commit": _git_commit(Path(__file__).resolve().parent),
             "online_compensation": True}
     args.out.mkdir(parents=True, exist_ok=True)
-    # room for each original before anything is made or deleted (an earlier run's are replaced)
-    blocked = [w for w in (clear_original(args.out, o) for o in dict.fromkeys(RECIPES[n]["original"] for n in order))
-               if w]
+    # room for each original: every place checked before any is cleared (an earlier run's originals are
+    # replaced; anything else stops the run before anything is made or deleted)
+    used = list(dict.fromkeys(RECIPES[n]["original"] for n in order))
+    blocked = [w for w in (blocked_original(args.out, o) for o in used) if w]
     if blocked:
         print("; ".join(blocked), flush=True)
         return 2
+    for o in used:
+        clear_original(args.out, o)
     work = args.out / "_work"
     if work.exists():
         shutil.rmtree(work)

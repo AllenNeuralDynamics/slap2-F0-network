@@ -1,4 +1,4 @@
-"""Vendored for the stage capsule's qc_inject mode (code/qc_inject.py) from D:/GIAnT_testdata/siloref/sdeval/scripts/xset_inject.py: SETS is now QC_SETS (holding <name>_orig with the original's registration and SILo plan, and <name> for the copy), a path whose plan has no sources gives a spread of 0 (it raised), inj5 (780125 trials 2-6, the local inj5's trials and seed) joins the sets, and the originals are now registered with online compensation (GIAnT-Python's default since #113; the local originals were not) and their trials are the ones qc_inject.py's ORIGINALS names (i885: 885233's first five trials, where the local set had one file per path).
+"""Vendored for the stage capsule's qc_inject mode (code/qc_inject.py) from D:/GIAnT_testdata/siloref/sdeval/scripts/xset_inject.py: SETS is now QC_SETS (holding <name>_orig with the original's registration and SILo plan, and <name> for the copy), a path whose plan has no sources gives a spread of 0 (it raised), the original's folder is resolved (QC_SETS may hold a link to it that is gone by the time `injection compare` reopens the alignment paths the truth file records), inj5 (780125 trials 2-6, the local inj5's trials and seed) joins the sets, and the originals are now registered with online compensation (GIAnT-Python's default since #113; the local originals were not) and their trials are the ones qc_inject.py's ORIGINALS names (i885: 885233's first five trials, where the local set had one file per path).
 
 Inject one of the extra sets (inj5b, i885, wisc) with the event settings of injection/780125_5tr_inj.
 
@@ -79,7 +79,7 @@ def own_sources(orig, p, trials, aligns, settings, placement):
 def main():
     name = sys.argv[1]
     cfg = CFG[name]
-    orig, out = SETS / f"{name}_orig", SETS / name
+    orig, out = (SETS / f"{name}_orig").resolve(), SETS / name  # the truth records the alignment paths
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     table = load_struct_h5(orig / "trial_table.h5")
     names = np.atleast_2d(np.asarray(table["filename"], dtype=object))

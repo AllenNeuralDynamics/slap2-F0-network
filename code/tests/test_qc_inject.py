@@ -60,6 +60,8 @@ TOOLS = textwrap.dedent('''
         (out / "injection_truth.h5").write_text(json.dumps({"args": a[2:]}))
     elif tool == "injection" and cmd == "compare":
         truth = Path(a[0], "injection_truth.h5")
+        where = json.loads(truth.read_text()).get("alignment_dir")
+        assert where is None or Path(where).is_dir(), where  # compare reopens the original's alignment files
         truth.write_text(json.dumps(dict(json.loads(truth.read_text()), compared=True)))
     else:
         sys.exit(f"unexpected command {tool} {cmd}")
@@ -90,10 +92,10 @@ SCRIPT = textwrap.dedent('''
         (out / "sources.csv").write_text("path,source")
     elif me == "xset_inject":
         name, sets = sys.argv[1], Path(os.environ["QC_SETS"])
-        orig = sets / f"{name}_orig"
+        orig = (sets / f"{name}_orig").resolve()  # as the vendored script: the truth keeps this path
         assert (orig / "silo" / "work" / "plan" / "path1.h5").is_file()
         os.environ["QC_ORIG_TABLE"] = str(orig / "trial_table.h5")
-        copy(sets / name, {"name": name})
+        copy(sets / name, {"name": name, "alignment_dir": str(orig / "motion_correction")})
         (sets / name / "sources.csv").write_text("path,source")
     elif len(sys.argv) == 3:  # inject_<design>.py DESIGN OUT
         assert (Path(sys.argv[1]) / "design.json").is_file()
@@ -234,13 +236,15 @@ def test_rerun_replaces_an_earlier_run(stubbed, monkeypatch):
 
 def test_something_else_in_an_originals_place(stubbed):
     data, out = stubbed
-    assert qi.main([str(data), str(out), "--recipes", "inj5", "--device", "cpu"]) == 0
+    assert qi.main([str(data), str(out), "--recipes", "inj5,gfp_sync", "--device", "cpu"]) == 0
     shutil.rmtree(out / "inj5_orig")
     (out / "inj5_orig").mkdir()
     (out / "inj5_orig" / "notes.txt").write_text("not an original")
-    # refused before anything is made or deleted: the earlier set and the folder are kept
-    assert qi.main([str(data), str(out), "--recipes", "inj5", "--device", "cpu"]) == 2
+    # refused before anything is made or deleted: the earlier sets, the earlier gfp_orig (replaceable, but checked
+    # together with inj5_orig's place) and the folder are kept
+    assert qi.main([str(data), str(out), "--recipes", "gfp_sync,inj5", "--device", "cpu"]) == 2
     assert (out / "inj5_orig" / "notes.txt").is_file() and (out / "inj5" / "recipe.json").is_file()
+    assert (out / "gfp_orig" / "trial_table.h5").is_file() and (out / "gfp_sync" / "recipe.json").is_file()
 
 
 def test_session_not_attached_and_unknown_set(stubbed):
