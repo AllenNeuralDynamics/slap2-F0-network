@@ -136,6 +136,7 @@ def stubbed(tmp_path, monkeypatch):
     monkeypatch.setattr(qi, "GIANT", [sys.executable, str(tools), "giant"])
     monkeypatch.setattr(qi, "INJECTION", [sys.executable, str(tools), "injection"])
     monkeypatch.setattr(qi, "SCRIPTS", scripts)
+    monkeypatch.setattr(qi, "SILO_MODULES", ())  # giant silo is stubbed: no need for its lazily imported modules
     monkeypatch.setenv("GIANT_PYTHON_REF", "fc1d72e")
     monkeypatch.setenv("GIANT_PYTHON_COMMIT", "fc1d72e" + "0" * 33)
     return data, tmp_path / "results" / "qc_inject"
@@ -392,10 +393,21 @@ def test_select_columns_keeps_the_first_trials(tmp_path):
 def test_silo_modules_checked_before_any_registration(stubbed, monkeypatch):
     """Sets that need the original's SILo plan stop at once when giant silo's lazily imported modules are missing."""
     data, out = stubbed
-    monkeypatch.setattr(qi, "SILO_MODULES", ("bottleneck", "no_such_module_for_qc_inject"))
-    assert qi.missing_modules(qi.SILO_MODULES) in ([], ["no_such_module_for_qc_inject"],
-                                                   ["bottleneck", "no_such_module_for_qc_inject"])
+    monkeypatch.setattr(qi, "SILO_MODULES", ("json", "no_such_module_for_qc_inject"))
+    assert qi.missing_modules(qi.SILO_MODULES) == ["no_such_module_for_qc_inject"]
+    out.mkdir(parents=True)
+    (out / "stage_asset.json").write_text("{}")  # an earlier run's marker
     assert qi.main([str(data), str(out), "--recipes", "inj5", "--device", "cpu"]) == 2
     assert not (out / "_work").exists() and not (out / "inj5").exists()  # nothing registered or made
+    assert not (out / "stage_asset.json").exists()  # and the earlier marker does not stand for this run
     # sets without a plan (the GFP family) do not need them
     assert qi.main([str(data), str(out), "--recipes", "gfp_sync", "--device", "cpu"]) == 0
+
+
+def test_a_module_found_but_failing_to_load_counts_as_missing(tmp_path, monkeypatch):
+    """find_spec would find it; importing it fails (as a native extension that does not load)."""
+    pkg = tmp_path / "qc_inject_broken_module"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("raise ImportError('libsomething.so: cannot open shared object file')")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    assert qi.missing_modules(["json", "qc_inject_broken_module"]) == ["qc_inject_broken_module"]

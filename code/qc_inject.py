@@ -47,7 +47,7 @@ usage: qc_inject.py DATA OUT --recipes gfp_inj60,gfp_pairs,... [--device auto] [
 from __future__ import annotations
 
 import argparse
-import importlib.util
+import importlib
 import json
 import os
 import shutil
@@ -128,8 +128,15 @@ def run(cmd: list, log: Path, steps: list, name: str, env: dict | None = None) -
 
 
 def missing_modules(names) -> list:
-    """The modules of ``names`` this Python cannot import (as giant's subprocesses, which inherit PYTHONPATH)."""
-    return [m for m in names if importlib.util.find_spec(m) is None]
+    """The modules of ``names`` this Python cannot import (as giant's subprocesses, which inherit PYTHONPATH):
+    each is imported, so one that is found but fails to load (a native extension, say) counts as missing."""
+    out = []
+    for m in names:
+        try:
+            importlib.import_module(m)
+        except Exception:  # noqa: BLE001 - any failure to import is a missing module here
+            out.append(m)
+    return out
 
 
 def pick_trials(raw: Path, dest: Path, first: int | None = None, numbers: list | None = None) -> list:
@@ -406,6 +413,9 @@ def main(argv=None) -> int:
     if any(ORIGINALS[RECIPES[n]["original"]].get("plan") for n in order):
         gone = missing_modules(SILO_MODULES)
         if gone:  # before any registration: giant silo-localize would fail on them after it
+            stale = args.out / "stage_asset.json"
+            if stale.exists():  # this run makes nothing: an earlier run's marker must not stand for it
+                stale.unlink()
             print(f"the sets {', '.join(n for n in order if ORIGINALS[RECIPES[n]['original']].get('plan'))} need "
                   f"giant silo, which needs {', '.join(gone)}: not importable here (code/run installs them)",
                   flush=True)
