@@ -12,7 +12,9 @@ For every set named with ``--recipes``:
    (whole trials under their own numbers: the lowest trial numbers, or the numbers named) and its trial table
    (``giant trial-table``); for a recording without a file per trial (one long trial in ``-CYCLE-`` chunks, as
    885233) the session's own trial table, cut into trials by the builder, and its first trials
-   (``injection.write_copy_table``, as the injection makes a copy's table); then the registration
+   (``injection.write_copy_table``, as the injection makes a copy's table), read from a folder that links only
+   the chunks those trials need (and one more): the SLAP2 reader opens every chunk beside the first, so the
+   injection would copy the whole recording (885233: 267 chunks, 95 GB, for 5 trials); then the registration
    (``giant register --compensate-online``); for the sets injected into
    recordings with activity also a SILo plan (``giant silo-localize`` + ``silo-plan``, median baseline), whose
    sources the injected ones keep 8 px away from;
@@ -216,9 +218,9 @@ def has_trial_files(raw: Path) -> bool:
     return any(TRIAL_FILE.search(f.name) for f in Path(raw).rglob("*.dat"))
 
 
-def select_columns(full: Path, n: int, dest: Path) -> int:
-    """``dest/trial_table.h5``: the first ``n`` trials (columns) of the trial table ``full``, its raw folder
-    unchanged; returns the number kept."""
+def select_columns(full: Path, n: int, dest: Path, data_dir: Path | None = None) -> int:
+    """``dest/trial_table.h5``: the first ``n`` trials (columns) of the trial table ``full``, with ``data_dir``
+    as its raw folder (default: the table's own); returns the number kept."""
     import numpy as np
     from giant_python.io.hdf5 import load_struct_h5
     from giant_python.simulation.injection import write_copy_table
@@ -228,8 +230,66 @@ def select_columns(full: Path, n: int, dest: Path) -> int:
     if k < 1:
         raise ValueError(f"{full} has no trials")
     Path(dest).mkdir(parents=True, exist_ok=True)  # write_copy_table does not make it
-    write_copy_table(table, np.arange(k), Path(str(table["datadr"])), dest)
+    write_copy_table(table, np.arange(k), Path(data_dir) if data_dir else Path(str(table["datadr"])), dest)
     return k
+
+
+def chunks_needed(raw: Path, first_files: dict, need_lines: dict, opener=None) -> set:
+    """Names of the chunk files of CYCLE-split recordings that hold lines 1..``need_lines[key]`` of each recording
+    ``key`` (whose first chunk is ``first_files[key]``; slim_chunks uses one key per path and acquisition), and
+    one chunk more (frames near the last trial's end read the lines after it). ``opener`` stands in for
+    ``giant_python.io.slap2.open_slap2_file`` (tests)."""
+    if opener is None:
+        from giant_python.io.slap2 import open_slap2_file as opener
+    keep = set()
+    for d, name in first_files.items():
+        reader = opener(Path(raw) / name)
+        files = list(getattr(reader, "hDataFiles", None) or [reader])
+        lines_per_cycle = int(files[0].header["linesPerCycle"])
+        end = 0
+        for i, df in enumerate(files):
+            keep.add(Path(str(df.datFileName)).name)
+            end += int(df.numCycles) * lines_per_cycle
+            if end >= need_lines[d]:
+                if i + 1 < len(files):
+                    keep.add(Path(str(files[i + 1].datFileName)).name)
+                break
+    return keep
+
+
+def slim_chunks(full: Path, n: int, raw: Path, dest: Path) -> tuple:
+    """A folder ``dest`` with the chunks the first ``n`` trials of the trial table ``full`` need (chunks_needed)
+    and every file of ``raw`` that is not a chunk (.meta, reference stacks); returns (kept, chunks in raw)."""
+    import numpy as np
+    from giant_python.io.hdf5 import load_struct_h5
+
+    table = load_struct_h5(full)
+    names = np.atleast_2d(np.asarray(table["filename"], dtype=object))
+    k = min(int(n), names.shape[1])
+    last = np.asarray(table["slap2_info"]["last_line"], dtype=float).reshape(names.shape)
+    # every recording the chosen trials read (a path may have several, each with its own chunks and lines)
+    first_files, need = {}, {}
+    for d in range(names.shape[0]):
+        for t in range(k):
+            name = str(names[d, t]).strip()
+            if name:
+                first_files[(d, name)] = name
+                need[(d, name)] = max(need.get((d, name), 0), int(last[d, t]))
+    keep = chunks_needed(raw, first_files, need)
+    raw = Path(raw)
+    total = 0
+    for f in sorted(raw.rglob("*")):
+        to = dest / f.relative_to(raw)
+        if f.is_dir():
+            to.mkdir(parents=True, exist_ok=True)
+            continue
+        if f.suffix == ".dat":
+            total += 1
+            if f.name not in keep:
+                continue
+        to.parent.mkdir(parents=True, exist_ok=True)
+        _link(f, to)
+    return len(keep), total
 
 
 def prepare_original(name: str, data: Path, work: Path, device: str) -> dict:
@@ -259,12 +319,14 @@ def prepare_original(name: str, data: Path, work: Path, device: str) -> dict:
         ok = run(GIANT + ["trial-table", raw, "--save-dir", full], log, steps, "trial_table")
         if ok:
             try:
-                k = select_columns(full / "trial_table.h5", spec["first"], dest)
+                kept, total = slim_chunks(full / "trial_table.h5", spec["first"], raw, work / f"{name}_raw")
+                k = select_columns(full / "trial_table.h5", spec["first"], dest, data_dir=work / f"{name}_raw")
             except (ValueError, OSError, KeyError) as e:
                 rep["error"] = f"trial selection failed: {e}"
                 return rep
             rep["trial_numbers"] = list(range(1, k + 1))
             rep["trials_from"] = "the session's trial table (no file per trial): its first trials"
+            rep["chunks"] = {"kept": kept, "of": total}
     ok = ok and run(GIANT + ["register", dest / "trial_table.h5", "--compensate-online", "--device", device],
                     log, steps, "register")
     if ok and spec.get("plan"):

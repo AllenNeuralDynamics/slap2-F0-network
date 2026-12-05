@@ -326,19 +326,38 @@ def test_recording_without_trial_files(stubbed, monkeypatch):
     assert not qi.has_trial_files(dyn) and qi.has_trial_files(data / qi.R780 / "slap2" / "dynamic_data")
     picked = []
 
-    def fake_select(full, n, dest):
+    def fake_select(full, n, dest, data_dir=None):
         picked.append((Path(full).parent.name, n))
         assert Path(full).is_file()  # the whole session's table, built from the session folder itself
         assert json.loads(Path(full).read_text())["datadr"] == str(dyn)
+        # the original reads the link folder that holds only the chunks its trials need
+        assert Path(data_dir).name == "i885_orig_raw"
+        assert sorted(f.name for f in Path(data_dir).glob("*.dat")) == [
+            f"acquisition_DMD{k}-TRIAL000001-CYCLE-000000.dat" for k in (1, 2)]
+        assert (Path(data_dir) / "acquisition_DMD1.meta").is_file()
+        assert (Path(data_dir) / "reference_stack" / "ref_DMD1-REFERENCE.tif").is_file()
         Path(dest).mkdir(parents=True, exist_ok=True)
-        (Path(dest) / "trial_table.h5").write_text(json.dumps({"datadr": str(dyn), "trials": list(range(1, n + 1))}))
+        (Path(dest) / "trial_table.h5").write_text(json.dumps({"datadr": str(data_dir), "trials": list(range(1, n + 1))}))
         return n
 
+    def fake_slim(full, n, raw, dest):  # the real one reads the table and the chunks' headers
+        assert Path(raw) == dyn and n == 5
+        for f in Path(raw).rglob("*"):
+            to = Path(dest) / f.relative_to(raw)
+            if f.is_dir():
+                to.mkdir(parents=True, exist_ok=True)
+            elif not (f.suffix == ".dat" and "CYCLE-000000" not in f.name):
+                to.parent.mkdir(parents=True, exist_ok=True)
+                to.write_bytes(f.read_bytes())
+        return 2, 4
+
     monkeypatch.setattr(qi, "select_columns", fake_select)
+    monkeypatch.setattr(qi, "slim_chunks", fake_slim)
     assert qi.main([str(data), str(out), "--recipes", "i885", "--device", "cpu"]) == 0
     assert picked == [("i885_orig_full", 5)]
     orig = json.loads((out / "summary.json").read_text())["originals"]["i885_orig"]
     assert orig["trial_numbers"] == [1, 2, 3, 4, 5] and "trials_from" in orig
+    assert orig["chunks"] == {"kept": 2, "of": 4}
     assert [x["step"] for x in orig["steps"]] == ["trial_table", "register", "silo_localize", "silo_plan"]
     assert "error" not in json.loads((out / "i885" / "recipe.json").read_text())
     assert json.loads((out / "stage_asset.json").read_text())["sets"] == ["i885"]
@@ -411,3 +430,64 @@ def test_a_module_found_but_failing_to_load_counts_as_missing(tmp_path, monkeypa
     (pkg / "__init__.py").write_text("raise ImportError('libsomething.so: cannot open shared object file')")
     monkeypatch.syspath_prepend(str(tmp_path))
     assert qi.missing_modules(["json", "qc_inject_broken_module"]) == ["qc_inject_broken_module"]
+
+
+class _Chunk:
+    def __init__(self, name, cycles, lines_per_cycle=5):
+        self.datFileName, self.numCycles, self.header = f"/raw/{name}", cycles, {"linesPerCycle": lines_per_cycle}
+
+
+def test_chunks_needed_covers_the_lines_and_one_more():
+    """Chunks of 10 cycles x 5 lines: lines 1-60 need chunks 0 and 1 (lines 1-100), and chunk 2 as margin; a
+    path whose lines run past the last chunk keeps every chunk."""
+    rec = {"p1": [_Chunk(f"a_DMD1-TRIAL000001-CYCLE-{c:06d}.dat", 10) for c in (0, 10, 20, 30)],
+           "p2": [_Chunk(f"a_DMD2-TRIAL000001-CYCLE-{c:06d}.dat", 10) for c in (0, 10)]}
+    opener = lambda path: type("R", (), {"hDataFiles": rec["p1" if "DMD1" in str(path) else "p2"]})()
+    keep = qi.chunks_needed(Path("/raw"), {0: "a_DMD1-TRIAL000001-CYCLE-000000.dat",
+                                           1: "a_DMD2-TRIAL000001-CYCLE-000000.dat"}, {0: 60, 1: 500}, opener)
+    assert sorted(keep) == ["a_DMD1-TRIAL000001-CYCLE-000000.dat", "a_DMD1-TRIAL000001-CYCLE-000010.dat",
+                            "a_DMD1-TRIAL000001-CYCLE-000020.dat",
+                            "a_DMD2-TRIAL000001-CYCLE-000000.dat", "a_DMD2-TRIAL000001-CYCLE-000010.dat"]
+    # exactly at a chunk's end: that chunk and one more
+    keep = qi.chunks_needed(Path("/raw"), {0: "a_DMD1-TRIAL000001-CYCLE-000000.dat"}, {0: 50}, opener)
+    assert sorted(keep) == ["a_DMD1-TRIAL000001-CYCLE-000000.dat", "a_DMD1-TRIAL000001-CYCLE-000010.dat"]
+
+
+def test_slim_chunks_groups_every_recording_the_trials_read(tmp_path, monkeypatch):
+    """Trials 1-3 from one acquisition and 4-5 from another on path 1: both get their chunks, each up to its own
+    trials' last line; the link folder holds the kept chunks and the non-chunk files only."""
+    pytest.importorskip("giant_python")
+    import numpy as np
+    from giant_python.io.hdf5 import save_struct_h5
+
+    raw = tmp_path / "dynamic_data"
+    (raw / "reference_stack").mkdir(parents=True)
+    (raw / "reference_stack" / "ref_DMD1-REFERENCE.tif").write_bytes(b"r")
+    for acq in ("a", "b"):
+        for c in ("000000", "003000", "006000"):
+            for d in (1, 2):
+                (raw / f"{acq}_DMD{d}-TRIAL000001-CYCLE-{c}.dat").write_bytes(b"d")
+    for d in (1, 2):
+        (raw / f"a_DMD{d}.meta").write_text("m")
+    names = np.array([[f"{acq}_DMD{d}-TRIAL000001-CYCLE-000000.dat" for acq in "aaabb"] for d in (1, 2)], dtype=object)
+    last = np.array([[100.0, 200.0, 300.0, 150.0, 250.0]] * 2)
+    full = tmp_path / "full" / "trial_table.h5"
+    full.parent.mkdir()
+    save_struct_h5(full, {"datadr": str(raw), "savedr": str(full.parent), "filename": names,
+                          "slap2_info": {"first_line": last - 99, "last_line": last}})
+    seen = {}
+
+    def fake_needed(r, first_files, need, opener=None):
+        seen.update(need)
+        return {"a_DMD1-TRIAL000001-CYCLE-000000.dat", "b_DMD1-TRIAL000001-CYCLE-000000.dat",
+                "b_DMD1-TRIAL000001-CYCLE-003000.dat", "a_DMD2-TRIAL000001-CYCLE-000000.dat",
+                "b_DMD2-TRIAL000001-CYCLE-000000.dat"}
+
+    monkeypatch.setattr(qi, "chunks_needed", fake_needed)
+    kept, total = qi.slim_chunks(full, 5, raw, tmp_path / "link")
+    assert seen == {(0, "a_DMD1-TRIAL000001-CYCLE-000000.dat"): 300, (0, "b_DMD1-TRIAL000001-CYCLE-000000.dat"): 250,
+                    (1, "a_DMD2-TRIAL000001-CYCLE-000000.dat"): 300, (1, "b_DMD2-TRIAL000001-CYCLE-000000.dat"): 250}
+    assert (kept, total) == (5, 12)
+    assert sorted(f.name for f in (tmp_path / "link").glob("*.dat")) == sorted(fake_needed(None, {}, {}))
+    assert (tmp_path / "link" / "a_DMD1.meta").is_file()
+    assert (tmp_path / "link" / "reference_stack" / "ref_DMD1-REFERENCE.tif").is_file()
