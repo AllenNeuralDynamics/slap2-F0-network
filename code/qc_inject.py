@@ -235,9 +235,10 @@ def select_columns(full: Path, n: int, dest: Path, data_dir: Path | None = None)
 
 
 def chunks_needed(raw: Path, first_files: dict, need_lines: dict, opener=None) -> set:
-    """Names of the chunk files of a CYCLE-split recording that hold its lines 1..``need_lines[d]`` on each path
-    ``d`` (whose first chunk is ``first_files[d]``), and one chunk more (frames near the last trial's end read
-    the lines after it). ``opener`` stands in for ``giant_python.io.slap2.open_slap2_file`` (tests)."""
+    """Names of the chunk files of CYCLE-split recordings that hold lines 1..``need_lines[key]`` of each recording
+    ``key`` (whose first chunk is ``first_files[key]``; slim_chunks uses one key per path and acquisition), and
+    one chunk more (frames near the last trial's end read the lines after it). ``opener`` stands in for
+    ``giant_python.io.slap2.open_slap2_file`` (tests)."""
     if opener is None:
         from giant_python.io.slap2 import open_slap2_file as opener
     keep = set()
@@ -266,8 +267,14 @@ def slim_chunks(full: Path, n: int, raw: Path, dest: Path) -> tuple:
     names = np.atleast_2d(np.asarray(table["filename"], dtype=object))
     k = min(int(n), names.shape[1])
     last = np.asarray(table["slap2_info"]["last_line"], dtype=float).reshape(names.shape)
-    first_files = {d: str(names[d, 0]) for d in range(names.shape[0]) if str(names[d, 0]).strip()}
-    need = {d: int(np.nanmax(last[d, :k])) for d in first_files}
+    # every recording the chosen trials read (a path may have several, each with its own chunks and lines)
+    first_files, need = {}, {}
+    for d in range(names.shape[0]):
+        for t in range(k):
+            name = str(names[d, t]).strip()
+            if name:
+                first_files[(d, name)] = name
+                need[(d, name)] = max(need.get((d, name), 0), int(last[d, t]))
     keep = chunks_needed(raw, first_files, need)
     raw = Path(raw)
     total = 0
