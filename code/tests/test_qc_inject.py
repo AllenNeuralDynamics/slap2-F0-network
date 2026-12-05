@@ -309,3 +309,43 @@ def test_brightness_near_the_edge(script, monkeypatch, tmp_path):
     for pos in ([2.2, 3.4], [37.6, 47.9], [1.0, 48.5], [38.7, 0.4]):  # within 6 px of the corners
         b = mod.brightness(img, np.array(pos))
         assert np.isfinite(b) and img.min() <= b <= img.max()
+
+
+def test_recording_without_trial_files(stubbed, monkeypatch):
+    """885233 is one long trial in -CYCLE- chunks: the session's own trial table, its first five trials kept."""
+    data, out = stubbed
+    dyn = data / qi.R885 / "slap2" / "dynamic_data"
+    dyn.mkdir(parents=True)
+    for k in (1, 2):
+        for c in ("000000", "318000"):
+            (dyn / f"acquisition_DMD{k}-TRIAL000001-CYCLE-{c}.dat").write_bytes(b"d")
+        (dyn / f"acquisition_DMD{k}.meta").write_text("m")
+    (dyn / "reference_stack").mkdir()
+    (dyn / "reference_stack" / "ref_DMD1-REFERENCE.tif").write_bytes(b"r")
+    assert not qi.has_trial_files(dyn) and qi.has_trial_files(data / qi.R780 / "slap2" / "dynamic_data")
+    picked = []
+
+    def fake_select(full, n, dest):
+        picked.append((Path(full).parent.name, n))
+        assert Path(full).is_file()  # the whole session's table, built from the session folder itself
+        assert json.loads(Path(full).read_text())["datadr"] == str(dyn)
+        Path(dest).mkdir(parents=True, exist_ok=True)
+        (Path(dest) / "trial_table.h5").write_text(json.dumps({"datadr": str(dyn), "trials": list(range(1, n + 1))}))
+        return n
+
+    monkeypatch.setattr(qi, "select_columns", fake_select)
+    assert qi.main([str(data), str(out), "--recipes", "i885", "--device", "cpu"]) == 0
+    assert picked == [("i885_orig_full", 5)]
+    orig = json.loads((out / "summary.json").read_text())["originals"]["i885_orig"]
+    assert orig["trial_numbers"] == [1, 2, 3, 4, 5] and "trials_from" in orig
+    assert [x["step"] for x in orig["steps"]] == ["trial_table", "register", "silo_localize", "silo_plan"]
+    assert "error" not in json.loads((out / "i885" / "recipe.json").read_text())
+    assert json.loads((out / "stage_asset.json").read_text())["sets"] == ["i885"]
+
+
+def test_no_asset_marker_when_nothing_was_made(stubbed):
+    data, out = stubbed
+    out.mkdir(parents=True)
+    (out / "stage_asset.json").write_text("{}")  # an earlier run's
+    assert qi.main([str(data), str(out), "--recipes", "i885", "--device", "cpu"]) == 1  # 885233 not attached
+    assert not (out / "stage_asset.json").exists() and (out / "summary.json").is_file()

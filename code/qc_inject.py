@@ -9,8 +9,11 @@ GIAnT-Python, whose registration compensates the online correction and writes st
 For every set named with ``--recipes``:
 
 1. its original (``ORIGINALS``): the session's raw files of the chosen trials linked into a folder of their own
-   (whole trials under their own numbers: the lowest trial numbers, or the numbers named), its trial table
-   (``giant trial-table``) and registration (``giant register --compensate-online``); for the sets injected into
+   (whole trials under their own numbers: the lowest trial numbers, or the numbers named) and its trial table
+   (``giant trial-table``); for a recording without a file per trial (one long trial in ``-CYCLE-`` chunks, as
+   885233) the session's own trial table, cut into trials by the builder, and its first trials
+   (``injection.write_copy_table``, as the injection makes a copy's table); then the registration
+   (``giant register --compensate-online``); for the sets injected into
    recordings with activity also a SILo plan (``giant silo-localize`` + ``silo-plan``, median baseline), whose
    sources the injected ones keep 8 px away from;
 2. the design, for the sets that have one (pairs, dim and ext: positions chosen in the path frame of the
@@ -190,6 +193,27 @@ def clear_original(out: Path, name: str) -> None:
         shutil.rmtree(slot)
 
 
+def has_trial_files(raw: Path) -> bool:
+    """Whether ``raw`` holds a file per trial (``-TRIALnnnnnn.dat``), not one long trial in chunks."""
+    return any(TRIAL_FILE.search(f.name) for f in Path(raw).rglob("*.dat"))
+
+
+def select_columns(full: Path, n: int, dest: Path) -> int:
+    """``dest/trial_table.h5``: the first ``n`` trials (columns) of the trial table ``full``, its raw folder
+    unchanged; returns the number kept."""
+    import numpy as np
+    from giant_python.io.hdf5 import load_struct_h5
+    from giant_python.simulation.injection import write_copy_table
+
+    table = load_struct_h5(full)
+    k = min(int(n), np.atleast_2d(np.asarray(table["filename"], dtype=object)).shape[1])
+    if k < 1:
+        raise ValueError(f"{full} has no trials")
+    Path(dest).mkdir(parents=True, exist_ok=True)  # write_copy_table does not make it
+    write_copy_table(table, np.arange(k), Path(str(table["datadr"])), dest)
+    return k
+
+
 def prepare_original(name: str, data: Path, work: Path, device: str) -> dict:
     """Trial table, registration (and SILo plan) of one original, in ``work/<name>``."""
     spec = ORIGINALS[name]
@@ -204,13 +228,25 @@ def prepare_original(name: str, data: Path, work: Path, device: str) -> dict:
     if spec["session"] not in sessions:
         rep["error"] = f"session {spec['session']} is not attached under {data}"
         return rep
-    try:
-        rep["trial_numbers"] = pick_trials(sessions[spec["session"]], work / f"{name}_raw", spec.get("first"),
-                                           spec.get("numbers"))
-    except (ValueError, OSError) as e:
-        rep["error"] = f"trial selection failed: {e}"
-        return rep
-    ok = run(GIANT + ["trial-table", work / f"{name}_raw", "--save-dir", dest], log, steps, "trial_table")
+    raw = sessions[spec["session"]]
+    if has_trial_files(raw) or spec.get("numbers"):
+        try:
+            rep["trial_numbers"] = pick_trials(raw, work / f"{name}_raw", spec.get("first"), spec.get("numbers"))
+        except (ValueError, OSError) as e:
+            rep["error"] = f"trial selection failed: {e}"
+            return rep
+        ok = run(GIANT + ["trial-table", work / f"{name}_raw", "--save-dir", dest], log, steps, "trial_table")
+    else:  # one long trial in chunks: the builder's trials of the whole session, the first ones kept
+        full = work / f"{name}_full"
+        ok = run(GIANT + ["trial-table", raw, "--save-dir", full], log, steps, "trial_table")
+        if ok:
+            try:
+                k = select_columns(full / "trial_table.h5", spec["first"], dest)
+            except (ValueError, OSError, KeyError) as e:
+                rep["error"] = f"trial selection failed: {e}"
+                return rep
+            rep["trial_numbers"] = list(range(1, k + 1))
+            rep["trials_from"] = "the session's trial table (no file per trial): its first trials"
     ok = ok and run(GIANT + ["register", dest / "trial_table.h5", "--compensate-online", "--device", device],
                     log, steps, "register")
     if ok and spec.get("plan"):
@@ -405,12 +441,16 @@ def main(argv=None) -> int:
     good = [n for n, r in done.items() if not r.get("error")]
     summary = {"sets": done, "originals": originals, "seconds": round(time.time() - t0, 1), **info}
     (args.out / "summary.json").write_text(json.dumps(summary, indent=1, default=str))
-    (args.out / "stage_asset.json").write_text(json.dumps(
-        {"kind": "qc_inject", "format": STAGE_FORMAT, "made": time.strftime("%Y-%m-%dT%H:%M:%S"),
-         "sets": good, "originals": [o for o, r in originals.items() if not r.get("error")],
-         "layout": "<set>/{trial_table.h5, motion_correction/, raw/, injection_truth.h5, recipe.json}; "
-                   "<original>/{trial_table.h5, motion_correction/, original.json} (raw: the session's own)",
-         **info}, indent=1))
+    marker = args.out / "stage_asset.json"
+    if good:  # what the folder is as an asset; with no set made it is none (the launcher makes no asset of it)
+        marker.write_text(json.dumps(
+            {"kind": "qc_inject", "format": STAGE_FORMAT, "made": time.strftime("%Y-%m-%dT%H:%M:%S"),
+             "sets": good, "originals": [o for o, r in originals.items() if not r.get("error")],
+             "layout": "<set>/{trial_table.h5, motion_correction/, raw/, injection_truth.h5, recipe.json}; "
+                       "<original>/{trial_table.h5, motion_correction/, original.json} (raw: the session's own)",
+             **info}, indent=1))
+    elif marker.exists():
+        marker.unlink()
     if not args.keep_work:
         shutil.rmtree(work, ignore_errors=True)
     bad = [n for n in done if n not in good]
