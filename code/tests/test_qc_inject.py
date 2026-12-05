@@ -387,3 +387,15 @@ def test_select_columns_keeps_the_first_trials(tmp_path):
     assert qi.select_columns(full, 20, tmp_path / "all") == 7  # more than there are: every trial
     with pytest.raises(ValueError, match="no trials"):
         qi.select_columns(full, 0, tmp_path / "none")
+
+
+def test_silo_modules_checked_before_any_registration(stubbed, monkeypatch):
+    """Sets that need the original's SILo plan stop at once when giant silo's lazily imported modules are missing."""
+    data, out = stubbed
+    monkeypatch.setattr(qi, "SILO_MODULES", ("bottleneck", "no_such_module_for_qc_inject"))
+    assert qi.missing_modules(qi.SILO_MODULES) in ([], ["no_such_module_for_qc_inject"],
+                                                   ["bottleneck", "no_such_module_for_qc_inject"])
+    assert qi.main([str(data), str(out), "--recipes", "inj5", "--device", "cpu"]) == 2
+    assert not (out / "_work").exists() and not (out / "inj5").exists()  # nothing registered or made
+    # sets without a plan (the GFP family) do not need them
+    assert qi.main([str(data), str(out), "--recipes", "gfp_sync", "--device", "cpu"]) == 0
