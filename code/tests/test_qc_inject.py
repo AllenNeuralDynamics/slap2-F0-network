@@ -349,3 +349,41 @@ def test_no_asset_marker_when_nothing_was_made(stubbed):
     (out / "stage_asset.json").write_text("{}")  # an earlier run's
     assert qi.main([str(data), str(out), "--recipes", "i885", "--device", "cpu"]) == 1  # 885233 not attached
     assert not (out / "stage_asset.json").exists() and (out / "summary.json").is_file()
+
+
+def _small_table(path, n, datadr):
+    """A trial table of n trials on two paths (GIAnT-Python's own writer)."""
+    import numpy as np
+    from giant_python.io.hdf5 import save_struct_h5
+
+    names = np.array([[f"acq_DMD{d}-TRIAL000001-CYCLE-{t:06d}.dat" for t in range(n)] for d in (1, 2)], dtype=object)
+    save_struct_h5(path, {
+        "datadr": str(datadr), "savedr": str(Path(path).parent), "filename": names,
+        "true_trial_ix": np.arange(1, n + 1, dtype=float), "epoch": np.ones(n),
+        "slap2_info": {"first_line": np.array([[1.0 + 1000 * t for t in range(n)]] * 2),
+                       "last_line": np.array([[1000.0 * (t + 1) for t in range(n)]] * 2)}})
+
+
+def test_select_columns_keeps_the_first_trials(tmp_path):
+    """select_columns on a real (small) trial table: the first trials' files and lines, datadr unchanged, the
+    destination made; a request beyond the table keeps every trial; a table without trials is an error."""
+    pytest.importorskip("giant_python")
+    import numpy as np
+    from giant_python.io.hdf5 import load_struct_h5
+
+    raw = tmp_path / "dynamic_data"
+    full = tmp_path / "full" / "trial_table.h5"
+    full.parent.mkdir()
+    _small_table(full, 7, raw)
+    dest = tmp_path / "new" / "orig"  # does not exist yet
+    assert qi.select_columns(full, 5, dest) == 5
+    t = load_struct_h5(dest / "trial_table.h5")
+    names = np.atleast_2d(np.asarray(t["filename"], dtype=object))
+    assert names.shape == (2, 5) and str(names[0, 4]) == "acq_DMD1-TRIAL000001-CYCLE-000004.dat"
+    first = np.asarray(t["slap2_info"]["first_line"]).reshape(2, 5)
+    last = np.asarray(t["slap2_info"]["last_line"]).reshape(2, 5)
+    assert first[0].tolist() == [1.0, 1001.0, 2001.0, 3001.0, 4001.0] and last[1, -1] == 5000.0
+    assert Path(str(t["datadr"])) == raw.absolute() and Path(str(t["savedr"])) == dest.absolute()
+    assert qi.select_columns(full, 20, tmp_path / "all") == 7  # more than there are: every trial
+    with pytest.raises(ValueError, match="no trials"):
+        qi.select_columns(full, 0, tmp_path / "none")
