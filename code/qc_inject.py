@@ -47,6 +47,7 @@ usage: qc_inject.py DATA OUT --recipes gfp_inj60,gfp_pairs,... [--device auto] [
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import os
 import shutil
@@ -104,6 +105,11 @@ whose truth the design reads (QC_TRUTH0), made first. ``env``: settings the scri
 pairs design ran locally with 10 restarts, not its default 20: with them and the local truth the vendored scripts
 write the local designs byte for byte)."""
 
+SILO_MODULES = ("bottleneck", "cv2")
+"""Modules giant silo imports only when it needs them (localization's moving median, morphology): an
+environment without them fails silo-localize after the originals' registrations, so they are checked first.
+code/run installs them when the capsule's environment lacks them."""
+
 ROOM_FACTOR = 3.0
 """Room a set needs on the results disk, in units of its original's raw data: the copy's raw files (1) and its
 registration (about 1.25), with a margin."""
@@ -119,6 +125,18 @@ def run(cmd: list, log: Path, steps: list, name: str, env: dict | None = None) -
     steps.append({"step": name, "exit_code": code, "seconds": round(time.time() - t0, 1)})
     print(f"  {name}: exit {code} ({time.time() - t0:.0f} s)", flush=True)
     return code == 0
+
+
+def missing_modules(names) -> list:
+    """The modules of ``names`` this Python cannot import (as giant's subprocesses, which inherit PYTHONPATH):
+    each is imported, so one that is found but fails to load (a native extension, say) counts as missing."""
+    out = []
+    for m in names:
+        try:
+            importlib.import_module(m)
+        except Exception:  # noqa: BLE001 - any failure to import is a missing module here
+            out.append(m)
+    return out
 
 
 def pick_trials(raw: Path, dest: Path, first: int | None = None, numbers: list | None = None) -> list:
@@ -392,6 +410,16 @@ def main(argv=None) -> int:
         print(f"unknown or no sets {unknown} (there are {', '.join(RECIPES)})", flush=True)
         return 2
     order = order_of(names)
+    if any(ORIGINALS[RECIPES[n]["original"]].get("plan") for n in order):
+        gone = missing_modules(SILO_MODULES)
+        if gone:  # before any registration: giant silo-localize would fail on them after it
+            stale = args.out / "stage_asset.json"
+            if stale.exists():  # this run makes nothing: an earlier run's marker must not stand for it
+                stale.unlink()
+            print(f"the sets {', '.join(n for n in order if ORIGINALS[RECIPES[n]['original']].get('plan'))} need "
+                  f"giant silo, which needs {', '.join(gone)}: not importable here (code/run installs them)",
+                  flush=True)
+            return 2
     if args.device == "auto":
         try:
             import torch

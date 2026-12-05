@@ -379,6 +379,16 @@ elif [[ "$mode" == "register" || "$mode" == "predict_registered" || "$mode" == "
     # goes on the path (a pip install would build its Cython extension)
     python3 -m pip install -q --no-deps --target "$work/pydeps" \
         tifffile==2026.11.16 tqdm==4.70.1 joblib==1.6.0 || exit 1
+    # GIAnT-Python's lazily imported dependencies that the PyTorch environment may lack: giant silo's
+    # localization needs bottleneck (qc_inject runs silo-localize and silo-plan on its originals) and its
+    # morphology cv2. Wheels that need only numpy, installed without dependencies and only when missing, so
+    # the environment's numpy is never shadowed.
+    for dep in "bottleneck:bottleneck==1.4.2" "cv2:opencv-python-headless==4.10.0.84"; do
+        if ! python3 -c "import ${dep%%:*}" 2>/dev/null; then
+            echo "installing ${dep#*:} (the environment has no ${dep%%:*})"
+            python3 -m pip install -q --no-deps --target "$work/pydeps" "${dep#*:}" || exit 1
+        fi
+    done
     GIANT_PYTHON_COMMIT=$(git -C "$work/GIAnT-Python" rev-parse HEAD)
     export GIANT_PYTHON_COMMIT GIANT_PYTHON_REF="$giant_python_ref"
     echo "GIAnT-Python $giant_python_ref -> $GIANT_PYTHON_COMMIT"
