@@ -84,12 +84,15 @@
 #   ./run --mode predict_registered --ckpt /root/capsule/data/<ckpt asset>/<file>.pt
 #         [--ckpt_label s6_ft] [--giant_python_ref <ref>] [--datasets all]
 #         [--trial_paths E1T1DMD1,...] [--out_frames 0] [--asset_ids mount=id,...]
-#   Results in results/baselines/<session>: <stem>_BASELINE-80Hz.h5 with
+#         [--activity_channel 2]
+#   Results in results/baselines/<session>:<stem>_BASELINE-80Hz.h5 with
 #   giant silo's record (.json, with SHA-256 digests), predict_report.jsonl,
 #   run_info.json (see code/predict_registered.py); make the baseline asset
 #   from results/baselines and give it to `giant silo --baseline-dir`.
 #   out_frames 0 sizes the network's tiles to the free GPU memory.
 #   asset_ids only records which registration assets were attached.
+#   activity_channel: the channel the baselines are predicted in (default
+#   SiloParams', channel 1; 2 for WISC_TEST_REC and its injected set).
 #   giant_python_ref defaults here to GIAnT-Python dev 346c9dc (#41: the
 #   records' SHA-256 digests); older refs lack the SILo modules it needs.
 #
@@ -195,6 +198,7 @@ ckpt_label=""
 trial_paths=""
 out_frames=0
 asset_ids=""
+activity_channel=""  # predict_registered: the activity channel (default: SiloParams')
 f0_args=""  # predict_registered: more slap2-f0 predict-registered options, e.g. "--engine stream --prefetch 1"
 layout_jobs=0  # layout: sessions side by side (0: CPUs // layout_threads)
 layout_threads=8  # layout: threads per session
@@ -214,7 +218,7 @@ while [[ $# -gt 0 ]]; do
         *) shift; continue ;;
     esac
     case $name in
-        mode|giant_ref|max_duration_s|datasets|n_workers|export_workers|channels|keep_giant_outputs|compensate_online|save_tif|peak_method|wmf_peakth|stats|disk_gb|train_args|finetune_args|eval_args|predict_args|giant_python_ref|ckpt|keep_registered|ckpt_label|trial_paths|out_frames|asset_ids|f0_args|layout_jobs|layout_threads|copies|gfp_spec|keep_movie_trials|gfp_seed|gfp_max_trials|qc_recipes|f0_ref) printf -v "$name" '%s' "$value" ;;
+        mode|giant_ref|max_duration_s|datasets|n_workers|export_workers|channels|keep_giant_outputs|compensate_online|save_tif|peak_method|wmf_peakth|stats|disk_gb|train_args|finetune_args|eval_args|predict_args|giant_python_ref|ckpt|keep_registered|ckpt_label|trial_paths|out_frames|asset_ids|activity_channel|f0_args|layout_jobs|layout_threads|copies|gfp_spec|keep_movie_trials|gfp_seed|gfp_max_trials|qc_recipes|f0_ref) printf -v "$name" '%s' "$value" ;;
         *) echo "Ignoring unknown parameter --$name" ;;
     esac
 done
@@ -430,6 +434,7 @@ elif [[ "$mode" == "register" || "$mode" == "predict_registered" || "$mode" == "
         PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True PYTHONPATH="$pypath" python3 -u "$CODE/predict_registered.py" \
             "$DATA" "$RESULTS/baselines" --ckpt "$ckpt" --ckpt_label "$ckpt_label" --sessions "$datasets" \
             --trial_paths "$trial_paths" --out_frames "$out_frames" --asset_ids "$asset_ids" \
+            ${activity_channel:+--channel "$activity_channel"} \
             --f0_args="$f0_args" --scratch "$SCRATCH/predict_registered" 2>&1 | tee "$RESULTS/logs/predict_registered.log"
         status="${PIPESTATUS[0]}"
     fi

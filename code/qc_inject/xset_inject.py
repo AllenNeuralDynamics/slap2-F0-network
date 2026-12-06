@@ -1,4 +1,4 @@
-"""Vendored for the stage capsule's qc_inject mode (code/qc_inject.py) from D:/GIAnT_testdata/siloref/sdeval/scripts/xset_inject.py: SETS is now QC_SETS (holding <name>_orig with the original's registration and SILo plan, and <name> for the copy), a path whose plan has no sources gives a spread of 0 (it raised), the brightness patch is clipped to the image on every side (it was clipped on two), the original's folder is resolved (QC_SETS may hold a link to it that is gone by the time `injection compare` reopens the alignment paths the truth file records), inj5 (780125 trials 2-6, the local inj5's trials and seed) joins the sets, and the originals are now registered with online compensation (GIAnT-Python's default since #113; the local originals were not) and their trials are the ones qc_inject.py's ORIGINALS names (i885: 885233's first five trials, where the local set had one file per path).
+"""Vendored for the stage capsule's qc_inject mode (code/qc_inject.py) from D:/GIAnT_testdata/siloref/sdeval/scripts/xset_inject.py: SETS is now QC_SETS (holding <name>_orig with the original's registration and SILo plan, and <name> for the copy), a path whose plan has no sources gives a spread of 0 (it raised), the brightness patch is clipped to the image on every side (it was clipped on two), the original's folder is resolved (QC_SETS may hold a link to it that is gone by the time `injection compare` reopens the alignment paths the truth file records), inj5 (780125 trials 2-6, the local inj5's trials and seed) joins the sets, and the originals are now registered with online compensation (GIAnT-Python's default since #113; the local originals were not) and their trials are the ones qc_inject.py's ORIGINALS names (i885: 885233's first five trials, where the local set had one file per path; wisc: the first five trials of WISC_TEST_REC's 600 s, where the local set had the 40 s held locally, 3 trials; still injected into channel 2 with its local seed).
 
 Inject one of the extra sets (inj5b, i885, wisc) with the event settings of injection/780125_5tr_inj.
 
@@ -43,7 +43,7 @@ CFG = {  # seed and zero-based injected channel
     "inj5": dict(seed=780125, channel=0, what="780125 trials 2-6 (files TRIAL000002-06; the inj5 set, made again with a Python plan)"),
     "inj5b": dict(seed=780126, channel=0, what="780125 trials 20-24 (files TRIAL000020-24)"),
     "i885": dict(seed=885233, channel=0, what="885233, its first five trials"),
-    "wisc": dict(seed=20250911, channel=1, what="WISC2 external rig, the 40 s held locally (3 trials), channel 2"),
+    "wisc": dict(seed=20250911, channel=1, what="WISC2 external rig (WISC_TEST_REC), its first five trials, channel 2"),
 }
 
 

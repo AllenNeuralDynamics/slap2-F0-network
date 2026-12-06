@@ -14,10 +14,12 @@ For every set named with ``--recipes``:
    885233) the session's own trial table, cut into trials by the builder, and its first trials
    (``injection.write_copy_table``, as the injection makes a copy's table), read from a folder that links only
    the chunks those trials need (and one more): the SLAP2 reader opens every chunk beside the first, so the
-   injection would copy the whole recording (885233: 267 chunks, 95 GB, for 5 trials); then the registration
-   (``giant register --compensate-online``); for the sets injected into
-   recordings with activity also a SILo plan (``giant silo-localize`` + ``silo-plan``, median baseline), whose
-   sources the injected ones keep 8 px away from;
+   injection would copy the whole recording (885233: 267 chunks, 95 GB, for 5 trials); data shared by another
+   lab, without the AIND layout (WISC_TEST_REC: raw_dat/ and ref_stacks/ side by side), is first linked into a
+   folder that holds its reference stacks below the .dat files, where the trial-table builder looks for them;
+   then the registration (``giant register --compensate-online``); for the sets injected into
+   recordings with activity also a SILo plan (``giant silo-localize`` + ``silo-plan``, median baseline, in the
+   recording's activity channel), whose sources the injected ones keep 8 px away from;
 2. the design, for the sets that have one (pairs, dim and ext: positions chosen in the path frame of the
    ``gfp_inj60`` copy, which is made first), and the injection;
 3. the copy registered the same way and its registration recorded in the truth file (``injection compare``).
@@ -71,18 +73,25 @@ SCRIPTS = Path(__file__).resolve().parent / "qc_inject"
 GFP = "847983_2026-02-24_08-47-45"
 R780 = "780125_2025-03-14_09-30-06"
 R885 = "885233_2026-10-02_14-34-25"
+WISC = "WISC_TEST_REC"
 
 ORIGINALS = {
     # session (folder under DATA), trials (the lowest `first` trial numbers, or the trial `numbers`), the SILo
-    # activity channel (one-based) and whether the recipe needs the original's own sources (a SILo plan)
+    # activity channel (one-based) and whether the recipe needs the original's own sources (a SILo plan); for a
+    # session without the AIND layout (slap2/dynamic_data) its `raw` folder and the `refs` folder of its
+    # reference stacks, both in the session's folder
     "gfp_orig": dict(session=GFP, first=5, channel=1, plan=False),
     "inj5_orig": dict(session=R780, numbers=[2, 3, 4, 5, 6], channel=1, plan=True),
     "inj5b_orig": dict(session=R780, numbers=[20, 21, 22, 23, 24], channel=1, plan=True),
     "i885_orig": dict(session=R885, first=5, channel=1, plan=True),
+    "wisc_orig": dict(session=WISC, first=5, channel=2, plan=True, raw="raw_dat", refs="ref_stacks"),
 }
 """The originals the sets are injected into. The local sets used: 847983's five trials (all it holds locally);
-780125's trials 2-6 (inj5: the first five of its MATLAB-built table) and 20-24 (inj5b); and 885233's one local
-file per path, cut by hand (i885, 20.5 s and 83.4 s), where this mode takes its first five trials."""
+780125's trials 2-6 (inj5: the first five of its MATLAB-built table) and 20-24 (inj5b); 885233's one local
+file per path, cut by hand (i885, 20.5 s and 83.4 s), where this mode takes its first five trials; and the 40 s of
+Kort's WISC2 recording held locally (wisc, 3 trials of 13.3 s), where this mode takes the first five trials the
+builder cuts the attached 600 s into (about 19.5 s each). WISC_TEST_REC (asset ef6cde4a) has its activity in
+channel 2: its plan and its injection use channel 2."""
 
 RECIPES = {
     # the 847983 GFP family: the local recipes (D:/GIAnT_testdata/siloref/{injection,detect,wp6}/scripts)
@@ -100,6 +109,7 @@ RECIPES = {
     "inj5": dict(original="inj5_orig", xset=True),
     "inj5b": dict(original="inj5b_orig", xset=True),
     "i885": dict(original="i885_orig", xset=True),
+    "wisc": dict(original="wisc_orig", xset=True),  # injected into channel 2 (xset_inject.py's CFG)
 }
 """The sets. ``steps``: vendored scripts and their arguments ({out}: the set's folder, {design}: its design folder);
 ``cli``: options of the injection tool's ``inject``; ``xset``: ``qc_inject/xset_inject.py <set>``. ``needs``: a set
@@ -213,6 +223,37 @@ def clear_original(out: Path, name: str) -> None:
         shutil.rmtree(slot)
 
 
+def session_raw(data: Path, spec: dict) -> Path | None:
+    """The raw folder of an original's session under ``data``: ``slap2/dynamic_data`` (the AIND layout), or the
+    spec's own ``raw`` folder for data without it; None if it is not attached (or holds no .dat file)."""
+    if spec.get("raw"):
+        raw = Path(data) / spec["session"] / spec["raw"]
+        return raw if raw.is_dir() and any(raw.glob("*.dat")) else None
+    return dict(_sessions(data, spec["session"])).get(spec["session"])
+
+
+def with_references(raw: Path, refs: Path, dest: Path) -> int:
+    """A folder ``dest`` with every file of ``raw`` linked and the files of ``refs`` linked in ``dest/<refs'
+    name>``: the trial-table builder searches for the reference stacks only below the .dat folder, and data from
+    another lab may keep them beside it. The folders are made anew (the search does not enter linked folders).
+    Returns the number of reference files linked."""
+    refs = Path(refs)
+    if not refs.is_dir():
+        raise FileNotFoundError(f"no reference-stack folder {refs}")
+    n = 0
+    for src, to in ((Path(raw), Path(dest)), (refs, Path(dest) / refs.name)):
+        for f in sorted(src.rglob("*")):
+            target = to / f.relative_to(src)
+            if f.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            _link(f, target)
+            if src == refs:
+                n += 1
+    return n
+
+
 def has_trial_files(raw: Path) -> bool:
     """Whether ``raw`` holds a file per trial (``-TRIALnnnnnn.dat``), not one long trial in chunks."""
     return any(TRIAL_FILE.search(f.name) for f in Path(raw).rglob("*.dat"))
@@ -302,11 +343,19 @@ def prepare_original(name: str, data: Path, work: Path, device: str) -> dict:
     log, steps = dest / "original.log", []
     rep = {"original": name, **spec, "steps": steps}
     t0 = time.time()
-    sessions = dict(_sessions(data, spec["session"]))
-    if spec["session"] not in sessions:
-        rep["error"] = f"session {spec['session']} is not attached under {data}"
+    raw = session_raw(data, spec)
+    if raw is None:
+        where = f"{spec['session']}/{spec['raw']}" if spec.get("raw") else spec["session"]
+        rep["error"] = f"session {where} is not attached under {data}"
         return rep
-    raw = sessions[spec["session"]]
+    if spec.get("refs"):  # data without the AIND layout: its reference stacks linked below its .dat files
+        try:
+            rep["reference_files"] = with_references(raw, Path(data) / spec["session"] / spec["refs"],
+                                                     work / f"{name}_all")
+        except OSError as e:
+            rep["error"] = f"linking the session's files failed: {e}"
+            return rep
+        raw = work / f"{name}_all"
     if has_trial_files(raw) or spec.get("numbers"):
         try:
             rep["trial_numbers"] = pick_trials(raw, work / f"{name}_raw", spec.get("first"), spec.get("numbers"))
