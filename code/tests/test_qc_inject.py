@@ -24,7 +24,8 @@ TOOLS = textwrap.dedent('''
     if tool == "giant" and cmd == "trial-table":
         raw, out = Path(a[0]), Path(a[2])
         assert a[1] == "--save-dir"
-        assert (raw / "reference_stack" / "ref_DMD1-REFERENCE.tif").is_file()  # a real folder, searched
+        refs = [f for f in raw.rglob("*-REFERENCE.tif") if f.parent != raw]  # in a real folder below, searched
+        assert refs and all(not f.parent.is_symlink() for f in refs), refs
         trials = sorted({int(m.group(1)) for f in raw.iterdir() for m in [re.search(r"TRIAL(\\d+)", f.name)] if m})
         out.mkdir(parents=True, exist_ok=True)
         (out / "trial_table.h5").write_text(json.dumps({"datadr": str(raw), "trials": trials}))
@@ -42,7 +43,7 @@ TOOLS = textwrap.dedent('''
     elif tool == "giant" and cmd in ("silo-localize", "silo-plan"):
         assert os.environ["OMP_NUM_THREADS"] == "1"
         work = Path(a[a.index("--work-dir") + 1])
-        assert a[a.index("--activity-channel") + 1] == "1"
+        assert a[a.index("--activity-channel") + 1] == ("2" if "wisc_orig" in work.parts else "1")
         if cmd == "silo-plan":
             assert (work / "localized").is_file()
             (work / "plan").mkdir(parents=True)
@@ -276,6 +277,82 @@ def test_session_not_attached_and_unknown_set(stubbed):
     assert rc == 1
     err = json.loads((out / "summary.json").read_text())["sets"]["i885"]["error"]
     assert err == f"original i885_orig: session {qi.R885} is not attached under {data}"
+    (data / qi.WISC / "ref_stacks").mkdir(parents=True)  # a session without its raw folder is not attached
+    assert qi.main([str(data), str(out), "--recipes", "wisc", "--device", "cpu"]) == 1
+    err = json.loads((out / "summary.json").read_text())["sets"]["wisc"]["error"]
+    assert err == f"original wisc_orig: session {qi.WISC}/raw_dat is not attached under {data}"
+
+
+def _wisc(data):
+    """Another lab's layout (WISC_TEST_REC): raw_dat/ with one -CYCLE- acquisition per path, ref_stacks/ beside it."""
+    rec = data / qi.WISC
+    (rec / "raw_dat").mkdir(parents=True)
+    (rec / "ref_stacks").mkdir()
+    for k in (1, 2):
+        for c in ("000000", "001740"):
+            (rec / "raw_dat" / f"acq_DMD{k}-CYCLE-{c}.dat").write_bytes(b"d")
+        (rec / "raw_dat" / f"acq_DMD{k}.meta").write_text("m")
+        (rec / "ref_stacks" / f"refstack_DMD{k}-REFERENCE.tif").write_bytes(b"r")
+        (rec / "ref_stacks" / f"refstack_DMD{k}.meta").write_text("m")
+    return rec
+
+
+def test_with_references_links_the_reference_stacks_below_the_raw_files(tmp_path):
+    rec = _wisc(tmp_path)
+    dest = tmp_path / "linked"
+    assert qi.with_references(rec / "raw_dat", rec / "ref_stacks", dest) == 4
+    assert _names(dest) == ["acq_DMD1-CYCLE-000000.dat", "acq_DMD1-CYCLE-001740.dat", "acq_DMD1.meta",
+                            "acq_DMD2-CYCLE-000000.dat", "acq_DMD2-CYCLE-001740.dat", "acq_DMD2.meta", "ref_stacks"]
+    refs = dest / "ref_stacks"
+    assert refs.is_dir() and not refs.is_symlink()  # a real folder: the builder's search does not enter links
+    assert _names(refs) == ["refstack_DMD1-REFERENCE.tif", "refstack_DMD1.meta", "refstack_DMD2-REFERENCE.tif",
+                            "refstack_DMD2.meta"]
+    assert (refs / "refstack_DMD2-REFERENCE.tif").read_bytes() == b"r"
+    with pytest.raises(FileNotFoundError):
+        qi.with_references(rec / "raw_dat", rec / "nope", tmp_path / "other")
+
+
+def test_data_without_the_aind_layout(stubbed, monkeypatch):
+    """wisc: the trial table of WISC_TEST_REC built from a folder holding raw_dat's files and its reference stacks,
+    its first five trials kept from a slimmed link folder; the plan in channel 2 (the stub checks it)."""
+    data, out = stubbed
+    rec = _wisc(data)
+    before = sorted(str(f.relative_to(rec)) for f in rec.rglob("*"))
+    picked = []
+
+    def fake_slim(full, n, raw, dest):  # the real one reads the table and the chunks' headers
+        assert Path(raw).name == "wisc_orig_all" and n == 5
+        assert json.loads(Path(full).read_text())["datadr"] == str(raw)  # built from the linked folder
+        for f in Path(raw).rglob("*"):
+            to = Path(dest) / f.relative_to(raw)
+            if f.is_dir():
+                to.mkdir(parents=True, exist_ok=True)
+            elif not (f.suffix == ".dat" and "CYCLE-000000" not in f.name):
+                to.parent.mkdir(parents=True, exist_ok=True)
+                to.write_bytes(f.read_bytes())
+        return 2, 4
+
+    def fake_select(full, n, dest, data_dir=None):
+        picked.append((Path(full).parent.name, n))
+        assert Path(data_dir).name == "wisc_orig_raw"
+        assert sorted(f.name for f in Path(data_dir).glob("*.dat")) == [f"acq_DMD{k}-CYCLE-000000.dat" for k in (1, 2)]
+        assert (Path(data_dir) / "ref_stacks" / "refstack_DMD1-REFERENCE.tif").is_file()
+        Path(dest).mkdir(parents=True, exist_ok=True)
+        (Path(dest) / "trial_table.h5").write_text(json.dumps({"datadr": str(data_dir), "trials": list(range(1, n + 1))}))
+        return n
+
+    monkeypatch.setattr(qi, "select_columns", fake_select)
+    monkeypatch.setattr(qi, "slim_chunks", fake_slim)
+    assert qi.main([str(data), str(out), "--recipes", "wisc", "--device", "cpu"]) == 0
+    assert picked == [("wisc_orig_full", 5)]
+    orig = json.loads((out / "summary.json").read_text())["originals"]["wisc_orig"]
+    assert orig["reference_files"] == 4 and orig["channel"] == 2
+    assert orig["trial_numbers"] == [1, 2, 3, 4, 5] and orig["chunks"] == {"kept": 2, "of": 4}
+    assert [x["step"] for x in orig["steps"]] == ["trial_table", "register", "silo_localize", "silo_plan"]
+    assert "error" not in json.loads((out / "wisc" / "recipe.json").read_text())
+    assert json.loads((out / "stage_asset.json").read_text())["sets"] == ["wisc"]
+    assert (out / "wisc_orig" / "original.json").is_file() and not (out / "_work").exists()
+    assert sorted(str(f.relative_to(rec)) for f in rec.rglob("*")) == before  # the session only read
 
 
 def test_run_script_passes_the_mode_its_arguments():
