@@ -20,8 +20,8 @@ For every set named with ``--recipes``:
    then the registration (``giant register --compensate-online``); for the sets injected into
    recordings with activity also a SILo plan (``giant silo-localize`` + ``silo-plan``, median baseline, in the
    recording's activity channel), whose sources the injected ones keep 8 px away from;
-2. the design, for the sets that have one (pairs, dim and ext: positions chosen in the path frame of the
-   ``gfp_inj60`` copy, which is made first), and the injection;
+2. the design, for the sets that have one (pairs, dim, ext and the co-active pairs coact and coact2: positions
+   chosen in the path frame of the ``gfp_inj60`` copy, which is made first), and the injection;
 3. the copy registered the same way and its registration recorded in the truth file (``injection compare``).
 
 Outputs (one data asset per run: the folder OUT)::
@@ -37,7 +37,8 @@ Outputs (one data asset per run: the folder OUT)::
                                                    session's own: the table's datadr is the run's link folder)
     OUT/summary.json, OUT/stage_asset.json         every set; what the folder is as an asset (kind "qc_inject")
 
-A failed set's folder keeps only recipe.json and build.log. OUT is meant to be a fresh results folder (a Code
+A failed set's folder keeps only recipe.json and build.log, and so does a set made only because a named set's
+design needs it (``gfp_inj60`` for ``--recipes gfp_coact``): it is not listed as made. OUT is meant to be a fresh results folder (a Code
 Ocean run's is): sets of an earlier run that this one does not make again are left as they were.
 
 The trial tables' folders (``datadr``, ``savedr``) are those of the run: a reader of the asset takes ``raw/`` and
@@ -105,6 +106,16 @@ RECIPES = {
     "gfp_footprints": dict(original="gfp_orig", steps=[["inject_fp_847983.py", "{out}"]]),
     # gfp_copies' copy 'sync': 60 sources, about half of each source's events at onsets common to the path
     "gfp_sync": dict(original="gfp_orig", cli=["--n-sources", "60", "--sync-share", "0.5", "--seed", "20261138"]),
+    # co-active pairs (loceval, D:/GIAnT_testdata/siloref/loceval/scripts; GIAnT-Python#117's localization censor):
+    # 48 pairs per path, separations 2-5 px x shared event fraction 0.25 / 0.5 / 1 x brightness 1:1 / 1:3, plus 18
+    # isolated controls; joint events have identical onsets (joint_events.csv, coact_gate.md); coact2 is a second
+    # placement (seed, orientation classes rotated)
+    "gfp_coact": dict(original="gfp_orig", needs="gfp_inj60",
+                      steps=[["design_coact_847983.py", "gfp", "{design}", "847991", "0"],
+                             ["inject_coact_847983.py", "{design}", "{out}"], ["coact_truth.py", "{out}"]]),
+    "gfp_coact2": dict(original="gfp_orig", needs="gfp_inj60",
+                       steps=[["design_coact_847983.py", "gfp", "{design}", "847992", "1"],
+                              ["inject_coact_847983.py", "{design}", "{out}"], ["coact_truth.py", "{out}"]]),
     # recordings with activity: the event settings of injection/780125_5tr_inj (sdeval's xset_inject.py)
     "inj5": dict(original="inj5_orig", xset=True),
     "inj5b": dict(original="inj5b_orig", xset=True),
@@ -113,7 +124,7 @@ RECIPES = {
 }
 """The sets. ``steps``: vendored scripts and their arguments ({out}: the set's folder, {design}: its design folder);
 ``cli``: options of the injection tool's ``inject``; ``xset``: ``qc_inject/xset_inject.py <set>``. ``needs``: a set
-whose truth the design reads (QC_TRUTH0), made first. ``env``: settings the scripts read from the environment (the
+whose truth the design reads (QC_TRUTH0), made first (and pruned after the run unless named too). ``env``: settings the scripts read from the environment (the
 pairs design ran locally with 10 restarts, not its default 20: with them and the local truth the vendored scripts
 write the local designs byte for byte)."""
 
@@ -481,6 +492,17 @@ def finish(rep: dict, dest: Path, t0: float) -> dict:
     return rep
 
 
+def prune_needed(rep: dict, dest: Path, for_sets: list) -> None:
+    """A set made only for other sets' designs (not named): its folder keeps only its report and log, as a failed
+    set's does, so that predict_registered and the QC take nothing of it for a set."""
+    for item in dest.iterdir():
+        if item.name not in ("recipe.json", "build.log"):
+            shutil.rmtree(item) if item.is_dir() and not item.is_symlink() else item.unlink()
+    rep["pruned"] = f"made only for the design of {', '.join(for_sets)}; its files were removed after the run"
+    (dest / "recipe.json").write_text(json.dumps(rep, indent=1, default=str))
+    print(f"set {rep['set']}: pruned (made only for {', '.join(for_sets)})", flush=True)
+
+
 def publish_original(rep: dict, work: Path, out: Path) -> None:
     """An original's trial table and registration (not its SILo work or linked raw files) to ``out/<name>``; of a
     failed original only its log, which its error points to."""
@@ -577,7 +599,10 @@ def main(argv=None) -> int:
         done[name] = make_set(name, args.out, work, args.device, done)
     for rep in originals.values():  # after every set: the copies read the originals where they were made
         publish_original(rep, work, args.out)
-    good = [n for n, r in done.items() if not r.get("error")]
+    for name in order:  # made only for a named set's design: not part of the asset
+        if name not in names and not done[name].get("error"):
+            prune_needed(done[name], args.out / name, [n for n in names if RECIPES[n].get("needs") == name])
+    good = [n for n, r in done.items() if not r.get("error") and not r.get("pruned")]
     summary = {"sets": done, "originals": originals, "seconds": round(time.time() - t0, 1), **info}
     (args.out / "summary.json").write_text(json.dumps(summary, indent=1, default=str))
     marker = args.out / "stage_asset.json"
@@ -592,7 +617,7 @@ def main(argv=None) -> int:
         marker.unlink()
     if not args.keep_work:
         shutil.rmtree(work, ignore_errors=True)
-    bad = [n for n in done if n not in good]
+    bad = [n for n, r in done.items() if r.get("error")]
     print(f"made {len(good)} of {len(done)} sets in {(time.time() - t0) / 60:.1f} min"
           + (f"; failed: {', '.join(bad)}" if bad else ""), flush=True)
     return 1 if bad else 0
