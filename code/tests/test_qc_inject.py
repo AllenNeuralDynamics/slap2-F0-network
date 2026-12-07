@@ -89,10 +89,19 @@ SCRIPT = textwrap.dedent('''
     if me.startswith("design_"):
         assert json.loads(Path(os.environ["QC_TRUTH0"]).read_text())["compared"]  # the gfp_inj60 copy, finished
         assert os.environ.get("N_RESTARTS") == ("10" if me == "design_pairs_847983" else None)  # the local setting
-        out = Path(sys.argv[1])
+        args = sys.argv[1:]
+        if me == "design_coact_847983":  # MODE OUT SEED ROT
+            assert args[0] == "gfp" and len(args) == 4, args
+            args = args[1:]
+        out = Path(args[0])
         out.mkdir(parents=True)
         (out / "design.json").write_text("{}")
         (out / "sources.csv").write_text("path,source")
+        (out / "design_args.json").write_text(json.dumps(args[1:]))
+    elif me == "coact_truth":  # SET_DIR: the joint-event table of the injected copy
+        out = Path(sys.argv[1])
+        assert json.loads((out / "injection_truth.h5").read_text())["by"] == "inject_coact_847983"
+        (out / "joint_events.csv").write_text("path,source,event")
     elif me == "xset_inject":
         name, sets = sys.argv[1], Path(os.environ["QC_SETS"])
         orig = (sets / f"{name}_orig").resolve()  # as the vendored script: the truth keeps this path
@@ -167,7 +176,8 @@ def test_order_puts_a_needed_set_first():
 
 def test_sets_and_originals(stubbed):
     data, out = stubbed
-    rc = qi.main([str(data), str(out), "--recipes", "gfp_pairs,gfp_sync,inj5,inj5b", "--device", "cpu"])
+    # gfp_inj60 named last: made first all the same (gfp_pairs' design reads it), and kept (named)
+    rc = qi.main([str(data), str(out), "--recipes", "gfp_pairs,gfp_sync,inj5,inj5b,gfp_inj60", "--device", "cpu"])
     assert rc == 0
     assert _names(out) == ["gfp_inj60", "gfp_orig", "gfp_pairs", "gfp_sync", "inj5", "inj5_orig", "inj5b",
                            "inj5b_orig", "stage_asset.json", "summary.json"]
@@ -197,6 +207,28 @@ def test_sets_and_originals(stubbed):
     assert record["kind"] == "qc_inject" and record["sets"] == ["gfp_inj60", "gfp_pairs", "gfp_sync", "inj5",
                                                                 "inj5b"]
     assert record["giant_python_commit"].startswith("fc1d72e") and record["online_compensation"]
+
+
+def test_coact_sets_without_the_set_their_design_needs(stubbed):
+    """The co-active sets: gfp_inj60 is made first for their design, then pruned (it is not named, so not part of
+    the asset); each set gets its design's seed and rotation and its joint-event table."""
+    data, out = stubbed
+    rc = qi.main([str(data), str(out), "--recipes", "gfp_coact,gfp_coact2", "--device", "cpu"])
+    assert rc == 0
+    assert _names(out) == ["gfp_coact", "gfp_coact2", "gfp_inj60", "gfp_orig", "stage_asset.json", "summary.json"]
+    assert _names(out / "gfp_inj60") == ["build.log", "recipe.json"]
+    helper = json.loads((out / "gfp_inj60" / "recipe.json").read_text())
+    assert "error" not in helper and "gfp_coact, gfp_coact2" in helper["pruned"]
+    for s, args in (("gfp_coact", ["847991", "0"]), ("gfp_coact2", ["847992", "1"])):
+        rep = json.loads((out / s / "recipe.json").read_text())
+        assert "error" not in rep
+        assert [x["step"] for x in rep["steps"]] == ["design_coact_847983", "inject_coact_847983", "coact_truth",
+                                                    "register", "compare"]
+        assert json.loads((out / s / "design_args.json").read_text()) == args
+        assert (out / s / "joint_events.csv").is_file() and (out / s / "raw" / "rec.dat").is_file()
+        assert (out / s / "sources.csv").is_file() and rep["registered_trial_paths"] == 10
+    assert json.loads((out / "stage_asset.json").read_text())["sets"] == ["gfp_coact", "gfp_coact2"]
+    assert json.loads((out / "summary.json").read_text())["sets"]["gfp_inj60"]["pruned"]
 
 
 def test_failures_are_per_set(stubbed, monkeypatch):
@@ -367,7 +399,8 @@ def test_run_script_passes_the_mode_its_arguments():
                      "--recipes", "$qc_recipes"]
 
 
-@pytest.mark.parametrize("script", ["design_dim_847983", "design_pairs_847983", "xset_inject"])
+@pytest.mark.parametrize("script", ["design_dim_847983", "design_pairs_847983", "design_coact_847983",
+                                    "xset_inject"])
 def test_brightness_near_the_edge(script, monkeypatch, tmp_path):
     """The recipes' brightness under a footprint: patches running over any edge of the image are clipped (they
     failed or wrapped), and inside the image the value is the footprint-weighted mean as before."""
