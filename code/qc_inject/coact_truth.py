@@ -1,4 +1,7 @@
-"""Vendored for the stage capsule's qc_inject mode (code/qc_inject.py) from D:/GIAnT_testdata/siloref/loceval/scripts/coact_truth.py: unchanged but for the injection script it takes the draw from, now inject_coact_847983.py beside it.
+"""Vendored for the stage capsule's qc_inject mode (code/qc_inject.py) from D:/GIAnT_testdata/siloref/loceval/scripts/coact_truth.py: unchanged but for the injection script it takes the draw from, now inject_coact_847983.py beside it (run with a
+placeholder QC_ORIG_TABLE when none is set: only its draw is used), and the pooled z against the mechanism, now
+with pairs as clusters (a common onset makes a joint event in both members, so members' counts are not
+independent; the local gate's z treated every event as independent).
 
 Joint-event table and the co-active gate items of an injected co-active set (loceval, 2026-12-05).
 
@@ -18,6 +21,7 @@ usage: coact_truth.py SET_DIR
 """
 import csv
 import json
+import os
 import runpy
 import shutil
 import sys
@@ -44,11 +48,15 @@ def expected_shares():
     shutil.copy2 = lambda *a, **k: None
     argv = sys.argv
     sys.argv = ["inject_coact_847983.py", str(d), "unused"]
+    had_table = "QC_ORIG_TABLE" in os.environ
+    os.environ.setdefault("QC_ORIG_TABLE", "unused")  # the script's injection call is stubbed: only its draw is used
     try:
         g = runpy.run_path(str(Path(__file__).parent / "inject_coact_847983.py"))
     finally:
         inj.inject_session, shutil.copy2 = save
         sys.argv = argv
+        if not had_table:
+            os.environ.pop("QC_ORIG_TABLE", None)
     draw, cur, P = g["draw_events_coact"], g["_current"], g["P"]
     s = inj.InjectionSettings(rate_hz=1.0, seed=1)
     period = 1.0 / 15000.0
@@ -129,7 +137,7 @@ md = [f"# Co-active gate items: {d.name}", "",
       "| joint onsets identical | by construction (one common train); joint = identical onset line |",
       f"| private events of a member within 1 line of a partner event | {issues['near_coincidences_under_1_line']} |",
       "", "Realised joint share per member, pooled per shared fraction (expected: the draw's mechanism, simulated):", "",
-      "| f | members | events | realised share | expected (mechanism) | z vs mechanism | members with abs(z vs f) > 3 |",
+      "| f | members | events | realised share | expected (mechanism) | z vs mechanism (pairs as clusters) | members with abs(z vs f) > 3 |",
       "|---|---|---|---|---|---|---|"]
 ok = issues["size_mismatch"] == 0 and issues["dead_time_violations"] == 0 and issues["near_coincidences_under_1_line"] == 0
 for f in sorted({m["f"] for m in per_member}):
@@ -137,7 +145,15 @@ for f in sorted({m["f"] for m in per_member}):
     n = sum(m["events"] for m in ms)
     k = sum(m["joint"] for m in ms)
     e = exp_share.get(f, np.nan)
-    z = (k / n - e) / np.sqrt(e * (1 - e) / n) if 0 < e < 1 else (0.0 if k / n == e else np.inf)
+    # the pooled share's standard error with each pair as a cluster (its two members share every common onset)
+    by_pair = defaultdict(lambda: [0, 0])
+    for m in ms:
+        by_pair[(m["path"], m["pair_id"])][0] += m["joint"]
+        by_pair[(m["path"], m["pair_id"])][1] += m["events"]
+    jp, np_ = (np.array([v[i] for v in by_pair.values()], float) for i in (0, 1))
+    g = len(by_pair)
+    se = np.sqrt(g / max(g - 1, 1) * np.sum((jp - k / n * np_) ** 2)) / n
+    z = (k / n - e) / se if se > 0 else (0.0 if np.isclose(k / n, e) else np.inf)
     out3 = sum(abs(m["z_vs_f"]) > 3 for m in ms)
     ok = ok and abs(z) <= 3
     md.append(f"| {f} | {len(ms)} | {n} | {k / n:.4f} | {e:.4f} | {z:+.2f} | {out3} |")
