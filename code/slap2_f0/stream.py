@@ -296,9 +296,27 @@ def _conv_t(x, conv, padding=0):
     return y.permute(0, 2, 3, 1).reshape(y.shape[2], H, W, -1)
 
 
+# Rows (all but the channel axis) one F.linear takes at most. With a bias, torch 2.4 sends a linear of more
+# rows to cuBLASLt, which refuses it on an A10G (CUBLAS_STATUS_NOT_SUPPORTED at 9-12 M rows, 2026-12-07;
+# the L40S took 27 M); later torch keeps cuBLASLt below 65535 * 32 rows, the bound used here.
+LIN_MAX_ROWS = 65535 * 32 - 1
+
+
 def _lin(x, conv):
-    """A 1 x 1 x 1 Conv3d on the last (channel) axis."""
-    return F.linear(x, conv.weight.flatten(1), conv.bias)
+    """A 1 x 1 x 1 Conv3d on the last (channel) axis (in blocks of at most
+    ``LIN_MAX_ROWS`` rows: the same values, row by row)."""
+    w = conv.weight.flatten(1)
+    n = x.numel() // max(x.shape[-1], 1)
+    if n <= LIN_MAX_ROWS:
+        return F.linear(x, w, conv.bias)
+    flat = x.reshape(n, x.shape[-1])
+    first = F.linear(flat[:LIN_MAX_ROWS], w, conv.bias)
+    out = first.new_empty((n, first.shape[-1]))
+    out[:LIN_MAX_ROWS] = first
+    del first
+    for i in range(LIN_MAX_ROWS, n, LIN_MAX_ROWS):
+        out[i:i + LIN_MAX_ROWS] = F.linear(flat[i:i + LIN_MAX_ROWS], w, conv.bias)
+    return out.reshape(*x.shape[:-1], out.shape[-1])
 
 
 def _pointwise_cl(blocks, x):
