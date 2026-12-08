@@ -261,3 +261,34 @@ def test_out_of_memory_retries_give_the_same_output(tmp_path, monkeypatch, layou
     if layout == "cl":  # the passes that do not follow the chunk shrank as well
         assert sp.timings["pooled_frames"] < 512 and sp.timings["stats_block"] < sp.pixel_block
     np.testing.assert_allclose(mu, ref, rtol=2e-5, atol=2e-5)
+
+
+def test_linear_in_row_blocks_gives_the_same_output(tmp_path, monkeypatch):
+    """A pointwise layer with more rows than ``LIN_MAX_ROWS`` runs in blocks
+    of rows (cuBLASLt refuses 9-12 M rows on an A10G): the same baselines as
+    one linear per call, for a block size that splits every layer's rows."""
+    import slap2_f0.stream as sm
+
+    fn = tmp_path / "s" / "Path1" / "trial_000.h5"
+    fn.parent.mkdir(parents=True)
+    _trial(fn, 2)
+    model, wcfg = _model("stats_all")
+    st = load_stats([fn])[str(fn)]
+    maps = _synth_maps(40, 58)
+    cpu = torch.device("cpu")
+    with TrialFile(fn) as tr:
+        rows, cols = valid_index(tr)
+        ref = StreamPredictor(model, wcfg, cpu, None, chunk=40, layout="cl").predict(tr, st, rows, cols, maps=maps)
+        blocks = []
+        orig = sm.F.linear
+
+        def counted(x, *a):
+            blocks.append(x.numel() // x.shape[-1])
+            return orig(x, *a)
+
+        monkeypatch.setattr(sm, "LIN_MAX_ROWS", 97)
+        monkeypatch.setattr(sm.F, "linear", counted)
+        got = StreamPredictor(model, wcfg, cpu, None, chunk=40, layout="cl").predict(tr, st, rows, cols, maps=maps)
+    assert blocks and max(blocks) <= 97 and blocks.count(97) > 10  # the rows were split
+    for a, b in zip(got, ref):
+        np.testing.assert_allclose(a, b, rtol=1e-6, atol=1e-6)
