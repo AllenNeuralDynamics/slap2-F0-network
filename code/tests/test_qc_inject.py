@@ -601,3 +601,47 @@ def test_slim_chunks_groups_every_recording_the_trials_read(tmp_path, monkeypatc
     assert sorted(f.name for f in (tmp_path / "link").glob("*.dat")) == sorted(fake_needed(None, {}, {}))
     assert (tmp_path / "link" / "a_DMD1.meta").is_file()
     assert (tmp_path / "link" / "reference_stack" / "ref_DMD1-REFERENCE.tif").is_file()
+
+
+def test_xset_rate_shares_thin_each_source_to_its_share(monkeypatch, tmp_path):
+    """i885_40: every share for 8 of a path's 40 sources (in a seeded order of each path's own), and the thinned
+    draw keeps a subset of the module's events, about each source's share of them, the same on every call."""
+    pytest.importorskip("giant_python")
+    import importlib
+    import numpy as np
+
+    monkeypatch.setenv("QC_SETS", str(tmp_path))
+    monkeypatch.syspath_prepend(str(qi.SCRIPTS))
+    mod = importlib.import_module("xset_inject")
+    cfg = mod.CFG["i885_40"]
+    scales = mod.rate_scales(cfg)
+    for p in (1, 2):
+        shares, counts = np.unique(scales[p], return_counts=True)
+        assert sorted(shares) == sorted(cfg["rate_scales"]) and set(counts) == {mod.N_SRC // 5}
+    assert not np.array_equal(scales[1], scales[2])
+    assert mod.rate_scales(mod.CFG["i885"]) is None
+    settings = mod.inj.InjectionSettings(rate_hz=1.0, seed=1)
+    full_draw = mod.inj.draw_events
+
+    def fake_path(ctx, cells, options):
+        """A path's two 100 s trials, drawn through the (thinned) module function."""
+        return [mod.inj.draw_events(40, 1.0, 1e7, 1e-5, settings, np.random.default_rng(t), trial=t)
+                for t in (1, 2)]
+
+    monkeypatch.setattr(mod.inj, "_inject_path", fake_path)
+    monkeypatch.setattr(mod.inj, "draw_events", full_draw)
+    mod.thin_events(scales, 7)
+    for p in (1, 2):
+        kept = mod.inj._inject_path({"dmd": p}, [], {})
+        again = mod.inj._inject_path({"dmd": p}, [], {})
+        for t, ev in zip((1, 2), kept):
+            full = full_draw(40, 1.0, 1e7, 1e-5, settings, np.random.default_rng(t), trial=t)
+            pairs = set(zip(full.source.tolist(), full.onset_line.tolist()))
+            assert set(zip(ev.source.tolist(), ev.onset_line.tolist())) <= pairs
+            np.testing.assert_array_equal(ev.onset_line, again[t - 1].onset_line)
+        n_full = np.bincount(full.source, minlength=40) * 2  # about the same in both trials
+        n_kept = sum(np.bincount(ev.source, minlength=40) for ev in kept)
+        for s in cfg["rate_scales"]:
+            m = scales[p] == s
+            expect = s * n_full[m].sum()
+            assert abs(n_kept[m].sum() - expect) < 4 * np.sqrt(expect) + 3, (p, s)

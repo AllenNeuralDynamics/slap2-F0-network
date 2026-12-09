@@ -44,7 +44,65 @@ CFG = {  # seed and zero-based injected channel
     "inj5b": dict(seed=780126, channel=0, what="780125 trials 20-24 (files TRIAL000020-24)"),
     "i885": dict(seed=885233, channel=0, what="885233, its first five trials"),
     "wisc": dict(seed=20250911, channel=1, what="WISC2 external rig (WISC_TEST_REC), its first five trials, channel 2"),
+    # a 40-trial session for the seeding's session-length checks (GIAnT-Python#119): the sources' events thinned to
+    # five rates, so that the dim and rare ones become detectable only as the session grows
+    "i885_40": dict(seed=885240, channel=0, rate_scales=(1.0, 0.3, 0.1, 0.03, 0.01),
+                    what="885233, its first 40 trials; 8 sources per path at each of five event rates "
+                         "(1, 0.3, 0.1, 0.03 and 0.01 times the 1 Hz draw)"),
 }
+
+
+def rate_scales(cfg):
+    """Per path, every source's share of the 1 Hz draw that it keeps (None without ``rate_scales``): each share
+    for an equal number of sources, in an order of their own (seeded), so that rate does not follow placement."""
+    if not cfg.get("rate_scales"):
+        return None
+    out = {}
+    for p in (1, 2):
+        s = np.resize(np.asarray(cfg["rate_scales"], float), N_SRC)
+        np.random.default_rng([cfg["seed"], p]).shuffle(s)
+        out[p] = s
+    return out
+
+
+def rate_table(rows, n_trials):
+    """realised.md's table of the events per source by rate share (empty without thinning)."""
+    shares = sorted({r["rate_scale"] for r in rows}, reverse=True)
+    if shares == [1.0]:
+        return ""
+    lines = ["", "| DMD | rate share | sources | events per source median (range) | per trial |", "|---|---|---|---|---|"]
+    for p in (1, 2):
+        for s in shares:
+            n = [r["n_events"] for r in rows if r["path"] == p and r["rate_scale"] == s]
+            if n:
+                lines.append(f"| {p} | {s:g} | {len(n)} | {np.median(n):.0f} ({min(n)}-{max(n)}) | "
+                             f"{np.median(n) / n_trials:.2f} |")
+    return "\n".join(lines) + "\n"
+
+
+def thin_events(scales, seed):
+    """Make the injection keep each event of source j with probability ``scales[path][j]`` (an independent
+    thinning of the module's renewal trains, seeded per path and trial), as inject_dim_847983.py scales the sizes:
+    the truth's events, traces and the injected photons are those kept."""
+    draw, inject_path = inj.draw_events, inj._inject_path
+    current = {}
+
+    def draw_thinned(n_sources, *args, **kwargs):
+        """The module's draw, thinned by the sources' shares."""
+        ev = draw(n_sources, *args, **kwargs)
+        s = scales[current["dmd"]]
+        assert n_sources <= s.size, (n_sources, s.size)
+        trial = int(kwargs.get("trial", args[5] if len(args) > 5 else 1))
+        keep = np.random.default_rng([seed, current["dmd"], trial]).random(ev.source.size) < s[ev.source]
+        return ev.select(keep)
+
+    def inject_path_tracked(ctx, cells, options):
+        """Remember which path is being injected."""
+        current["dmd"] = int(ctx["dmd"])
+        return inject_path(ctx, cells, options)
+
+    inj.draw_events = draw_thinned
+    inj._inject_path = inject_path_tracked
 
 
 def brightness(mean_image, pos, sigma=1.33):
@@ -101,6 +159,9 @@ def main():
         aligns = [inj.read_alignment(moco / str(adata[p - 1, t - 1])) for t in trials]
         exclude[p], _, ex_info[p] = own_sources(orig, p, trials, aligns, settings, placement)
         print(f"path {p}: {len(exclude[p])} own sources to keep 8 px from; {ex_info[p]}", flush=True)
+    scales = rate_scales(cfg)
+    if scales is not None:
+        thin_events(scales, cfg["seed"] + 1)
     t0 = time.time()
     summary = inj.inject_session(orig / "trial_table.h5", out, trials=trials, paths=(1, 2), n_sources=N_SRC,
                                  settings=settings, placement=placement, exclude=exclude, data_dir=data_dir,
@@ -135,6 +196,8 @@ def main():
                              photons_per_sample=round(b / g, 5),
                              brightness_percentile=round(float(np.mean(cand_b < b) * 100), 1),
                              frame_peak=round(float(q["frame_peak"][j]), 4),
+                             rate_scale=float(scales[p][j]) if scales is not None else 1.0,
+                             n_events=int(np.sum(np.asarray(q["events"]["source"]) == j)),
                              nearest_injected_px=round(float(dd.min()), 3) if dd.size else np.nan,
                              nearest_own_source_px=round(float(cKDTree(exclude[p]).query(x)[0]), 3)
                              if len(exclude[p]) else np.nan))
@@ -142,6 +205,7 @@ def main():
         ev = q["events"]
         per_class = [int(np.sum(ev["size_class"] == k)) for k in range(len(settings.size_classes))]
         design[str(p)] = dict(positions_rc=pos.tolist(), trial_shift_rc=np.asarray(q["trial_shift_rc"]).tolist(),
+                              rate_scale=(scales[p][: len(pos)].tolist() if scales is not None else None),
                               n_candidates=int(q["n_candidates"]), n_own_sources=int(len(exclude[p])),
                               own_sources=ex_info[p], raw_per_photon=g)
         real.append(f"| {p} | {len(pos)} | {len(ev['source'])} | {' / '.join(map(str, per_class))} | "
@@ -150,6 +214,9 @@ def main():
                     f"{np.median([r['brightness_percentile'] for r in rows if r['path'] == p]):.0f} | "
                     f"{np.median(q['frame_peak']):.2f} | {g:.1f} |")
     meta = dict(name=name, what=cfg["what"], seed=cfg["seed"], trials=trials, n_sources=N_SRC, exclude_px=8.0,
+                rate_scales=cfg.get("rate_scales"),
+                thinning=("each event of source j kept with probability rate_scale[j] (numpy default_rng([seed + 1, "
+                          "path, trial]) per trial-path), after the module's 1 Hz draw" if scales is not None else None),
                 channel_zero_based=cfg["channel"], settings=truth["settings"], placement=truth["placement"],
                 original_table=str(orig / "trial_table.h5"), original_registration=str(moco),
                 original_data=str(data_dir),
@@ -169,7 +236,7 @@ def main():
         f"# {name}: realised sources\n\n"
         "| DMD | sources | events | events per class (0.25/0.5/1/2/4/8) | local brightness median (range), raw per "
         "sample | photons per sample median (range) | percentile median | frame_peak median | raw per photon |\n"
-        "|---|---|---|---|---|---|---|---|---|\n" + "\n".join(real) + "\n")
+        "|---|---|---|---|---|---|---|---|---|\n" + "\n".join(real) + "\n" + rate_table(rows, len(trials)))
     print(json.dumps({k: v for k, v in summary.items() if k != "paths"}, indent=1, default=str))
     print("\n".join(real))
 

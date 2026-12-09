@@ -85,6 +85,8 @@ ORIGINALS = {
     "inj5_orig": dict(session=R780, numbers=[2, 3, 4, 5, 6], channel=1, plan=True),
     "inj5b_orig": dict(session=R780, numbers=[20, 21, 22, 23, 24], channel=1, plan=True),
     "i885_orig": dict(session=R885, first=5, channel=1, plan=True),
+    # 40 trials (the seeding's session-length checks): the SILo plan with 8 localization workers, not 4
+    "i885_40_orig": dict(session=R885, first=40, channel=1, plan=True, workers=8),
     "wisc_orig": dict(session=WISC, first=5, channel=2, plan=True, raw="raw_dat", refs="ref_stacks"),
 }
 """The originals the sets are injected into. The local sets used: 847983's five trials (all it holds locally);
@@ -120,6 +122,8 @@ RECIPES = {
     "inj5": dict(original="inj5_orig", xset=True),
     "inj5b": dict(original="inj5b_orig", xset=True),
     "i885": dict(original="i885_orig", xset=True),
+    # 885233's first 40 trials, the sources' events thinned to five rates (xset_inject.py's CFG)
+    "i885_40": dict(original="i885_40_orig", xset=True),
     "wisc": dict(original="wisc_orig", xset=True),  # injected into channel 2 (xset_inject.py's CFG)
 }
 """The sets. ``steps``: vendored scripts and their arguments ({out}: the set's folder, {design}: its design folder);
@@ -394,7 +398,8 @@ def prepare_original(name: str, data: Path, work: Path, device: str) -> dict:
         common = ["--moco-dir", dest / "motion_correction", "--work-dir", dest / "silo" / "work",
                   "--out-dir", dest / "silo" / "source_extraction", "--activity-channel", str(spec["channel"]),
                   "--verbose"]
-        ok = run(GIANT + ["silo-localize", dest / "trial_table.h5", "--workers", "4"] + common, log, steps,
+        ok = run(GIANT + ["silo-localize", dest / "trial_table.h5", "--workers", str(spec.get("workers", 4))]
+                 + common, log, steps,
                  "silo_localize", env)
         ok = ok and run(GIANT + ["silo-plan", dest / "trial_table.h5", "--workers", "2"] + common, log, steps,
                         "silo_plan", env)
