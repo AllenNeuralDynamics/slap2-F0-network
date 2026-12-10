@@ -151,12 +151,56 @@ def _is_oom(e: BaseException) -> bool:
     return isinstance(e, torch.OutOfMemoryError) or (isinstance(e, RuntimeError) and "out of memory" in str(e))
 
 
+def _cgroup_limit_pairs(
+    proc_cgroup: Path = Path("/proc/self/cgroup"),
+    v2_root: Path = Path("/sys/fs/cgroup"),
+    v1_mem_root: Path = Path("/sys/fs/cgroup/memory"),
+) -> list[tuple[Path, Path]]:
+    """Collect ``(limit_file, usage_file)`` pairs from process cgroup up to root."""
+    dirs_v2: list[Path] = []
+    dirs_v1: list[Path] = []
+    if proc_cgroup.is_file():
+        try:
+            lines = proc_cgroup.read_text(encoding="ascii", errors="ignore").splitlines()
+        except OSError:
+            lines = []
+        for line in lines:
+            parts = line.split(":", 2)
+            if len(parts) != 3:
+                continue
+            _, ctrls, rel = parts
+            sub = rel.strip().lstrip("/")
+            if ctrls == "":
+                cur = v2_root / sub if sub else v2_root
+                while True:
+                    if cur not in dirs_v2:
+                        dirs_v2.append(cur)
+                    if cur == v2_root or v2_root not in cur.parents:
+                        break
+                    cur = cur.parent
+            elif "memory" in ctrls.split(","):
+                cur = v1_mem_root / sub if sub else v1_mem_root
+                while True:
+                    if cur not in dirs_v1:
+                        dirs_v1.append(cur)
+                    if cur == v1_mem_root or v1_mem_root not in cur.parents:
+                        break
+                    cur = cur.parent
+    if v2_root not in dirs_v2:
+        dirs_v2.append(v2_root)
+    if v1_mem_root not in dirs_v1:
+        dirs_v1.append(v1_mem_root)
+    pairs = [(d / "memory.max", d / "memory.current") for d in dirs_v2]
+    pairs += [(d / "memory.limit_in_bytes", d / "memory.usage_in_bytes") for d in dirs_v1]
+    return pairs
+
+
 def _linux_memory_gb(
     meminfo: Path = Path("/proc/meminfo"),
-    cgroups: tuple[tuple[Path, Path], ...] = (
-        (Path("/sys/fs/cgroup/memory.max"), Path("/sys/fs/cgroup/memory.current")),
-        (Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"), Path("/sys/fs/cgroup/memory/memory.usage_in_bytes")),
-    ),
+    cgroups: tuple[tuple[Path, Path], ...] | None = None,
+    proc_cgroup: Path = Path("/proc/self/cgroup"),
+    v2_root: Path = Path("/sys/fs/cgroup"),
+    v1_mem_root: Path = Path("/sys/fs/cgroup/memory"),
 ) -> tuple[float | None, float | None]:
     """Linux total and available host RAM in GiB, capped by cgroup v2/v1 limits."""
     if not meminfo.is_file():
@@ -176,7 +220,8 @@ def _linux_memory_gb(
     avail_kb = vals.get("MemAvailable", vals.get("MemFree"))
     total_gb = tot_kb / 2**20 if tot_kb is not None else None
     avail_gb = avail_kb / 2**20 if avail_kb is not None else None
-    for lim_path, cur_path in cgroups:
+    pairs = list(cgroups) if cgroups is not None else _cgroup_limit_pairs(proc_cgroup, v2_root, v1_mem_root)
+    for lim_path, cur_path in pairs:
         try:
             raw = lim_path.read_text(encoding="ascii", errors="ignore").strip()
             if not raw or raw == "max":

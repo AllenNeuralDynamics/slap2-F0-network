@@ -64,6 +64,7 @@ def test_max_workers_caps_by_host_ram_and_alloc_conf_is_set(monkeypatch, tmp_pat
     monkeypatch.setattr(rg, "host_memory_gb", lambda: (None, None))
     assert rg._max_workers() == 16
 
+    monkeypatch.setitem(sys.modules, "giant_python", SimpleNamespace(__version__="0.0.0"))
     monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
     empty = tmp_path / "empty"
     empty.mkdir()

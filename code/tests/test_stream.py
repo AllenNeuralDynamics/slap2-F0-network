@@ -321,6 +321,17 @@ def test_linux_cgroup_memory_caps_host_memory_gb(tmp_path):
     v1_use.write_text(f"{5 * 2**30}\n")
     assert _linux_memory_gb(meminfo, cgroups) == pytest.approx((16.0, 11.0))
 
+    # Nested cgroup v2 hierarchy resolved via /proc/self/cgroup when root is unlimited ("max")
+    v2_root = tmp_path / "cg2"
+    nested = v2_root / "system.slice" / "container.scope"
+    nested.mkdir(parents=True)
+    (v2_root / "memory.max").write_text("max\n")
+    (nested / "memory.max").write_text(f"{16 * 2**30}\n")
+    (nested / "memory.current").write_text(f"{6 * 2**30}\n")
+    proc_cg = tmp_path / "self_cgroup"
+    proc_cg.write_text("0::/system.slice/container.scope\n")
+    assert _linux_memory_gb(meminfo, None, proc_cg, v2_root, tmp_path / "no_v1") == pytest.approx((16.0, 10.0))
+
     tot, avail = host_memory_gb()
     if tot is not None:
         assert tot > 0 and avail is not None and 0 <= avail <= tot
@@ -357,33 +368,48 @@ def test_store_pin_memory_and_host_ram_oom_shrink(tmp_path, monkeypatch):
     sp_cuda._store((128, 64), torch.float32, 0.25)
     assert pinned_calls[-1] is True
 
-    # Store > 65% of available host RAM raises OutOfMemoryError
+    # Store > 65% of available host RAM raises _HostStoreBudgetExceeded, and cumulative stores count together
     monkeypatch.setattr(sm, "host_memory_gb", lambda: (16.0, 0.00001))
-    with pytest.raises(torch.OutOfMemoryError, match="exceeds safe available host RAM"):
+    with pytest.raises(sm._HostStoreBudgetExceeded, match="exceed safe available host RAM"):
         sp_cuda._store((128, 64), torch.float32, 0.25)
 
-    # End-to-end: _store OOM when avail_gb is too small triggers predict()'s shrink retry cleanly
+    # Three stores each at 40% of budget: first two succeed (80%), third exceeds 100% and raises!
+    sp_cuda._rect_ram_tot = 16.0
+    sp_cuda._rect_host_budget = 100_000
+    sp_cuda._rect_host_used = 0
+    sp_cuda._store((10_000,), torch.float32, 0.25)  # 40_000 B (40%)
+    sp_cuda._store((10_000,), torch.float32, 0.25)  # 80_000 B (80%)
+    with pytest.raises(sm._HostStoreBudgetExceeded):
+        sp_cuda._store((10_000,), torch.float32, 0.25)  # 120_000 B (> 100%)
+    sp_cuda._rect_ram_tot = sp_cuda._rect_host_budget = None
+    sp_cuda._rect_host_used = 0
+
+    # End-to-end: when a multi-tile rectangle's cumulative host stores exceed budget, predict() splits
+    # rect.tiles into smaller rectangles (reducing N) and produces identical predictions!
     monkeypatch.setattr(torch, "empty", orig_empty)
     fn = tmp_path / "s" / "Path1" / "trial_000.h5"
     fn.parent.mkdir(parents=True)
-    _trial(fn, 7)
+    _trial(fn, 7, T=150, R=40, C=58)  # valid[2:20, 1:15] spans multiple 8x8 tiles in one connected Rect
     st = load_stats([fn])[str(fn)]
     cpu = torch.device("cpu")
     with TrialFile(fn) as tr:
         rows, cols = valid_index(tr)
+        w_multi = WindowConfig(out_frames=wcfg.out_frames, out_px=8, t_reach=wcfg.t_reach, s_reach=wcfg.s_reach)
         monkeypatch.setattr(sm, "host_memory_gb", lambda: (16.0, 12.0))
-        ref, _ = StreamPredictor(model, wcfg, cpu, None, chunk=64, layout="cl").predict(tr, st, rows, cols)
+        ref, _ = StreamPredictor(model, w_multi, cpu, None, chunk=64, layout="cl").predict(tr, st, rows, cols)
 
-        sp = StreamPredictor(model, wcfg, cpu, None, chunk=64, layout="cl")
-        monkeypatch.setattr(sm, "host_memory_gb", lambda: (16.0, 0.00001 if sp._shrink >= 1.0 else 12.0))
+        # Compute exact single-store peak on the unsplit first rect (~240 px * 150 * 4 B * 3 wst + pf + hf)
+        # so cumulative stores exceed budget on the multi-tile rect while fitting after splitting tiles!
+        sp = StreamPredictor(model, w_multi, cpu, None, chunk=64, layout="cl")
+        monkeypatch.setattr(sm, "host_memory_gb", lambda: (16.0, 0.0008))
         mu, _ = sp.predict(tr, st, rows, cols)
-        assert sp.timings["oom_retries"] == sp.timings["n_rects"] >= 1 and min(sp.timings["chunks"]) <= 32
+        assert sp.timings["host_splits"] >= 1
         np.testing.assert_allclose(mu, ref, rtol=2e-5, atol=2e-5)
 
-        # Persistent host-RAM exhaustion raises OutOfMemoryError after exhausting shrink retries
-        monkeypatch.setattr(sm, "host_memory_gb", lambda: (16.0, 0.00001))
-        with pytest.raises(torch.OutOfMemoryError, match="exceeds safe available host RAM"):
-            StreamPredictor(model, wcfg, cpu, None, chunk=32, layout="cl").predict(tr, st, rows, cols)
+        # Persistent exhaustion below even a single tile raises MemoryError cleanly
+        monkeypatch.setattr(sm, "host_memory_gb", lambda: (16.0, 0.000001))
+        with pytest.raises(MemoryError, match="exceed safe available host RAM"):
+            StreamPredictor(model, w_multi, cpu, None, chunk=32, layout="cl").predict(tr, st, rows, cols)
 
         # Automatic max_px is capped to 24_576 on <= 17 GiB GPUs (e.g. T4), uncapped on larger GPUs
         seen_max_px = []

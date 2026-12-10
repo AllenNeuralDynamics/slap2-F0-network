@@ -148,6 +148,10 @@ def check_supported(cfg, wcfg) -> None:
             raise ValueError(f"the stream engine needs pool_to_arms reach ({arm_need}) within s_reach ({wcfg.s_reach})")
 
 
+class _HostStoreBudgetExceeded(RuntimeError):
+    """Raised when cumulative host-spilled stores for a rectangle exceed safe RAM."""
+
+
 @dataclass
 class Rect:
     """A rectangle of the trial grid (rows r0:r1, cols c0:c1, may extend past
@@ -689,9 +693,11 @@ class StreamPredictor:
         mu_out = np.full((T, len(rows)), np.nan, np.float32)
         var_out = np.full((T, len(rows)), np.nan, np.float32)
         tim = {"future": 0.0, "past": 0.0, "same_frame": 0.0, "fusion": 0.0, "inputs": 0.0, "n_rects": len(rects),
-               "rect_px": [r.area for r in rects], "max_px": max_px, "chunks": [], "oom_retries": 0}
+               "rect_px": [r.area for r in rects], "max_px": max_px, "chunks": [], "oom_retries": 0, "host_splits": 0}
         try:
-            for rect in rects:
+            queue = list(rects)
+            while queue:
+                rect = queue.pop(0)
                 # output pixels of this rectangle: the valid pixels of its tiles' regions, in index order
                 sel = []
                 for r0, c0 in rect.tiles:
@@ -706,11 +712,26 @@ class StreamPredictor:
                     free = torch.cuda.mem_get_info()[0] - T * len(px) * cfg.width * 2  # the future branch's store
                     Lr = max(16, min(L, int(self.mem_fraction * free / (self.bytes_per_voxel * rect.area))))
                 self._shrink = 1.0
+                split_rect = False
                 while True:
+                    ram_tot, ram_avail = host_memory_gb()
+                    self._rect_ram_tot = ram_tot
+                    self._rect_host_budget = None if ram_avail is None else int(0.65 * ram_avail * 2**30)
+                    self._rect_host_used = 0
                     try:
                         (self._rect_cl if self.cl else self._rect)(
                             movie, padded_maps, pad, rect, index, rows, cols, px, Lr, scale, gain, mu_out, var_out, tim)
                         tim["chunks"].append(Lr)
+                        break
+                    except _HostStoreBudgetExceeded as e:
+                        if len(rect.tiles) <= 1:
+                            raise MemoryError(str(e)) from e
+                        mid = len(rect.tiles) // 2
+                        left, right = rect.tiles[:mid], rect.tiles[mid:]
+                        queue[0:0] = [Rect(*_bbox(left, op, sR), tiles=left), Rect(*_bbox(right, op, sR), tiles=right)]
+                        tim["host_splits"] += 1
+                        tim["n_rects"] += 1
+                        split_rect = True
                         break
                     except (torch.OutOfMemoryError, RuntimeError) as e:
                         if not _is_oom(e) or (Lr <= 16 and self._shrink <= 1 / 64):  # nothing left to shrink
@@ -720,27 +741,41 @@ class StreamPredictor:
                     Lr = max(16, Lr // 2)
                     self._shrink /= 2  # the passes that do not follow the chunk shrink too
                     torch.cuda.empty_cache()
+                if split_rect and cuda:
+                    torch.cuda.empty_cache()
             self.timings = tim
             return mu_out, var_out
         finally:
             self._fvf = self._sub_t = None
+            self._rect_ram_tot = self._rect_host_budget = None
+            self._rect_host_used = 0
 
     def _store(self, shape, dtype, budget: float):
         """An empty store on the GPU if it takes less than `budget` of the free
-        memory, else in host memory (pinned only when host RAM is ample)."""
+        memory, else in host memory (cumulatively budgeted; pinned only when RAM is ample)."""
         dev = self.device
         n = int(np.prod(shape)) * torch.empty((), dtype=dtype).element_size()
         on_gpu = dev.type == "cuda" and n < budget * torch.cuda.mem_get_info()[0]
         if on_gpu:
             return torch.empty(shape, dtype=dtype, device=dev)
-        ram_tot, ram_avail = host_memory_gb()
-        if ram_avail is not None and n > 0.65 * ram_avail * 2**30:
-            raise torch.OutOfMemoryError(
-                f"stream store ({n / 2**30:.2f} GiB) exceeds safe available host RAM ({ram_avail:.2f} GiB)"
+        if getattr(self, "_rect_host_budget", None) is not None or getattr(self, "_rect_ram_tot", None) is not None:
+            ram_tot = getattr(self, "_rect_ram_tot", None)
+            budget_bytes = getattr(self, "_rect_host_budget", None)
+            used = getattr(self, "_rect_host_used", 0) + n
+        else:
+            ram_tot, ram_avail = host_memory_gb()
+            budget_bytes = None if ram_avail is None else int(0.65 * ram_avail * 2**30)
+            used = n
+        if budget_bytes is not None and used > budget_bytes:
+            raise _HostStoreBudgetExceeded(
+                f"cumulative stream host stores ({used / 2**30:.2f} GiB) exceed safe available host RAM "
+                f"({budget_bytes / 2**30:.2f} GiB)"
             )
+        if getattr(self, "_rect_host_budget", None) is not None:
+            self._rect_host_used = used
         pin = (dev.type == "cuda"
                and (ram_tot is None or ram_tot > 24.0)
-               and (ram_avail is None or n < 0.25 * ram_avail * 2**30))
+               and (budget_bytes is None or used < int(0.38 * budget_bytes)))
         target = "cpu" if dev.type == "cuda" else dev
         return torch.empty(shape, dtype=dtype, device=target, pin_memory=pin)
 
@@ -1093,7 +1128,7 @@ class StreamPredictor:
         budget = (float("inf") if self.keep_future_on_gpu
                   else (-1.0 if self.keep_future_on_gpu is False else 0.25))
         hf_store = self._store((cfg.width, T, N), self.amp or torch.float32, budget)
-        on_gpu = hf_store.device == dev
+        on_gpu = hf_store.device.type == dev.type
         with self._autocast():
             fut = (_CausalStateCL if self.cl else _CausalState)(self.m.future, r_ctx)
         hi = T + tR  # exclusive end of the reversed sequence's first chunk

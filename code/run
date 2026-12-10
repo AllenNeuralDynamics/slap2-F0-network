@@ -229,7 +229,7 @@ F0_REPO=${F0_REPO:-https://github.com/AllenNeuralDynamics/slap2-F0-network.git}
 
 # code from GitHub in place of the capsule's: go on in that checkout's code/run, with the same parameters
 if [[ -n "$f0_ref" && -z "${F0_BOOTSTRAPPED:-}" ]]; then
-    src=$ROOT/scratch/f0_src
+    src=$ROOT/results/_work/f0_src
     rm -rf "$src" && mkdir -p "$(dirname "$src")"
     if ! git clone -q "$F0_REPO" "$src" \
         || ! checkout_ref "$src" "$f0_ref"; then
@@ -247,13 +247,15 @@ fi
 
 if [[ -z "$giant_python_ref" ]]; then
     if [[ "$mode" == "predict_registered" ]]; then
-        giant_python_ref=346c9dcad758cf18bf8acbb576547c1f1ad8315f  # dev with #41
+        giant_python_ref=dev
     elif [[ "$mode" == "layout" ]]; then
         giant_python_ref=a673714  # dev with #82: layout version 4 (online compensation)
     elif [[ "$mode" == "gfp_copies" ]]; then
         giant_python_ref=72664df  # dev with #83 (events at common onsets) and #84 (sources moved, not fatal)
     elif [[ "$mode" == "qc_inject" ]]; then
         giant_python_ref=fc1d72e4ee101afa2f9ad61a2575e59746da6ea8  # dev with #113 (compensation by default)
+    elif [[ "$mode" == "register" ]]; then
+        giant_python_ref=dev
     else
         giant_python_ref=slap2-trial-table
     fi
@@ -262,6 +264,7 @@ fi
 DATA=$ROOT/data
 RESULTS=$ROOT/results
 SCRATCH=$ROOT/scratch
+WORK_ROOT=$RESULTS/_work
 CODE=$(cd "$(dirname "$0")" && pwd)
 
 # where python3 finds the package slap2_f0, as the commands below run it (the working directory, PYTHONPATH)
@@ -282,8 +285,20 @@ sys.exit(0 if s and s.origin and real(os.path.dirname(os.path.dirname(s.origin))
         exit 1
     fi
 fi
-mkdir -p "$RESULTS/logs" "$SCRATCH"
-df -h /root/capsule/scratch /root/capsule/results /tmp 2>/dev/null | tee "$RESULTS/logs/disk.txt"
+mkdir -p "$RESULTS/logs" "$SCRATCH" "$WORK_ROOT/ckpt_cache"
+export SLAP2_F0_CKPT_CACHE="$WORK_ROOT/ckpt_cache"
+cleanup_work() {
+    [[ -n "${monitor:-}" ]] && kill "$monitor" 2>/dev/null || true
+    [[ -n "${disk_pid:-}" ]] && kill "$disk_pid" 2>/dev/null || true
+    rm -rf "$RESULTS/_work"
+}
+trap cleanup_work EXIT
+{
+    echo "nproc=$(nproc 2>/dev/null || echo '?')"
+    free -m 2>/dev/null || true
+    echo "cgroup_v2_max=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo 'n/a')"
+    df -h / /root/capsule/scratch /root/capsule/results /tmp 2>/dev/null || true
+} | tee "$RESULTS/logs/disk.txt"
 
 if [[ "$mode" == "selfcheck" ]]; then
     {
@@ -367,7 +382,7 @@ elif [[ "$mode" == "disktest" ]]; then
     exit 0
 elif [[ "$mode" == "register" || "$mode" == "predict_registered" || "$mode" == "layout" || "$mode" == "gfp_copies" || "$mode" == "qc_inject" ]]; then
     nvidia-smi 2>&1 | tee "$RESULTS/logs/nvidia-smi.txt" || true
-    work="$SCRATCH/${mode}_env"
+    work="$WORK_ROOT/${mode}_env"
     rm -rf "$work" && mkdir -p "$work"
     if ! git clone -q https://github.com/AllenNeuralDynamics/GIAnT-Python.git "$work/GIAnT-Python" \
         || ! checkout_ref "$work/GIAnT-Python" "$giant_python_ref"; then
@@ -396,12 +411,13 @@ elif [[ "$mode" == "register" || "$mode" == "predict_registered" || "$mode" == "
     GIANT_PYTHON_COMMIT=$(git -C "$work/GIAnT-Python" rev-parse HEAD)
     export GIANT_PYTHON_COMMIT GIANT_PYTHON_REF="$giant_python_ref"
     echo "GIAnT-Python $giant_python_ref -> $GIANT_PYTHON_COMMIT"
-    # memory, results disk and GPU use every 30 s
+    # memory (MB + cgroup), results disk and GPU use every 15 s
     ( while true; do
-        echo "$(date +%T) mem_used_gb=$(free -g | awk '/Mem:/ {print $3}')" \
+        echo "$(date +%T) $(free -m | awk '/Mem:/ {printf "mem_mb=%s/%s avail_mb=%s", $3, $2, $7}')" \
+            "cg_cur_mb=$(awk '{printf "%.0f", $1/1048576}' /sys/fs/cgroup/memory.current 2>/dev/null || echo 'n/a')" \
             "results_used=$(df -BG --output=used /root/capsule/results | tail -1 | tr -d ' ')" \
-            "gpu=$(nvidia-smi --query-gpu=memory.used,utilization.gpu --format=csv,noheader 2>/dev/null)"
-        sleep 30
+            "gpu=$(nvidia-smi --query-gpu=memory.used,memory.total,utilization.gpu --format=csv,noheader 2>/dev/null)"
+        sleep 15
     done ) > "$RESULTS/logs/usage.txt" 2>&1 &
     monitor=$!
     pypath="$work/GIAnT-Python/src:$work/SLAP2_Utils:$work/pydeps:$CODE"
@@ -425,7 +441,7 @@ elif [[ "$mode" == "register" || "$mode" == "predict_registered" || "$mode" == "
             "$DATA" "$RESULTS/qc_inject" --recipes "$qc_recipes" 2>&1 | tee "$RESULTS/logs/qc_inject.log"
         status="${PIPESTATUS[0]}"
     elif [[ "$mode" == "register" ]]; then
-        PYTHONPATH="$pypath" python3 -u "$CODE/register_gpu.py" \
+        PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True PYTHONPATH="$pypath" python3 -u "$CODE/register_gpu.py" \
             "$DATA" "$RESULTS/register" --datasets "$datasets" --max_duration_s "$max_duration_s" \
             --compensate_online "$compensate_online" --ckpt "$ckpt" --predict_args "$predict_args" \
             --keep_registered "$keep_registered" 2>&1 | tee "$RESULTS/logs/register.log"
@@ -435,7 +451,7 @@ elif [[ "$mode" == "register" || "$mode" == "predict_registered" || "$mode" == "
             "$DATA" "$RESULTS/baselines" --ckpt "$ckpt" --ckpt_label "$ckpt_label" --sessions "$datasets" \
             --trial_paths "$trial_paths" --out_frames "$out_frames" --asset_ids "$asset_ids" \
             ${activity_channel:+--channel "$activity_channel"} \
-            --f0_args="$f0_args" --scratch "$SCRATCH/predict_registered" 2>&1 | tee "$RESULTS/logs/predict_registered.log"
+            --f0_args="$f0_args" --scratch "$WORK_ROOT/predict_registered" 2>&1 | tee "$RESULTS/logs/predict_registered.log"
         status="${PIPESTATUS[0]}"
     fi
     kill "$monitor" 2>/dev/null
