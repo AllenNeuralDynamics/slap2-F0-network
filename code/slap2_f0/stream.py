@@ -175,11 +175,20 @@ def _bbox(tiles, op: int, sR: int) -> tuple[int, int, int, int]:
     return min(rs) - sR, max(rs) + op + sR, min(cs) - sR, max(cs) + op + sR
 
 
+def _split_tiles_axis(tiles: list[tuple[int, int]], op: int, sR: int) -> tuple[list, list]:
+    """Split ``tiles`` (> 1) in half along the wider bounding-box axis."""
+    r0, r1, c0, c1 = _bbox(tiles, op, sR)
+    ordered = sorted(tiles, key=(lambda t: (t[1], t[0])) if (c1 - c0) >= (r1 - r0) else (lambda t: (t[0], t[1])))
+    mid = len(ordered) // 2
+    return ordered[:mid], ordered[mid:]
+
+
 def plan_rects(want: np.ndarray, op: int, sR: int, max_px: int = 0) -> list[Rect]:
     """Rectangles covering the windows of ``tile_origins(want, op)``: the
     connected parts of the windows' union (8-connected), each its bounding
     box; a part whose box holds more than ``max_px`` pixels (0: no limit) is
-    split into groups of whole row bands. Every tile is in exactly one."""
+    split into row bands and, where one band still exceeds ``max_px``, along
+    column tile boundaries. Every tile is in exactly one."""
     bands = tile_origins(want, op)
     tiles = [(r0, c0) for r0, cs in bands for c0 in cs]
     if not tiles:
@@ -205,21 +214,40 @@ def plan_rects(want: np.ndarray, op: int, sR: int, max_px: int = 0) -> list[Rect
     out = []
     for g in groups.values():
         g.sort()
-        parts = [g]
+        row_parts = [g]
         if max_px > 0:
-            parts, cur = [], []
+            row_parts, cur = [], []
             for r0 in sorted({r for r, _ in g}):
                 band = [t for t in g if t[0] == r0]
                 trial = cur + band
                 a, b, c, d = _bbox(trial, op, sR)
                 if cur and (b - a) * (d - c) > max_px:
-                    parts.append(cur)
+                    row_parts.append(cur)
                     cur = band
                 else:
                     cur = trial
-            parts.append(cur)
+            row_parts.append(cur)
+        parts = []
+        for rp in row_parts:
+            a, b, c, d = _bbox(rp, op, sR)
+            if max_px <= 0 or (b - a) * (d - c) <= max_px or len(rp) <= 1:
+                parts.append(rp)
+                continue
+            by_col = sorted(rp, key=lambda t: (t[1], t[0]))
+            col_cur: list = []
+            for t in by_col:
+                trial = col_cur + [t]
+                ca, cb, cc, cd = _bbox(trial, op, sR)
+                if col_cur and (cb - ca) * (cd - cc) > max_px:
+                    parts.append(col_cur)
+                    col_cur = [t]
+                else:
+                    col_cur = trial
+            if col_cur:
+                parts.append(col_cur)
         for p in parts:
-            out.append(Rect(*_bbox(p, op, sR), tiles=p))
+            p_sorted = sorted(p)
+            out.append(Rect(*_bbox(p_sorted, op, sR), tiles=p_sorted))
     out.sort(key=lambda r: (r.r0, r.c0))
     return out
 
@@ -726,16 +754,26 @@ class StreamPredictor:
                     except _HostStoreBudgetExceeded as e:
                         if len(rect.tiles) <= 1:
                             raise MemoryError(str(e)) from e
-                        mid = len(rect.tiles) // 2
-                        left, right = rect.tiles[:mid], rect.tiles[mid:]
+                        left, right = _split_tiles_axis(rect.tiles, op, sR)
                         queue[0:0] = [Rect(*_bbox(left, op, sR), tiles=left), Rect(*_bbox(right, op, sR), tiles=right)]
                         tim["host_splits"] += 1
                         tim["n_rects"] += 1
                         split_rect = True
                         break
                     except (torch.OutOfMemoryError, RuntimeError) as e:
-                        if not _is_oom(e) or (Lr <= 16 and self._shrink <= 1 / 64):  # nothing left to shrink
+                        if not _is_oom(e):
                             raise
+                        if Lr <= 16 and self._shrink <= 1 / 64:
+                            if len(rect.tiles) <= 1:
+                                raise
+                            left, right = _split_tiles_axis(rect.tiles, op, sR)
+                            queue[0:0] = [Rect(*_bbox(left, op, sR), tiles=left),
+                                          Rect(*_bbox(right, op, sR), tiles=right)]
+                            tim["oom_retries"] += 1
+                            tim["host_splits"] += 1
+                            tim["n_rects"] += 1
+                            split_rect = True
+                            break
                     # retry outside the except block, so the failed pass's tensors are freed
                     tim["oom_retries"] += 1
                     Lr = max(16, Lr // 2)

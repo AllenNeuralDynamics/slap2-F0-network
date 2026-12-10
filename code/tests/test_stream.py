@@ -435,19 +435,33 @@ def test_store_pin_memory_and_host_ram_oom_shrink(tmp_path, monkeypatch):
         with pytest.raises(MemoryError, match="exceed safe available host RAM"):
             StreamPredictor(model, w_multi, cpu, None, chunk=32, layout="cl").predict(tr, st, rows, cols)
 
-        # Automatic max_px is capped to 24_576 on <= 17 GiB GPUs (e.g. T4), uncapped on larger GPUs
-        seen_max_px = []
+        # Real planner output on a wide 96x512 grid (out_px=48, s_reach=27, max_px=24_576):
+        # splits within row bands so every emitted Rect satisfies rect.area <= 24_576 and even parity!
+        wide_want = np.ones((96, 512), dtype=bool)
+        planned_15g = sm.plan_rects(wide_want, 48, 27, 24_576)
+        assert planned_15g and all(r.area <= 24_576 for r in planned_15g)
+        assert all((r.r1 - r.r0) % 2 == 0 and (r.c1 - r.c0) % 2 == 0 for r in planned_15g)
+        all_tiles = [t for r in planned_15g for t in r.tiles]
+        expected_tiles = [(r0, c0) for r0, cs in tile_origins(wide_want, 48) for c0 in cs]
+        assert sorted(all_tiles) == sorted(expected_tiles) and len(all_tiles) == len(set(all_tiles))
+
+        # Automatic max_px is capped to 24_576 on <= 17 GiB GPUs (e.g. T4), uncapped on larger GPUs,
+        # tested through the real unmocked plan_rects!
+        seen_rects = []
         monkeypatch.setattr(torch.Tensor, "to", lambda self, *a, **k: self)
         monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *a, **k: (14 * 2**30, 15 * 2**30))
 
         class _Stop(Exception):
             pass
 
-        def capture_plan(want, op, sR, max_px=0):
-            seen_max_px.append(max_px)
+        orig_plan = sm.plan_rects
+
+        def spy_plan(want, op, sR, max_px=0):
+            rects_out = orig_plan(want, op, sR, max_px)
+            seen_rects.append((max_px, rects_out))
             raise _Stop
 
-        monkeypatch.setattr(sm, "plan_rects", capture_plan)
+        monkeypatch.setattr(sm, "plan_rects", spy_plan)
         for total_gib in (15, 24):
             monkeypatch.setattr(
                 torch.cuda, "get_device_properties",
@@ -457,4 +471,5 @@ def test_store_pin_memory_and_host_ram_oom_shrink(tmp_path, monkeypatch):
                 StreamPredictor(model, wcfg, torch.device("cuda"), torch.float16, chunk=256, layout="cl").predict(
                     tr, st, rows, cols
                 )
-        assert seen_max_px[0] == 24_576 and seen_max_px[1] > 24_576
+        assert seen_rects[0][0] == 24_576 and all(r.area <= 24_576 for r in seen_rects[0][1])
+        assert seen_rects[1][0] > 24_576
