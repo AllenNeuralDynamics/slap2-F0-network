@@ -195,6 +195,34 @@ def _cgroup_limit_pairs(
     return pairs
 
 
+def _reclaimable_cgroup_bytes(lim_path: Path, cur: int) -> int:
+    """Conservative evictable file-cache bytes from ``lim_path``'s sibling ``memory.stat``."""
+    stat_path = lim_path.parent / "memory.stat"
+    if not stat_path.is_file() or cur <= 0:
+        return 0
+    stats: dict[str, int] = {}
+    try:
+        for line in stat_path.read_text(encoding="ascii", errors="ignore").splitlines():
+            parts = line.split()
+            if len(parts) == 2:
+                try:
+                    stats[parts[0]] = int(parts[1])
+                except ValueError:
+                    pass
+    except OSError:
+        return 0
+    if lim_path.name == "memory.max":  # cgroup v2
+        inact = stats.get("inactive_file", 0)
+        slab_rec = stats.get("slab_reclaimable", 0)
+        shmem = stats.get("shmem", 0)
+        reclaim = max(0, inact - shmem) + max(0, slab_rec)
+    else:  # cgroup v1 (total_* includes hierarchical descendants when present)
+        inact = stats.get("total_inactive_file", stats.get("inactive_file", 0))
+        shmem = stats.get("total_shmem", stats.get("shmem", 0))
+        reclaim = max(0, inact - shmem)
+    return min(cur, reclaim)
+
+
 def _linux_memory_gb(
     meminfo: Path = Path("/proc/meminfo"),
     cgroups: tuple[tuple[Path, Path], ...] | None = None,
@@ -235,7 +263,8 @@ def _linux_memory_gb(
             cg_avail_gb = lim_gb
             try:
                 cur = int(cur_path.read_text(encoding="ascii", errors="ignore").strip())
-                cg_avail_gb = max(0.0, (lim - cur) / 2**30)
+                eff_used = max(0, cur - _reclaimable_cgroup_bytes(lim_path, cur))
+                cg_avail_gb = max(0.0, (lim - eff_used) / 2**30)
             except (OSError, ValueError):
                 pass
             avail_gb = cg_avail_gb if avail_gb is None else min(avail_gb, cg_avail_gb)

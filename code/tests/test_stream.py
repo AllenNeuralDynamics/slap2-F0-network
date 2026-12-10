@@ -332,6 +332,30 @@ def test_linux_cgroup_memory_caps_host_memory_gb(tmp_path):
     proc_cg.write_text("0::/system.slice/container.scope\n")
     assert _linux_memory_gb(meminfo, None, proc_cg, v2_root, tmp_path / "no_v1") == pytest.approx((16.0, 10.0))
 
+    # Cache-heavy cgroup v2: 15.5 GiB current usage, of which 12 GiB is inactive_file (1 GiB shmem)
+    # and 0.5 GiB slab_reclaimable -> reclaimable = (12 - 1) + 0.5 = 11.5 GiB -> eff_used = 4.0 GiB -> avail = 12.0 GiB
+    (nested / "memory.current").write_text(f"{int(15.5 * 2**30)}\n")
+    (nested / "memory.stat").write_text(
+        f"anon {3 * 2**30}\ninactive_file {12 * 2**30}\nshmem {1 * 2**30}\nslab_reclaimable {int(0.5 * 2**30)}\n"
+    )
+    assert _linux_memory_gb(meminfo, None, proc_cg, v2_root, tmp_path / "no_v1") == pytest.approx((16.0, 12.0))
+
+    # Cache-heavy cgroup v1 with tighter ancestor cap (ancestor 16 GiB, child 32 GiB):
+    # usage 15 GiB, total_inactive_file 11 GiB, total_shmem 1 GiB -> reclaim = 10 GiB -> eff_used = 5 GiB -> avail = 11 GiB
+    v1_root = tmp_path / "cg1_mem"
+    v1_parent = v1_root / "kubepods"
+    v1_leaf = v1_parent / "pod1"
+    v1_leaf.mkdir(parents=True)
+    (v1_parent / "memory.limit_in_bytes").write_text(f"{16 * 2**30}\n")
+    (v1_parent / "memory.usage_in_bytes").write_text(f"{15 * 2**30}\n")
+    (v1_parent / "memory.stat").write_text(f"total_inactive_file {11 * 2**30}\ntotal_shmem {1 * 2**30}\n")
+    (v1_leaf / "memory.limit_in_bytes").write_text(f"{32 * 2**30}\n")
+    (v1_leaf / "memory.usage_in_bytes").write_text(f"{15 * 2**30}\n")
+    (v1_leaf / "memory.stat").write_text(f"total_inactive_file {11 * 2**30}\ntotal_shmem {1 * 2**30}\n")
+    proc_cg_v1 = tmp_path / "self_cgroup_v1"
+    proc_cg_v1.write_text("5:memory:/kubepods/pod1\n")
+    assert _linux_memory_gb(meminfo, None, proc_cg_v1, tmp_path / "no_v2", v1_root) == pytest.approx((16.0, 11.0))
+
     tot, avail = host_memory_gb()
     if tot is not None:
         assert tot > 0 and avail is not None and 0 <= avail <= tot
