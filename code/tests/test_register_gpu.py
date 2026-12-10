@@ -51,3 +51,21 @@ def test_stage_record():
     assert rec["kind"] == "registration" and rec["format"] == rg.STAGE_FORMAT
     assert rec["max_duration_s"] == 180.0 and rec["compensate_online"] is False and rec["keep_registered"] is True
     assert rec["sessions"] == {"s1": "ok", "s2": "failed"} and rec["giant_python_commit"] == "abc"
+
+
+def test_max_workers_caps_by_host_ram_and_alloc_conf_is_set(monkeypatch, tmp_path):
+    monkeypatch.setattr(rg.os, "cpu_count", lambda: 16)
+    monkeypatch.setattr(rg, "host_memory_gb", lambda: (16.0, 12.0))
+    assert rg._max_workers() == 3
+    monkeypatch.setattr(rg, "host_memory_gb", lambda: (5.0, 3.0))
+    assert rg._max_workers() == 1
+    monkeypatch.setattr(rg, "host_memory_gb", lambda: (64.0, 48.0))
+    assert rg._max_workers() == 15
+    monkeypatch.setattr(rg, "host_memory_gb", lambda: (None, None))
+    assert rg._max_workers() == 16
+
+    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert rg.main([str(empty), str(tmp_path / "out")]) == 1
+    assert rg.os.environ.get("PYTORCH_CUDA_ALLOC_CONF") == "expandable_segments:True"

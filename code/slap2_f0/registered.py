@@ -38,8 +38,10 @@ import numpy as np
 import torch
 
 from .io import _discard_masked_varfac, subpixel_blur
-from .predict import load_checkpoint, movie_gain, predict_trial, prepare, tile_frames, valid_index
+from .predict import host_memory_gb, load_checkpoint, movie_gain, predict_trial, prepare, tile_frames, valid_index
 from .trialmaps import read_maps
+
+LOW_RAM_GB = 20.0
 
 
 def _medfilt1_zeropad(x: np.ndarray, n: int) -> np.ndarray:
@@ -111,6 +113,7 @@ class ArrayTrial:
         self.subpixel = (np.zeros((self.n_frames, 2), np.float32)
                          if subpixel is None else np.asarray(subpixel, np.float32))
         self.has_frame_varfac = frame_varfac is not None
+        self.frame_varfac_ready = False
         if frame_varfac is not None:
             self._f["varfac"] = np.asarray(frame_varfac, np.float32)
             # TrialFile._f["varfac"] is unnormalized (divided by varfac_ref when read)
@@ -258,19 +261,38 @@ def prepare_unit(movie_path: Path, adata: Path, channel: int = 0, nan_thresh: fl
     t0 = time.time()
     movie, valid, discard, varfac, hz = load_registered(movie_path, adata, channel, nan_thresh, motion_thresh,
                                                         discard_initial_s, fast_read)
-    n = movie.shape[0]
-    sub, fvf = None, None
+    n, R, C = movie.shape
+    sub = None
     with h5py.File(adata, "r") as f:
         if "motionDSr" in f and "motionDSc" in f:
             mr = np.asarray(f["motionDSr"]).ravel()[:n]
             mc = np.asarray(f["motionDSc"]).ravel()[:n]
             sub = subpixel_blur(mr, mc, discard)
+        t1 = time.time()
+        tr = ArrayTrial(movie, valid, discard, varfac, valid_only=valid_only, subpixel=sub)
+        t2 = time.time()
         if frame_varfac and "slap2/varFacDS" in f and f["slap2/varFacDS"].ndim == 3:
-            fvf = np.ascontiguousarray(f["slap2/varFacDS"][:n].transpose(0, 2, 1), dtype=np.float32)
-    t1 = time.time()
-    tr = ArrayTrial(movie, valid, discard, varfac, valid_only=valid_only, subpixel=sub, frame_varfac=fvf)
+            ds = f["slap2/varFacDS"]
+            m = min(n, int(ds.shape[0]))
+            fvf = np.empty((n, R, C), np.float16)
+            ref = np.float32(tr.varfac_ref)
+            inv = ~valid
+            for a in range(0, m, 256):
+                b = min(a + 256, m)
+                slab = ds[a:b].transpose(0, 2, 1).astype(np.float32) / ref
+                np.nan_to_num(slab, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+                slab[:, inv] = 0.0
+                slab[discard[a:b]] = 0.0
+                np.clip(slab, 0.0, 65504.0, out=slab)
+                fvf[a:b] = slab.astype(np.float16)
+            if m < n:
+                fvf[m:] = 0
+            tr._f["varfac"] = fvf
+            tr.has_frame_varfac = True
+            tr.frame_varfac_ready = True
+    t3 = time.time()
     st = movie_stats(movie, valid, discard, valid_only=valid_only)
-    return {"tr": tr, "st": st, "hz": hz, "load_s": t1 - t0, "stats_s": time.time() - t1}
+    return {"tr": tr, "st": st, "hz": hz, "load_s": (t1 - t0) + (t3 - t2), "stats_s": (t2 - t1) + (time.time() - t3)}
 
 
 def write_baseline(dest: Path, mu: np.ndarray, sd: np.ndarray | None, rows: np.ndarray, cols: np.ndarray,
@@ -280,15 +302,28 @@ def write_baseline(dest: Path, mu: np.ndarray, sd: np.ndarray | None, rows: np.n
     process runs it with --async_write)."""
     t0 = time.time()
     T, R, C = shape
-    full = np.full((T, R, C), np.nan, np.float16)
-    full[:, rows, cols] = mu
+    slab_t = min(256, max(1, T))
+    buf = np.empty((slab_t, R, C), np.float16)
     tmp = Path(dest).with_suffix(".h5.part")
+    kw = (dict(compression="gzip", compression_opts=1, shuffle=True,
+               chunks=(min(256, T), min(64, C), min(64, R)))
+          if T > 0 and R > 0 and C > 0 else {})
     with h5py.File(tmp, "w") as f:
-        kw = dict(compression="gzip", compression_opts=1, shuffle=True, chunks=(min(256, T), min(64, C), min(64, R)))
-        f.create_dataset("baseline", data=full.transpose(0, 2, 1), **kw)
+        ds_b = f.create_dataset("baseline", shape=(T, C, R), dtype=np.float16, **kw)
+        for a in range(0, T, slab_t):
+            b = min(a + slab_t, T)
+            s = buf[:b - a]
+            s.fill(np.nan)
+            s[:, rows, cols] = mu[a:b]
+            ds_b[a:b] = s.transpose(0, 2, 1)
         if sd is not None:
-            full[:, rows, cols] = sd
-            f.create_dataset("sd", data=full.transpose(0, 2, 1), **kw)
+            ds_s = f.create_dataset("sd", shape=(T, C, R), dtype=np.float16, **kw)
+            for a in range(0, T, slab_t):
+                b = min(a + slab_t, T)
+                s = buf[:b - a]
+                s.fill(np.nan)
+                s[:, rows, cols] = sd[a:b]
+                ds_s[a:b] = s.transpose(0, 2, 1)
         f.attrs.update(attrs)
     tmp.replace(dest)
     return time.time() - t0
@@ -329,10 +364,19 @@ def check_speed_args(args: argparse.Namespace) -> None:
 
 def run(args: argparse.Namespace) -> None:
     check_speed_args(args)
+    total_ram_gb, _ = host_memory_gb()
+    low_ram = total_ram_gb is not None and total_ram_gb <= LOW_RAM_GB
     if args.fast:
         args.engine = "stream"
-        args.prefetch = args.prefetch or 1
-        args.async_write = args.valid_stats = args.fast_read = True  # not --cudnn_benchmark: slower on some GPUs
+        args.valid_stats = args.fast_read = True  # not --cudnn_benchmark: slower on some GPUs
+        if not low_ram:
+            args.prefetch = args.prefetch or 1
+            args.async_write = True
+    if low_ram and (args.fast or args.prefetch > 0 or args.async_write):
+        args.prefetch = 0
+        args.async_write = False
+        print(f"low host RAM ({total_ram_gb:.1f} GB <= {LOW_RAM_GB:.0f} GB): disabling prefetch and async_write",
+              flush=True)
     moco, out = Path(args.moco_dir), Path(args.out)
     movies = registered_movies(moco)
     if args.files:
@@ -444,9 +488,13 @@ def run(args: argparse.Namespace) -> None:
                      "align_hz": hz, "n_frames": T, "n_valid": int(valid.sum()), "n_discarded": int(discard.sum()),
                      "source": movie_path.name, "precision": dtype,
                      "seconds_load": prep["load_s"], "seconds_stats": prep["stats_s"], "seconds_network": t3 - t2}
-            sd = np.sqrt(np.maximum(var, 0)).astype(np.float16) if args.sd else None
-            job = (dest, mu.astype(np.float16), sd, rows, cols, shape, attrs)
-            del mu, var, prep, tr
+            del prep, tr, st, maps
+            mu16 = mu.astype(np.float16)
+            del mu
+            sd16 = np.sqrt(np.maximum(var, 0)).astype(np.float16) if args.sd else None
+            del var
+            job = (dest, mu16, sd16, rows, cols, shape, attrs)
+            del mu16, sd16
             msg = (f"{stem}: {T} frames, {R}x{C}, {int(valid.sum())} valid px, {int(discard.sum())} discarded; "
                    f"load {attrs['seconds_load']:.0f} s, stats {attrs['seconds_stats']:.0f} s, "
                    + (f"waited {wait_s:.0f} s, " if loaders is not None else "") + f"network {t3 - t2:.0f} s")

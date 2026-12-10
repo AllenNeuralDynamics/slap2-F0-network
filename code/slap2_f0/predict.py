@@ -50,6 +50,7 @@ run with one more checkpoint and ``--no_movie``) are merged by the viewer.
 from __future__ import annotations
 
 import argparse
+import os
 import time
 import warnings
 from pathlib import Path
@@ -148,6 +149,81 @@ def tile_origins(want: np.ndarray, op: int) -> list[tuple[int, list[int]]]:
 def _is_oom(e: BaseException) -> bool:
     # the CUDA driver can raise a plain RuntimeError
     return isinstance(e, torch.OutOfMemoryError) or (isinstance(e, RuntimeError) and "out of memory" in str(e))
+
+
+def _linux_memory_gb(
+    meminfo: Path = Path("/proc/meminfo"),
+    cgroups: tuple[tuple[Path, Path], ...] = (
+        (Path("/sys/fs/cgroup/memory.max"), Path("/sys/fs/cgroup/memory.current")),
+        (Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"), Path("/sys/fs/cgroup/memory/memory.usage_in_bytes")),
+    ),
+) -> tuple[float | None, float | None]:
+    """Linux total and available host RAM in GiB, capped by cgroup v2/v1 limits."""
+    if not meminfo.is_file():
+        return None, None
+    vals: dict[str, int] = {}
+    try:
+        for line in meminfo.read_text(encoding="ascii", errors="ignore").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0].endswith(":"):
+                try:
+                    vals[parts[0][:-1]] = int(parts[1])
+                except ValueError:
+                    pass
+    except OSError:
+        return None, None
+    tot_kb = vals.get("MemTotal")
+    avail_kb = vals.get("MemAvailable", vals.get("MemFree"))
+    total_gb = tot_kb / 2**20 if tot_kb is not None else None
+    avail_gb = avail_kb / 2**20 if avail_kb is not None else None
+    for lim_path, cur_path in cgroups:
+        try:
+            raw = lim_path.read_text(encoding="ascii", errors="ignore").strip()
+            if not raw or raw == "max":
+                continue
+            lim = int(raw)
+        except (OSError, ValueError):
+            continue
+        if 0 < lim < (1 << 50):
+            lim_gb = lim / 2**30
+            total_gb = lim_gb if total_gb is None else min(total_gb, lim_gb)
+            cg_avail_gb = lim_gb
+            try:
+                cur = int(cur_path.read_text(encoding="ascii", errors="ignore").strip())
+                cg_avail_gb = max(0.0, (lim - cur) / 2**30)
+            except (OSError, ValueError):
+                pass
+            avail_gb = cg_avail_gb if avail_gb is None else min(avail_gb, cg_avail_gb)
+    return total_gb, avail_gb
+
+
+def host_memory_gb() -> tuple[float | None, float | None]:
+    """Total and available host RAM in GiB (cgroup-aware on Linux)."""
+    if os.name != "nt":
+        return _linux_memory_gb()
+    try:
+        import ctypes
+
+        class _MemStatusEx(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_uint32),
+                ("dwMemoryLoad", ctypes.c_uint32),
+                ("ullTotalPhys", ctypes.c_uint64),
+                ("ullAvailPhys", ctypes.c_uint64),
+                ("ullTotalPageFile", ctypes.c_uint64),
+                ("ullAvailPageFile", ctypes.c_uint64),
+                ("ullTotalVirtual", ctypes.c_uint64),
+                ("ullAvailVirtual", ctypes.c_uint64),
+                ("ullAvailExtendedVirtual", ctypes.c_uint64),
+            ]
+
+        st = _MemStatusEx()
+        st.dwLength = ctypes.sizeof(st)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            return st.ullTotalPhys / 2**30, st.ullAvailPhys / 2**30
+    except Exception:
+        pass
+    return None, None
 
 
 @torch.no_grad()
@@ -262,10 +338,13 @@ def predict_trial(model: SlabBlindSpotNet, wcfg: WindowConfig, tr: TrialFile, st
         vf_band = None
         if has_3d_vf:
             vf_band = np.zeros((T + pt0 + pt1, ns, C + pc0 + pc1), np.float32)
-            v_raw = tr._f["varfac"][:, rs:re, :].astype(np.float32) / np.float32(tr.varfac_ref)
-            v_raw = np.nan_to_num(v_raw, nan=0.0, posinf=0.0, neginf=0.0)
-            v_raw[:, ~tr.valid[rs:re]] = 0.0
-            v_raw[tr.discard] = 0.0
+            if getattr(tr, "frame_varfac_ready", False):
+                v_raw = tr._f["varfac"][:, rs:re, :].astype(np.float32)
+            else:
+                v_raw = tr._f["varfac"][:, rs:re, :].astype(np.float32) / np.float32(tr.varfac_ref)
+                v_raw = np.nan_to_num(v_raw, nan=0.0, posinf=0.0, neginf=0.0)
+                v_raw[:, ~tr.valid[rs:re]] = 0.0
+                v_raw[tr.discard] = 0.0
             vf_band[pt0:pt0 + T, rs - (r0 - sR): re - (r0 - sR), pc0:pc0 + C] = v_raw
             del v_raw
         sp = lambda a, c0: a[r0:r0 + ns, c0:c0 + ns]  # noqa: E731

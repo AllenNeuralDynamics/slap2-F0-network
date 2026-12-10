@@ -52,7 +52,7 @@ import torch.nn.functional as F
 from .model import (SOFTPLUS_ONE, STATS_REACH, SlabBlindSpotNet, _pooled_ctx, _residual, blind_window_stats,
                     edge_features, make_inputs, make_stats_from_maps, motion_features, normalised_channels,
                     pooled_features, pooled_frames, quiet_pool_weights, soft_cap)
-from .predict import _is_oom, tile_origins
+from .predict import _is_oom, host_memory_gb, tile_origins
 
 
 def _box_sums_at(a: torch.Tensor, half: int, r: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
@@ -662,11 +662,14 @@ class StreamPredictor:
         self._sub_t = torch.from_numpy(np.ascontiguousarray(sub_np.T, dtype=np.float32)).to(dev)  # (2, T)
         self._fvf = None
         if getattr(cfg, "frame_varfac", False) and getattr(tr, "has_frame_varfac", False):
-            fvf = np.array(tr._f["varfac"][:], np.float32) / np.float32(tr.varfac_ref)
-            fvf = np.nan_to_num(fvf, nan=0.0, posinf=0.0, neginf=0.0)
-            fvf[:, ~self._valid] = 0.0
-            fvf[self._discard] = 0.0
-            self._fvf = fvf
+            if getattr(tr, "frame_varfac_ready", False):
+                self._fvf = tr._f["varfac"]
+            else:
+                fvf = np.array(tr._f["varfac"][:], np.float32) / np.float32(tr.varfac_ref)
+                fvf = np.nan_to_num(fvf, nan=0.0, posinf=0.0, neginf=0.0)
+                fvf[:, ~self._valid] = 0.0
+                fvf[self._discard] = 0.0
+                self._fvf = fvf
         sR, op = w.s_reach, w.out_px
         index = np.full((R, C), -1, np.int64)
         index[rows, cols] = np.arange(len(rows))
@@ -675,6 +678,8 @@ class StreamPredictor:
         max_px = self.max_px
         if max_px <= 0 and cuda:  # rectangles that fit a chunk of L frames in a share of the free memory
             max_px = int(self.mem_fraction * torch.cuda.mem_get_info()[0] / (self.bytes_per_voxel * L))
+            if torch.cuda.get_device_properties(dev).total_memory <= 17 * 2**30:
+                max_px = min(max_px, 24_576)
         rects = plan_rects(index >= 0, op, sR, max_px)
         pad = sR + op + 2  # maps padded so every rectangle is a plain slice
         padded_maps = self._maps(tr, st, pad, reg_maps=maps)
@@ -685,46 +690,59 @@ class StreamPredictor:
         var_out = np.full((T, len(rows)), np.nan, np.float32)
         tim = {"future": 0.0, "past": 0.0, "same_frame": 0.0, "fusion": 0.0, "inputs": 0.0, "n_rects": len(rects),
                "rect_px": [r.area for r in rects], "max_px": max_px, "chunks": [], "oom_retries": 0}
-        for rect in rects:
-            # output pixels of this rectangle: the valid pixels of its tiles' regions, in index order
-            sel = []
-            for r0, c0 in rect.tiles:
-                sub = index[r0:r0 + op, c0:c0 + op]
-                sel.append(sub[sub >= 0])
-            px = np.sort(np.concatenate(sel)) if sel else np.zeros(0, np.int64)
-            if not len(px):
-                continue
-            Lr = L
-            if cuda:  # a rectangle larger than planned (one row band): shorter chunks
-                torch.cuda.empty_cache()
-                free = torch.cuda.mem_get_info()[0] - T * len(px) * cfg.width * 2  # the future branch's store
-                Lr = max(16, min(L, int(self.mem_fraction * free / (self.bytes_per_voxel * rect.area))))
-            self._shrink = 1.0
-            while True:
-                try:
-                    (self._rect_cl if self.cl else self._rect)(
-                        movie, padded_maps, pad, rect, index, rows, cols, px, Lr, scale, gain, mu_out, var_out, tim)
-                    tim["chunks"].append(Lr)
-                    break
-                except (torch.OutOfMemoryError, RuntimeError) as e:
-                    if not _is_oom(e) or (Lr <= 16 and self._shrink <= 1 / 64):  # nothing left to shrink
-                        raise
-                # retry outside the except block, so the failed pass's tensors are freed
-                tim["oom_retries"] += 1
-                Lr = max(16, Lr // 2)
-                self._shrink /= 2  # the passes that do not follow the chunk shrink too
-                torch.cuda.empty_cache()
-        self.timings = tim
-        return mu_out, var_out
+        try:
+            for rect in rects:
+                # output pixels of this rectangle: the valid pixels of its tiles' regions, in index order
+                sel = []
+                for r0, c0 in rect.tiles:
+                    sub = index[r0:r0 + op, c0:c0 + op]
+                    sel.append(sub[sub >= 0])
+                px = np.sort(np.concatenate(sel)) if sel else np.zeros(0, np.int64)
+                if not len(px):
+                    continue
+                Lr = L
+                if cuda:  # a rectangle larger than planned (one row band): shorter chunks
+                    torch.cuda.empty_cache()
+                    free = torch.cuda.mem_get_info()[0] - T * len(px) * cfg.width * 2  # the future branch's store
+                    Lr = max(16, min(L, int(self.mem_fraction * free / (self.bytes_per_voxel * rect.area))))
+                self._shrink = 1.0
+                while True:
+                    try:
+                        (self._rect_cl if self.cl else self._rect)(
+                            movie, padded_maps, pad, rect, index, rows, cols, px, Lr, scale, gain, mu_out, var_out, tim)
+                        tim["chunks"].append(Lr)
+                        break
+                    except (torch.OutOfMemoryError, RuntimeError) as e:
+                        if not _is_oom(e) or (Lr <= 16 and self._shrink <= 1 / 64):  # nothing left to shrink
+                            raise
+                    # retry outside the except block, so the failed pass's tensors are freed
+                    tim["oom_retries"] += 1
+                    Lr = max(16, Lr // 2)
+                    self._shrink /= 2  # the passes that do not follow the chunk shrink too
+                    torch.cuda.empty_cache()
+            self.timings = tim
+            return mu_out, var_out
+        finally:
+            self._fvf = self._sub_t = None
 
     def _store(self, shape, dtype, budget: float):
         """An empty store on the GPU if it takes less than `budget` of the free
-        memory, else in pinned host memory."""
+        memory, else in host memory (pinned only when host RAM is ample)."""
         dev = self.device
         n = int(np.prod(shape)) * torch.empty((), dtype=dtype).element_size()
-        on_gpu = dev.type != "cuda" or n < budget * torch.cuda.mem_get_info()[0]
-        return torch.empty(shape, dtype=dtype, device=dev if on_gpu else "cpu",
-                           pin_memory=(not on_gpu and dev.type == "cuda"))
+        on_gpu = dev.type == "cuda" and n < budget * torch.cuda.mem_get_info()[0]
+        if on_gpu:
+            return torch.empty(shape, dtype=dtype, device=dev)
+        ram_tot, ram_avail = host_memory_gb()
+        if ram_avail is not None and n > 0.65 * ram_avail * 2**30:
+            raise torch.OutOfMemoryError(
+                f"stream store ({n / 2**30:.2f} GiB) exceeds safe available host RAM ({ram_avail:.2f} GiB)"
+            )
+        pin = (dev.type == "cuda"
+               and (ram_tot is None or ram_tot > 24.0)
+               and (ram_avail is None or n < 0.25 * ram_avail * 2**30))
+        target = "cpu" if dev.type == "cuda" else dev
+        return torch.empty(shape, dtype=dtype, device=target, pin_memory=pin)
 
     def _rect_cl(self, movie, maps, pad, rect, index, rows, cols, px, L, scale, gain, mu_out, var_out, tim):
         """One rectangle on channels-last frames, in passes that each choose
@@ -999,7 +1017,7 @@ class StreamPredictor:
                          else [(g_i[:, k0:k1], b_i[:, k0:k1]) for g_i, b_i in fuse_gb])
                 if getattr(cfg, "frame_varfac", False):
                     mv_f = movie[out_t:t1, rr[k0:k1], cc[k0:k1]]
-                    vf_f = (tt(self._fvf[out_t:t1, rr[k0:k1], cc[k0:k1]])[None, :, :, None]
+                    vf_f = (tt(self._fvf[out_t:t1, rr[k0:k1], cc[k0:k1]].astype(np.float32, copy=False))[None, :, :, None]
                             if self._fvf is not None else vf[:, k0:k1])
                     x_piece = make_inputs(tt(mv_f)[None, :, :, None], mi[:, k0:k1], vf_f, scale, vm[:, k0:k1], gain,
                                           varfac_norm=cfg.varfac_norm, frame_varfac=True)
@@ -1072,12 +1090,10 @@ class StreamPredictor:
         r_stats, r_ctx, r_wq, r_wk_all = self._rect_stats_ctx(mean_p, maps_p, rc, pad, scale, gain)
         # 1. future branch, backwards over trial frames [shift, T + tR): keep it at the output pixels
         t0 = time.time()
-        on_gpu = self.keep_future_on_gpu
-        if on_gpu is None:
-            need = T * N * cfg.width * torch.empty((), dtype=self.amp or torch.float32).element_size()
-            on_gpu = dev.type != "cuda" or need < 0.25 * torch.cuda.mem_get_info()[0]
-        hf_store = (torch.empty((cfg.width, T, N), dtype=self.amp or torch.float32,
-                                device=dev if on_gpu else "cpu", pin_memory=(not on_gpu and dev.type == "cuda")))
+        budget = (float("inf") if self.keep_future_on_gpu
+                  else (-1.0 if self.keep_future_on_gpu is False else 0.25))
+        hf_store = self._store((cfg.width, T, N), self.amp or torch.float32, budget)
+        on_gpu = hf_store.device == dev
         with self._autocast():
             fut = (_CausalStateCL if self.cl else _CausalState)(self.m.future, r_ctx)
         hi = T + tR  # exclusive end of the reversed sequence's first chunk

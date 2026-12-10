@@ -292,3 +292,119 @@ def test_linear_in_row_blocks_gives_the_same_output(tmp_path, monkeypatch):
     assert blocks and max(blocks) <= 97 and blocks.count(97) > 10  # the rows were split
     for a, b in zip(got, ref):
         np.testing.assert_allclose(a, b, rtol=1e-6, atol=1e-6)
+
+
+def test_linux_cgroup_memory_caps_host_memory_gb(tmp_path):
+    """_linux_memory_gb caps /proc/meminfo totals and available RAM using
+    cgroup v2 (memory.max / memory.current) and cgroup v1 limits."""
+    from slap2_f0.predict import _linux_memory_gb, host_memory_gb
+
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text(f"MemTotal:       {64 * 2**20} kB\nMemAvailable:   {48 * 2**20} kB\n")
+    v2_max, v2_cur = tmp_path / "memory.max", tmp_path / "memory.current"
+    v1_lim, v1_use = tmp_path / "limit_in_bytes", tmp_path / "usage_in_bytes"
+    cgroups = ((v2_max, v2_cur), (v1_lim, v1_use))
+
+    # Unlimited cgroup v2 ("max") and huge cgroup v1 sentinel (>= 1 << 50): host /proc/meminfo applies
+    v2_max.write_text("max\n")
+    v1_lim.write_text(f"{1 << 60}\n")
+    assert _linux_memory_gb(meminfo, cgroups) == pytest.approx((64.0, 48.0))
+
+    # 16 GiB cgroup v2 container with 4 GiB in use on a 64 GiB host -> (16.0, 12.0)
+    v2_max.write_text(f"{16 * 2**30}\n")
+    v2_cur.write_text(f"{4 * 2**30}\n")
+    assert _linux_memory_gb(meminfo, cgroups) == pytest.approx((16.0, 12.0))
+
+    # cgroup v1 16 GiB container with 5 GiB in use when cgroup v2 is absent -> (16.0, 11.0)
+    v2_max.unlink()
+    v1_lim.write_text(f"{16 * 2**30}\n")
+    v1_use.write_text(f"{5 * 2**30}\n")
+    assert _linux_memory_gb(meminfo, cgroups) == pytest.approx((16.0, 11.0))
+
+    tot, avail = host_memory_gb()
+    if tot is not None:
+        assert tot > 0 and avail is not None and 0 <= avail <= tot
+
+
+def test_store_pin_memory_and_host_ram_oom_shrink(tmp_path, monkeypatch):
+    """StreamPredictor._store uses pin_memory=False on <= 24 GB RAM hosts,
+    pin_memory=True only on > 24 GB CUDA hosts with ample available RAM, and
+    triggers predict()'s OOM shrink retry cleanly when avail_gb is too small."""
+    import slap2_f0.stream as sm
+
+    model, wcfg = _model("box")
+    pinned_calls = []
+    orig_empty = torch.empty
+
+    def fake_empty(shape, *args, **kwargs):
+        if shape != ():
+            pinned_calls.append(bool(kwargs.get("pin_memory", False)))
+        kw = dict(kwargs)
+        kw["pin_memory"] = False  # allow running on CPU-only torch builds
+        return orig_empty(shape, *args, **kw)
+
+    monkeypatch.setattr(torch, "empty", fake_empty)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *a, **k: (64 * 1024, 15 * 2**30))  # force CPU spill
+    sp_cuda = StreamPredictor(model, wcfg, torch.device("cuda"), torch.float16)
+
+    # 16 GB host RAM: spilled CPU store must use pageable memory (pin_memory=False)
+    monkeypatch.setattr(sm, "host_memory_gb", lambda: (16.0, 12.0))
+    t16 = sp_cuda._store((128, 64), torch.float32, 0.25)
+    assert t16.device.type == "cpu" and pinned_calls[-1] is False
+
+    # 64 GB host RAM with ample free memory: pin_memory=True
+    monkeypatch.setattr(sm, "host_memory_gb", lambda: (64.0, 48.0))
+    sp_cuda._store((128, 64), torch.float32, 0.25)
+    assert pinned_calls[-1] is True
+
+    # Store > 65% of available host RAM raises OutOfMemoryError
+    monkeypatch.setattr(sm, "host_memory_gb", lambda: (16.0, 0.00001))
+    with pytest.raises(torch.OutOfMemoryError, match="exceeds safe available host RAM"):
+        sp_cuda._store((128, 64), torch.float32, 0.25)
+
+    # End-to-end: _store OOM when avail_gb is too small triggers predict()'s shrink retry cleanly
+    monkeypatch.setattr(torch, "empty", orig_empty)
+    fn = tmp_path / "s" / "Path1" / "trial_000.h5"
+    fn.parent.mkdir(parents=True)
+    _trial(fn, 7)
+    st = load_stats([fn])[str(fn)]
+    cpu = torch.device("cpu")
+    with TrialFile(fn) as tr:
+        rows, cols = valid_index(tr)
+        monkeypatch.setattr(sm, "host_memory_gb", lambda: (16.0, 12.0))
+        ref, _ = StreamPredictor(model, wcfg, cpu, None, chunk=64, layout="cl").predict(tr, st, rows, cols)
+
+        sp = StreamPredictor(model, wcfg, cpu, None, chunk=64, layout="cl")
+        monkeypatch.setattr(sm, "host_memory_gb", lambda: (16.0, 0.00001 if sp._shrink >= 1.0 else 12.0))
+        mu, _ = sp.predict(tr, st, rows, cols)
+        assert sp.timings["oom_retries"] == sp.timings["n_rects"] >= 1 and min(sp.timings["chunks"]) <= 32
+        np.testing.assert_allclose(mu, ref, rtol=2e-5, atol=2e-5)
+
+        # Persistent host-RAM exhaustion raises OutOfMemoryError after exhausting shrink retries
+        monkeypatch.setattr(sm, "host_memory_gb", lambda: (16.0, 0.00001))
+        with pytest.raises(torch.OutOfMemoryError, match="exceeds safe available host RAM"):
+            StreamPredictor(model, wcfg, cpu, None, chunk=32, layout="cl").predict(tr, st, rows, cols)
+
+        # Automatic max_px is capped to 24_576 on <= 17 GiB GPUs (e.g. T4), uncapped on larger GPUs
+        seen_max_px = []
+        monkeypatch.setattr(torch.Tensor, "to", lambda self, *a, **k: self)
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *a, **k: (14 * 2**30, 15 * 2**30))
+
+        class _Stop(Exception):
+            pass
+
+        def capture_plan(want, op, sR, max_px=0):
+            seen_max_px.append(max_px)
+            raise _Stop
+
+        monkeypatch.setattr(sm, "plan_rects", capture_plan)
+        for total_gib in (15, 24):
+            monkeypatch.setattr(
+                torch.cuda, "get_device_properties",
+                lambda _d, g=total_gib: type("P", (), {"total_memory": g * 2**30})(),
+            )
+            with pytest.raises(_Stop):
+                StreamPredictor(model, wcfg, torch.device("cuda"), torch.float16, chunk=256, layout="cl").predict(
+                    tr, st, rows, cols
+                )
+        assert seen_max_px[0] == 24_576 and seen_max_px[1] > 24_576
