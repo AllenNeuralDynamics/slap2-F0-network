@@ -64,6 +64,21 @@ def _peak_rss_gb():
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20
 
 
+def host_memory_gb() -> tuple[float | None, float | None]:
+    """Total and available host RAM in GiB (cgroup-aware on Linux)."""
+    from slap2_f0.predict import host_memory_gb as _host_memory_gb
+
+    return _host_memory_gb()
+
+
+def _max_workers() -> int:
+    n = os.cpu_count() or 1
+    ram_tot, _ = host_memory_gb()
+    if ram_tot is not None:
+        n = min(n, max(1, int((ram_tot - 3.0) // 4.0)))
+    return n
+
+
 def _gpu():
     """The CUDA device's name and memory, or None."""
     import torch
@@ -120,6 +135,7 @@ def run_session(name: str, dyn: Path, out: Path, args, info: dict) -> None:
 
     Fills ``info`` as it goes, so a failure keeps what was measured.
     """
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     import torch
 
     from giant_python.models.params import (
@@ -155,7 +171,7 @@ def run_session(name: str, dyn: Path, out: Path, args, info: dict) -> None:
             schedule=args.schedule,
         ),
         execution=ExecutionOptions(
-            device=device, verbose=True, max_workers=os.cpu_count() or 1
+            device=device, verbose=True, max_workers=_max_workers()
         ),
         **stats,
     )
@@ -225,6 +241,7 @@ def stage_record(env: dict, args, results: list) -> dict:
 
 def main(argv=None) -> int:
     """Entry point; returns 1 if any session failed."""
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("data", type=Path)
     p.add_argument("out", type=Path)

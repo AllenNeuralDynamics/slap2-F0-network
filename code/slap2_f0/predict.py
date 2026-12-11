@@ -50,6 +50,7 @@ run with one more checkpoint and ``--no_movie``) are merged by the viewer.
 from __future__ import annotations
 
 import argparse
+import os
 import time
 import warnings
 from pathlib import Path
@@ -148,6 +149,155 @@ def tile_origins(want: np.ndarray, op: int) -> list[tuple[int, list[int]]]:
 def _is_oom(e: BaseException) -> bool:
     # the CUDA driver can raise a plain RuntimeError
     return isinstance(e, torch.OutOfMemoryError) or (isinstance(e, RuntimeError) and "out of memory" in str(e))
+
+
+def _cgroup_limit_pairs(
+    proc_cgroup: Path = Path("/proc/self/cgroup"),
+    v2_root: Path = Path("/sys/fs/cgroup"),
+    v1_mem_root: Path = Path("/sys/fs/cgroup/memory"),
+) -> list[tuple[Path, Path]]:
+    """Collect ``(limit_file, usage_file)`` pairs from process cgroup up to root."""
+    dirs_v2: list[Path] = []
+    dirs_v1: list[Path] = []
+    if proc_cgroup.is_file():
+        try:
+            lines = proc_cgroup.read_text(encoding="ascii", errors="ignore").splitlines()
+        except OSError:
+            lines = []
+        for line in lines:
+            parts = line.split(":", 2)
+            if len(parts) != 3:
+                continue
+            _, ctrls, rel = parts
+            sub = rel.strip().lstrip("/")
+            if ctrls == "":
+                cur = v2_root / sub if sub else v2_root
+                while True:
+                    if cur not in dirs_v2:
+                        dirs_v2.append(cur)
+                    if cur == v2_root or v2_root not in cur.parents:
+                        break
+                    cur = cur.parent
+            elif "memory" in ctrls.split(","):
+                cur = v1_mem_root / sub if sub else v1_mem_root
+                while True:
+                    if cur not in dirs_v1:
+                        dirs_v1.append(cur)
+                    if cur == v1_mem_root or v1_mem_root not in cur.parents:
+                        break
+                    cur = cur.parent
+    if v2_root not in dirs_v2:
+        dirs_v2.append(v2_root)
+    if v1_mem_root not in dirs_v1:
+        dirs_v1.append(v1_mem_root)
+    pairs = [(d / "memory.max", d / "memory.current") for d in dirs_v2]
+    pairs += [(d / "memory.limit_in_bytes", d / "memory.usage_in_bytes") for d in dirs_v1]
+    return pairs
+
+
+def _reclaimable_cgroup_bytes(lim_path: Path, cur: int) -> int:
+    """Conservative evictable file-cache bytes from ``lim_path``'s sibling ``memory.stat``."""
+    stat_path = lim_path.parent / "memory.stat"
+    if not stat_path.is_file() or cur <= 0:
+        return 0
+    stats: dict[str, int] = {}
+    try:
+        for line in stat_path.read_text(encoding="ascii", errors="ignore").splitlines():
+            parts = line.split()
+            if len(parts) == 2:
+                try:
+                    stats[parts[0]] = int(parts[1])
+                except ValueError:
+                    pass
+    except OSError:
+        return 0
+    if lim_path.name == "memory.max":  # cgroup v2
+        inact = stats.get("inactive_file", 0)
+        slab_rec = stats.get("slab_reclaimable", 0)
+        shmem = stats.get("shmem", 0)
+        reclaim = max(0, inact - shmem) + max(0, slab_rec)
+    else:  # cgroup v1 (total_* includes hierarchical descendants when present)
+        inact = stats.get("total_inactive_file", stats.get("inactive_file", 0))
+        shmem = stats.get("total_shmem", stats.get("shmem", 0))
+        reclaim = max(0, inact - shmem)
+    return min(cur, reclaim)
+
+
+def _linux_memory_gb(
+    meminfo: Path = Path("/proc/meminfo"),
+    cgroups: tuple[tuple[Path, Path], ...] | None = None,
+    proc_cgroup: Path = Path("/proc/self/cgroup"),
+    v2_root: Path = Path("/sys/fs/cgroup"),
+    v1_mem_root: Path = Path("/sys/fs/cgroup/memory"),
+) -> tuple[float | None, float | None]:
+    """Linux total and available host RAM in GiB, capped by cgroup v2/v1 limits."""
+    if not meminfo.is_file():
+        return None, None
+    vals: dict[str, int] = {}
+    try:
+        for line in meminfo.read_text(encoding="ascii", errors="ignore").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0].endswith(":"):
+                try:
+                    vals[parts[0][:-1]] = int(parts[1])
+                except ValueError:
+                    pass
+    except OSError:
+        return None, None
+    tot_kb = vals.get("MemTotal")
+    avail_kb = vals.get("MemAvailable", vals.get("MemFree"))
+    total_gb = tot_kb / 2**20 if tot_kb is not None else None
+    avail_gb = avail_kb / 2**20 if avail_kb is not None else None
+    pairs = list(cgroups) if cgroups is not None else _cgroup_limit_pairs(proc_cgroup, v2_root, v1_mem_root)
+    for lim_path, cur_path in pairs:
+        try:
+            raw = lim_path.read_text(encoding="ascii", errors="ignore").strip()
+            if not raw or raw == "max":
+                continue
+            lim = int(raw)
+        except (OSError, ValueError):
+            continue
+        if 0 < lim < (1 << 50):
+            lim_gb = lim / 2**30
+            total_gb = lim_gb if total_gb is None else min(total_gb, lim_gb)
+            cg_avail_gb = lim_gb
+            try:
+                cur = int(cur_path.read_text(encoding="ascii", errors="ignore").strip())
+                eff_used = max(0, cur - _reclaimable_cgroup_bytes(lim_path, cur))
+                cg_avail_gb = max(0.0, (lim - eff_used) / 2**30)
+            except (OSError, ValueError):
+                pass
+            avail_gb = cg_avail_gb if avail_gb is None else min(avail_gb, cg_avail_gb)
+    return total_gb, avail_gb
+
+
+def host_memory_gb() -> tuple[float | None, float | None]:
+    """Total and available host RAM in GiB (cgroup-aware on Linux)."""
+    if os.name != "nt":
+        return _linux_memory_gb()
+    try:
+        import ctypes
+
+        class _MemStatusEx(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_uint32),
+                ("dwMemoryLoad", ctypes.c_uint32),
+                ("ullTotalPhys", ctypes.c_uint64),
+                ("ullAvailPhys", ctypes.c_uint64),
+                ("ullTotalPageFile", ctypes.c_uint64),
+                ("ullAvailPageFile", ctypes.c_uint64),
+                ("ullTotalVirtual", ctypes.c_uint64),
+                ("ullAvailVirtual", ctypes.c_uint64),
+                ("ullAvailExtendedVirtual", ctypes.c_uint64),
+            ]
+
+        st = _MemStatusEx()
+        st.dwLength = ctypes.sizeof(st)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            return st.ullTotalPhys / 2**30, st.ullAvailPhys / 2**30
+    except Exception:
+        pass
+    return None, None
 
 
 @torch.no_grad()
@@ -262,10 +412,13 @@ def predict_trial(model: SlabBlindSpotNet, wcfg: WindowConfig, tr: TrialFile, st
         vf_band = None
         if has_3d_vf:
             vf_band = np.zeros((T + pt0 + pt1, ns, C + pc0 + pc1), np.float32)
-            v_raw = tr._f["varfac"][:, rs:re, :].astype(np.float32) / np.float32(tr.varfac_ref)
-            v_raw = np.nan_to_num(v_raw, nan=0.0, posinf=0.0, neginf=0.0)
-            v_raw[:, ~tr.valid[rs:re]] = 0.0
-            v_raw[tr.discard] = 0.0
+            if getattr(tr, "frame_varfac_ready", False):
+                v_raw = tr._f["varfac"][:, rs:re, :].astype(np.float32)
+            else:
+                v_raw = tr._f["varfac"][:, rs:re, :].astype(np.float32) / np.float32(tr.varfac_ref)
+                v_raw = np.nan_to_num(v_raw, nan=0.0, posinf=0.0, neginf=0.0)
+                v_raw[:, ~tr.valid[rs:re]] = 0.0
+                v_raw[tr.discard] = 0.0
             vf_band[pt0:pt0 + T, rs - (r0 - sR): re - (r0 - sR), pc0:pc0 + C] = v_raw
             del v_raw
         sp = lambda a, c0: a[r0:r0 + ns, c0:c0 + ns]  # noqa: E731

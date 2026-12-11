@@ -292,3 +292,184 @@ def test_linear_in_row_blocks_gives_the_same_output(tmp_path, monkeypatch):
     assert blocks and max(blocks) <= 97 and blocks.count(97) > 10  # the rows were split
     for a, b in zip(got, ref):
         np.testing.assert_allclose(a, b, rtol=1e-6, atol=1e-6)
+
+
+def test_linux_cgroup_memory_caps_host_memory_gb(tmp_path):
+    """_linux_memory_gb caps /proc/meminfo totals and available RAM using
+    cgroup v2 (memory.max / memory.current) and cgroup v1 limits."""
+    from slap2_f0.predict import _linux_memory_gb, host_memory_gb
+
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text(f"MemTotal:       {64 * 2**20} kB\nMemAvailable:   {48 * 2**20} kB\n")
+    v2_max, v2_cur = tmp_path / "memory.max", tmp_path / "memory.current"
+    v1_lim, v1_use = tmp_path / "limit_in_bytes", tmp_path / "usage_in_bytes"
+    cgroups = ((v2_max, v2_cur), (v1_lim, v1_use))
+
+    # Unlimited cgroup v2 ("max") and huge cgroup v1 sentinel (>= 1 << 50): host /proc/meminfo applies
+    v2_max.write_text("max\n")
+    v1_lim.write_text(f"{1 << 60}\n")
+    assert _linux_memory_gb(meminfo, cgroups) == pytest.approx((64.0, 48.0))
+
+    # 16 GiB cgroup v2 container with 4 GiB in use on a 64 GiB host -> (16.0, 12.0)
+    v2_max.write_text(f"{16 * 2**30}\n")
+    v2_cur.write_text(f"{4 * 2**30}\n")
+    assert _linux_memory_gb(meminfo, cgroups) == pytest.approx((16.0, 12.0))
+
+    # cgroup v1 16 GiB container with 5 GiB in use when cgroup v2 is absent -> (16.0, 11.0)
+    v2_max.unlink()
+    v1_lim.write_text(f"{16 * 2**30}\n")
+    v1_use.write_text(f"{5 * 2**30}\n")
+    assert _linux_memory_gb(meminfo, cgroups) == pytest.approx((16.0, 11.0))
+
+    # Nested cgroup v2 hierarchy resolved via /proc/self/cgroup when root is unlimited ("max")
+    v2_root = tmp_path / "cg2"
+    nested = v2_root / "system.slice" / "container.scope"
+    nested.mkdir(parents=True)
+    (v2_root / "memory.max").write_text("max\n")
+    (nested / "memory.max").write_text(f"{16 * 2**30}\n")
+    (nested / "memory.current").write_text(f"{6 * 2**30}\n")
+    proc_cg = tmp_path / "self_cgroup"
+    proc_cg.write_text("0::/system.slice/container.scope\n")
+    assert _linux_memory_gb(meminfo, None, proc_cg, v2_root, tmp_path / "no_v1") == pytest.approx((16.0, 10.0))
+
+    # Cache-heavy cgroup v2: 15.5 GiB current usage, of which 12 GiB is inactive_file (1 GiB shmem)
+    # and 0.5 GiB slab_reclaimable -> reclaimable = (12 - 1) + 0.5 = 11.5 GiB -> eff_used = 4.0 GiB -> avail = 12.0 GiB
+    (nested / "memory.current").write_text(f"{int(15.5 * 2**30)}\n")
+    (nested / "memory.stat").write_text(
+        f"anon {3 * 2**30}\ninactive_file {12 * 2**30}\nshmem {1 * 2**30}\nslab_reclaimable {int(0.5 * 2**30)}\n"
+    )
+    assert _linux_memory_gb(meminfo, None, proc_cg, v2_root, tmp_path / "no_v1") == pytest.approx((16.0, 12.0))
+
+    # Cache-heavy cgroup v1 with tighter ancestor cap (ancestor 16 GiB, child 32 GiB):
+    # usage 15 GiB, total_inactive_file 11 GiB, total_shmem 1 GiB -> reclaim = 10 GiB -> eff_used = 5 GiB -> avail = 11 GiB
+    v1_root = tmp_path / "cg1_mem"
+    v1_parent = v1_root / "kubepods"
+    v1_leaf = v1_parent / "pod1"
+    v1_leaf.mkdir(parents=True)
+    (v1_parent / "memory.limit_in_bytes").write_text(f"{16 * 2**30}\n")
+    (v1_parent / "memory.usage_in_bytes").write_text(f"{15 * 2**30}\n")
+    (v1_parent / "memory.stat").write_text(f"total_inactive_file {11 * 2**30}\ntotal_shmem {1 * 2**30}\n")
+    (v1_leaf / "memory.limit_in_bytes").write_text(f"{32 * 2**30}\n")
+    (v1_leaf / "memory.usage_in_bytes").write_text(f"{15 * 2**30}\n")
+    (v1_leaf / "memory.stat").write_text(f"total_inactive_file {11 * 2**30}\ntotal_shmem {1 * 2**30}\n")
+    proc_cg_v1 = tmp_path / "self_cgroup_v1"
+    proc_cg_v1.write_text("5:memory:/kubepods/pod1\n")
+    assert _linux_memory_gb(meminfo, None, proc_cg_v1, tmp_path / "no_v2", v1_root) == pytest.approx((16.0, 11.0))
+
+    tot, avail = host_memory_gb()
+    if tot is not None:
+        assert tot > 0 and avail is not None and 0 <= avail <= tot
+
+
+def test_store_pin_memory_and_host_ram_oom_shrink(tmp_path, monkeypatch):
+    """StreamPredictor._store uses pin_memory=False on <= 24 GB RAM hosts,
+    pin_memory=True only on > 24 GB CUDA hosts with ample available RAM, and
+    triggers predict()'s OOM shrink retry cleanly when avail_gb is too small."""
+    import slap2_f0.stream as sm
+
+    model, wcfg = _model("box")
+    pinned_calls = []
+    orig_empty = torch.empty
+
+    def fake_empty(shape, *args, **kwargs):
+        if shape != ():
+            pinned_calls.append(bool(kwargs.get("pin_memory", False)))
+        kw = dict(kwargs)
+        kw["pin_memory"] = False  # allow running on CPU-only torch builds
+        return orig_empty(shape, *args, **kw)
+
+    monkeypatch.setattr(torch, "empty", fake_empty)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *a, **k: (64 * 1024, 15 * 2**30))  # force CPU spill
+    sp_cuda = StreamPredictor(model, wcfg, torch.device("cuda"), torch.float16)
+
+    # 16 GB host RAM: spilled CPU store must use pageable memory (pin_memory=False)
+    monkeypatch.setattr(sm, "host_memory_gb", lambda: (16.0, 12.0))
+    t16 = sp_cuda._store((128, 64), torch.float32, 0.25)
+    assert t16.device.type == "cpu" and pinned_calls[-1] is False
+
+    # 64 GB host RAM with ample free memory: pin_memory=True
+    monkeypatch.setattr(sm, "host_memory_gb", lambda: (64.0, 48.0))
+    sp_cuda._store((128, 64), torch.float32, 0.25)
+    assert pinned_calls[-1] is True
+
+    # Store > 65% of available host RAM raises _HostStoreBudgetExceeded, and cumulative stores count together
+    monkeypatch.setattr(sm, "host_memory_gb", lambda: (16.0, 0.00001))
+    with pytest.raises(sm._HostStoreBudgetExceeded, match="exceed safe available host RAM"):
+        sp_cuda._store((128, 64), torch.float32, 0.25)
+
+    # Three stores each at 40% of budget: first two succeed (80%), third exceeds 100% and raises!
+    sp_cuda._rect_ram_tot = 16.0
+    sp_cuda._rect_host_budget = 100_000
+    sp_cuda._rect_host_used = 0
+    sp_cuda._store((10_000,), torch.float32, 0.25)  # 40_000 B (40%)
+    sp_cuda._store((10_000,), torch.float32, 0.25)  # 80_000 B (80%)
+    with pytest.raises(sm._HostStoreBudgetExceeded):
+        sp_cuda._store((10_000,), torch.float32, 0.25)  # 120_000 B (> 100%)
+    sp_cuda._rect_ram_tot = sp_cuda._rect_host_budget = None
+    sp_cuda._rect_host_used = 0
+
+    # End-to-end: when a multi-tile rectangle's cumulative host stores exceed budget, predict() splits
+    # rect.tiles into smaller rectangles (reducing N) and produces identical predictions!
+    monkeypatch.setattr(torch, "empty", orig_empty)
+    fn = tmp_path / "s" / "Path1" / "trial_000.h5"
+    fn.parent.mkdir(parents=True)
+    _trial(fn, 7, T=150, R=40, C=58)  # valid[2:20, 1:15] spans multiple 8x8 tiles in one connected Rect
+    st = load_stats([fn])[str(fn)]
+    cpu = torch.device("cpu")
+    with TrialFile(fn) as tr:
+        rows, cols = valid_index(tr)
+        w_multi = WindowConfig(out_frames=wcfg.out_frames, out_px=8, t_reach=wcfg.t_reach, s_reach=wcfg.s_reach)
+        monkeypatch.setattr(sm, "host_memory_gb", lambda: (16.0, 12.0))
+        ref, _ = StreamPredictor(model, w_multi, cpu, None, chunk=64, layout="cl").predict(tr, st, rows, cols)
+
+        # Compute exact single-store peak on the unsplit first rect (~240 px * 150 * 4 B * 3 wst + pf + hf)
+        # so cumulative stores exceed budget on the multi-tile rect while fitting after splitting tiles!
+        sp = StreamPredictor(model, w_multi, cpu, None, chunk=64, layout="cl")
+        monkeypatch.setattr(sm, "host_memory_gb", lambda: (16.0, 0.0008))
+        mu, _ = sp.predict(tr, st, rows, cols)
+        assert sp.timings["host_splits"] >= 1
+        np.testing.assert_allclose(mu, ref, rtol=2e-5, atol=2e-5)
+
+        # Persistent exhaustion below even a single tile raises MemoryError cleanly
+        monkeypatch.setattr(sm, "host_memory_gb", lambda: (16.0, 0.000001))
+        with pytest.raises(MemoryError, match="exceed safe available host RAM"):
+            StreamPredictor(model, w_multi, cpu, None, chunk=32, layout="cl").predict(tr, st, rows, cols)
+
+        # Real planner output on a wide 96x512 grid (out_px=48, s_reach=27, max_px=24_576):
+        # splits within row bands so every emitted Rect satisfies rect.area <= 24_576 and even parity!
+        wide_want = np.ones((96, 512), dtype=bool)
+        planned_15g = sm.plan_rects(wide_want, 48, 27, 24_576)
+        assert planned_15g and all(r.area <= 24_576 for r in planned_15g)
+        assert all((r.r1 - r.r0) % 2 == 0 and (r.c1 - r.c0) % 2 == 0 for r in planned_15g)
+        all_tiles = [t for r in planned_15g for t in r.tiles]
+        expected_tiles = [(r0, c0) for r0, cs in tile_origins(wide_want, 48) for c0 in cs]
+        assert sorted(all_tiles) == sorted(expected_tiles) and len(all_tiles) == len(set(all_tiles))
+
+        # Automatic max_px is capped to 24_576 on <= 17 GiB GPUs (e.g. T4), uncapped on larger GPUs,
+        # tested through the real unmocked plan_rects!
+        seen_rects = []
+        monkeypatch.setattr(torch.Tensor, "to", lambda self, *a, **k: self)
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *a, **k: (14 * 2**30, 15 * 2**30))
+
+        class _Stop(Exception):
+            pass
+
+        orig_plan = sm.plan_rects
+
+        def spy_plan(want, op, sR, max_px=0):
+            rects_out = orig_plan(want, op, sR, max_px)
+            seen_rects.append((max_px, rects_out))
+            raise _Stop
+
+        monkeypatch.setattr(sm, "plan_rects", spy_plan)
+        for total_gib in (15, 24):
+            monkeypatch.setattr(
+                torch.cuda, "get_device_properties",
+                lambda _d, g=total_gib: type("P", (), {"total_memory": g * 2**30})(),
+            )
+            with pytest.raises(_Stop):
+                StreamPredictor(model, wcfg, torch.device("cuda"), torch.float16, chunk=256, layout="cl").predict(
+                    tr, st, rows, cols
+                )
+        assert seen_rects[0][0] == 24_576 and all(r.area <= 24_576 for r in seen_rects[0][1])
+        assert seen_rects[1][0] > 24_576
