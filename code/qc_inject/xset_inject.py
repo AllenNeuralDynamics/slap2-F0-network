@@ -122,8 +122,10 @@ def near_design(cfg, p, mean_image, valid, own, placement):
 
 def near_columns(x, own, placed, cfg):
     """sources.csv's near columns of a source at x: its distance band from the nearest own source (-1 outside
-    near_own_px) and whether inject_session moved it from where near_design placed it (a source without data at its
-    peak pixel is placed anew, then exclude_px from the own sources)."""
+    near_own_px) and whether inject_session moved it from where near_design placed it. Given positions are
+    calibrated strictly (GIAnT-Python d4f8498): a source without data at its peak pixel aborts the build instead of
+    being placed anew, since a new place (exclude_px from the own sources) would leave its band. So moved is False
+    in every completed build; it stays as a check that the given positions were kept."""
     lo, hi = cfg["near_own_px"]
     d = float(cKDTree(own).query(x)[0])
     band = min(int((d - lo) / (hi - lo) * cfg["near_bands"]), cfg["near_bands"] - 1) if lo <= d <= hi else -1
@@ -278,6 +280,7 @@ def main():
         per_class = [int(np.sum(ev["size_class"] == k)) for k in range(len(settings.size_classes))]
         design[str(p)] = dict(positions_rc=pos.tolist(), trial_shift_rc=np.asarray(q["trial_shift_rc"]).tolist(),
                               rate_scale=(scales[p][: len(pos)].tolist() if scales is not None else None),
+                              n_events=[r["n_events"] for r in rows if r["path"] == p],
                               n_candidates=int(q["n_candidates"]), n_own_sources=int(len(exclude[p])),
                               own_sources=ex_info[p], raw_per_photon=g,
                               **({"near_band": bands[p].tolist(), "near_candidates": n_near[p]} if near else {}))
