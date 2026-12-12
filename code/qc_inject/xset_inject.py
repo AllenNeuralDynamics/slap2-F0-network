@@ -42,6 +42,13 @@ from giant_python.simulation import injection as inj
 
 SETS = Path(os.environ["QC_SETS"])
 N_SRC = 40
+"""Sources per path, unless a recipe gives ``n_sources``."""
+
+
+def n_sources(cfg):
+    """The recipe's sources per path (``n_sources``, default N_SRC)."""
+    return int(cfg.get("n_sources", N_SRC))
+
 CFG = {  # seed and zero-based injected channel
     "inj5": dict(seed=780125, channel=0, what="780125 trials 2-6 (files TRIAL000002-06; the inj5 set, made again with a Python plan)"),
     "inj5b": dict(seed=780126, channel=0, what="780125 trials 20-24 (files TRIAL000020-24)"),
@@ -59,6 +66,14 @@ CFG = {  # seed and zero-based injected channel
                      what="885233, its first 40 trials; 8 sources per path at each of five event rates "
                           "(1, 0.3, 0.1, 0.03 and 0.01 times the 1 Hz draw), each 3-6 px from its nearest own "
                           "source (two per rate and distance band 3-3.75, 3.75-4.5, 4.5-5.25, 5.25-6 px)"),
+    # shoulders (GIAnT-Python#129's likelihood test): every source 2-3 px from its nearest own source, which is in the
+    # more active half of the own sources, so that its cluster of events sits on the flank of a brighter neighbour
+    "i885_40s": dict(seed=885242, channel=0, rate_scales=(1.0, 0.3, 0.1, 0.03, 0.01), near_own_px=(2.0, 3.0),
+                     near_bands=2, near_active_share=0.5, min_separation_px=8.0, n_sources=20,
+                     what="885233, its first 40 trials; 4 sources per path at each of five event rates "
+                          "(1, 0.3, 0.1, 0.03 and 0.01 times the 1 Hz draw), each 2-3 px from its nearest own "
+                          "source, which is in the more active half of the own sources (two per rate and distance "
+                          "band 2-2.5, 2.5-3 px; one per own source): shoulders beside brighter sources"),
 }
 
 
@@ -69,7 +84,7 @@ def rate_scales(cfg):
         return None
     out = {}
     for p in (1, 2):
-        s = np.resize(np.asarray(cfg["rate_scales"], float), N_SRC)
+        s = np.resize(np.asarray(cfg["rate_scales"], float), n_sources(cfg))
         np.random.default_rng([cfg["seed"], p]).shuffle(s)
         out[p] = s
     return out
@@ -83,37 +98,46 @@ def candidates(mean_image, valid, placement):
     return np.argwhere(cand).astype(float)
 
 
-def near_design(cfg, p, mean_image, valid, own, placement):
+def near_design(cfg, p, mean_image, valid, own, placement, own_activity=None):
     """Positions of a near recipe (``near_own_px``) and their rate shares, for path p: every (share, distance band)
-    pair for N_SRC / (shares x bands) sources, placed in a seeded order, each on a candidate pixel whose nearest own
+    pair for n_sources(cfg) / (shares x bands) sources, placed in a seeded order, each on a candidate pixel whose nearest own
     source lies in its band ([lo, hi] cut into ``near_bands`` equal bands), ``min_separation_px`` from the sources
-    placed before, with a nearest own source of its own (no two injected sources beside the same one).
+    placed before, with a nearest own source of its own (at most ``near_per_own`` injected sources beside the same
+    one, default 1). With
+    ``near_active_share`` s, that nearest own source must be in the most active share s of the own sources
+    (``own_activity``: each own source's combined activity image value).
 
-    Returns positions ``(N_SRC, 2)`` (row, col) in the path frame, shares ``(N_SRC,)``, bands ``(N_SRC,)`` and the
+    Returns positions ``(n, 2)`` (row, col) in the path frame, shares ``(n,)``, bands ``(n,)`` and the
     number of candidate pixels in [lo, hi]."""
     lo, hi = cfg["near_own_px"]
     k, levels = int(cfg["near_bands"]), np.asarray(cfg["rate_scales"], float)
-    reps = N_SRC // (len(levels) * k)
-    if reps * len(levels) * k != N_SRC:
-        raise ValueError(f"{N_SRC} sources do not split into {len(levels)} shares x {k} bands")
+    n_src = n_sources(cfg)
+    reps = n_src // (len(levels) * k)
+    if reps * len(levels) * k != n_src:
+        raise ValueError(f"{n_src} sources do not split into {len(levels)} shares x {k} bands")
     rc = candidates(mean_image, valid, placement)
     d_own, nearest = cKDTree(np.asarray(own, float)).query(rc)
     inside = (d_own >= lo) & (d_own <= hi)
+    if cfg.get("near_active_share"):
+        act = np.asarray(own_activity, float)
+        cut = np.nanquantile(act, 1.0 - float(cfg["near_active_share"]))
+        inside &= np.nan_to_num(act, nan=-np.inf)[nearest] >= cut
     rc, d_own, nearest = rc[inside], d_own[inside], nearest[inside]
     band = np.minimum(((d_own - lo) / (hi - lo) * k).astype(int), k - 1)
     rng = np.random.default_rng([cfg["seed"], p])
     pairs = [(s, b) for s in levels for b in range(k)] * reps
     pairs = [pairs[i] for i in rng.permutation(len(pairs))]
-    pos, shares, bands, used = [], [], [], set()
+    pos, shares, bands, used = [], [], [], {}
     sep = float(cfg.get("min_separation_px", placement.min_separation_px))
+    per_own = int(cfg.get("near_per_own", 1))
     for s, b in pairs:
         for i in rng.permutation(np.flatnonzero(band == b)):
-            if int(nearest[i]) in used or (pos and np.min(np.hypot(*(np.array(pos) - rc[i]).T)) < sep):
+            if used.get(int(nearest[i]), 0) >= per_own or (pos and np.min(np.hypot(*(np.array(pos) - rc[i]).T)) < sep):
                 continue
             pos.append(rc[i])
             shares.append(s)
             bands.append(b)
-            used.add(int(nearest[i]))
+            used[int(nearest[i])] = used.get(int(nearest[i]), 0) + 1
             break
         else:
             raise ValueError(f"path {p}: no free candidate for share {s:g} in band {b} after {len(pos)} sources")
@@ -203,8 +227,13 @@ def own_sources(orig, p, trials, aligns, settings, placement):
     pos = est.mean(0)
     spread = (float(np.max(np.hypot(*(est - pos[None]).transpose(2, 0, 1))))
               if len(est) > 1 and est.shape[1] else 0.0)
+    act_im = np.asarray(plan.act_im, float)
+    rr = np.clip(np.floor(cr + 0.5).astype(int), 0, act_im.shape[0] - 1)
+    cc_ = np.clip(np.floor(cc + 0.5).astype(int), 0, act_im.shape[1] - 1)
+    activity = act_im[rr, cc_]
     return pos, ts, dict(n_plan_sources=int(plan.n_sources), aligned_trials=int(len(est)), spread_max_px=spread,
-                         plan_shifts=np.asarray(plan.shifts).tolist())
+                         plan_shifts=np.asarray(plan.shifts).tolist(),
+                         activity=[None if not np.isfinite(a) else round(float(a), 4) for a in activity])
 
 
 def main():
@@ -230,8 +259,9 @@ def main():
         if near:  # placed here, in the frame inject_session uses (plan_path's mean image, trial shifts)
             pp = inj.plan_path(aligns, 0, settings, placement, np.random.default_rng(0), positions=np.zeros((0, 2)))
             scales = scales or {}
+            act = np.array([np.nan if a is None else a for a in ex_info[p]["activity"]], float)
             positions[p], scales[p], bands[p], n_near[p] = near_design(cfg, p, pp.mean_image, pp.valid, exclude[p],
-                                                                      placement)
+                                                                      placement, act)
             print(f"path {p}: {len(positions[p])} sources {near[0]:g}-{near[1]:g} px from {len(exclude[p])} own "
                   f"sources ({n_near[p]} candidate pixels); {ex_info[p]}", flush=True)
         else:
@@ -239,7 +269,7 @@ def main():
     if scales is not None:
         thin_events(scales, cfg["seed"] + 1)
     t0 = time.time()
-    summary = inj.inject_session(orig / "trial_table.h5", out, trials=trials, paths=(1, 2), n_sources=N_SRC,
+    summary = inj.inject_session(orig / "trial_table.h5", out, trials=trials, paths=(1, 2), n_sources=n_sources(cfg),
                                  settings=settings, placement=placement, exclude=exclude, data_dir=data_dir,
                                  moco_dir=moco, positions=positions or None)
     summary["wall_s"] = time.time() - t0
@@ -289,10 +319,10 @@ def main():
                     f"{np.median(bright / g):.3f} ({(bright / g).min():.3f}-{(bright / g).max():.3f}) | "
                     f"{np.median([r['brightness_percentile'] for r in rows if r['path'] == p]):.0f} | "
                     f"{np.median(q['frame_peak']):.2f} | {g:.1f} |")
-    meta = dict(name=name, what=cfg["what"], seed=cfg["seed"], trials=trials, n_sources=N_SRC,
+    meta = dict(name=name, what=cfg["what"], seed=cfg["seed"], trials=trials, n_sources=n_sources(cfg),
                 exclude_px=None if near else 8.0, rate_scales=cfg.get("rate_scales"),
                 near_own_px=list(near) if near else None, near_bands=cfg.get("near_bands"),
-                min_separation_px=cfg.get("min_separation_px"),
+                min_separation_px=cfg.get("min_separation_px"), near_active_share=cfg.get("near_active_share"),
                 near_placement=("near_design: every (rate share, band) pair for the same number of sources, placed "
                                 "in a seeded order (default_rng([seed, path])) on candidate pixels whose nearest own "
                                 "source is in the band, min_separation_px apart, one injected source per own source"
