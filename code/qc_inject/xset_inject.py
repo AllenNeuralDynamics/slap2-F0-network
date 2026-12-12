@@ -102,8 +102,7 @@ def near_design(cfg, p, mean_image, valid, own, placement, own_activity=None):
     """Positions of a near recipe (``near_own_px``) and their rate shares, for path p: every (share, distance band)
     pair for n_sources(cfg) / (shares x bands) sources, placed in a seeded order, each on a candidate pixel whose nearest own
     source lies in its band ([lo, hi] cut into ``near_bands`` equal bands), ``min_separation_px`` from the sources
-    placed before, with a nearest own source of its own (at most ``near_per_own`` injected sources beside the same
-    one, default 1). With
+    placed before, with a nearest own source of its own (no two injected sources beside the same one). With
     ``near_active_share`` s, that nearest own source must be in the most active share s of the own sources
     (``own_activity``: each own source's combined activity image value).
 
@@ -127,17 +126,16 @@ def near_design(cfg, p, mean_image, valid, own, placement, own_activity=None):
     rng = np.random.default_rng([cfg["seed"], p])
     pairs = [(s, b) for s in levels for b in range(k)] * reps
     pairs = [pairs[i] for i in rng.permutation(len(pairs))]
-    pos, shares, bands, used = [], [], [], {}
+    pos, shares, bands, used = [], [], [], set()
     sep = float(cfg.get("min_separation_px", placement.min_separation_px))
-    per_own = int(cfg.get("near_per_own", 1))
     for s, b in pairs:
         for i in rng.permutation(np.flatnonzero(band == b)):
-            if used.get(int(nearest[i]), 0) >= per_own or (pos and np.min(np.hypot(*(np.array(pos) - rc[i]).T)) < sep):
+            if int(nearest[i]) in used or (pos and np.min(np.hypot(*(np.array(pos) - rc[i]).T)) < sep):
                 continue
             pos.append(rc[i])
             shares.append(s)
             bands.append(b)
-            used[int(nearest[i])] = used.get(int(nearest[i]), 0) + 1
+            used.add(int(nearest[i]))
             break
         else:
             raise ValueError(f"path {p}: no free candidate for share {s:g} in band {b} after {len(pos)} sources")
