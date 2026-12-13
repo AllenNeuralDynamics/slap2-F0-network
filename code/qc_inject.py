@@ -88,6 +88,7 @@ ORIGINALS = {
     # 40 trials (the seeding's session-length checks): the SILo plan with 8 localization workers, not 4
     "i885_40_orig": dict(session=R885, first=40, channel=1, plan=True, workers=8),
     "i885_40n_orig": dict(session=R885, first=40, channel=1, plan=True, workers=8),  # the same trials, for i885_40n
+    "i885_40s_orig": dict(session=R885, first=40, channel=1, plan=True, workers=8),  # the same trials, for i885_40s
     "wisc_orig": dict(session=WISC, first=5, channel=2, plan=True, raw="raw_dat", refs="ref_stacks"),
 }
 """The originals the sets are injected into. The local sets used: 847983's five trials (all it holds locally);
@@ -127,6 +128,8 @@ RECIPES = {
     "i885_40": dict(original="i885_40_orig", xset=True),
     # the same, each source 3-6 px from its nearest own source (the seeding's false seeds and recall in dense regions)
     "i885_40n": dict(original="i885_40n_orig", xset=True),
+    # the same, each source 2-3 px from a more active own source (shoulders beside brighter sources)
+    "i885_40s": dict(original="i885_40s_orig", xset=True),
     "wisc": dict(original="wisc_orig", xset=True),  # injected into channel 2 (xset_inject.py's CFG)
 }
 """The sets. ``steps``: vendored scripts and their arguments ({out}: the set's folder, {design}: its design folder);
