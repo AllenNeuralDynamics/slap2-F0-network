@@ -723,3 +723,27 @@ def test_xset_near_design_places_shoulders_beside_active_own_sources(monkeypatch
     # without the activity filter more own sources are eligible
     loose = dict(cfg, near_active_share=None)
     assert mod.near_design(loose, 1, image, valid, own, placement, activity)[3] > n_cand
+
+
+def test_xset_own_sources_keep_full_precision_activities(monkeypatch, tmp_path):
+    """The recorded activities feed near_design's more-active-half filter, so they are not rounded: two own
+    sources 3e-5 apart straddle the median and only the upper one qualifies."""
+    pytest.importorskip("giant_python")
+    import importlib
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    monkeypatch.setenv("QC_SETS", str(tmp_path))
+    monkeypatch.syspath_prepend(str(qi.SCRIPTS))
+    mod = importlib.import_module("xset_inject")
+    act_im = np.zeros((10, 10))
+    rows, cols = np.array([2, 4, 6, 8]), np.array([2, 4, 6, 8])
+    act_im[rows, cols] = [10.0, 40.00001, 40.00004, 70.0]
+    plan = SimpleNamespace(source_rows=rows, source_cols=cols, act_im=act_im, n_sources=4, shifts=np.zeros((1, 2)),
+                           warp=SimpleNamespace(aligned=[True], coords=lambda k, r, c: (r, c)))
+    monkeypatch.setattr(mod, "read_plan", lambda path: plan)
+    monkeypatch.setattr(mod.inj, "plan_path", lambda *a, **k: SimpleNamespace(trial_shift=np.zeros((1, 2))))
+    _, _, info = mod.own_sources(tmp_path, 1, [1], [None], None, None)
+    act = np.array(info["activity"], float)
+    assert act[1] < np.quantile(act, 0.5) < act[2]

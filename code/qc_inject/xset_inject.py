@@ -231,7 +231,8 @@ def own_sources(orig, p, trials, aligns, settings, placement):
     activity = act_im[rr, cc_]
     return pos, ts, dict(n_plan_sources=int(plan.n_sources), aligned_trials=int(len(est)), spread_max_px=spread,
                          plan_shifts=np.asarray(plan.shifts).tolist(),
-                         activity=[None if not np.isfinite(a) else round(float(a), 4) for a in activity])
+                         # full precision: main() selects the more active own sources from these values
+                         activity=[None if not np.isfinite(a) else float(a) for a in activity])
 
 
 def main():
