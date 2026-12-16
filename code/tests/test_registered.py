@@ -130,3 +130,17 @@ def test_registered_movies_takes_one_movie_per_trial(tmp_path):
     names = [p.name for p in registered_movies(tmp_path)]
     assert names == ["E1T1DMD1_REGISTERED_DOWNSAMPLED-80Hz.h5", "E1T2DMD1_REGISTERED_DOWNSAMPLED-80Hz.tif",
                      "E1T3DMD1_REGISTERED_DOWNSAMPLED-80Hz.h5", "E1T4DMD1_REGISTERED_DOWNSAMPLED-80Hz.tif"]
+
+
+def test_predict_registered_writes_sd_by_default():
+    """--sd is the default (GIAnT-Python's SILo reads /sd for the noise-law penalty); --no-sd turns it off."""
+    import argparse
+
+    from slap2_f0 import registered
+
+    p = argparse.ArgumentParser()
+    registered.add_arguments(p)
+    base = ["MOCO", "--ckpt", "s8_ft", "--out", "OUT"]
+    assert p.parse_args(base).sd is True
+    assert p.parse_args(base + ["--sd"]).sd is True
+    assert p.parse_args(base + ["--no-sd"]).sd is False
