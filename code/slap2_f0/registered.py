@@ -12,7 +12,7 @@ and writes DIR/<stem>_BASELINE-80Hz.h5:
     baseline   (frame, A, B) float16, counts; MATLAB's h5read gives B x A x
                frame, the orientation of SiLo's movie. NaN outside the valid
                pixels.
-    sd         the same for the network's noise SD (with --sd)
+    sd         the same for the network's noise SD (unless --no-sd)
     attrs      checkpoint, step, gain, scale, n_discarded, seconds, ...
 
 The network sees the trial in the orientation of the training exports
@@ -536,7 +536,9 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("--discard_initial_s", type=float, default=0.0)
     p.add_argument("--out_frames", type=int, default=0)
     p.add_argument("--precision", default="auto", choices=["auto", "fp16", "bf16", "amp", "fp32"])
-    p.add_argument("--sd", action="store_true")
+    p.add_argument("--sd", action=argparse.BooleanOptionalAction, default=True,
+                   help="also write the network's noise SD (/sd; the default, which GIAnT-Python's SILo reads for "
+                        "the network's noise-law penalty); --no-sd writes the baseline alone")
     p.add_argument("--overwrite", action="store_true")
     p.add_argument("--device", default="auto")
     p.add_argument("--report", default="", help="append one JSON line per movie to this file: times per step "
