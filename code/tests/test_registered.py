@@ -8,15 +8,26 @@ import torch
 
 from slap2_f0.io import TrialFile
 from slap2_f0.predict import predict_trial, valid_index
-from slap2_f0.registered import (ArrayTrial, _close, _dilate, _medfilt1_zeropad, discard_frames, load_registered,
+from slap2_f0.registered import (ArrayTrial, _close, _dilate, _medfilt1_truncate, discard_frames, load_registered,
                                  movie_stats, registered_movies)
 from test_predict import _model
 
 
 def test_medfilt1_matches_matlab_convention():
     x = np.arange(1.0, 9.0)
-    # MATLAB R2024b: medfilt1(1:8, 4) (zero padding; even window x(k-2:k+1))
-    assert np.allclose(_medfilt1_zeropad(x, 4), [0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 6.5])
+    # MATLAB R2024b: medfilt1(1:8, 4, 'truncate') (even window x(k-2:k+1), cut at the ends)
+    assert np.allclose(_medfilt1_truncate(x, 4), [1.5, 2, 2.5, 3.5, 4.5, 5.5, 6.5, 7])
+    # medfilt1(1:8, 3, 'truncate') and medfilt1([5 1 9 2 7], 4, 'truncate')
+    assert np.allclose(_medfilt1_truncate(x, 3), [1.5, 2, 3, 4, 5, 6, 7, 7.5])
+    assert np.allclose(_medfilt1_truncate(np.array([5.0, 1, 9, 2, 7]), 4), [3, 5, 3.5, 4.5, 7])
+
+
+def test_discard_frames_keeps_trial_edges():
+    """A positive recNegErr without motion: the zero-padded median fell toward
+    zero near the ends and discarded the frames there."""
+    rne = 0.05 + 0.002 * np.random.default_rng(2).standard_normal(1400)
+    d = discard_frames(rne, 80.0)
+    assert not d[:160].any() and not d[-160:].any() and d.mean() < 0.01
 
 
 def test_close_matches_matlab_imclose():
