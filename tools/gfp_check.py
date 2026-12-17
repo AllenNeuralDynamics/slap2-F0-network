@@ -92,8 +92,11 @@ def _inputs(folder, trial):
     """Identities (name:size:mtime_ns) of a trial's alignment files, movies and focus sidecars, every path's: the
     focal-shift discards of one path pool the others', so a change to any of them makes the cached frames stale."""
     out = []
-    for pat in ("_ALIGNMENTDATA.h5", "_REGISTERED_DOWNSAMPLED-80Hz.h5", "_FOCUS-80Hz.h5"):
-        for f in sorted((Path(folder) / "motion_correction").glob(f"{trial}DMD*{pat}")):
+    moco = Path(folder) / "motion_correction"
+    for pat in ("_ALIGNMENTDATA.h5", "_REGISTERED_DOWNSAMPLED-*", "_FOCUS-*.h5"):  # movies: any rate, TIFF or HDF5
+        for f in sorted(moco.glob(f"{trial}DMD*{pat}")):
+            if pat.startswith("_REGISTERED") and f.suffix not in (".tif", ".h5"):
+                continue
             st = f.stat()
             out.append(f"{f.name}:{st.st_size}:{st.st_mtime_ns}")
     return out
