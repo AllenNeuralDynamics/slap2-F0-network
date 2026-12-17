@@ -88,10 +88,25 @@ def baseline_at(root, trial, ds, dmd, idx=None):
     return out
 
 
+def _inputs(folder, trial):
+    """Identities (name:size:mtime_ns) of a trial's alignment files, movies and focus sidecars, every path's: the
+    focal-shift discards of one path pool the others', so a change to any of them makes the cached frames stale."""
+    out = []
+    for pat in ("_ALIGNMENTDATA.h5", "_REGISTERED_DOWNSAMPLED-80Hz.h5", "_FOCUS-80Hz.h5"):
+        for f in sorted((Path(folder) / "motion_correction").glob(f"{trial}DMD*{pat}")):
+            st = f.stat()
+            out.append(f"{f.name}:{st.st_size}:{st.st_mtime_ns}")
+    return out
+
+
 def cache_source(a):
-    """What a cache file's movies come from; tools/gfp_mse.py builds the same string."""
+    """What a cache file's movies and kept frames come from; tools/gfp_mse.py builds the same string."""
+    rule = getattr(a, "motion_discards", "focus")
     return json.dumps({"trial": a.trial, "copy": str((a.inj / a.copy).resolve()), "orig": str((a.inj / a.orig).resolve()),
-                       "motion_discards": getattr(a, "motion_discards", "focus")}, sort_keys=True)
+                       "motion_discards": rule,
+                       "inputs": ([] if rule == "recnegerr" else
+                                  _inputs(a.inj / a.copy, a.trial) + _inputs(a.inj / a.orig, a.trial))},
+                      sort_keys=True)
 
 
 def load_dmd(a, dmd, roots):
