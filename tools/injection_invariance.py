@@ -62,7 +62,7 @@ from pathlib import Path
 import h5py
 import numpy as np
 
-from slap2_f0.registered import discard_frames
+from slap2_f0.registered import motion_discards
 
 EDGE_S, SMOOTH = 2.0, 8
 CONTROL_GAP = 2.0
@@ -175,14 +175,15 @@ def pages_at(path: Path, name: str, idx: np.ndarray, n_ch: int = 1, chunk: int =
     return out
 
 
-def movie_at(folder: Path, stem: str, idx: np.ndarray, cache: Path | None = None):
-    """The registered movie's first channel at flat page indices, the frames discarded for motion, and the
-    frame rate; cached by movie and pixel set."""
+def movie_at(folder: Path, stem: str, idx: np.ndarray, cache: Path | None = None, rule: str = "focus"):
+    """The registered movie's first channel at flat page indices, the frames discarded for motion (SILo's, by
+    ``rule``: registered.motion_discards), and the frame rate; the movie cached by movie and pixel set."""
     moco = Path(folder) / "motion_correction"
     with h5py.File(moco / f"{stem}_ALIGNMENTDATA.h5", "r") as f:
         n_ch = int(np.asarray(f["numChannels"]).ravel()[0])
         hz = float(np.asarray(f["alignHz"]).ravel()[0])
-        disc = discard_frames(np.asarray(f["recNegErr"]).ravel(), hz)
+        rne = np.asarray(f["recNegErr"]).ravel()
+    disc, _ = motion_discards(moco, stem, rne.size, hz, rne, rule=rule)
     movie = moco / f"{stem}_REGISTERED_DOWNSAMPLED-80Hz.h5"
     cf = None
     if cache is not None:
@@ -350,7 +351,7 @@ def pool(parts: list) -> dict:
 
 
 def run(models: list, inj: Path, copy: str, orig: str, trials=None, epoch: str = "E1", sigma: float | None = None,
-        truth: bool = False, cache: Path | None = None, dmds=(1, 2), log=print) -> dict:
+        truth: bool = False, cache: Path | None = None, dmds=(1, 2), log=print, rule: str = "focus") -> dict:
     """The scores of every model (name, baseline root): pooled, and per path and trial."""
     res = {name: {"parts": {}, "src": [], "ctl": []} for name, _ in models}
     shifts, placed = {}, {}
@@ -376,8 +377,8 @@ def run(models: list, inj: Path, copy: str, orig: str, trials=None, epoch: str =
             shifts[stem] = [float(v) for v in cs]
             so, sc = grid_shape(files[models[0][0], orig]), grid_shape(files[models[0][0], copy])
             ws = window_sets(pos_o, pos_c, s, so[1:], sc[1:], clearance(tr["radius"], s))
-            mo, do, hz = movie_at(inj / orig, stem, ws["orig"]["idx"], cache)
-            mc, dc, _ = movie_at(inj / copy, stem, ws["copy"]["idx"], cache)
+            mo, do, hz = movie_at(inj / orig, stem, ws["orig"]["idx"], cache, rule)
+            mc, dc, _ = movie_at(inj / copy, stem, ws["copy"]["idx"], cache, rule)
             T = min(len(mo), len(mc), so[0], sc[0])
             keep = ~(do[:T] | dc[:T])
             e = int(round(EDGE_S * hz))
@@ -448,10 +449,13 @@ def main():
                    help="the original has no activity: also score both baselines against the original movie")
     p.add_argument("--cache", type=Path, default=None, help="folder for the movies at the windows' pixels")
     p.add_argument("--out", type=Path, default=None, help="write the scores to this JSON file")
+    p.add_argument("--motion_discards", default="focus", choices=["focus", "recnegerr"],
+                   help="frames left out as SILo discards them: focus (the loss of in-focus structure, SILo's "
+                        "default since December 2026) or recnegerr (recNegErr's rule)")
     a = p.parse_args()
     models = [tuple(m.split("=", 1)) for m in a.models]
     trials = [int(t) for t in a.trials.split(",") if t] or None
-    out = run(models, a.inj, a.copy, a.orig, trials, a.epoch, a.sigma or None, a.truth, a.cache)
+    out = run(models, a.inj, a.copy, a.orig, trials, a.epoch, a.sigma or None, a.truth, a.cache, rule=a.motion_discards)
     report(out)
     if a.out is not None:
         a.out.parent.mkdir(parents=True, exist_ok=True)

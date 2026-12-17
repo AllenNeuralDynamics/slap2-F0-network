@@ -57,8 +57,8 @@ def test_fast_read_and_valid_stats_are_identical(tmp_path):
     path = _write_registered(tmp_path, "E1T1DMD1", act, np.full((T, R, C), 100, np.float32), "h5")
     adata = tmp_path / "E1T1DMD1_ALIGNMENTDATA.h5"
     _alignment(adata, T, R, C)
-    a = load_registered(path, adata)
-    b = load_registered(path, adata, fast_read=True)
+    a = load_registered(path, adata, rule="recnegerr")  # the alignment's motion event discards frames
+    b = load_registered(path, adata, fast_read=True, rule="recnegerr")
     for x, y in zip(a, b):
         assert np.asarray(x).tobytes() == np.asarray(y).tobytes()
     movie, valid, discard, varfac, _ = a
@@ -237,7 +237,7 @@ def test_prepare_unit_float16_frame_varfac_single_copy_and_parity(tmp_path):
         f["motionDSc"] = rng.uniform(-0.5, 0.5, T)[None]
         f["slap2/varFacDS"] = vf_ds
 
-    prep = prepare_unit(movie_path, adata, valid_only=True, fast_read=True, frame_varfac=True)
+    prep = prepare_unit(movie_path, adata, valid_only=True, fast_read=True, frame_varfac=True, rule="recnegerr")
     tr, st = prep["tr"], prep["st"]
     fvf = tr._f["varfac"]
     assert tr.has_frame_varfac is True and tr.frame_varfac_ready is True
@@ -247,7 +247,7 @@ def test_prepare_unit_float16_frame_varfac_single_copy_and_parity(tmp_path):
 
     # Reference ArrayTrial with full float32 unnormalized varFacDS (frame_varfac_ready=False)
     tr_ref = ArrayTrial(tr._f["movie"][0].copy(), tr.valid, tr.discard,
-                        load_registered(movie_path, adata, fast_read=True)[3],
+                        load_registered(movie_path, adata, fast_read=True, rule="recnegerr")[3],
                         valid_only=True, subpixel=tr.subpixel,
                         frame_varfac=vf_ds.transpose(0, 2, 1).copy())
     assert tr_ref.has_frame_varfac is True and tr_ref.frame_varfac_ready is False

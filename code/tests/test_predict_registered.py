@@ -59,6 +59,8 @@ def make_registered(folder: Path, n_trials: int = 2, failed=()) -> Path:
                 f["alignHz"] = np.array([[80.0]])
                 f["recNegErr"] = (-0.5 + 0.001 * rng.standard_normal(T))[None]
                 f["DSframes"] = np.arange(1.0, T + 1)[None]
+                f["motionDSr"] = np.zeros((1, T))
+                f["motionDSc"] = np.zeros((1, T))
                 f["slap2/varFacDS"] = rng.uniform(1, 2, (T, C, R)).astype(np.float32)
     bad = np.zeros((2, n_trials))
     for d, t in failed:
@@ -144,7 +146,8 @@ def test_predict_registered_end_to_end(tmp_path, ckpt):
     assert info["registration"]["stage_asset"]["kind"] == "registration"
     assert info["registration"]["run_info"]["max_duration_s"] == 180.0
     assert info["settings"] == {"activity_channel": 1, "nan_thresh": 0.33, "motion_thresh": 2.0,
-                                "discard_initial_s": 0.0}
+                                "discard_initial_s": 0.0, "motion_discards": "focus", "focus_loss_thresh": 0.1,
+                                "focus_z_thresh": 4.0}
     assert info["checkpoint"]["label"] == "s6_ft" and len(info["checkpoint"]["sha256"]) == 64
     assert info["predicted"] == [[1, 1], [1, 2], [2, 1]]
     for tp in info["trial_paths"]:  # slap2-f0's report, per trial-path
@@ -155,6 +158,10 @@ def test_predict_registered_end_to_end(tmp_path, ckpt):
     assert marker["registration_assets"] == {"giantreg_x_180s": "aid1"}
     with h5py.File(sdir / names[0], "r") as f:
         assert f["baseline"].shape == (T, C, R) and f.attrs["step"] == 1700
+        assert f.attrs["motion_discards"] == "focus" and f.attrs["focus_loss_thresh"] == 0.1
+    # giant silo saved the loss of in-focus structure beside the movies, which slap2-f0 read
+    assert info["trial_paths"][0]["focus_computed"] == []
+    assert len(list((folder / "motion_correction").glob("*_FOCUS-80Hz.h5"))) == 4
 
     # giant silo's record, with digests of the baseline, movie and alignment
     base = sdir / names[0]
@@ -183,6 +190,10 @@ def test_predict_registered_end_to_end(tmp_path, ckpt):
         silo_baseline.check_baseline_record(*args, prep(motion_thresh=1.5))
     with pytest.raises(ValueError, match="was predicted with"):
         silo_baseline.check_baseline_record(*args, prep(activity_channel=2))
+    with pytest.raises(ValueError, match="was predicted with"):  # SILo with MATLAB's discards
+        silo_baseline.check_baseline_record(*args, prep(motion_discards="recnegerr"))
+    with pytest.raises(ValueError, match="was predicted with"):
+        silo_baseline.check_baseline_record(*args, prep(focus_loss_thresh=0.05))
 
     # a second run into the same folder predicts nothing and changes nothing
     before = {p.name: p.stat().st_mtime_ns for p in sdir.glob("*_BASELINE-80Hz.h5")}
@@ -223,6 +234,14 @@ def test_predict_registered_options(tmp_path, ckpt):
     assert [p.name for p in (out / "s2").glob("*.h5")] == ["E1T1DMD2_BASELINE-80Hz.h5"]
     rec = json.loads((out / "s2" / "E1T1DMD2_BASELINE-80Hz.json").read_text())
     assert rec["settings"]["motion_thresh"] == 1.5
+    # MATLAB's discards: the record holds recNegErr's settings alone, as records before the focal-shift rule
+    assert pr.main([str(data), str(out), "--ckpt", str(ckpt), "--sessions", "s1", "--motion_discards", "recnegerr",
+                    *common]) == 0
+    rec = json.loads((out / "s1" / "E1T1DMD1_BASELINE-80Hz.json").read_text())
+    assert rec["settings"] == {"activity_channel": 1, "nan_thresh": 0.33, "motion_thresh": 2.0,
+                               "discard_initial_s": 0.0}
+    with h5py.File(out / "s1" / "E1T1DMD1_BASELINE-80Hz.h5", "r") as f:
+        assert f.attrs["motion_discards"] == "recnegerr"
     assert pr.main([str(data), str(out), "--ckpt", str(ckpt), "--sessions", "s9", *common]) == 1
     assert pr.main([str(data), str(out), "--ckpt", str(tmp_path / "none.pt"), *common]) == 1
     # a trial-path that is not in the session fails that session
@@ -249,7 +268,8 @@ def test_f0_args_take_speed_options_only(tmp_path):
     want = ["--fast", "--prefetch", "2", "--stream_frames=128"]
     assert pr.speed_args("--fast --prefetch 2 --stream_frames=128") == want
     assert pr.speed_args("") == []
-    for bad in ("--channel 2", "--motion_thresh 1.5", "--ckpt other.pt", "--fast=1", "--prefetch"):
+    for bad in ("--channel 2", "--motion_thresh 1.5", "--motion_discards recnegerr", "--ckpt other.pt", "--fast=1",
+                "--prefetch"):
         with pytest.raises(SystemExit):
             pr.speed_args(bad)
     exe = pr.write_wrapper(tmp_path / "bin", tmp_path / "r.jsonl", "--engine stream --async_write")

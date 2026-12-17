@@ -39,7 +39,7 @@ from pathlib import Path
 import h5py
 import numpy as np
 
-from slap2_f0.registered import discard_frames
+from slap2_f0.registered import motion_discards
 
 EDGE_S, SMOOTH = 2.0, 8
 
@@ -58,13 +58,15 @@ def jmean(x, J):
     return np.where(n > 0, np.where(J, x, 0.0).sum(0, dtype=np.float64) / np.maximum(n, 1), np.nan)
 
 
-def movie_at(inj, trial, ds, dmd, idx):
-    """Channel-1 frames of the registered movie at flat page indices idx: (frames, len(idx)); and the discards."""
+def movie_at(inj, trial, ds, dmd, idx, rule="focus"):
+    """Channel-1 frames of the registered movie at flat page indices idx: (frames, len(idx)); and the discards
+    (SILo's, by ``rule``: registered.motion_discards)."""
     stem = f"{trial}DMD{dmd}"
     with h5py.File(inj / ds / "motion_correction" / f"{stem}_ALIGNMENTDATA.h5", "r") as f:
         n_ch = int(np.asarray(f["numChannels"]).ravel()[0])
         hz = float(np.asarray(f["alignHz"]).ravel()[0])
-        disc = discard_frames(np.asarray(f["recNegErr"]).ravel(), hz)
+        rne = np.asarray(f["recNegErr"]).ravel()
+    disc, _ = motion_discards(inj / ds / "motion_correction", stem, rne.size, hz, rne, rule=rule)
     with h5py.File(inj / ds / "motion_correction" / f"{stem}_REGISTERED_DOWNSAMPLED-80Hz.h5", "r") as f:
         d = f["data"]
         n = d.shape[0] // n_ch
@@ -88,8 +90,8 @@ def baseline_at(root, trial, ds, dmd, idx=None):
 
 def cache_source(a):
     """What a cache file's movies come from; tools/gfp_mse.py builds the same string."""
-    return json.dumps({"trial": a.trial, "copy": str((a.inj / a.copy).resolve()), "orig": str((a.inj / a.orig).resolve())},
-                      sort_keys=True)
+    return json.dumps({"trial": a.trial, "copy": str((a.inj / a.copy).resolve()), "orig": str((a.inj / a.orig).resolve()),
+                       "motion_discards": getattr(a, "motion_discards", "focus")}, sort_keys=True)
 
 
 def load_dmd(a, dmd, roots):
@@ -106,8 +108,8 @@ def load_dmd(a, dmd, roots):
         z = np.load(cf)
         if "source" in z.files and str(z["source"]) == src and np.array_equal(z["idx"], idx):
             return {k: z[k] for k in z.files if k != "source"} | {"shape": shape}
-    mi, di, hz = movie_at(a.inj, a.trial, a.copy, dmd, idx)
-    mo, do, _ = movie_at(a.inj, a.trial, a.orig, dmd, idx)
+    mi, di, hz = movie_at(a.inj, a.trial, a.copy, dmd, idx, a.motion_discards)
+    mo, do, _ = movie_at(a.inj, a.trial, a.orig, dmd, idx, a.motion_discards)
     keep = ~(di | do)
     e = int(round(EDGE_S * hz))
     keep[:e] = False
@@ -160,6 +162,9 @@ def main():
     p.add_argument("--orig", default="847983_orig", help="folder of the original")
     p.add_argument("--max_copy_shift", type=float, default=0.05,
                    help="largest shift (px) of the copy's registration from the original's that is accepted")
+    p.add_argument("--motion_discards", default="focus", choices=["focus", "recnegerr"],
+                   help="frames left out as SILo discards them: focus (the loss of in-focus structure, SILo's "
+                        "default since December 2026) or recnegerr (recNegErr's rule)")
     a = p.parse_args()
     models = [m.split("=", 1) for m in a.models]
     roots = [r for _, r in models]

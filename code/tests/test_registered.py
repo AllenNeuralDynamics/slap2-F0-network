@@ -119,14 +119,14 @@ def test_load_registered_reads_tif_and_h5(tmp_path, fmt):
         f["alignHz"] = np.array([[80.0]])
         f["recNegErr"] = rne[None]
         f["slap2/varFacDS"] = vf
-    movie, valid, discard, varfac, hz = load_registered(path, adata)
+    movie, valid, discard, varfac, hz = load_registered(path, adata, rule="recnegerr")
     assert movie.shape == (T, R, C) and hz == 80.0
     assert discard[200:202].all() and not valid[0, 0] and valid.sum() == R * C - 1
     keep = ~discard
     np.testing.assert_array_equal(movie[keep][:, valid], act[keep][:, valid])
     assert np.isnan(movie[discard]).all()
     np.testing.assert_allclose(varfac, np.nanmean(vf[keep].astype(np.float64), axis=0).T, rtol=1e-6)
-    assert np.allclose(load_registered(path, adata, channel=1)[0][keep][:, valid], 100)
+    assert np.allclose(load_registered(path, adata, channel=1, rule="recnegerr")[0][keep][:, valid], 100)
 
 
 def test_registered_movies_takes_one_movie_per_trial(tmp_path):
