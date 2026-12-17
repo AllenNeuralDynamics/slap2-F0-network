@@ -570,6 +570,8 @@ def run(args: argparse.Namespace) -> None:
                      **discard_attrs(args), "source": movie_path.name, "precision": dtype,
                      "seconds_load": prep["load_s"], "seconds_stats": prep["stats_s"], "seconds_network": t3 - t2}
             computed = sorted(s for s, src in prep["focus_sources"].items() if src == "movie")
+            if prep["focus_sources"]:  # the trial's paths whose loss the discards pooled, and where it came from
+                attrs["focus_paths"] = json.dumps(prep["focus_sources"], sort_keys=True)
             del prep, tr, st, maps
             mu16 = mu.astype(np.float16)
             del mu

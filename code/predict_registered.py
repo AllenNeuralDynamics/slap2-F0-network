@@ -10,8 +10,8 @@ runs, with the same ``slap2-f0 predict-registered`` command line and SILo's
 trial preparation (activity channel, nan_thresh, motion_thresh,
 discard_initial_s, and the motion discards' rule motion_discards with
 focus_loss_thresh and focus_z_thresh: GIAnT-Python's ``SiloParams``
-defaults unless given; the focal-shift rule needs GIAnT-Python#151, dev
-ff4d3dc or later).
+defaults unless given; GIAnT-Python#152 or later, which passes the rule to
+slap2-f0 and records it with the trial's other paths).
 Neither GIAnT-MATLAB nor the raw recording is needed. Outputs::
 
     OUT/<session>/<stem>_BASELINE-80Hz.h5    slap2-f0's baseline file
@@ -234,9 +234,11 @@ def silo_params(args) -> Preparation:
     Raises
     ------
     SystemExit
-        If GIAnT-Python predates the focal-shift discards (GIAnT-Python#151).
+        If GIAnT-Python does not pass the discard rule to slap2-f0 (before
+        GIAnT-Python#152).
     """
     from giant_python.models.params import SiloParams
+    from giant_python.pipeline import silo_baseline
 
     given = {"activity_channel": args.channel, "nan_thresh": args.nan_thresh,
              "motion_thresh": args.motion_thresh, "discard_initial_s": args.discard_initial_s,
@@ -244,10 +246,10 @@ def silo_params(args) -> Preparation:
              "focus_loss_thresh": getattr(args, "focus_loss_thresh", None),
              "focus_z_thresh": getattr(args, "focus_z_thresh", None)}
     fields = SiloParams.__dataclass_fields__
-    if "motion_discards" not in fields:
-        raise SystemExit(f"GIAnT-Python {os.environ.get('GIANT_PYTHON_REF', '')} predates the focal-shift "
-                         "discards (GIAnT-Python#151, dev ff4d3dc): slap2-f0 would discard frames otherwise than "
-                         "its SILo; give a later giant_python_ref")
+    if "motion_discards" not in fields or not hasattr(silo_baseline, "_FOCUS_SETTINGS"):
+        raise SystemExit(f"GIAnT-Python {os.environ.get('GIANT_PYTHON_REF', '')} does not pass the discard rule to "
+                         "slap2-f0 or record it (GIAnT-Python#152): slap2-f0 would discard frames by its own default "
+                         "whatever the SILo run's rule; give a later giant_python_ref")
     return Preparation(**{n: fields[n].default if given[n] is None else given[n] for n in PREPARATION})
 
 

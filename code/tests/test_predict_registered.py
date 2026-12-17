@@ -170,6 +170,10 @@ def test_predict_registered_end_to_end(tmp_path, ckpt):
     assert rec["checkpoint"]["sha256"] == silo_baseline.file_sha256(ckpt)
     assert rec["movie"]["sha256"] == silo_baseline.file_sha256(moco / "E1T1DMD1_REGISTERED_DOWNSAMPLED-80Hz.h5")
     assert rec["baseline"]["sha256"] == silo_baseline.file_sha256(base)
+    # the focal-shift discards pool the trial's other path: the record holds its files too
+    assert [p["stem"] for p in rec["pooled_paths"]] == ["E1T1DMD2"]
+    assert rec["pooled_paths"][0]["movie"]["sha256"] == silo_baseline.file_sha256(
+        moco / "E1T1DMD2_REGISTERED_DOWNSAMPLED-80Hz.h5")
 
     # the SILo stage: both folders copied (data assets carry upload times)
     def copy(src, dest):
@@ -194,6 +198,11 @@ def test_predict_registered_end_to_end(tmp_path, ckpt):
         silo_baseline.check_baseline_record(*args, prep(motion_discards="recnegerr"))
     with pytest.raises(ValueError, match="was predicted with"):
         silo_baseline.check_baseline_record(*args, prep(focus_loss_thresh=0.05))
+    other = reg2 / "motion_correction" / "E1T1DMD2_ALIGNMENTDATA.h5"  # the other path registered again
+    with h5py.File(other, "a") as f:
+        f["recNegErr"][0, 0] += 1.0
+    with pytest.raises(ValueError, match="E1T1DMD2's alignment file changed"):
+        silo_baseline.check_baseline_record(*args, prep())
 
     # a second run into the same folder predicts nothing and changes nothing
     before = {p.name: p.stat().st_mtime_ns for p in sdir.glob("*_BASELINE-80Hz.h5")}

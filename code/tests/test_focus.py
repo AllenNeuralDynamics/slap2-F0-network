@@ -4,6 +4,7 @@ kept, the trial's paths are pooled, saved statistics are read before the
 movie, predict-registered records the rule, and the port gives GIAnT-Python's
 values exactly (when GIAnT-Python is installed)."""
 
+import json
 from dataclasses import asdict
 
 import h5py
@@ -137,10 +138,10 @@ def test_predict_registered_records_the_rule(tmp_path):
     with h5py.File(tmp_path / "a" / "E1T1DMD1_BASELINE-80Hz.h5", "r") as f:
         assert f.attrs["motion_discards"] == "focus" and f.attrs["focus_z_thresh"] == 4.0
         assert f.attrs["n_discarded"] == 3 and "motion_thresh" not in f.attrs
+        assert json.loads(f.attrs["focus_paths"]) == {"E1T1DMD1": "movie", "E1T1DMD2": "movie"}
     with h5py.File(tmp_path / "b" / "E1T1DMD1_BASELINE-80Hz.h5", "r") as f:
         assert f.attrs["motion_discards"] == "recnegerr" and f.attrs["motion_thresh"] == 2.0
-        assert f.attrs["n_discarded"] == 0
-    import json
+        assert f.attrs["n_discarded"] == 0 and "focus_paths" not in f.attrs
 
     entry = json.loads((tmp_path / "a.jsonl").read_text().splitlines()[0])
     assert entry["motion_discards"] == "focus" and entry["focus_computed"] == ["E1T1DMD1", "E1T1DMD2"]
