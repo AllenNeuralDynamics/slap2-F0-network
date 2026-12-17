@@ -257,7 +257,9 @@ aData = loadStructFromH5(fullfile(mocoDr, tt.motion_correction.fn_adata{DMDix, t
 dsLines = double(aData.DSframes(:))';
 
 %discarded frames, exactly as loadAndProcessTrialAsync
-tmp = aData.recNegErr(:) - medfilt1(aData.recNegErr(:), round(4*prm.alignHz));
+% the 4 s median's window is cut at the trial ends ('truncate', as SILo since December 2026);
+% medfilt1's default zero padding pulled it toward zero within 2 s of either end
+tmp = aData.recNegErr(:) - medfilt1(aData.recNegErr(:), round(4*prm.alignHz), 'truncate');
 tmp = -tmp ./ (min(-0.005, prctile(tmp, 5)));
 win = 2*ceil(0.025*prm.alignHz) + 1;
 discard = imclose(imdilate(tmp > prm.motionThresh, ones(win,1)) & (tmp > prm.motionThresh/2), ones(win,1));

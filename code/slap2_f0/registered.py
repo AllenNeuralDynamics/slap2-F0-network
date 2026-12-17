@@ -44,14 +44,24 @@ from .trialmaps import read_maps
 LOW_RAM_GB = 20.0
 
 
-def _medfilt1_zeropad(x: np.ndarray, n: int) -> np.ndarray:
-    """MATLAB medfilt1(x, n) (default zero padding): for even n, the median of
-    x(k - n/2 : k + n/2 - 1)."""
+def _medfilt1_truncate(x: np.ndarray, n: int) -> np.ndarray:
+    """MATLAB medfilt1(x, n, 'truncate'): for even n, the median of
+    x(k - n/2 : k + n/2 - 1), the window cut to the samples that exist near
+    the ends (medfilt1's default zero padding pulled the median toward zero
+    within n/2 samples of either end). A window holding a NaN gives NaN."""
+    x = np.asarray(x, np.float64)
+    size = x.size
     lo = n // 2 if n % 2 == 0 else (n - 1) // 2
     hi = n - 1 - lo
-    xp = np.concatenate([np.zeros(lo), x, np.zeros(hi)])
-    w = np.lib.stride_tricks.sliding_window_view(xp, n)
-    return np.median(w, axis=1)
+    out = np.empty(size)
+    if size >= n:
+        out[lo:size - hi] = np.median(np.lib.stride_tricks.sliding_window_view(x, n), axis=1)
+        edges = np.r_[0:lo, size - hi:size]
+    else:
+        edges = np.arange(size)
+    for k in edges:
+        out[k] = np.median(x[max(0, k - lo):min(size, k + hi + 1)])
+    return out
 
 
 def _dilate(b: np.ndarray, w: int) -> np.ndarray:
@@ -75,9 +85,11 @@ def _close(b: np.ndarray, w: int) -> np.ndarray:
 
 def discard_frames(rec_neg_err: np.ndarray, align_hz: float = 80.0, motion_thresh: float = 2.0,
                    discard_initial_s: float = 0.0) -> np.ndarray:
-    """SiLo's motion-discarded frames (loadAndProcessTrialAsync)."""
+    """SiLo's motion-discarded frames (loadAndProcessTrialAsync, GIAnT-Python
+    extraction.raster.trial.discard_frames), with the 4 s median truncated at
+    the trial ends as in both since December 2026."""
     x = np.asarray(rec_neg_err, np.float64).ravel()
-    tmp = x - _medfilt1_zeropad(x, round(4 * align_hz))
+    tmp = x - _medfilt1_truncate(x, round(4 * align_hz))
     tmp = -tmp / min(-0.005, float(np.percentile(tmp, 5, method="hazen")))  # MATLAB prctile
     w = 2 * int(np.ceil(0.025 * align_hz)) + 1
     d = _dilate(tmp > motion_thresh, w) & (tmp > motion_thresh / 2)
