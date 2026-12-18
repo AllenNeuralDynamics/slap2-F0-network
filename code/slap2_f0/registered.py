@@ -5,15 +5,21 @@ registered movie, ``*_REGISTERED_DOWNSAMPLED-80Hz.tif`` or ``.h5`` (channels
 interleaved by frame), and its ``*_ALIGNMENTDATA.h5`` in GIAnT's
 motion-correction folder, prepares the trial
 the way SiLo's ``loadAndProcessTrialAsync`` and ``localizeSources_vIM`` do
-(motion-discarded frames from recNegErr, pixels imaged in at least 1 -
-nanThresh of the frames), runs the network over it (``predict.predict_trial``)
+(motion-discarded frames, pixels imaged in at least 1 - nanThresh of the
+frames), runs the network over it (``predict.predict_trial``)
 and writes DIR/<stem>_BASELINE-80Hz.h5:
 
     baseline   (frame, A, B) float16, counts; MATLAB's h5read gives B x A x
                frame, the orientation of SiLo's movie. NaN outside the valid
                pixels.
     sd         the same for the network's noise SD (unless --no-sd)
-    attrs      checkpoint, step, gain, scale, n_discarded, seconds, ...
+    attrs      checkpoint, step, gain, scale, n_discarded, motion_discards,
+               focus_loss_thresh, focus_z_thresh, seconds, ...
+
+Frames are discarded as SILo discards them (``--motion_discards``): by the
+loss of in-focus structure, the trial's paths pooled (``focus``, SILo's
+default since GIAnT-Python#151, December 2026; see ``focus.py``), or by
+recNegErr (``recnegerr``, MATLAB's rule and GIAnT-Python's before then).
 
 The network sees the trial in the orientation of the training exports
 (MATLAB's rows and columns), so the movie's pages are transposed: TIFF pages,
@@ -81,6 +87,26 @@ def _close(b: np.ndarray, w: int) -> np.ndarray:
     h = w // 2
     p = np.concatenate([np.zeros(h, bool), b, np.zeros(h, bool)])
     return _erode(_dilate(p, w), w)[h:-h] if h else b.copy()
+
+
+def motion_discards(moco_dir: Path, stem: str, n_frames: int, align_hz: float, rec_neg_err: np.ndarray,
+                    motion_thresh: float = 2.0, discard_initial_s: float = 0.0, rule: str = "focus",
+                    focus_loss_thresh: float = 0.1, focus_z_thresh: float = 4.0) -> tuple[np.ndarray, dict]:
+    """A trial-path's motion-discarded frames by SILo's rule (GIAnT-Python's
+    ``extraction.raster.discards.motion_discards``) and where the loss of
+    in-focus structure came from ({stem: 'alignment' | 'sidecar' | 'movie'};
+    empty for recNegErr's rule). ``rule``: 'focus' (the loss of in-focus
+    structure, the trial's paths pooled; ``focus.trial_focus_discards``) or
+    'recnegerr' (``discard_frames``)."""
+    if rule == "recnegerr":
+        rne = np.asarray(rec_neg_err, np.float64).ravel()[: int(n_frames)]
+        return discard_frames(rne, align_hz, motion_thresh, discard_initial_s), {}
+    if rule != "focus":
+        raise ValueError(f"motion_discards must be one of focus, recnegerr, not {rule!r}")
+    from .focus import FocusRule, trial_focus_discards
+
+    return trial_focus_discards(moco_dir, stem, n_frames, FocusRule(float(focus_loss_thresh), float(focus_z_thresh)),
+                                discard_initial_s)
 
 
 def discard_frames(rec_neg_err: np.ndarray, align_hz: float = 80.0, motion_thresh: float = 2.0,
@@ -227,10 +253,14 @@ def registered_movies(moco: Path) -> list[Path]:
 
 
 def load_registered(movie_path: Path, adata: Path, channel: int = 0, nan_thresh: float = 0.33,
-                    motion_thresh: float = 2.0, discard_initial_s: float = 0.0, fast_read: bool = False):
+                    motion_thresh: float = 2.0, discard_initial_s: float = 0.0, fast_read: bool = False,
+                    rule: str = "focus", focus_loss_thresh: float = 0.1, focus_z_thresh: float = 4.0,
+                    info: dict | None = None):
     """The activity channel of a registered movie (TIFF or HDF5) in training
-    orientation (frame, MATLAB row, MATLAB col), with SiLo's discards and
-    valid pixels. ``fast_read``: HDF5 pages read chunk by chunk (identical)."""
+    orientation (frame, MATLAB row, MATLAB col), with SiLo's discards
+    (``motion_discards`` by ``rule``) and valid pixels. ``fast_read``: HDF5
+    pages read chunk by chunk (identical). ``info``, if given, receives
+    ``focus_sources`` (where each path's loss of in-focus structure came from)."""
     with h5py.File(adata, "r") as f:
         n_ch = int(np.asarray(f["numChannels"]).ravel()[0])
         align_hz = float(np.asarray(f["alignHz"]).ravel()[0])
@@ -238,7 +268,12 @@ def load_registered(movie_path: Path, adata: Path, channel: int = 0, nan_thresh:
     movie = _read_channel(Path(movie_path), n_ch, channel, fast=fast_read)
     n = movie.shape[0]
     movie = np.ascontiguousarray(movie.transpose(0, 2, 1))  # pages are (MATLAB col, row)
-    discard = discard_frames(rne[:n], align_hz, motion_thresh, discard_initial_s)
+    adata = Path(adata)
+    discard, sources = motion_discards(adata.parent, adata.name.removesuffix("_ALIGNMENTDATA.h5"), n, align_hz,
+                                       rne, motion_thresh, discard_initial_s, rule, focus_loss_thresh,
+                                       focus_z_thresh)
+    if info is not None:
+        info["focus_sources"] = sources
     with h5py.File(adata, "r") as f:
         vf = _discard_masked_varfac(f["slap2/varFacDS"], discard, n_max=n) if "slap2/varFacDS" in f else None
     movie[discard] = np.nan
@@ -266,13 +301,16 @@ def _report(path: str, entry: dict) -> None:
 
 def prepare_unit(movie_path: Path, adata: Path, channel: int = 0, nan_thresh: float = 0.33,
                  motion_thresh: float = 2.0, discard_initial_s: float = 0.0, valid_only: bool = False,
-                 fast_read: bool = False, frame_varfac: bool = False) -> dict:
+                 fast_read: bool = False, frame_varfac: bool = False, rule: str = "focus",
+                 focus_loss_thresh: float = 0.1, focus_z_thresh: float = 4.0) -> dict:
     """Load and prepare one trial-path (``load_registered``, ``ArrayTrial``,
     ``movie_stats``) with the seconds of each step. Picklable, so that a worker
     process can prepare the next trial-paths while the GPU works (--prefetch)."""
     t0 = time.time()
+    info: dict = {}
     movie, valid, discard, varfac, hz = load_registered(movie_path, adata, channel, nan_thresh, motion_thresh,
-                                                        discard_initial_s, fast_read)
+                                                        discard_initial_s, fast_read, rule, focus_loss_thresh,
+                                                        focus_z_thresh, info)
     n, R, C = movie.shape
     sub = None
     with h5py.File(adata, "r") as f:
@@ -304,7 +342,8 @@ def prepare_unit(movie_path: Path, adata: Path, channel: int = 0, nan_thresh: fl
             tr.frame_varfac_ready = True
     t3 = time.time()
     st = movie_stats(movie, valid, discard, valid_only=valid_only)
-    return {"tr": tr, "st": st, "hz": hz, "load_s": (t1 - t0) + (t3 - t2), "stats_s": (t2 - t1) + (time.time() - t3)}
+    return {"tr": tr, "st": st, "hz": hz, "load_s": (t1 - t0) + (t3 - t2), "stats_s": (t2 - t1) + (time.time() - t3),
+            "focus_sources": info.get("focus_sources", {})}
 
 
 def write_baseline(dest: Path, mu: np.ndarray, sd: np.ndarray | None, rows: np.ndarray, cols: np.ndarray,
@@ -366,6 +405,35 @@ class _Done:
         return self.value
 
 
+def discard_attrs(args: argparse.Namespace) -> dict:
+    """The discard rule a baseline file records (its attributes): the rule,
+    and its thresholds (motion_thresh for recNegErr's, the focus thresholds
+    for the focal-shift rule)."""
+    rule, loss_t, z_t = discard_rule(args)
+    if rule == "recnegerr":
+        return {"motion_discards": "recnegerr", "motion_thresh": float(args.motion_thresh)}
+    return {"motion_discards": "focus", "focus_loss_thresh": loss_t, "focus_z_thresh": z_t}
+
+
+def discard_rule(args: argparse.Namespace) -> tuple[str, float, float]:
+    """The rule and focus thresholds of the arguments (defaults where a
+    namespace made elsewhere has none).
+
+    Raises
+    ------
+    SystemExit
+        For an unknown rule or a threshold that is not positive.
+    """
+    rule = getattr(args, "motion_discards", "focus")
+    loss_t = float(getattr(args, "focus_loss_thresh", 0.1))
+    z_t = float(getattr(args, "focus_z_thresh", 4.0))
+    if rule not in ("focus", "recnegerr"):
+        raise SystemExit(f"--motion_discards must be focus or recnegerr, not {rule!r}")
+    if not (loss_t > 0 and z_t > 0):
+        raise SystemExit(f"--focus_loss_thresh and --focus_z_thresh must be positive, not {loss_t} and {z_t}")
+    return rule, loss_t, z_t
+
+
 def check_speed_args(args: argparse.Namespace) -> None:
     """Refuse speed options that would silently do nothing (a batch of 0 tiles
     leaves every value NaN) or fail later."""
@@ -376,6 +444,7 @@ def check_speed_args(args: argparse.Namespace) -> None:
 
 def run(args: argparse.Namespace) -> None:
     check_speed_args(args)
+    discard_rule(args)
     total_ram_gb, _ = host_memory_gb()
     low_ram = total_ram_gb is not None and total_ram_gb <= LOW_RAM_GB
     if args.fast:
@@ -440,7 +509,7 @@ def run(args: argparse.Namespace) -> None:
     def prep_args(movie_path, stem):
         return (movie_path, moco / f"{stem}_ALIGNMENTDATA.h5", args.channel - 1, args.nan_thresh,
                 args.motion_thresh, args.discard_initial_s, bool(args.valid_stats), bool(args.fast_read),
-                bool(getattr(model.cfg, "frame_varfac", False)))
+                bool(getattr(model.cfg, "frame_varfac", False)), *discard_rule(args))
 
     loaders, writer = _pool(args.prefetch), _pool(1 if args.async_write else 0)
     prepared = {}
@@ -498,8 +567,11 @@ def run(args: argparse.Namespace) -> None:
             attrs = {"checkpoint": str(args.ckpt), "step": int(ck.get("step") or 0),
                      "box_radius": int(model.cfg.box_radius), "gain": float(st["gain"]), "scale": tr.scale,
                      "align_hz": hz, "n_frames": T, "n_valid": int(valid.sum()), "n_discarded": int(discard.sum()),
-                     "source": movie_path.name, "precision": dtype,
+                     **discard_attrs(args), "source": movie_path.name, "precision": dtype,
                      "seconds_load": prep["load_s"], "seconds_stats": prep["stats_s"], "seconds_network": t3 - t2}
+            computed = sorted(s for s, src in prep["focus_sources"].items() if src == "movie")
+            if prep["focus_sources"]:  # the trial's paths whose loss the discards pooled, and where it came from
+                attrs["focus_paths"] = json.dumps(prep["focus_sources"], sort_keys=True)
             del prep, tr, st, maps
             mu16 = mu.astype(np.float16)
             del mu
@@ -509,11 +581,14 @@ def run(args: argparse.Namespace) -> None:
             del mu16, sd16
             msg = (f"{stem}: {T} frames, {R}x{C}, {int(valid.sum())} valid px, {int(discard.sum())} discarded; "
                    f"load {attrs['seconds_load']:.0f} s, stats {attrs['seconds_stats']:.0f} s, "
-                   + (f"waited {wait_s:.0f} s, " if loaders is not None else "") + f"network {t3 - t2:.0f} s")
+                   + (f"waited {wait_s:.0f} s, " if loaders is not None else "") + f"network {t3 - t2:.0f} s"
+                   + (f"; loss of in-focus structure computed from the movies of {', '.join(computed)} "
+                      "(giant focus-stats saves it)" if computed else ""))
             cuda = device.type == "cuda"
             entry = {
                 "stem": stem, "movie": movie_path.name, "baseline": dest.name, "frames": T, "rows": R, "cols": C,
-                "valid_px": int(valid.sum()), "discarded": int(discard.sum()), "out_frames": int(tile),
+                "valid_px": int(valid.sum()), "discarded": int(discard.sum()), **discard_attrs(args),
+                "focus_computed": computed, "out_frames": int(tile),
                 "batch": args.batch,
                 "load_s": attrs["seconds_load"], "stats_s": attrs["seconds_stats"], "network_s": t3 - t2,
                 "wait_s": wait_s, "engine": args.engine, "prefetch": args.prefetch,
@@ -544,7 +619,16 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("--files", default="", help="comma-separated substrings of the movie names to include")
     p.add_argument("--channel", type=int, default=1, help="activity channel, 1-based (SiLo's activityChannel)")
     p.add_argument("--nan_thresh", type=float, default=0.33)
-    p.add_argument("--motion_thresh", type=float, default=2.0)
+    p.add_argument("--motion_discards", default="focus", choices=["focus", "recnegerr"],
+                   help="how frames are discarded, as in SILo (GIAnT-Python's motion_discards): focus, by the loss "
+                        "of in-focus structure with the trial's paths pooled (SILo's default since December 2026); "
+                        "recnegerr, by recNegErr above --motion_thresh (MATLAB's rule)")
+    p.add_argument("--motion_thresh", type=float, default=2.0, help="--motion_discards recnegerr: the threshold")
+    p.add_argument("--focus_loss_thresh", type=float, default=0.1,
+                   help="--motion_discards focus: least share of the in-focus structure a discarded frame has lost")
+    p.add_argument("--focus_z_thresh", type=float, default=4.0,
+                   help="--motion_discards focus: least loss, in robust SDs of the frame-to-frame noise, of a frame "
+                        "that starts a discarded run")
     p.add_argument("--discard_initial_s", type=float, default=0.0)
     p.add_argument("--out_frames", type=int, default=0)
     p.add_argument("--precision", default="auto", choices=["auto", "fp16", "bf16", "amp", "fp32"])

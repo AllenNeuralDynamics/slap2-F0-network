@@ -59,6 +59,8 @@ def main():
     p.add_argument("--orig", default="847983_orig", help="folder of the original")
     p.add_argument("--max_copy_shift", type=float, default=0.05,
                    help="largest shift (px) of the copy's registration from the original's that is accepted")
+    p.add_argument("--motion_discards", default="focus", choices=["focus", "recnegerr"],
+                   help="the rule of tools/gfp_check.py's cache (its --motion_discards)")
     a = p.parse_args()
     models = [m.split("=", 1) for m in a.models]
     src = cache_source(a)  # what tools/gfp_check.py tags each cache file with

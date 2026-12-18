@@ -9,6 +9,8 @@ dependencies = [
     "numpy>=1.26",
     "h5py>=3.10",
     "torch>=2.2",
+    "scipy>=1.11",  # focus.py (the loss of in-focus structure), ringqc.py, simulate.py
+    "tifffile>=2023.7",  # registered TIFF movies (registered.py, focus.py)
 ]
 
 [project.optional-dependencies]

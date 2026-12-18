@@ -8,7 +8,10 @@ asset), the baselines of its kept trial-paths are predicted by
 GIAnT-Python's ``predict_baselines``: the step ``giant silo --f0-ckpt``
 runs, with the same ``slap2-f0 predict-registered`` command line and SILo's
 trial preparation (activity channel, nan_thresh, motion_thresh,
-discard_initial_s: GIAnT-Python's ``SiloParams`` defaults unless given).
+discard_initial_s, and the motion discards' rule motion_discards with
+focus_loss_thresh and focus_z_thresh: GIAnT-Python's ``SiloParams``
+defaults unless given; GIAnT-Python#152 or later, which passes the rule to
+slap2-f0 and records it with the trial's other paths).
 Neither GIAnT-MATLAB nor the raw recording is needed. Outputs::
 
     OUT/<session>/<stem>_BASELINE-80Hz.h5    slap2-f0's baseline file
@@ -25,7 +28,7 @@ Neither GIAnT-MATLAB nor the raw recording is needed. Outputs::
     OUT/summary.json                         every session
 
 A SILo run takes them with ``giant silo TABLE --baseline-dir OUT/<session>``
-and the same four settings (the record refuses others). Make the data
+and the same settings (the record refuses others). Make the data
 asset from the computation's ``baselines`` folder.
 """
 
@@ -206,21 +209,48 @@ def _git_commit(folder: Path) -> str:
         return ""
 
 
-PREPARATION = ("activity_channel", "nan_thresh", "motion_thresh", "discard_initial_s")
+PREPARATION = ("activity_channel", "nan_thresh", "motion_thresh", "discard_initial_s", "motion_discards",
+               "focus_loss_thresh", "focus_z_thresh")
 """SILo's settings the prediction prepares a trial with (giant silo's
-``prediction_settings``)."""
+``prediction_settings`` holds the first four, and the last three with the
+focal-shift discards)."""
 
 
-def silo_params(args) -> SimpleNamespace:
+class Preparation(SimpleNamespace):
+    """The trial preparation settings, with ``SiloParams.focus_rule``."""
+
+    def focus_rule(self):
+        """The focal-shift discards' thresholds, or None for recNegErr's rule."""
+        from giant_python.models.params import SiloParams
+
+        return SiloParams.focus_rule(self)
+
+
+def silo_params(args) -> Preparation:
     """The trial preparation settings: those given, else ``SiloParams``'
     defaults (read from the class: building one would import the whole
-    SILo stack). The prediction uses no other setting."""
+    SILo stack). The prediction uses no other setting.
+
+    Raises
+    ------
+    SystemExit
+        If GIAnT-Python does not pass the discard rule to slap2-f0 (before
+        GIAnT-Python#152).
+    """
     from giant_python.models.params import SiloParams
+    from giant_python.pipeline import silo_baseline
 
     given = {"activity_channel": args.channel, "nan_thresh": args.nan_thresh,
-             "motion_thresh": args.motion_thresh, "discard_initial_s": args.discard_initial_s}
+             "motion_thresh": args.motion_thresh, "discard_initial_s": args.discard_initial_s,
+             "motion_discards": getattr(args, "motion_discards", None),
+             "focus_loss_thresh": getattr(args, "focus_loss_thresh", None),
+             "focus_z_thresh": getattr(args, "focus_z_thresh", None)}
     fields = SiloParams.__dataclass_fields__
-    return SimpleNamespace(**{n: fields[n].default if given[n] is None else given[n] for n in PREPARATION})
+    if "motion_discards" not in fields or not hasattr(silo_baseline, "_FOCUS_SETTINGS"):
+        raise SystemExit(f"GIAnT-Python {os.environ.get('GIANT_PYTHON_REF', '')} does not pass the discard rule to "
+                         "slap2-f0 or record it (GIAnT-Python#152): slap2-f0 would discard frames by its own default "
+                         "whatever the SILo run's rule; give a later giant_python_ref")
+    return Preparation(**{n: fields[n].default if given[n] is None else given[n] for n in PREPARATION})
 
 
 def select_units(session, stems: list) -> list:
@@ -390,6 +420,10 @@ def main(argv=None) -> int:
     p.add_argument("--nan_thresh", type=float, default=None)
     p.add_argument("--motion_thresh", type=float, default=None)
     p.add_argument("--discard_initial_s", type=float, default=None)
+    p.add_argument("--motion_discards", default=None, choices=["focus", "recnegerr"],
+                   help="how frames are discarded (default: SiloParams', the loss of in-focus structure)")
+    p.add_argument("--focus_loss_thresh", type=float, default=None)
+    p.add_argument("--focus_z_thresh", type=float, default=None)
     p.add_argument("--device", default="cuda", help="predict-registered's device (cuda, cpu, auto)")
     p.add_argument("--asset_ids", default="", help="mount=id,... of the attached registration assets (recorded)")
     p.add_argument("--f0_command", default="", help="a slap2-f0 executable (default: this repository's)")
