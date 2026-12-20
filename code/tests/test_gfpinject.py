@@ -455,6 +455,32 @@ def test_review_fixes(tmp_path):
     else:
         with pytest.raises(SystemExit, match="link to another folder"):
             tool.check_suffix(root, ["base"], "_link")
+    # a plain loader folder whose motion_correction leads to the original's (a junction, or a link where they
+    # cannot be made), or with a file sharing the original's data: refused before anything is written
+    (root / "orig" / "motion_correction").mkdir()
+    (root / "orig" / "motion_correction" / "E1T4DMD1_ALIGNMENTDATA.h5").write_bytes(b"original")
+    (root / "base_junction").mkdir()
+    linked = root / "base_junction" / "motion_correction"
+    try:
+        import _winapi
+
+        _winapi.CreateJunction(str(root / "orig" / "motion_correction"), str(linked))
+    except (ImportError, OSError):
+        try:
+            os.symlink(root / "orig" / "motion_correction", linked, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            linked = None
+    if linked is not None:
+        with pytest.raises(SystemExit, match="motion_correction is a link"):
+            tool.check_suffix(root, ["base"], "_junction")
+        os.rmdir(linked) if os.name == "nt" else linked.unlink()  # the link only
+        assert (root / "orig" / "motion_correction" / "E1T4DMD1_ALIGNMENTDATA.h5").read_bytes() == b"original"
+    (root / "base_hard" / "motion_correction").mkdir(parents=True)
+    os.link(root / "orig" / "motion_correction" / "E1T4DMD1_ALIGNMENTDATA.h5",
+            root / "base_hard" / "motion_correction" / "E1T4DMD1_ALIGNMENTDATA.h5")
+    with pytest.raises(SystemExit, match="shares its data"):
+        tool.check_suffix(root, ["base"], "_hard")
+    assert tool.own_folder((root / "base_loader").resolve()) is None  # not made yet
     with h5py.File(root / "base" / "injection_truth.h5", "w") as f:
         for t in (4, 5):
             d = f.create_group(f"path1/trials_detail/T{t}")
@@ -462,7 +488,12 @@ def test_review_fixes(tmp_path):
             d["positions_copy_rc"] = np.array([[1.5, 2.5]]) * t
             d["copy_shift_rc"] = np.array([0.5, 0.5])
     (root / "base_loader" / "motion_correction").mkdir(parents=True)
+    # files are written beside their place and moved in: a hard link already there is replaced, not written through
+    (root / "keep.h5").write_bytes(b"kept")
+    os.link(root / "keep.h5", root / "base_loader" / "injection_truth.h5")
     tool.write_truth(root, "base", "_loader", ["E1T4DMD1", "E1T5DMD1"])
+    assert (root / "keep.h5").read_bytes() == b"kept"
+    assert not (root / "base_loader" / "injection_truth.part").exists()
     with h5py.File(root / "base_loader" / "injection_truth.h5", "r") as f:
         for t in (4, 5):
             d = f[f"path1/trials_detail/T{t}"]
