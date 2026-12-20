@@ -409,11 +409,13 @@ def pool(parts: list) -> dict:
 
 def run(models: list, inj: Path, copy: str, orig: str | None = None, trials=None, epoch: str = "E1",
         sigma: float | None = None, truth: bool = False, cache: Path | None = None, dmds=(1, 2), log=print,
-        rule: str = "auto", channel: int | None = None) -> dict:
+        rule: str = "auto", channel: int | None = None, keep_sums: bool = False) -> dict:
     """The scores of every model (name, baseline root): pooled, and per path and trial. ``orig``: the folder
     of the original (default: the one the copy's recipe.json names, as a qc_inject set's does). ``rule``: the
     frames' discard rule, 'focus', 'recnegerr' or 'auto' (the rule the baseline files record). ``channel``:
-    the movie's channel (one-based; default: the one the events were injected into)."""
+    the movie's channel (one-based; default: the one the events were injected into). ``keep_sums``: also each
+    model's pooled per-window sums (``sums``: "src" and "ctl", with ``id`` "<stem>:<source>" per window), to
+    pair the windows of two copies of the same sources (``tools/inject_parity.py``)."""
     if orig is None:
         orig = original_of(inj / copy)
         if orig is None:
@@ -475,6 +477,8 @@ def run(models: list, inj: Path, copy: str, orig: str | None = None, trials=None
                         a, b, series(bo, *ws["orig"][kind]), series(bc, *ws["copy"][kind]), keep,
                         None if vo is None else series(vo, *ws["orig"][kind]),
                         None if vc is None else series(vc, *ws["copy"][kind]))
+                    if keep_sums:
+                        part[kind]["id"] = np.array([f"{stem}:{j}" for j in ws["source"][kind]], dtype=object)
                     res[name][kind].append(part[kind])
                 res[name]["parts"][stem] = scores(part["src"], part["ctl"], truth)
             log(f"{stem}" + (f" (copy {cstem})" if cstem != stem else "")
@@ -489,6 +493,8 @@ def run(models: list, inj: Path, copy: str, orig: str | None = None, trials=None
         src, ctl = pool(res[name]["src"]), pool(res[name]["ctl"])
         out["models"][name] = {"pooled": scores(src, ctl, truth), "interval": bootstrap(src),
                                "trials": res[name]["parts"]}
+        if keep_sums:
+            out["models"][name]["sums"] = {"src": src, "ctl": ctl}
     return out
 
 

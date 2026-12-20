@@ -1,0 +1,996 @@
+"""Events injected by the loader into GFP recordings (kind ``gfpinj``; S9 plan, 1b).
+
+A GFP recording has no activity, so its registered movie is the true baseline under the recording's own noise,
+motion and sampling. Frames are an exact linear map of the raw samples (``rawsim``), so a copy of the recording
+with known events injected into its raw samples is, on the original's registration, the original registered movie
+plus the frame engine's render of the events' photons. The loader makes such copies on the fly, from the
+original's registration alone (the registered movie, its alignment file, its statistics file and its raster
+layout): unlimited event mixes, no storage, and the original and the injected window have the same noise, which a
+paired loss needs (``train --pair_w_mu``).
+
+What it leaves out, against a copy injected into the raw data and registered again (``gfp_copies``,
+``qc_inject``): the copy's own registration (its motion is re-estimated with the events in it; on 847983 it
+re-anchors by up to about a pixel), the raw samples that the recording marks invalid (a few per cent at most; the
+engine takes every sample as valid) and the detector's nonlinearity at high rates (saturation). ``tools/
+inject_parity.py`` measures what that leaves against the nine stored 847983 copies.
+
+**Events** are those of GIAnT-Python's injection tool (``giant_python.simulation.injection``): sources fixed on
+the original's registered grid with Gaussian footprints (peak 1, ``sigma_px``, zero beyond ``radius_sigmas``
+sigmas), placed on labeled pixels (SILo's rule, ``label_factor`` x the 25th percentile of the 3 x 3 median)
+``edge_px`` from the field's edge and ``min_separation_px`` apart; each source's onsets a renewal process at
+``rate_hz`` with a dead time ``min_interval_s``, ``edge_s`` from the trial's ends, with ``sync_share`` of the rate
+common to all sources of the path; sizes drawn from the size classes. A sample of a source at registered position
+``p`` on line ``l`` gains ``photon_scale x f(p - p_j) x a_j(l)`` raw counts in expectation, where ``a_j`` is the
+sum of the source's events' sizes over their frame-peak share (``keep``: the injection tool calibrates each
+source's share of an event's peak that SILo's 200 Hz frames keep; the loader takes ``keep`` alike for every
+source, or a truth file's own) times the indicator's time course. ``photons``:
+
+* ``tool``: as the injection tool draws them: a Poisson number of photons of the expectation over the raw units
+  per photon ``g`` (the recording's, ``raw_per_photon``), each adding ``g`` raw counts;
+* ``model``: photon events of the recording's pulse-height model, shared with the next sample on the line
+  (``rawsim.PhotonModel``, as virtual trials draw them).
+
+The events are given by a truth file (``truth_events``: the parity tool renders a stored copy's events) or drawn
+from one of the designs (``DESIGNS``: the nine copies of ``gfp_copies``, alike or by weights) per rendered trial.
+
+**Maps.** The trial's registration-statistics maps describe the movie with its events. ``maps``:
+
+* ``recompute``: the maps of the injected movie at the window's pixels, over the whole trial, by registration's
+  definitions (``trialmaps.trial_maps``) with the recording's own geometry terms and gain curves (its statistics
+  file); the shared-mode maps by regressing each pixel's 8-frame means on the recording's own shared time courses
+  (``svd/time_courses``: the modes of a trial with sparse independent events are the recording's), over the
+  photon SD of an 8-frame mean at the pixel's new mean;
+* ``cumulant``: the events' moments added to the statistics file's (cumulants of independent processes add: the
+  mean, the variance, the slow and fast variances and the fast third moment), the shared-mode weights likewise
+  (the regression is linear), the photon-noise expectations at the new mean. It needs the events' render only,
+  not the original movie of the whole trial.
+
+The original window's maps are the statistics file's, as the network reads them at inference.
+
+**Items** (``GFPInjectDataset``) have the fields of ``data.WindowDataset``'s gfp_injected items: ``movie`` the
+injected window, ``target`` and ``noisy`` the original (the recording without events, the exact target, noise
+included), ``weight`` 1 at every valid sample (the trial's ends included, ``edge_frac``), ``mean_image``,
+``var_map`` and the maps of the injected trial, ``mean_act`` the mean injected activity, ``support`` the injected
+footprints (within their radius plus sqrt(2) px), ``labeled``, ``varfac`` (and ``subpixel``) of the original's
+registration, ``scale`` and ``gain`` of the original. With ``pairs`` also the original window as the network sees
+it: ``pair`` (1), ``pair_movie``, ``pair_mean_image``, ``pair_var_map`` and ``pair_<map>``.
+
+The movie is prepared as ``slap2-f0 predict-registered`` prepares it for SILo (``registered.load_registered``):
+frames discarded by SILo's rule, pixels imaged in fewer than ``1 - nan_thresh`` of the frames left out. The
+whole-trial quantities of a field (discards, valid pixels, mean image, variance, variance factor, gain) are
+computed once per field and cached (``cache``).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+from dataclasses import asdict, dataclass, field, replace
+from pathlib import Path
+from typing import Iterable, Optional, Sequence
+
+import h5py
+import numpy as np
+import torch
+from torch.utils.data import Dataset
+
+from .data import SessionShares, WindowConfig
+from .io import _discard_masked_varfac, subpixel_blur
+from .rawsim import FrameEngine, PhotonModel, read_layout
+from .regmaps import SESSION
+from .trialmaps import (COUNT_MAPS, GEOMETRY, MAPS, SVD_BIN, SVD_BIN_VALID, SVD_MAPS, _regression_weights,
+                        _svd_from_weight_ph, gains_at, moments, read_maps, trial_maps)
+
+SIZES = (0.25, 0.5, 1.0, 2.0, 4.0, 8.0)
+"""The injection tool's size classes (event peaks in SILo's 200 Hz frames, in units of ``photon_scale`` raw
+counts)."""
+
+DESIGNS = {
+    "base": {"rate_hz": 1.0, "sizes": SIZES, "n_sources": 60, "min_separation_px": 6.0},
+    "sparse": {"rate_hz": 0.3, "sizes": SIZES, "n_sources": 60, "min_separation_px": 6.0},
+    "busy": {"rate_hz": 3.0, "sizes": SIZES, "n_sources": 60, "min_separation_px": 6.0},
+    "small": {"rate_hz": 1.0, "sizes": (0.25, 0.5, 1.0), "n_sources": 60, "min_separation_px": 6.0},
+    "large": {"rate_hz": 1.0, "sizes": (2.0, 4.0, 8.0, 16.0), "n_sources": 60, "min_separation_px": 6.0},
+    "dense": {"rate_hz": 1.0, "sizes": SIZES, "n_sources": 150, "min_separation_px": 3.0},
+    "dense_busy": {"rate_hz": 3.0, "sizes": SIZES, "n_sources": 150, "min_separation_px": 3.0},
+    "small_busy": {"rate_hz": 3.0, "sizes": (0.25, 0.5, 1.0), "n_sources": 60, "min_separation_px": 6.0},
+    "sync": {"rate_hz": 1.0, "sizes": SIZES, "n_sources": 60, "min_separation_px": 6.0, "sync_share": 0.5},
+}
+"""The designs a rendered trial's events are drawn from: the nine copies of ``code/gfp_copies.py`` (events per
+second of a source, size classes drawn alike, sources per path, their smallest distance, the share of the rate
+common to every source of the path)."""
+
+DESIGN_KEYS = {"rate_hz", "sizes", "class_weights", "n_sources", "min_separation_px", "sync_share"}
+
+STEM = re.compile(r"^(?P<epoch>.+?)T(?P<trial>\d+)DMD(?P<path>\d+)$")
+MOVIE_SUFFIX = "_REGISTERED_DOWNSAMPLED-80Hz.h5"
+SUMMARY_VERSION = 1
+"""Bump when a field's cached summary changes."""
+
+
+@dataclass
+class InjectConfig:
+    """How the loader injects events (module docstring)."""
+
+    designs: dict = field(default_factory=lambda: {k: dict(v) for k, v in DESIGNS.items()})
+    design_weights: Optional[dict] = None  # design -> weight (default: alike)
+    sigma_px: float = 1.33
+    radius_sigmas: float = 4.0
+    tau_s: float = 0.024
+    rise_s: float = 0.0
+    min_interval_s: float = 0.1
+    edge_s: float = 0.25
+    photon_scale: float = 25.0
+    keep: float = 0.59  # share of an event's peak that SILo's 200 Hz frames keep (injection tool; 847983 copies 0.55-0.64)
+    edge_px: float = 5.0
+    label_factor: float = 3.0
+    photons: str = "tool"  # tool | model
+    maps: str = "recompute"  # recompute | cumulant
+
+    def __post_init__(self):
+        if self.photons not in ("tool", "model"):
+            raise ValueError(f"photons must be tool or model, not {self.photons!r}")
+        if self.maps not in ("recompute", "cumulant"):
+            raise ValueError(f"maps must be recompute or cumulant, not {self.maps!r}")
+        if not self.designs:
+            raise ValueError("no designs")
+        for name, d in self.designs.items():
+            bad = set(d) - DESIGN_KEYS
+            if bad:
+                raise ValueError(f"design {name}: unknown settings {sorted(bad)} (known: {sorted(DESIGN_KEYS)})")
+            if not d.get("sizes") or float(d.get("rate_hz", 0)) < 0 or int(d.get("n_sources", 0)) < 0:
+                raise ValueError(f"design {name}: needs sizes, a rate >= 0 and a number of sources >= 0")
+        if not (self.keep > 0 and self.sigma_px > 0 and self.radius_sigmas > 0 and self.photon_scale > 0):
+            raise ValueError("keep, sigma_px, radius_sigmas and photon_scale must be positive")
+
+    @property
+    def radius(self) -> float:
+        return self.radius_sigmas * self.sigma_px
+
+
+def read_designs(spec: str) -> dict:
+    """Designs from ``--gfpinj_designs``: empty (all of ``DESIGNS``), comma-separated names of ``DESIGNS``, or a
+    JSON file ``{name: settings}`` (``DESIGN_KEYS``), as ``gfp_copies --spec``."""
+    spec = (spec or "").strip()
+    if not spec:
+        return {k: dict(v) for k, v in DESIGNS.items()}
+    if spec.endswith(".json") or Path(spec).is_file():
+        out = json.loads(Path(spec).read_text())
+        if not isinstance(out, dict) or not out:
+            raise ValueError(f"{spec}: expected a non-empty object of designs")
+        return {str(k): dict(v) for k, v in out.items()}
+    names = [s.strip() for s in spec.split(",") if s.strip()]
+    unknown = [n for n in names if n not in DESIGNS]
+    if unknown:
+        raise ValueError(f"unknown designs {unknown} (known: {', '.join(DESIGNS)})")
+    return {n: dict(DESIGNS[n]) for n in names}
+
+
+# ------------------------------------------------------------------ events
+
+
+@dataclass
+class Injection:
+    """The sources and events of one trial-path.
+
+    positions : ``(n, 2)`` registered-grid (row, col) of the original's registration of the trial.
+    scale : ``(n,)`` tissue amplitude per unit of size (1 / the source's frame-peak share).
+    source, onset_line, size : the events: source index, one-based onset line (the recording's lines, as the
+        layout's), size.
+    sigma_px, radius_px : the footprints (Gaussian, zero beyond the radius).
+    raw_per_photon : raw units per photon (None: unknown).
+    """
+
+    positions: np.ndarray
+    scale: np.ndarray
+    source: np.ndarray
+    onset_line: np.ndarray
+    size: np.ndarray
+    sigma_px: float = 1.33
+    radius_px: float = 5.32
+    raw_per_photon: Optional[float] = None
+    design: str = ""
+
+    def __len__(self) -> int:
+        return int(self.positions.shape[0])
+
+    def select(self, keep: np.ndarray) -> "Injection":
+        """The sources ``keep`` (indices or mask) and their events, renumbered."""
+        idx = np.flatnonzero(keep) if np.asarray(keep).dtype == bool else np.asarray(keep, np.int64)
+        new = np.full(len(self), -1, np.int64)
+        new[idx] = np.arange(idx.size)
+        ev = new[self.source] >= 0 if self.source.size else np.zeros(0, bool)
+        return replace(self, positions=self.positions[idx], scale=self.scale[idx], source=new[self.source[ev]],
+                       onset_line=self.onset_line[ev], size=self.size[ev])
+
+
+def truth_events(truth_file, dmd: int, trial: int) -> Injection:
+    """A stored copy's sources and events of one trial-path (GIAnT-Python's ``injection_truth.h5``), with the
+    positions on the trial's registered grid of the original's registration that the injection was planned on."""
+    with h5py.File(truth_file, "r") as f:
+        settings = json.loads(f.attrs["settings"]) if "settings" in f.attrs else {}
+        g = f[f"path{dmd}"]
+        d = g[f"trials_detail/T{trial}"]
+        pos = np.asarray(d["positions_rc"][:], np.float64)
+        peak = np.asarray(g["frame_peak"][:], np.float64) if "frame_peak" in g else np.ones(pos.shape[0])
+        ev = g["events"]
+        sel = np.asarray(ev["trial"][:]) == trial
+        out = Injection(positions=pos, scale=np.where(peak > 0, 1.0 / np.where(peak > 0, peak, 1.0), 0.0),
+                        source=np.asarray(ev["source"][:], np.int64)[sel],
+                        onset_line=np.asarray(ev["onset_line"][:], np.float64)[sel],
+                        size=np.asarray(ev["size"][:], np.float64)[sel],
+                        sigma_px=float(settings.get("sigma_px", 1.33)),
+                        radius_px=float(settings.get("radius_sigmas", 4.0)) * float(settings.get("sigma_px", 1.33)),
+                        raw_per_photon=float(g.attrs["raw_per_photon"]) if "raw_per_photon" in g.attrs else None,
+                        design=Path(str(truth_file)).parent.name)
+    if settings.get("size_reference", "frames") != "frames":
+        out.scale = np.ones_like(out.scale)  # sizes are the tissue amplitudes themselves
+    return out
+
+
+def labeled(mean: np.ndarray, factor: float = 3.0) -> np.ndarray:
+    """SILo's labeled pixels of a mean image (GIAnT-Python ``injection.labeled_pixels``): the 3 x 3 median
+    (pixels without data read as 0) above ``factor`` times its 25th percentile over the pixels with data."""
+    from scipy import ndimage
+
+    m = np.asarray(mean, np.float64)
+    data = np.isfinite(m)
+    if not data.any():
+        return np.zeros(m.shape, bool)
+    med = ndimage.median_filter(np.where(data, m, 0.0), 3, mode="constant")
+    return data & (med > factor * np.percentile(med[data], 25))
+
+
+def candidates(mean: np.ndarray, valid: np.ndarray, cfg: InjectConfig) -> np.ndarray:
+    """Where sources may go (``(k, 2)`` integer row, col): labeled valid pixels ``edge_px`` from the field's
+    edge (the injection tool's ``place_sources``)."""
+    from scipy import ndimage
+
+    v = np.asarray(valid, bool)
+    edge = ndimage.distance_transform_edt(np.pad(v, 1))[1:-1, 1:-1]
+    return np.argwhere(labeled(np.where(v, mean, np.nan), cfg.label_factor) & v & (edge >= cfg.edge_px))
+
+
+def place(cands: np.ndarray, n: int, min_sep: float, rng: np.random.Generator) -> np.ndarray:
+    """``n`` (or fewer) of the candidates, in random order, each ``min_sep`` px from those placed before."""
+    chosen: list = []
+    for i in rng.permutation(cands.shape[0]):
+        if len(chosen) >= n:
+            break
+        p = cands[i].astype(np.float64)
+        if chosen and np.min(np.hypot(*(np.asarray(chosen) - p).T)) < min_sep:
+            continue
+        chosen.append(p)
+    return np.asarray(chosen, np.float64).reshape(-1, 2)
+
+
+def draw_events(n_sources: int, first_line: float, last_line: float, line_period_s: float, design: dict,
+                cfg: InjectConfig, rng: np.random.Generator) -> tuple:
+    """Each source's onsets and sizes in one trial (the injection tool's ``draw_events``): (source, onset_line,
+    size)."""
+    edge = cfg.edge_s / line_period_s
+    lo, hi = float(first_line) + edge, float(last_line) - edge
+    rate = float(design.get("rate_hz", 1.0))
+    empty = (np.zeros(0, np.int64), np.zeros(0), np.zeros(0))
+    if rate <= 0 or n_sources == 0 or hi <= lo:
+        return empty
+    mean_gap = 1.0 / rate / line_period_s
+    dead = cfg.min_interval_s / line_period_s
+
+    def train(mean: float) -> np.ndarray:
+        n = int((hi - lo) / (mean + dead) * 1.5) + 20
+        while True:
+            gaps = rng.exponential(mean, n) + dead
+            gaps[0] -= dead
+            t = lo + np.cumsum(gaps)
+            if t[-1] > hi:
+                return t[t <= hi]
+            n *= 2
+
+    share = float(design.get("sync_share", 0.0))
+    common = train(mean_gap / share) if share > 0 else np.zeros(0)
+    sizes = np.asarray(design["sizes"], np.float64)
+    w = design.get("class_weights")
+    p = None if w is None else np.asarray(w, np.float64) / np.sum(w)
+    src, on, sz = [], [], []
+    for j in range(n_sources):
+        t = train(mean_gap / (1.0 - share)) if share < 1 else np.zeros(0)
+        if common.size:
+            if t.size:  # an own onset within the dead time of a common one gives way
+                k = np.searchsorted(common, t)
+                after = np.abs(common[np.minimum(k, common.size - 1)] - t)
+                before = np.abs(t - common[np.maximum(k - 1, 0)])
+                t = t[np.minimum(after, before) >= dead]
+            t = np.sort(np.concatenate([t, common]))
+        src.append(np.full(t.size, j, np.int64))
+        on.append(t)
+        sz.append(sizes[rng.choice(sizes.size, t.size, p=p)])
+    return np.concatenate(src), np.concatenate(on), np.concatenate(sz)
+
+
+def time_course(t_s: np.ndarray, tau_s: float, rise_s: float = 0.0) -> np.ndarray:
+    """The indicator's response to an event at time 0, peak 1 (the injection tool's ``time_course``)."""
+    t = np.asarray(t_s, np.float64)
+    out = np.zeros_like(t)
+    on = t >= 0
+    if rise_s <= 0:
+        out[on] = np.exp(-t[on] / tau_s)
+        return out
+    tp = tau_s * rise_s / (tau_s - rise_s) * math.log(tau_s / rise_s)
+    norm = math.exp(-tp / tau_s) - math.exp(-tp / rise_s)
+    out[on] = (np.exp(-t[on] / tau_s) - np.exp(-t[on] / rise_s)) / norm
+    return out
+
+
+def traces(inj: Injection, engine: FrameEngine, line_period_s: float, cfg: InjectConfig) -> np.ndarray:
+    """Each source's amplitude (size units x its scale) at every line of the engine's cycles, ``(sources,
+    cycles x P)``: course index k is the recording's line ``cycle0 x P + 1 + k``."""
+    n_lines = engine.n_cycles * engine.p
+    first = engine.cycle0 * engine.p + 1
+    out = np.zeros((len(inj), n_lines))
+    extent = (cfg.tau_s * 6 * math.log(10)
+              + (0 if cfg.rise_s <= 0 else cfg.tau_s * cfg.rise_s / (cfg.tau_s - cfg.rise_s)
+                 * math.log(cfg.tau_s / cfg.rise_s))) / line_period_s
+    for j, t0, a in zip(inj.source, inj.onset_line, inj.size):
+        l0 = max(first, math.ceil(t0))
+        l1 = min(first + n_lines - 1, math.floor(t0 + extent))
+        if l1 < l0:
+            continue
+        u = (np.arange(l0, l1 + 1) - t0) * line_period_s
+        out[j, l0 - first:l1 - first + 1] += a * inj.scale[j] * time_course(u, cfg.tau_s, cfg.rise_s)
+    return out
+
+
+def expected_counts(engine: FrameEngine, inj: Injection, courses: np.ndarray, photon_scale: float,
+                    motion: Optional[np.ndarray] = None) -> np.ndarray:
+    """The expected extra raw counts of every photon slot and cycle, ``(photon slots, cycles)`` float32:
+    ``photon_scale x sum_j f_j(p - p_j) x courses[j]`` with each sample's registered position ``p`` at its line
+    (``FrameEngine._where`` with the registration's motion), Gaussian footprints evaluated where the samples are
+    (not interpolated from a pixel grid)."""
+    motion = engine.line_motion() if motion is None else np.asarray(motion, np.float64)
+    out = np.zeros((engine.photon_slots.size, engine.n_cycles), np.float32)
+    if not len(inj):
+        return out
+    lo, hi = motion.min(0), motion.max(0)
+    y0 = engine.photon_row + engine.margin  # registered position at zero motion
+    x0 = engine.photon_col + engine.margin
+    rad, s2 = float(inj.radius_px), 2.0 * float(inj.sigma_px) ** 2
+    active = np.flatnonzero(np.any(courses != 0, axis=1))
+    for j in active:
+        pr, pc = inj.positions[j]
+        rows = np.flatnonzero((y0 - hi[0] >= pr - rad - 1) & (y0 - lo[0] <= pr + rad + 1)
+                              & (x0 - hi[1] >= pc - rad - 1) & (x0 - lo[1] <= pc + rad + 1))
+        if rows.size == 0:
+            continue
+        y, x, lines = engine._where(rows, (0, 0), motion)
+        d2 = (y - pr) ** 2 + (x - pc) ** 2
+        f = np.where(d2 > rad * rad, 0.0, np.exp(-d2 / s2))
+        out[rows] += (photon_scale * f * courses[j][lines]).astype(np.float32)
+    return out
+
+
+def draw_photons(expected: np.ndarray, how: str, rng: np.random.Generator, raw_per_photon: float,
+                 model: Optional[PhotonModel] = None, slot_next: Optional[np.ndarray] = None) -> np.ndarray:
+    """Raw samples of the events, ``(photon slots, cycles)`` float32: ``tool``, a Poisson number of photons of
+    ``expected / g`` each adding ``g`` raw counts (the injection tool's draw, whose ``floor(N g + U)`` has the
+    same mean); ``model``, photon events of the recording's pulse-height model at ``expected / (own + spill)``
+    events per sample, shared with the next sample (``PhotonModel.draw`` without the background)."""
+    if how == "tool":
+        g = float(raw_per_photon)
+        out = np.zeros_like(expected, dtype=np.float32)
+        nz = expected > 0
+        out[nz] = rng.poisson(expected[nz] / g).astype(np.float32) * np.float32(g)
+        return out
+    rate = np.maximum(expected, 0.0) / (model.own + model.spill)
+    return model.draw(rate, slot_next, rng, background=False)
+
+
+def raw_per_photon_of(stats_file, channel: int = 0) -> float:
+    """Raw units per photon of a recording (the injection tool's ``measure_raw_per_photon``: variance over mean
+    of the raw samples): from its statistics file's gain curve, the slot-weighted mean of ``g2`` over the
+    brightness groups (second differences over successive cycles, which drift does not inflate)."""
+    with h5py.File(stats_file, "r") as f:
+        g2 = np.asarray(f["gain/g2"][channel], np.float64)
+        n = np.asarray(f["gain/n_slots"][channel], np.float64) if "gain/n_slots" in f else np.ones_like(g2)
+    ok = np.isfinite(g2) & (g2 > 0) & (n > 0)
+    if not ok.any():
+        raise ValueError(f"{stats_file}: no gain curve")
+    return float((g2[ok] * n[ok]).sum() / n[ok].sum())
+
+
+# ------------------------------------------------------------------ fields
+
+
+def gain_curves_of(stats_file, channel: int = 0) -> dict:
+    """The gain curves of a statistics file (``trialmaps.gain_curves``' fields) for one channel."""
+    out = {}
+    with h5py.File(stats_file, "r") as f:
+        for k in ("mu", "g2", "g3", "mu_pair", "c2", "c3a", "c3b"):
+            v = np.asarray(f["gain"][k][channel], np.float64) if k in f["gain"] else np.zeros(0)
+            out[k] = v
+    ok = np.isfinite(out["mu"]) & (out["mu"] > 0)
+    for k in ("mu", "g2", "g3"):
+        out[k] = out[k][ok] if out[k].size == ok.size else out[k]
+    okp = np.isfinite(out["mu_pair"]) & (out["mu_pair"] > 0)
+    for k in ("mu_pair", "c2", "c3a", "c3b"):
+        out[k] = out[k][okp] if out[k].size == okp.size else out[k]
+    return out
+
+
+@dataclass
+class Field:
+    """One trial-path of an original GFP registration: its registered movie, alignment, statistics and layout
+    files, the session, the trial and the path."""
+
+    movie: str
+    adata: str
+    stats: str
+    layout: str
+    session: str = ""
+    trial: int = 0
+    path: int = 0
+    channel: int = 0
+
+    @property
+    def stem(self) -> str:
+        return Path(self.movie).name[: -len(MOVIE_SUFFIX)]
+
+
+def _session_of(p: Path) -> str:
+    for part in reversed(p.parts):
+        m = SESSION.search(part)
+        if m:
+            return m.group(0)
+    return p.parent.parent.name if p.parent.name == "motion_correction" else p.parent.name
+
+
+def find_fields(roots: Iterable, layout_roots: Iterable = (), channel: int = 0) -> list:
+    """Original registrations under ``roots``: every ``<stem>_REGISTERED_DOWNSAMPLED-80Hz.h5`` with its
+    ``_ALIGNMENTDATA.h5`` and ``_REGSTATS-80Hz.h5`` beside it and its ``_F0LAYOUT.h5`` beside it or under one of
+    ``layout_roots`` in a folder of the same session (``giant export-f0-layout`` writes them apart from the
+    registration asset). Registrations of copies (a folder with ``injection_truth.h5``) are left out."""
+    layouts: dict = {}
+    for root in [Path(r) for r in layout_roots if str(r)]:
+        for f in root.rglob("*_F0LAYOUT.h5"):
+            layouts.setdefault((_session_of(f), f.name[: -len("_F0LAYOUT.h5")]), f)
+    out = []
+    for root in [Path(r) for r in roots if str(r)]:
+        for mv in sorted(root.rglob("*" + MOVIE_SUFFIX)):
+            folder, stem = mv.parent, mv.name[: -len(MOVIE_SUFFIX)]
+            if (folder / "injection_truth.h5").exists() or (folder.parent / "injection_truth.h5").exists():
+                continue
+            adata, stats = folder / f"{stem}_ALIGNMENTDATA.h5", folder / f"{stem}_REGSTATS-80Hz.h5"
+            lay = folder / f"{stem}_F0LAYOUT.h5"
+            session = _session_of(mv)
+            if not lay.exists():
+                lay = layouts.get((session, stem))
+            if not (adata.exists() and stats.exists() and lay is not None):
+                continue
+            m = STEM.match(stem)
+            out.append(Field(str(mv), str(adata), str(stats), str(lay), session,
+                             int(m.group("trial")) if m else 0, int(m.group("path")) if m else 0, channel))
+    return out
+
+
+def parse_holdout(spec: str) -> dict:
+    """``--gfpinj_holdout``: trials held out of every session (``4,5``) or per session prefix
+    (``847983=4,5;890919_2026-12-15=``): prefix -> set of trials ('' for every session)."""
+    spec = (spec or "").strip()
+    if not spec:
+        return {}
+    if "=" not in spec:
+        return {"": {int(t) for t in spec.split(",") if t.strip()}}
+    out = {}
+    for part in spec.split(";"):
+        if part.strip():
+            prefix, _, trials = part.partition("=")
+            out[prefix.strip()] = {int(t) for t in trials.split(",") if t.strip()}
+    return out
+
+
+def held_out(f: Field, holdout: dict) -> bool:
+    return any(f.session.startswith(p) and f.trial in t for p, t in holdout.items())
+
+
+def _read_box(path: Path, n_ch: int, channel: int, box: Sequence[int], shape: tuple) -> np.ndarray:
+    """One channel of a registered HDF5 movie at the registered-grid box ``(r0, r1, c0, c1)`` (rows, cols of
+    the grid; NaN beyond it): ``(frames, rows, cols)`` float32."""
+    from .registered import read_pages_direct  # here: registered imports predict, which imports train
+
+    r0, r1, c0, c1 = (int(v) for v in box)
+    R, C = shape
+    a0, a1, b0, b1 = max(r0, 0), min(r1, R), max(c0, 0), min(c1, C)
+    with h5py.File(path, "r") as f:
+        data = f[next(iter(f.keys()))]  # pages (MATLAB col, row), channels interleaved
+        n = data.shape[0] // n_ch
+        out = np.full((n, r1 - r0, c1 - c0), np.nan, np.float32)
+        if a0 >= a1 or b0 >= b1:
+            return out
+        step = 256
+        for i0 in range(0, n, step):
+            i1 = min(n, i0 + step)
+            pages = read_pages_direct(data, range(i0 * n_ch + channel, i1 * n_ch, n_ch))
+            if pages is None:
+                pages = data[i0 * n_ch + channel:i1 * n_ch:n_ch, b0:b1, a0:a1]
+            else:
+                pages = pages[:, b0:b1, a0:a1]
+            out[i0:i1, a0 - r0:a1 - r0, b0 - c0:b1 - c0] = pages.transpose(0, 2, 1)
+    return out
+
+
+def _key(paths: Sequence, extra: str) -> str:
+    h = hashlib.sha1(extra.encode())
+    for p in paths:
+        st = Path(p).stat()
+        h.update(f"{Path(p).resolve()}|{st.st_size}|{int(st.st_mtime)}".encode())
+    return h.hexdigest()[:16]
+
+
+def field_summary(fl: Field, nan_thresh: float = 0.33, rule: str = "focus", cache: Optional[Path] = None) -> dict:
+    """The whole-trial quantities of a field, as ``predict-registered`` prepares the trial: ``discard``
+    (frames), ``valid`` (pixels), ``mean_image`` and ``var_map`` over the kept frames at the valid pixels,
+    ``varfac`` (the trial's mean ``varFacDS`` over the kept frames, not normalised) and its median on the valid
+    pixels ``varfac_ref``, ``scale`` (the mean image's median on the valid pixels), ``gain`` (the movie's),
+    ``subpixel`` ``(frames, 2)``, ``hz``, ``n_ch``, ``shape``, and the statistics file's mean image
+    ``stats_mean`` (sources are placed on its labeled pixels). Cached in ``cache`` by the files' identity."""
+    from .predict import movie_gain  # here: predict imports train, which imports this module
+    from .registered import motion_discards, read_pages_direct
+
+    keyfile = None
+    if cache is not None:
+        keyfile = Path(cache) / f"{fl.stem}_{_key((fl.movie, fl.adata), f'v{SUMMARY_VERSION}|{nan_thresh}|{rule}|{fl.channel}')}.npz"
+        if keyfile.exists():
+            with np.load(keyfile) as d:
+                return {k: (d[k] if d[k].ndim else d[k].item()) for k in d.files}
+    adata = Path(fl.adata)
+    with h5py.File(adata, "r") as f:
+        n_ch = int(np.asarray(f["numChannels"]).ravel()[0])
+        hz = float(np.asarray(f["alignHz"]).ravel()[0])
+        rne = np.asarray(f["recNegErr"]).ravel()
+    with h5py.File(fl.movie, "r") as f:
+        data = f[next(iter(f.keys()))]
+        n, C, R = data.shape[0] // n_ch, data.shape[1], data.shape[2]
+    discard, _ = motion_discards(adata.parent, fl.stem, n, hz, rne, rule=rule)
+    keep = ~discard
+    cnt = np.zeros((R, C), np.float64)
+    s1 = np.zeros((R, C), np.float64)
+    s2 = np.zeros((R, C), np.float64)
+    with h5py.File(fl.movie, "r") as f:
+        data = f[next(iter(f.keys()))]
+        for i0 in range(0, n, 256):
+            i1 = min(n, i0 + 256)
+            pages = read_pages_direct(data, range(i0 * n_ch + fl.channel, i1 * n_ch, n_ch))
+            if pages is None:
+                pages = data[i0 * n_ch + fl.channel:i1 * n_ch:n_ch]
+            x = pages.transpose(0, 2, 1).astype(np.float64)[keep[i0:i1]]
+            fin = np.isfinite(x)
+            cnt += fin.sum(0)
+            x0 = np.where(fin, x, 0.0)
+            s1 += x0.sum(0)
+            s2 += (x0 * x0).sum(0)
+    valid = (1.0 - cnt / max(n, 1)) < nan_thresh  # discarded frames count as missing (load_registered)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        mean = np.where(valid & (cnt > 0), s1 / np.maximum(cnt, 1), np.nan)
+        var = np.where(valid & (cnt > 0), s2 / np.maximum(cnt, 1) - mean ** 2, np.nan)
+    good = valid & np.isfinite(mean)
+    with h5py.File(adata, "r") as f:
+        vf = _discard_masked_varfac(f["slap2/varFacDS"], discard, n_max=n) if "slap2/varFacDS" in f else None
+        sub = (subpixel_blur(np.asarray(f["motionDSr"]).ravel()[:n], np.asarray(f["motionDSc"]).ravel()[:n], discard)
+               if "motionDSr" in f and "motionDSc" in f else np.zeros((n, 2), np.float32))
+    varfac = np.nan_to_num(vf.T.astype(np.float32)) if vf is not None else np.ones((R, C), np.float32)
+    okv = valid & (varfac > 0)
+    st = {"mean_movie": mean.astype(np.float32), "var_movie": var.astype(np.float32)}
+    out = {"discard": discard, "valid": valid, "mean_image": mean.astype(np.float32),
+           "var_map": var.astype(np.float32), "varfac": varfac,
+           "varfac_ref": float(np.median(varfac[okv])) if okv.any() else 1.0,
+           "scale": float(np.nanmedian(mean[good])) if good.any() else 1.0, "gain": float(movie_gain(st, valid)),
+           "subpixel": np.asarray(sub, np.float32), "hz": hz, "n_ch": n_ch, "shape": np.array([R, C])}
+    out["stats_mean"] = read_maps(fl.stats, ("mean",), fl.channel)["mean"].astype(np.float32)
+    if keyfile is not None:
+        keyfile.parent.mkdir(parents=True, exist_ok=True)
+        tmp = keyfile.with_suffix(".tmp.npz")
+        np.savez(tmp, **out)
+        tmp.replace(keyfile)
+    return out
+
+
+# ------------------------------------------------------------------ maps
+
+
+def _bins8(movie: np.ndarray) -> np.ndarray:
+    """8-frame means ``(n_bins, rows * cols)`` with at least ``SVD_BIN_VALID`` valid frames (registration's)."""
+    n_t, h, w = movie.shape
+    nb = n_t // SVD_BIN
+    part = movie[: nb * SVD_BIN].reshape(nb, SVD_BIN, h * w)
+    valid = np.isfinite(part)
+    cnt = valid.sum(1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.where(cnt >= SVD_BIN_VALID, np.where(valid, part, 0.0).astype(np.float64).sum(1)
+                        / np.maximum(cnt, 1), np.nan)
+
+
+def _sigma8(stats_file, channel: int, box, mean_new: np.ndarray, curves: dict) -> np.ndarray:
+    """The photon SD of an 8-frame mean at the new mean: ``sqrt(mu (g2 v8_q + 2 c2 v8_qa))`` with the file's
+    8-frame geometry (``maps/v8_q``, ``v8_qa``), or, for files without it, the file's ``sigma8_ph`` scaled to the
+    new mean and gains (``v8_qa = (var_qa / var_q) v8_q``, as ``trialmaps.shared_modes_from_bins`` takes it)."""
+    with h5py.File(stats_file, "r") as f:
+        has = "v8_q" in f["maps"] and "v8_qa" in f["maps"]
+    g_new = gains_at(curves, np.nan_to_num(mean_new))
+    if has:
+        m = read_maps(stats_file, ("v8_q", "v8_qa"), channel, box)
+        v = mean_new * (g_new["g2"] * m["v8_q"] + 2 * g_new["c2"] * m["v8_qa"])
+    else:
+        m = read_maps(stats_file, ("sigma8_ph", "mean", "var_q", "var_qa"), channel, box)
+        g_old = gains_at(curves, np.nan_to_num(m["mean"]))
+        with np.errstate(invalid="ignore", divide="ignore"):
+            r = np.where(m["var_q"] > 0, m["var_qa"] / m["var_q"], 0.0)
+            v8 = m["sigma8_ph"] ** 2 / (m["mean"] * (g_old["g2"] + 2 * g_old["c2"] * r))
+            v = mean_new * v8 * (g_new["g2"] + 2 * g_new["c2"] * r)
+    with np.errstate(invalid="ignore"):
+        return np.sqrt(np.where(v > 0, v, np.nan))
+
+
+def _svd_time_courses(stats_file, channel: int) -> tuple:
+    with h5py.File(stats_file, "r") as f:
+        u = np.asarray(f["svd/time_courses"][channel], np.float64).T  # (n_bins, k)
+        n_bins = int(np.asarray(f["svd/n_bins"][()]))
+    return u[:, np.isfinite(u).all(0)], n_bins
+
+
+def injected_maps(stats_file, channel: int, box, names: Sequence[str], curves: dict, raw_orig: Optional[np.ndarray],
+                  raw_events: np.ndarray, how: str = "recompute") -> dict:
+    """The maps ``names`` (``trialmaps.ALL_MAPS``) of the injected movie at ``box`` (module docstring).
+    ``raw_orig``: the original's registered movie at the box over the whole trial (``recompute``; None for
+    ``cumulant``); ``raw_events``: the events' frames there (0 where nothing was injected, NaN where the movie
+    has no data). Also ``mean`` (the injected movie's) and, with shared-mode maps, ``svd_weight``,
+    ``svd_weight_ph`` ``(3, rows, cols)`` and ``sigma8_ph`` (as a statistics file stores them)."""
+    names = tuple(names)
+    plain = tuple(k for k in names if k not in SVD_MAPS)
+    geometry = read_maps(stats_file, GEOMETRY, channel, box)
+    ev = np.nan_to_num(raw_events)
+    if how == "recompute":
+        movie = raw_orig + ev  # NaN where the original has no data
+        out = trial_maps(movie, geometry, curves, None, names=plain)
+        mean = out["mean"]
+        for k in COUNT_MAPS:  # registration's maps hold no count where a pixel has no data
+            out[k] = np.where(out["n_valid"] > 0, out[k], np.nan)
+    else:
+        stored = read_maps(stats_file, ("mean", "var", "slow_var", "fast_var", "fast_m3", "n_fast", "n_blocks",
+                                        "n_valid"), channel, box)
+        em = moments(raw_events)  # over the frames with data, as the original's
+        mean = stored["mean"] + em["mean"]
+        mom = {"mean": mean, "var": stored["var"] + em["var"], "slow_var": stored["slow_var"] + em["slow_var"],
+               "fast_var": stored["fast_var"] + em["fast_var"], "fast_m3": stored["fast_m3"] + em["fast_m3"]}
+        g = gains_at(curves, np.nan_to_num(mean))
+        out = {"mean": mean, "n_fast": stored["n_fast"], "n_blocks": stored["n_blocks"]}
+        with np.errstate(invalid="ignore", divide="ignore"):
+            for name, key in (("var", "var"), ("slow", "slow_var"), ("fast", "fast_var")):
+                ph = mean * (g["g2"] * geometry[f"{name}_q"] + 2 * g["c2"] * geometry[f"{name}_qa"])
+                out[f"{key}_ph"] = ph
+                out[f"{name}_rel"] = np.where(ph > 0, mom[key] / ph, np.nan) - 1
+            ph3 = mean * (g["g3"] * geometry["fast_q3"]
+                          + 3 * (g["c3a"] * geometry["fast_q3a"] + g["c3b"] * geometry["fast_q3b"]))
+            ph2 = out["fast_var_ph"]
+            out["fast_skew_rel"] = np.where(ph2 > 0, (mom["fast_m3"] - ph3) / ph2 ** 1.5, np.nan)
+    if any(k in SVD_MAPS for k in names):
+        u, n_bins = _svd_time_courses(stats_file, channel)
+        h, w = raw_events.shape[1:]
+        sigma8 = _sigma8(stats_file, channel, box, mean, curves)
+        dense = np.full((3, h * w), np.nan)
+        raw_w = np.full((3, h * w), np.nan)
+        if u.shape[1] == 0:
+            svd = {k: np.full((h, w), np.nan) for k in SVD_MAPS}
+        else:
+            if how == "recompute":
+                wts = _regression_weights(_bins8(raw_orig + ev), u)  # (pixels, k)
+            else:
+                with h5py.File(stats_file, "r") as f:
+                    w_old = np.swapaxes(np.asarray(f["svd/weight"][channel], np.float64), -1, -2)  # (k, rows, cols)
+                r0, r1, c0, c1 = box
+                full = np.full((w_old.shape[0], r1 - r0, c1 - c0), np.nan)
+                a0, a1 = max(r0, 0), min(r1, w_old.shape[1])
+                b0, b1 = max(c0, 0), min(c1, w_old.shape[2])
+                if a0 < a1 and b0 < b1:
+                    full[:, a0 - r0:a1 - r0, b0 - c0:b1 - c0] = w_old[:, a0:a1, b0:b1]
+                bins_e = _bins8(np.where(np.isfinite(raw_events), raw_events, np.nan))
+                wts = full.reshape(full.shape[0], -1).T[:, : u.shape[1]] + np.nan_to_num(_regression_weights(bins_e, u))
+            raw_w[: wts.shape[1]] = wts.T
+            with np.errstate(invalid="ignore", divide="ignore"):
+                dense[: wts.shape[1]] = (wts / sigma8.reshape(-1)[:, None]).T
+            svd = _svd_from_weight_ph(dense.reshape(3, h, w), n_bins)
+        out.update({k: svd[k] for k in SVD_MAPS})
+        out.update(svd_weight=raw_w.reshape(3, h, w), svd_weight_ph=dense.reshape(3, h, w), sigma8_ph=sigma8)
+    out["mean"] = mean
+    return out
+
+
+# ------------------------------------------------------------------ one injected trial
+
+
+def render_events(fl: Field, layout: dict, box: Sequence[int], inj: Injection, cfg: InjectConfig,
+                  rng: np.random.Generator, model: Optional[PhotonModel] = None,
+                  expected: bool = True) -> dict:
+    """The events of ``inj`` on the field's registration at ``box`` (registered-grid rows ``r0:r1``, cols
+    ``c0:c1``; it may reach beyond the grid) over the whole trial: ``frames`` (their photons, raw units, NaN where
+    the engine forms no frame and beyond the grid), with ``expected`` also ``mean_frames`` (the noiseless
+    expectation)."""
+    at = layout["attrs"]
+    n = int(np.asarray(layout["frames/lines"]).size)
+    m = int(at["margin"])
+    grid = (int(at["window_rows"]) + 2 * m, int(at["window_cols"]) + 2 * m)
+    r0, r1, c0, c1 = (int(v) for v in box)
+    inner = (max(r0, 0), min(r1, grid[0]), max(c0, 0), min(c1, grid[1]))
+    out = {"frames": np.full((n, r1 - r0, c1 - c0), np.nan, np.float32)}
+    if expected:
+        out["mean_frames"] = out["frames"].copy()
+    if inner[0] >= inner[1] or inner[2] >= inner[3]:
+        return out
+    eng = FrameEngine(layout, inner, upstream=(model.reach if model is not None else 0))
+    if eng.slots.size == 0:  # on the grid, but no raster pixel shows there
+        return out
+    period = float(at["line_period_s"])
+    courses = traces(inj, eng, period, cfg)
+    e = expected_counts(eng, inj, courses, cfg.photon_scale)
+    g = inj.raw_per_photon
+    if cfg.photons == "tool" and not g:
+        g = raw_per_photon_of(fl.stats, fl.channel)
+    samples = draw_photons(e, cfg.photons, rng, g, model, eng.photon_next)
+    place = (slice(None), slice(inner[0] - r0, inner[1] - r0), slice(inner[2] - c0, inner[3] - c0))
+    out["frames"][place] = eng.frames(samples)
+    if expected:
+        out["mean_frames"][place] = eng.frames(e)
+    out["raw_per_photon"] = g
+    return out
+
+
+def _mean_var(movie: np.ndarray, valid: np.ndarray) -> tuple:
+    """Each pixel's mean and variance over its frames with data (``nanmean``, ``nanvar``), NaN at the pixels
+    that are not ``valid`` or have no data, without warnings."""
+    fin = np.isfinite(movie)
+    n = fin.sum(0)
+    x = np.where(fin, movie, 0.0).astype(np.float64)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        mean = x.sum(0) / n
+        var = (x * x).sum(0) / n - mean ** 2
+    ok = valid & (n > 0)
+    return np.where(ok, mean, np.nan).astype(np.float32), np.where(ok, np.maximum(var, 0.0), np.nan).astype(np.float32)
+
+
+def support_mask(inj: Injection, box: Sequence[int]) -> np.ndarray:
+    """The pixels of ``box`` within each footprint's radius plus sqrt(2) px (``giant export-f0-injected``'s
+    ``mask/footprint_support``)."""
+    r0, r1, c0, c1 = box
+    rr, cc = np.mgrid[r0:r1, c0:c1]
+    out = np.zeros((r1 - r0, c1 - c0), bool)
+    reach = inj.radius_px + math.sqrt(2)
+    for p in inj.positions:
+        out |= (rr - p[0]) ** 2 + (cc - p[1]) ** 2 <= reach * reach
+    return out
+
+
+class GFPInjectDataset(Dataset):
+    """Windows of GFP fields with events injected by the loader (module docstring); ``per_trial`` consecutive
+    items share one rendered trial (``mixdata.MixedWindows`` hands a group to one worker).
+
+    Parameters
+    ----------
+    fields : sequence of Field
+        The original registrations (``find_fields``).
+    cfg : data.WindowConfig
+        Window size and reach, ``min_valid_fraction``, ``edge_frac``, ``edge_frames``, ``frame_varfac``,
+        ``subpixel_features``.
+    inject : InjectConfig
+    length, seed : int
+    per_trial : int
+    flip : "rows", "both" or "none"
+    map_names : the maps an item carries (``ModelConfig.needed_maps``).
+    pairs : also the original window (``pair_*``).
+    groups, group_weights : session -> field indices, and the sessions' shares (``data.SessionShares``).
+    cache : folder for the fields' summaries (default: none, computed in each worker).
+    nan_thresh, rule : the trial's preparation (``registered.load_registered``).
+    max_open : fields whose summaries and layouts a worker keeps.
+    """
+
+    def __init__(self, fields: Sequence[Field], cfg: WindowConfig, inject: Optional[InjectConfig] = None,
+                 length: int = 10000, seed: int = 0, per_trial: int = 4, flip: str = "rows",
+                 map_names: Sequence[str] = MAPS, pairs: bool = True, groups: Optional[dict] = None,
+                 group_weights: Optional[dict] = None, cache: Optional[str] = None, nan_thresh: float = 0.33,
+                 rule: str = "focus", max_open: int = 8):
+        self.fields = list(fields)
+        if not self.fields:
+            raise ValueError("no GFP fields")
+        if flip not in ("rows", "both", "none"):
+            raise ValueError(f"flip must be rows, both or none, not {flip!r}")
+        self.cfg, self.inject = cfg, inject or InjectConfig()
+        self.length, self.seed, self.per_trial = int(length), int(seed), max(int(per_trial), 1)
+        self.flip, self.map_names, self.pairs = flip, tuple(map_names), bool(pairs)
+        self.cache = None if cache is None else Path(cache)
+        self.nan_thresh, self.rule, self.max_open = float(nan_thresh), rule, int(max_open)
+        names = list(self.inject.designs)
+        w = np.array([1.0 if self.inject.design_weights is None else float(self.inject.design_weights.get(k, 0.0))
+                      for k in names])
+        if not (w >= 0).all() or w.sum() <= 0:
+            raise ValueError("design weights must be >= 0, one of them positive")
+        self._designs, self._design_p = names, w / w.sum()
+        self._shares = None
+        if groups is not None:
+            self._shares = SessionShares({g: [int(i) for i in m] for g, m in groups.items()}, group_weights)
+        self._open: dict = {}
+        self._last: tuple = (None, None)
+
+    def __len__(self) -> int:
+        return self.length
+
+    def _field(self, i: int) -> tuple:
+        if i not in self._open:
+            fl = self.fields[i]
+            try:
+                summ = field_summary(fl, self.nan_thresh, self.rule, self.cache)
+                layout = read_layout(fl.layout)
+                model = PhotonModel.from_layout(layout, fl.channel) if self.inject.photons == "model" else None
+                curves = gain_curves_of(fl.stats, fl.channel)
+                stats_mean = np.asarray(summ["stats_mean"])
+                cands = candidates(stats_mean, np.asarray(summ["valid"], bool) & np.isfinite(stats_mean), self.inject)
+            except (OSError, KeyError, ValueError) as e:  # name the field: the error surfaces in a worker
+                raise ValueError(f"GFP field {fl.movie}: {e}") from e
+            summ = dict(summ, candidates=cands)
+            self._open[i] = (fl, summ, layout, model, curves)
+            while self.max_open > 0 and len(self._open) > self.max_open:
+                self._open.pop(next(iter(self._open)))
+        return self._open[i]
+
+    def draw_injection(self, summ: dict, layout: dict, rng: np.random.Generator, box: Sequence[int]) -> Injection:
+        """A design's sources over the whole field and their events in the trial, kept where they reach the
+        box."""
+        name = self._designs[int(rng.choice(len(self._designs), p=self._design_p))]
+        d = self.inject.designs[name]
+        pos = place(np.asarray(summ["candidates"]), int(d.get("n_sources", 60)), float(d.get("min_separation_px", 6.0)),
+                    rng)
+        at = layout["attrs"]
+        first = float(at.get("first_line", at["cycle0"] * at["lines_per_cycle"] + 1))
+        last = float(at.get("last_line", first + at["total_lines"] - 1))
+        src, on, sz = draw_events(pos.shape[0], first, last, float(at["line_period_s"]), d, self.inject, rng)
+        inj = Injection(positions=pos, scale=np.full(pos.shape[0], 1.0 / self.inject.keep), source=src,
+                        onset_line=on, size=sz, sigma_px=self.inject.sigma_px, radius_px=self.inject.radius,
+                        design=name)
+        # the registration moves a sample by up to the trial's motion: sources that can reach the box
+        m = np.abs(np.nan_to_num(np.asarray(layout["frames/motion"], np.float64))).max() if len(pos) else 0.0
+        reach = self.inject.radius + m + 2
+        r0, r1, c0, c1 = box
+        near = ((pos[:, 0] > r0 - reach) & (pos[:, 0] < r1 + reach) & (pos[:, 1] > c0 - reach)
+                & (pos[:, 1] < c1 + reach)) if len(pos) else np.zeros(0, bool)
+        return inj.select(near)
+
+    def render_trial(self, i: int, box: Sequence[int], inj: Injection, rng: np.random.Generator) -> dict:
+        """The original and the injected trial of field ``i`` at ``box`` (whole trial): prepared movies, maps,
+        means and variances."""
+        fl, summ, layout, model, curves = self._field(i)
+        R, C = (int(v) for v in summ["shape"])
+        ev = render_events(fl, layout, box, inj, self.inject, rng, model)
+        raw = _read_box(Path(fl.movie), int(summ["n_ch"]), fl.channel, box, (R, C))
+        n = raw.shape[0]
+        events = ev["frames"][:n]
+        if events.shape[0] < n:  # a layout with fewer frames than the movie: no events in the rest
+            events = np.concatenate([events, np.zeros((n - events.shape[0],) + events.shape[1:], np.float32)])
+        events = np.where(np.isfinite(raw), np.nan_to_num(events), np.nan).astype(np.float32)
+        names = tuple(self.map_names)
+        maps_inj = injected_maps(fl.stats, fl.channel, box, names, curves,
+                                 raw if self.inject.maps == "recompute" else None, events, self.inject.maps)
+        maps_orig = read_maps(fl.stats, names, fl.channel, box) if names else {}
+
+        def crop(a, fill=np.nan):
+            out = np.full((box[1] - box[0], box[3] - box[2]), fill, dtype=a.dtype if fill is not np.nan else np.float32)
+            a0, a1, b0, b1 = max(box[0], 0), min(box[1], R), max(box[2], 0), min(box[3], C)
+            if a0 < a1 and b0 < b1:
+                out[a0 - box[0]:a1 - box[0], b0 - box[2]:b1 - box[2]] = a[a0:a1, b0:b1]
+            return out
+
+        valid = crop(np.asarray(summ["valid"]), False).astype(bool)
+        discard = np.asarray(summ["discard"], bool)[:n]
+        orig = raw.copy()
+        orig[discard] = np.nan
+        orig[:, ~valid] = np.nan
+        injm = orig + events
+        keep = ~discard
+        mean_i, var_i = _mean_var(injm[keep], valid)
+        act, _ = _mean_var(np.where(np.isfinite(injm), np.nan_to_num(ev["mean_frames"][:n]), np.nan)[keep], valid)
+        return {"orig": orig, "inj": injm, "maps_inj": maps_inj, "maps_orig": maps_orig, "valid": valid,
+                "mean_inj": mean_i, "var_inj": var_i, "mean_orig": crop(np.asarray(summ["mean_image"])),
+                "var_orig": crop(np.asarray(summ["var_map"])), "mean_act": act,
+                "support": support_mask(inj, box) & valid, "labeled": crop(labeled(np.asarray(summ["stats_mean"])), False)
+                .astype(bool) & valid, "varfac": crop(np.asarray(summ["varfac"]), 0.0) / np.float32(summ["varfac_ref"]),
+                "subpixel": np.asarray(summ["subpixel"], np.float32)[:n], "scale": float(summ["scale"]),
+                "gain": float(summ["gain"]), "n": n, "injection": inj}
+
+    def _trial(self, group: int) -> dict:
+        if self._last[0] == group:
+            return self._last[1]
+        rng = np.random.default_rng((self.seed, group, 0))
+        c = self.cfg
+        i = int(rng.integers(len(self.fields))) if self._shares is None else int(self._shares.draw(rng))
+        _, summ, layout, _, _ = self._field(i)
+        ns = c.out_px + 2 * c.s_reach
+        rows, cols = np.nonzero(np.asarray(summ["valid"]))
+        k = int(rng.integers(rows.size))
+        r0, c0 = int(rows[k]) - ns // 2, int(cols[k]) - ns // 2
+        box = (r0, r0 + ns, c0, c0 + ns)
+        inj = self.draw_injection(summ, layout, rng, box)
+        trial = self.render_trial(i, box, inj, rng)
+        self._last = (group, trial)
+        return trial
+
+    def __getitem__(self, idx: int) -> dict:
+        c = self.cfg
+        tr = self._trial(idx // self.per_trial)
+        rng = np.random.default_rng((self.seed, idx, 1))
+        nt = c.out_frames + 2 * c.t_reach
+        n = tr["n"]
+        sl = (slice(c.t_reach, c.t_reach + c.out_frames), slice(c.s_reach, c.s_reach + c.out_px),
+              slice(c.s_reach, c.s_reach + c.out_px))
+        for _ in range(20):
+            if c.edge_frac > 0 and rng.random() < c.edge_frac:
+                e = int(rng.integers(-c.edge_frames, c.edge_frames + 1))
+                t0 = e if rng.random() < 0.5 else n - c.out_frames + e
+            else:
+                t0 = int(rng.integers(-c.out_frames // 2, n - c.out_frames // 2))
+            t0 -= c.t_reach
+            ts, te = max(t0, 0), min(t0 + nt, n)
+            cut = {}
+            for k in ("orig", "inj"):
+                a = np.full((nt,) + tr[k].shape[1:], np.nan, np.float32)
+                if ts < te:
+                    a[ts - t0:te - t0] = tr[k][ts:te]
+                cut[k] = a
+            weight = (np.isfinite(cut["inj"]) & np.isfinite(cut["orig"])).astype(np.float32)
+            if weight[sl].mean() >= c.min_valid_fraction:
+                break
+        subpixel = np.zeros((nt, 2), np.float32)
+        if ts < te:
+            subpixel[ts - t0:te - t0] = tr["subpixel"][ts:te]
+        planes = {"mean_image": tr["mean_inj"], "var_map": tr["var_inj"], "mean_act": tr["mean_act"],
+                  "support": tr["support"], "labeled": tr["labeled"], "varfac": tr["varfac"],
+                  "pair_mean_image": tr["mean_orig"], "pair_var_map": tr["var_orig"]}
+        planes.update({k: np.asarray(tr["maps_inj"][k], np.float32) for k in self.map_names})
+        planes.update({f"pair_{k}": np.asarray(tr["maps_orig"][k], np.float32) for k in self.map_names})
+        if self.flip != "none":
+            axes = [ax for ax in ((1, 2) if self.flip == "both" else (1,)) if rng.random() < 0.5]
+            if axes:
+                cut = {k: np.ascontiguousarray(np.flip(v, axes)) for k, v in cut.items()}
+                weight = np.ascontiguousarray(np.flip(weight, axes))
+                planes = {k: np.ascontiguousarray(np.flip(v, [ax - 1 for ax in axes])) for k, v in planes.items()}
+        s = np.float32(tr["scale"])
+        varfac = planes.pop("varfac")
+        if c.frame_varfac:  # the trial's mean variance factor in every frame with data (no per-frame factor here)
+            varfac = np.where(np.isfinite(cut["orig"]), varfac[None], 0.0).astype(np.float32)
+        item = {
+            "movie": torch.from_numpy(cut["inj"]),
+            "varfac": torch.from_numpy(np.asarray(varfac, np.float32)),
+            "scale": torch.tensor(s),
+            "gain": torch.tensor(np.float32(tr["gain"])),
+            "target": torch.from_numpy(np.nan_to_num(cut["orig"] / s).astype(np.float32)),
+            "noisy": torch.from_numpy(np.nan_to_num(cut["orig"] / s).astype(np.float32)),
+            "weight": torch.from_numpy(weight),
+            "support": torch.from_numpy(planes.pop("support").astype(np.uint8)),
+            "labeled": torch.from_numpy(planes.pop("labeled").astype(np.uint8)),
+        }
+        if c.subpixel_features:
+            item["subpixel"] = torch.from_numpy(subpixel)
+        for k in ("mean_image", "var_map", "mean_act") + self.map_names:
+            item[k] = torch.from_numpy(np.asarray(planes[k], np.float32))
+        if self.pairs:
+            item["pair"] = torch.tensor(np.float32(1.0))
+            item["pair_movie"] = torch.from_numpy(cut["orig"])
+            for k in ("mean_image", "var_map") + self.map_names:
+                item[f"pair_{k}"] = torch.from_numpy(np.asarray(planes[f"pair_{k}"], np.float32))
+        return item
+
+
+def pair_keys(map_names: Sequence[str]) -> tuple:
+    """The fields that carry an item's original window (``GFPInjectDataset`` with ``pairs``)."""
+    return ("pair", "pair_movie", "pair_mean_image", "pair_var_map") + tuple(f"pair_{k}" for k in map_names)
+
+
+def config_record(cfg: InjectConfig) -> dict:
+    return asdict(cfg)
