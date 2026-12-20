@@ -493,3 +493,41 @@ def test_truth_kinetics_and_the_cache_key_of_the_trials_paths(tmp_path):
     (tmp_path / SESSION / "orig" / "E1T5DMD2_ALIGNMENTDATA.h5").write_bytes(b"")  # another trial: not
     assert gi.summary_files(fl, "focus") == [fl.movie, fl.adata, fl.stats, str(other)]
     assert gi.summary_files(fl, "recnegerr") == [fl.movie, fl.adata, fl.stats]
+
+
+def test_failed_registrations_and_parity_intervals(tmp_path):
+    """Trial-paths the trial table marks as failed to register are not fields; the parity tool's paired
+    comparison gives intervals for the injected activity's ratio and the noise ratios' differences."""
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    giant = pytest.importorskip("giant_python.io.hdf5")
+    moco = tmp_path / SESSION / "motion_correction"
+    write_field(moco, stem="E1T1DMD1", seed=0)
+    write_field(moco, stem="E1T2DMD1", seed=1)
+    giant.save_struct_h5(tmp_path / SESSION / "trial_table.h5", {
+        "filename": np.array([["a.dat", "b.dat"]], dtype=object),
+        "motion_correction": {"registration_failed": np.array([[0.0, 1.0]])}})
+    assert gi.failed_registrations(tmp_path / SESSION / "trial_table.h5") == {(1, 2)}
+    assert [f.stem for f in gi.find_fields([tmp_path])] == ["E1T1DMD1"]
+    tools = Path(__file__).resolve().parents[2] / "tools"
+    sys.path.insert(0, str(tools))
+    spec = importlib.util.spec_from_file_location("inject_parity", tools / "inject_parity.py")
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    g = np.random.default_rng(0)
+    n = 60
+    ids = np.array([f"E1T1DMD1:{j}" for j in range(n)], dtype=object)
+
+    def sums(scale):
+        inj = g.uniform(1, 3, n)
+        return {"src": {"id": ids, "inj": inj * scale, "mo": np.full(n, 100.0), "db": 0.2 * inj * scale,
+                        "vc_ev": g.uniform(1.0, 1.2, n), "vo_ev": np.ones(n), "vc_qu": np.ones(n), "vo_qu": np.ones(n)}}
+
+    got = tool.paired_leak(sums(1.0), sums(1.0))
+    lo, hi = got["injected %"]["ratio_ci"]
+    assert lo < got["injected %"]["ratio"] < hi
+    lo, hi = got["noise, event frames"]["diff_ci"]
+    assert lo <= got["noise, event frames"]["loader"] - got["noise, event frames"]["stored"] <= hi
+    assert got["leak, all"]["diff_ci"][0] < 1e-9 < got["leak, all"]["diff_ci"][1] + 2e-9
