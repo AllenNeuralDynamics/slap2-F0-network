@@ -1094,7 +1094,7 @@ def gfpinj_fields(args) -> tuple:
                    if k}
     cfg = InjectConfig(designs=read_designs(getattr(args, "gfpinj_designs", "")), design_weights=weights,
                        photons=getattr(args, "gfpinj_photons", "tool"), maps=getattr(args, "gfpinj_maps", "recompute"),
-                       keep=float(getattr(args, "gfpinj_keep", 0.59)))
+                       keep=float(getattr(args, "gfpinj_keep", 0.59)), svd=getattr(args, "gfpinj_svd", "full"))
     sessions = sorted({f.session for f in fields})
     print(f"gfpinj: {len(train)} training and {len(val)} held-out fields of {len(sessions)} sessions ("
           + ", ".join(sessions) + f"); designs {', '.join(cfg.designs)}; photons {cfg.photons}; maps {cfg.maps}",
@@ -1972,6 +1972,10 @@ def add_arguments(p) -> None:
     p.add_argument("--gfpinj_maps", choices=["recompute", "cumulant"], default="recompute",
                    help="gfpinj kind: the injected trial's maps recomputed from the movie (recompute) or the events' "
                         "moments added to the statistics file's (cumulant)")
+    p.add_argument("--gfpinj_svd", choices=["full", "fixed"], default="full",
+                   help="gfpinj kind: the shared-mode maps with the modes estimated again on the whole injected field "
+                        "(full: as registration would, parity with the stored copies; a whole-field render per "
+                        "rendered trial) or the original's modes kept (fixed: cheaper)")
     p.add_argument("--gfpinj_keep", type=float, default=0.59,
                    help="gfpinj kind: an event's share of its peak that SILo's 200 Hz frames keep (sizes are peaks "
                         "in those frames; injection tool on 847983: 0.55-0.64)")

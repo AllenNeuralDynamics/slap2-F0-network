@@ -45,6 +45,13 @@ from one of the designs (``DESIGNS``: the nine copies of ``gfp_copies``, alike o
   (the regression is linear), the photon-noise expectations at the new mean. It needs the events' render only,
   not the original movie of the whole trial.
 
+The shared-mode maps (``svd``): registration estimates a trial's shared modes on the whole field, and in a copy
+with events they take up the events (the stored 847983 copies' ``svd_var_share`` rises 10-30 times more at the
+sources than with the original's modes kept). ``full`` (default) renders the events over the whole field and
+estimates the modes again on the whole injected movie (``full_svd_maps``), which restores parity with the stored
+copies; it costs a whole-field render and read per rendered trial. ``fixed`` keeps the original's modes (the
+regression above), at a fraction of the cost.
+
 The original window's maps are the statistics file's, as the network reads them at inference.
 
 **Items** (``GFPInjectDataset``) have the fields of ``data.WindowDataset``'s gfp_injected items: ``movie`` the
@@ -132,12 +139,15 @@ class InjectConfig:
     label_factor: float = 3.0
     photons: str = "tool"  # tool | model
     maps: str = "recompute"  # recompute | cumulant
+    svd: str = "full"  # the shared-mode maps: modes estimated again on the whole injected field (full) | kept (fixed)
 
     def __post_init__(self):
         if self.photons not in ("tool", "model"):
             raise ValueError(f"photons must be tool or model, not {self.photons!r}")
         if self.maps not in ("recompute", "cumulant"):
             raise ValueError(f"maps must be recompute or cumulant, not {self.maps!r}")
+        if self.svd not in ("full", "fixed"):
+            raise ValueError(f"svd must be full or fixed, not {self.svd!r}")
         if not self.designs:
             raise ValueError("no designs")
         for name, d in self.designs.items():
@@ -854,6 +864,17 @@ def render_events(fl: Field, layout: dict, box: Sequence[int], inj: Injection, c
     return out
 
 
+def _crop_frames(a: np.ndarray, box: Sequence[int]) -> np.ndarray:
+    """``(frames, rows, cols)`` cut to ``box`` of the grid (NaN beyond it)."""
+    r0, r1, c0, c1 = (int(v) for v in box)
+    R, C = a.shape[1:]
+    out = np.full((a.shape[0], r1 - r0, c1 - c0), np.nan, np.float32)
+    a0, a1, b0, b1 = max(r0, 0), min(r1, R), max(c0, 0), min(c1, C)
+    if a0 < a1 and b0 < b1:
+        out[:, a0 - r0:a1 - r0, b0 - c0:b1 - c0] = a[:, a0:a1, b0:b1]
+    return out
+
+
 def _mean_var(movie: np.ndarray, valid: np.ndarray) -> tuple:
     """Each pixel's mean and variance over its frames with data (``nanmean``, ``nanvar``), NaN at the pixels
     that are not ``valid`` or have no data, without warnings."""
@@ -865,6 +886,15 @@ def _mean_var(movie: np.ndarray, valid: np.ndarray) -> tuple:
         var = (x * x).sum(0) / n - mean ** 2
     ok = valid & (n > 0)
     return np.where(ok, mean, np.nan).astype(np.float32), np.where(ok, np.maximum(var, 0.0), np.nan).astype(np.float32)
+
+
+def near_box(inj: Injection, box: Sequence[int], reach: float) -> np.ndarray:
+    """The sources within ``reach`` px of ``box``: a mask."""
+    pos = inj.positions
+    if not len(pos):
+        return np.zeros(0, bool)
+    r0, r1, c0, c1 = box
+    return (pos[:, 0] > r0 - reach) & (pos[:, 0] < r1 + reach) & (pos[:, 1] > c0 - reach) & (pos[:, 1] < c1 + reach)
 
 
 def support_mask(inj: Injection, box: Sequence[int]) -> np.ndarray:
@@ -950,9 +980,10 @@ class GFPInjectDataset(Dataset):
                 self._open.pop(next(iter(self._open)))
         return self._open[i]
 
-    def draw_injection(self, summ: dict, layout: dict, rng: np.random.Generator, box: Sequence[int]) -> Injection:
+    def draw_injection(self, summ: dict, layout: dict, rng: np.random.Generator, box: Sequence[int],
+                       keep_all: bool = False) -> Injection:
         """A design's sources over the whole field and their events in the trial, kept where they reach the
-        box."""
+        box (``keep_all``: every source, for maps of the whole field)."""
         name = self._designs[int(rng.choice(len(self._designs), p=self._design_p))]
         d = self.inject.designs[name]
         pos = place(np.asarray(summ["candidates"]), int(d.get("n_sources", 60)), float(d.get("min_separation_px", 6.0)),
@@ -967,27 +998,42 @@ class GFPInjectDataset(Dataset):
         # the registration moves a sample by up to the trial's motion: sources that can reach the box
         m = np.abs(np.nan_to_num(np.asarray(layout["frames/motion"], np.float64))).max() if len(pos) else 0.0
         reach = self.inject.radius + m + 2
-        r0, r1, c0, c1 = box
-        near = ((pos[:, 0] > r0 - reach) & (pos[:, 0] < r1 + reach) & (pos[:, 1] > c0 - reach)
-                & (pos[:, 1] < c1 + reach)) if len(pos) else np.zeros(0, bool)
-        return inj.select(near)
+        if keep_all:
+            return inj
+        return inj.select(near_box(inj, box, reach))
 
     def render_trial(self, i: int, box: Sequence[int], inj: Injection, rng: np.random.Generator) -> dict:
         """The original and the injected trial of field ``i`` at ``box`` (whole trial): prepared movies, maps,
         means and variances."""
         fl, summ, layout, model, curves = self._field(i)
         R, C = (int(v) for v in summ["shape"])
-        ev = render_events(fl, layout, box, inj, self.inject, rng, model)
-        raw = _read_box(Path(fl.movie), int(summ["n_ch"]), fl.channel, box, (R, C))
+        names = tuple(self.map_names)
+        full = self.inject.svd == "full" and any(k in SVD_MAPS for k in names)
+        if full:  # the whole field's events and movie: the shared modes are estimated again on them
+            ev_full = render_events(fl, layout, (0, R, 0, C), inj, self.inject, rng, model)
+            raw_full = _read_box(Path(fl.movie), int(summ["n_ch"]), fl.channel, (0, R, 0, C), (R, C))
+            n_full = raw_full.shape[0]
+            evf = ev_full["frames"][:n_full]
+            if evf.shape[0] < n_full:
+                evf = np.concatenate([evf, np.zeros((n_full - evf.shape[0], R, C), np.float32)])
+            svd_full = full_svd_maps(fl.stats, fl.channel, np.where(np.isfinite(raw_full), raw_full + np.nan_to_num(evf),
+                                                                    np.nan), curves)
+            ev = {k: _crop_frames(ev_full[k], box) for k in ("frames", "mean_frames")}
+            raw = _crop_frames(raw_full, box)
+            del raw_full, evf, ev_full
+        else:
+            ev = render_events(fl, layout, box, inj, self.inject, rng, model)
+            raw = _read_box(Path(fl.movie), int(summ["n_ch"]), fl.channel, box, (R, C))
         n = raw.shape[0]
         events, expected = ev["frames"][:n], ev["mean_frames"][:n]
         if events.shape[0] < n:  # a layout with fewer frames than the movie: no events in the rest
             pad = np.zeros((n - events.shape[0],) + events.shape[1:], np.float32)
             events, expected = np.concatenate([events, pad]), np.concatenate([expected, pad])
         events = np.where(np.isfinite(raw), np.nan_to_num(events), np.nan).astype(np.float32)
-        names = tuple(self.map_names)
         maps_inj = injected_maps(fl.stats, fl.channel, box, names, curves,
                                  raw if self.inject.maps == "recompute" else None, events, self.inject.maps)
+        if full:
+            maps_inj.update({k: _crop_frames(svd_full[k][None], box)[0] for k in SVD_MAPS})
         maps_orig = read_maps(fl.stats, names, fl.channel, box) if names else {}
 
         def crop(a, fill=np.nan):
@@ -1056,7 +1102,8 @@ class GFPInjectDataset(Dataset):
         k = int(rng.integers(rows.size))
         r0, c0 = int(rows[k]) - ns // 2, int(cols[k]) - ns // 2
         box = (r0, r0 + ns, c0, c0 + ns)
-        inj = self.draw_injection(summ, layout, rng, box)
+        full = self.inject.svd == "full" and any(k in SVD_MAPS for k in self.map_names)
+        inj = self.draw_injection(summ, layout, rng, box, keep_all=full)
         trial = self.render_trial(i, box, inj, rng)
         self._last = (group, trial)
         return trial
