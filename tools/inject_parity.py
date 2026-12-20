@@ -36,8 +36,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
+import stat
 import sys
 import time
 from pathlib import Path
@@ -189,11 +191,23 @@ def part(path: Path) -> Path:
     return tmp
 
 
+def is_junction(p: Path) -> bool:
+    """Whether ``p`` is a Windows junction: ``Path.is_junction`` from Python 3.12, its reparse tag before (no
+    junctions elsewhere). The resolved-path checks beside it catch a junction either way."""
+    if hasattr(p, "is_junction"):
+        return p.is_junction()
+    try:
+        tag = getattr(os.lstat(p), "st_reparse_tag", 0)
+    except OSError:
+        return False
+    return tag != 0 and tag == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
+
+
 def linked_entry(folder: Path) -> Path | None:
     """The first entry under ``folder`` that writing into it would reach something else through: a symbolic
     link, a junction, or a file that shares its data with another name (a hard link); None if there is none."""
     for p in sorted(folder.iterdir()):
-        if p.is_symlink() or p.is_junction() or p.resolve() != p:
+        if p.is_symlink() or is_junction(p) or p.resolve() != p:
             return p
         if p.is_dir():
             inner = linked_entry(p)
@@ -207,7 +221,7 @@ def linked_entry(folder: Path) -> Path | None:
 def own_folder(dest: Path, protected=()) -> str | None:
     """Why a loader copy must not be written to ``dest`` (an absolute path in the copies' folder), or None: it
     is a link or one of the protected folders, or something in it (``motion_correction``, a file) is linked."""
-    if dest.is_symlink() or dest.is_junction() or (dest.exists() and (dest.resolve() != dest
+    if dest.is_symlink() or is_junction(dest) or (dest.exists() and (dest.resolve() != dest
                                                                        or dest.resolve() in protected)):
         return f"{dest} is a link to another folder: give another --suffix"
     bad = linked_entry(dest) if dest.is_dir() else None

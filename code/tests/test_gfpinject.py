@@ -395,7 +395,7 @@ def test_parity_helpers():
     assert tool.paired(np.array([1.0, np.nan]), np.array([1.0, 2.0])) == {"n": 1}
 
 
-def test_review_fixes(tmp_path):
+def test_review_fixes(tmp_path, monkeypatch):
     """Per-frame variance factors as at inference; events within the recording's lines without first/last line
     attributes; the summary's cache key holds the statistics file; the parity tool refuses an empty suffix and
     describes every loader trial-path made so far."""
@@ -462,10 +462,12 @@ def test_review_fixes(tmp_path):
     (root / "orig" / "motion_correction" / "E1T4DMD1_ALIGNMENTDATA.h5").write_bytes(b"original")
     (root / "base_junction").mkdir()
     linked = root / "base_junction" / "motion_correction"
+    junction = False
     try:
         import _winapi
 
         _winapi.CreateJunction(str(root / "orig" / "motion_correction"), str(linked))
+        junction = True
     except (ImportError, OSError):
         try:
             os.symlink(root / "orig" / "motion_correction", linked, target_is_directory=True)
@@ -474,6 +476,15 @@ def test_review_fixes(tmp_path):
     if linked is not None:
         with pytest.raises(SystemExit, match="motion_correction is a link"):
             tool.check_suffix(root, ["base"], "_junction")
+        with monkeypatch.context() as mp:  # Python before 3.12: no Path.is_junction, the reparse tag instead
+            for cls in type(linked).__mro__:
+                if "is_junction" in vars(cls):
+                    mp.delattr(cls, "is_junction")
+            assert not hasattr(linked, "is_junction")
+            assert tool.is_junction(linked) == junction and not tool.is_junction(root / "orig")
+            with pytest.raises(SystemExit, match="motion_correction is a link"):
+                tool.check_suffix(root, ["base"], "_junction")
+            tool.check_suffix(root, ["base"], "_loader")
         os.rmdir(linked) if os.name == "nt" else linked.unlink()  # the link only
         assert (root / "orig" / "motion_correction" / "E1T4DMD1_ALIGNMENTDATA.h5").read_bytes() == b"original"
     (root / "base_hard" / "motion_correction").mkdir(parents=True)
