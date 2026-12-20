@@ -302,10 +302,13 @@ def _report(path: str, entry: dict) -> None:
 def prepare_unit(movie_path: Path, adata: Path, channel: int = 0, nan_thresh: float = 0.33,
                  motion_thresh: float = 2.0, discard_initial_s: float = 0.0, valid_only: bool = False,
                  fast_read: bool = False, frame_varfac: bool = False, rule: str = "focus",
-                 focus_loss_thresh: float = 0.1, focus_z_thresh: float = 4.0) -> dict:
+                 focus_loss_thresh: float = 0.1, focus_z_thresh: float = 4.0, cuts: tuple | None = None) -> dict:
     """Load and prepare one trial-path (``load_registered``, ``ArrayTrial``,
     ``movie_stats``) with the seconds of each step. Picklable, so that a worker
-    process can prepare the next trial-paths while the GPU works (--prefetch)."""
+    process can prepare the next trial-paths while the GPU works (--prefetch).
+    ``cuts`` (``--through_cuts``): ``(trial table, frames)``: the movie runs on
+    into the neighbouring trials of a continuous recording, ``frames`` of each
+    (``extend_through_cuts``); ``own`` is then the trial's own frames."""
     t0 = time.time()
     info: dict = {}
     movie, valid, discard, varfac, hz = load_registered(movie_path, adata, channel, nan_thresh, motion_thresh,
@@ -342,8 +345,50 @@ def prepare_unit(movie_path: Path, adata: Path, channel: int = 0, nan_thresh: fl
             tr.frame_varfac_ready = True
     t3 = time.time()
     st = movie_stats(movie, valid, discard, valid_only=valid_only)
-    return {"tr": tr, "st": st, "hz": hz, "load_s": (t1 - t0) + (t3 - t2), "stats_s": (t2 - t1) + (time.time() - t3),
-            "focus_sources": info.get("focus_sources", {})}
+    out = {"tr": tr, "st": st, "hz": hz, "load_s": (t1 - t0) + (t3 - t2), "stats_s": (t2 - t1) + (time.time() - t3),
+           "focus_sources": info.get("focus_sources", {}), "own": None, "cuts": []}
+    if cuts is not None:
+        t4 = time.time()
+        out["own"], out["cuts"] = extend_through_cuts(tr, Path(adata).parent, Path(adata).name[: -len(
+            "_ALIGNMENTDATA.h5")], cuts[0], int(cuts[1]), channel, rule, fast_read,
+            focus_loss_thresh=focus_loss_thresh, focus_z_thresh=focus_z_thresh) if rule == "focus" else \
+            extend_through_cuts(tr, Path(adata).parent, Path(adata).name[: -len("_ALIGNMENTDATA.h5")], cuts[0],
+                                int(cuts[1]), channel, rule, fast_read, motion_thresh=motion_thresh)
+        out["load_s"] += time.time() - t4
+    return out
+
+
+def extend_through_cuts(tr: "ArrayTrial", moco: Path, stem: str, trial_table, frames: int, channel: int = 0,
+                        rule: str = "focus", fast_read: bool = False, **thresholds) -> tuple:
+    """The trial's movie run on into its neighbours across cuts of a continuous recording (``cuts``): ``frames``
+    of each neighbour's frames next to the cut, moved onto the trial's grid, with their own discards and sub-pixel
+    features, before and after the trial's own frames; the trial's whole-trial inputs (mean image, variance,
+    variance factor, scale) stay its own. Returns the trial's own frames ``(first, last + 1)`` in the extended
+    movie and the sides extended; at real trial boundaries nothing changes."""
+    from .cuts import edge_frames, neighbours
+
+    nbs = neighbours(moco, stem, trial_table)
+    if not nbs or frames <= 0:
+        return None, []
+    T = tr.n_frames
+    movie = tr._f["movie"][0]
+    parts = {"before": None, "after": None}
+    for nb in nbs:
+        parts[nb.side] = edge_frames(moco, nb, frames, channel, rule, fast_read, **thresholds)
+        parts[nb.side]["movie"][:, ~tr.valid] = np.nan  # the trial's valid pixels
+    b, a = parts["before"], parts["after"]
+    nb_, na = (len(b["movie"]) if b else 0), (len(a["movie"]) if a else 0)
+    tr._f["movie"] = np.concatenate([x for x in (b and b["movie"], movie, a and a["movie"]) if x is not None])[None]
+    tr.discard = np.concatenate([x for x in (b and b["discard"], tr.discard, a and a["discard"]) if x is not None])
+    tr.subpixel = np.concatenate([x for x in (b and b["subpixel"], tr.subpixel, a and a["subpixel"]) if x is not None])
+    if tr.has_frame_varfac and "varfac" in tr._f:  # the neighbours' frames: the trial's mean factor
+        fv = tr._f["varfac"]
+        mean = (tr.varfac * np.float32(tr.varfac_ref)).astype(fv.dtype)
+        tr._f["varfac"] = np.concatenate([x for x in (np.broadcast_to(mean, (nb_,) + mean.shape) if nb_ else None, fv,
+                                                       np.broadcast_to(mean, (na,) + mean.shape) if na else None)
+                                          if x is not None])
+    tr.n_frames = nb_ + T + na
+    return (nb_, nb_ + T), [nb.side for nb in nbs]
 
 
 def write_baseline(dest: Path, mu: np.ndarray, sd: np.ndarray | None, rows: np.ndarray, cols: np.ndarray,
@@ -506,10 +551,18 @@ def run(args: argparse.Namespace) -> None:
             continue
         units.append((movie_path, stem, dest))
 
+    table = None
+    if getattr(args, "through_cuts", False):
+        table = Path(args.trial_table) if getattr(args, "trial_table", "") else moco.parent / "trial_table.h5"
+        if not table.exists():
+            raise SystemExit(f"--through_cuts: no trial table {table} (--trial_table): it says which trial ends are "
+                             "cuts of one recording")
+
     def prep_args(movie_path, stem):
         return (movie_path, moco / f"{stem}_ALIGNMENTDATA.h5", args.channel - 1, args.nan_thresh,
                 args.motion_thresh, args.discard_initial_s, bool(args.valid_stats), bool(args.fast_read),
-                bool(getattr(model.cfg, "frame_varfac", False)), *discard_rule(args))
+                bool(getattr(model.cfg, "frame_varfac", False)), *discard_rule(args),
+                None if table is None else (str(table), wcfg.t_reach))
 
     loaders, writer = _pool(args.prefetch), _pool(1 if args.async_write else 0)
     prepared = {}
@@ -551,6 +604,7 @@ def run(args: argparse.Namespace) -> None:
             if model.cfg.stats_width:  # on the registered grid, which is the trial's own here
                 found = read_maps(moco / f"{stem}_REGSTATS-80Hz.h5", model.cfg.needed_maps(), args.channel - 1)
                 maps = {k: v.astype(np.float32) for k, v in found.items()}
+            own = prep.get("own")
             if sp is not None:
                 mu, var = sp.predict(tr, st, rows, cols, movie=movie, masked=True, maps=maps)
                 tile = sp.chunk
@@ -561,6 +615,9 @@ def run(args: argparse.Namespace) -> None:
                 mu, var = predict_trial(model, wcfg, tr, st, device, amp_dtype, tile, None, args.batch, rows, cols,
                                         maps)
             t3 = time.time()
+            if own is not None:  # the trial's own frames of a movie that ran on through the cuts
+                mu, var = mu[own[0]:own[1]], var[own[0]:own[1]]
+                movie, discard = movie[own[0]:own[1]], discard[own[0]:own[1]]
             shape = movie.shape
             T, R, C = shape
             del movie
@@ -569,6 +626,8 @@ def run(args: argparse.Namespace) -> None:
                      "align_hz": hz, "n_frames": T, "n_valid": int(valid.sum()), "n_discarded": int(discard.sum()),
                      **discard_attrs(args), "source": movie_path.name, "precision": dtype,
                      "seconds_load": prep["load_s"], "seconds_stats": prep["stats_s"], "seconds_network": t3 - t2}
+            if prep.get("cuts"):  # the sides read through cuts of a continuous recording
+                attrs["through_cuts"] = ",".join(prep["cuts"])
             computed = sorted(s for s, src in prep["focus_sources"].items() if src == "movie")
             if prep["focus_sources"]:  # the trial's paths whose loss the discards pooled, and where it came from
                 attrs["focus_paths"] = json.dumps(prep["focus_sources"], sort_keys=True)
@@ -636,6 +695,14 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
                    help="also write the network's noise SD (/sd; the default, which GIAnT-Python's SILo reads for "
                         "the network's noise-law penalty); --no-sd writes the baseline alone")
     p.add_argument("--overwrite", action="store_true")
+    p.add_argument("--through_cuts", action="store_true",
+                   help="read on through the cuts of continuous recordings (S9 plan 3b; cuts.py): where the trial "
+                        "table shows that a trial and its neighbour are one recording cut in two, the neighbour's "
+                        "frames next to the cut (the network's temporal reach), moved onto the trial's grid, are its "
+                        "context; real trial boundaries keep today's behaviour (off by default)")
+    p.add_argument("--trial_table", default="",
+                   help="--through_cuts: the session's trial table (default: trial_table.h5 beside the "
+                        "motion-correction folder)")
     p.add_argument("--device", default="auto")
     p.add_argument("--report", default="", help="append one JSON line per movie to this file: times per step "
                                                 "(load, stats, network, write), tile size, peak GPU and host memory")

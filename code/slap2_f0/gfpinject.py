@@ -68,6 +68,12 @@ footprints (within their radius plus sqrt(2) px), ``labeled``, ``varfac`` (and `
 registration, ``scale`` and ``gain`` of the original. With ``pairs`` also the original window as the network sees
 it: ``pair`` (1), ``pair_movie``, ``pair_mean_image``, ``pair_var_map`` and ``pair_<map>``.
 
+**Cuts** (``through_cuts``; S9 plan 3b, ``cuts``): where the session's trial table says that a trial's end is a
+cut of one continuous recording, a window that runs past it reads on into the neighbouring trial's original frames
+(moved onto the trial's grid by the offset the two registrations' motion shows, with the neighbour's own discards),
+without events and with the neighbour's recording as their exact target; at real trial boundaries the window runs
+into missing frames as before.
+
 The movie is prepared as ``slap2-f0 predict-registered`` prepares it for SILo (``registered.load_registered``):
 frames discarded by SILo's rule, pixels imaged in fewer than ``1 - nan_thresh`` of the frames left out. The
 whole-trial quantities of a field (discards, valid pixels, mean image, variance, variance factor, gain) are
@@ -459,6 +465,7 @@ class Field:
     trial: int = 0
     path: int = 0
     channel: int = 0
+    table: str = ""  # the session's trial table, where it says which trial ends are cuts (``cuts``)
 
     @property
     def stem(self) -> str:
@@ -496,8 +503,10 @@ def find_fields(roots: Iterable, layout_roots: Iterable = (), channel: int = 0) 
             if not (adata.exists() and stats.exists() and lay is not None):
                 continue
             m = STEM.match(stem)
+            table = next((str(t) for t in (folder / "trial_table.h5", folder.parent / "trial_table.h5") if t.exists()),
+                         "")
             out.append(Field(str(mv), str(adata), str(stats), str(lay), session,
-                             int(m.group("trial")) if m else 0, int(m.group("path")) if m else 0, channel))
+                             int(m.group("trial")) if m else 0, int(m.group("path")) if m else 0, channel, table))
     return out
 
 
@@ -521,9 +530,10 @@ def held_out(f: Field, holdout: dict) -> bool:
     return any(f.session.startswith(p) and f.trial in t for p, t in holdout.items())
 
 
-def _read_box(path: Path, n_ch: int, channel: int, box: Sequence[int], shape: tuple) -> np.ndarray:
+def _read_box(path: Path, n_ch: int, channel: int, box: Sequence[int], shape: tuple,
+              frames: Optional[tuple] = None) -> np.ndarray:
     """One channel of a registered HDF5 movie at the registered-grid box ``(r0, r1, c0, c1)`` (rows, cols of
-    the grid; NaN beyond it): ``(frames, rows, cols)`` float32."""
+    the grid; NaN beyond it), all frames or ``frames`` ``(first, last + 1)``: ``(frames, rows, cols)`` float32."""
     from .registered import read_pages_direct  # here: registered imports predict, which imports train
 
     r0, r1, c0, c1 = (int(v) for v in box)
@@ -531,19 +541,21 @@ def _read_box(path: Path, n_ch: int, channel: int, box: Sequence[int], shape: tu
     a0, a1, b0, b1 = max(r0, 0), min(r1, R), max(c0, 0), min(c1, C)
     with h5py.File(path, "r") as f:
         data = f[next(iter(f.keys()))]  # pages (MATLAB col, row), channels interleaved
-        n = data.shape[0] // n_ch
+        total = data.shape[0] // n_ch
+        lo, hi = (0, total) if frames is None else (max(int(frames[0]), 0), min(int(frames[1]), total))
+        n = max(hi - lo, 0)
         out = np.full((n, r1 - r0, c1 - c0), np.nan, np.float32)
-        if a0 >= a1 or b0 >= b1:
+        if a0 >= a1 or b0 >= b1 or not n:
             return out
         step = 256
-        for i0 in range(0, n, step):
-            i1 = min(n, i0 + step)
+        for j0 in range(0, n, step):
+            i0, i1 = lo + j0, lo + min(n, j0 + step)
             pages = read_pages_direct(data, range(i0 * n_ch + channel, i1 * n_ch, n_ch))
             if pages is None:
                 pages = data[i0 * n_ch + channel:i1 * n_ch:n_ch, b0:b1, a0:a1]
             else:
                 pages = pages[:, b0:b1, a0:a1]
-            out[i0:i1, a0 - r0:a1 - r0, b0 - c0:b1 - c0] = pages.transpose(0, 2, 1)
+            out[i0 - lo:i1 - lo, a0 - r0:a1 - r0, b0 - c0:b1 - c0] = pages.transpose(0, 2, 1)
     return out
 
 
@@ -832,7 +844,7 @@ class GFPInjectDataset(Dataset):
                  length: int = 10000, seed: int = 0, per_trial: int = 4, flip: str = "rows",
                  map_names: Sequence[str] = MAPS, pairs: bool = True, groups: Optional[dict] = None,
                  group_weights: Optional[dict] = None, cache: Optional[str] = None, nan_thresh: float = 0.33,
-                 rule: str = "focus", max_open: int = 8):
+                 rule: str = "focus", max_open: int = 8, through_cuts: bool = False):
         self.fields = list(fields)
         if not self.fields:
             raise ValueError("no GFP fields")
@@ -843,6 +855,7 @@ class GFPInjectDataset(Dataset):
         self.flip, self.map_names, self.pairs = flip, tuple(map_names), bool(pairs)
         self.cache = None if cache is None else Path(cache)
         self.nan_thresh, self.rule, self.max_open = float(nan_thresh), rule, int(max_open)
+        self.through_cuts = bool(through_cuts)
         names = list(self.inject.designs)
         w = np.array([1.0 if self.inject.design_weights is None else float(self.inject.design_weights.get(k, 0.0))
                       for k in names])
@@ -945,8 +958,9 @@ class GFPInjectDataset(Dataset):
         mean_i, var_i = _mean_var(injm[keep], valid)
         act, _ = _mean_var(np.where(np.isfinite(injm), np.nan_to_num(expected), np.nan)[keep], valid)
         fvf = self._frame_varfac(fl, summ, box, valid, discard, n) if self.cfg.frame_varfac else None
+        ext = self._through_cuts(fl, box, valid) if self.through_cuts else {}
         return {"orig": orig, "inj": injm, "maps_inj": maps_inj, "maps_orig": maps_orig, "valid": valid,
-                "frame_varfac": fvf,
+                "frame_varfac": fvf, "ext": ext,
                 "mean_inj": mean_i, "var_inj": var_i, "mean_orig": crop(np.asarray(summ["mean_image"])),
                 "var_orig": crop(np.asarray(summ["var_map"])), "mean_act": act,
                 "support": support_mask(inj, box) & valid, "labeled": crop(labeled(np.asarray(summ["stats_mean"])), False)
@@ -975,6 +989,42 @@ class GFPInjectDataset(Dataset):
                 out[k] = np.sqrt(np.maximum(maps_orig[k] ** 2 + share * d, 0.0))
             else:
                 out[k] = maps_orig[k] + share * d
+        return out
+
+    def _through_cuts(self, fl: Field, box: Sequence[int], valid: np.ndarray) -> dict:
+        """The neighbouring trials' original frames next to the cuts (``cuts``), on the trial's grid at ``box``:
+        ``{"before"|"after": {"movie": (frames, rows, cols), "subpixel": (frames, 2)}}``; empty at real trial
+        boundaries or without a trial table."""
+        from scipy import ndimage
+
+        from .cuts import neighbours
+
+        if not fl.table:
+            return {}
+        moco = Path(fl.movie).parent
+        out = {}
+        n_ext = int(self.cfg.t_reach)
+        for nb in neighbours(moco, fl.stem, fl.table):
+            other = Field(str(moco / f"{nb.stem}{MOVIE_SUFFIX}"), str(moco / f"{nb.stem}_ALIGNMENTDATA.h5"),
+                          str(moco / f"{nb.stem}_REGSTATS-80Hz.h5"), fl.layout, fl.session, 0, fl.path, fl.channel)
+            summ = field_summary(other, self.nan_thresh, self.rule, self.cache)
+            R, C = (int(v) for v in summ["shape"])
+            total = len(summ["discard"])
+            k = min(n_ext, total)
+            first = total - k if nb.side == "before" else 0
+            pad = int(np.ceil(np.abs(nb.shift).max())) + 2
+            big = (box[0] - pad, box[1] + pad, box[2] - pad, box[3] + pad)
+            raw = _read_box(Path(other.movie), int(summ["n_ch"]), fl.channel, big, (R, C), frames=(first, first + k))
+            raw[np.asarray(summ["discard"], bool)[first:first + k]] = np.nan
+            frames = np.empty((k, box[1] - box[0], box[3] - box[2]), np.float32)
+            for j, f in enumerate(raw):  # onto the trial's grid: out(i) = f(i + shift)
+                ok = np.isfinite(f)
+                x = ndimage.shift(np.where(ok, f, 0.0), -nb.shift, order=1, mode="constant", cval=0.0)
+                w = ndimage.shift(ok.astype(np.float64), -nb.shift, order=1, mode="constant", cval=0.0)
+                frames[j] = np.where(w > 1 - 1e-6, x, np.nan)[pad:-pad, pad:-pad]
+            frames[:, ~valid] = np.nan
+            out[nb.side] = {"movie": frames,
+                            "subpixel": np.asarray(summ["subpixel"], np.float32)[first:first + k]}
         return out
 
     @staticmethod
@@ -1025,6 +1075,10 @@ class GFPInjectDataset(Dataset):
         n = tr["n"]
         sl = (slice(c.t_reach, c.t_reach + c.out_frames), slice(c.s_reach, c.s_reach + c.out_px),
               slice(c.s_reach, c.s_reach + c.out_px))
+        ext = tr.get("ext") or {}
+        before, after = ext.get("before"), ext.get("after")
+        nb_ = len(before["movie"]) if before else 0
+        na = len(after["movie"]) if after else 0
         for _ in range(20):
             if c.edge_frac > 0 and rng.random() < c.edge_frac:
                 e = int(rng.integers(-c.edge_frames, c.edge_frames + 1))
@@ -1038,6 +1092,13 @@ class GFPInjectDataset(Dataset):
                 a = np.full((nt,) + tr[k].shape[1:], np.nan, np.float32)
                 if ts < te:
                     a[ts - t0:te - t0] = tr[k][ts:te]
+                # across a cut of a continuous recording: the neighbour's frames (without events)
+                if nb_ and t0 < 0 and max(t0, -nb_) < min(0, t0 + nt):
+                    lo, hi = max(t0, -nb_), min(0, t0 + nt)
+                    a[lo - t0:hi - t0] = before["movie"][nb_ + lo:nb_ + hi]
+                if na and t0 + nt > n and max(n, t0) < min(n + na, t0 + nt):
+                    lo, hi = max(n, t0), min(n + na, t0 + nt)
+                    a[lo - t0:hi - t0] = after["movie"][lo - n:hi - n]
                 cut[k] = a
             weight = (np.isfinite(cut["inj"]) & np.isfinite(cut["orig"])).astype(np.float32)
             if weight[sl].mean() >= c.min_valid_fraction:
@@ -1045,6 +1106,12 @@ class GFPInjectDataset(Dataset):
         subpixel = np.zeros((nt, 2), np.float32)
         if ts < te:
             subpixel[ts - t0:te - t0] = tr["subpixel"][ts:te]
+        if nb_ and t0 < 0 and max(t0, -nb_) < min(0, t0 + nt):
+            lo, hi = max(t0, -nb_), min(0, t0 + nt)
+            subpixel[lo - t0:hi - t0] = before["subpixel"][nb_ + lo:nb_ + hi]
+        if na and t0 + nt > n and max(n, t0) < min(n + na, t0 + nt):
+            lo, hi = max(n, t0), min(n + na, t0 + nt)
+            subpixel[lo - t0:hi - t0] = after["subpixel"][lo - n:hi - n]
         planes = {"mean_image": tr["mean_inj"], "var_map": tr["var_inj"], "mean_act": tr["mean_act"],
                   "support": tr["support"], "labeled": tr["labeled"], "varfac": tr["varfac"],
                   "pair_mean_image": tr["mean_orig"], "pair_var_map": tr["var_orig"]}

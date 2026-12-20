@@ -1182,7 +1182,8 @@ def gfpinj_set(fields, cfg, seed, n, flip, args, inject, map_names, out, equal, 
                             per_trial=per_trial or getattr(args, "gfpinj_per_trial", 4), flip=flip,
                             map_names=map_names, pairs=getattr(args, "gfpinj_pairs", False), groups=groups,
                             cache=cache, rule=getattr(args, "gfpinj_discards", "focus"),
-                            max_open=getattr(args, "max_open", 32))
+                            max_open=getattr(args, "max_open", 32),
+                            through_cuts=getattr(args, "through_cuts", False))
 
 
 def train(args) -> None:
@@ -2071,6 +2072,12 @@ def add_arguments(p) -> None:
     p.add_argument("--pair_w_var", type=float, default=0.0,
                    help="paired injection-invariance loss (S9 plan 2b): weight of the squared difference of the log "
                         "predicted variance on a gfpinj window and on its original (0: off)")
+    p.add_argument("--through_cuts", action="store_true",
+                   help="gfpinj kind: windows read on through the cuts of continuous recordings (S9 plan 3b; the "
+                        "session's trial table beside the registration says which trial ends are cuts): the "
+                        "neighbouring trial's frames, moved onto the trial's grid, instead of missing frames; real "
+                        "trial boundaries as before. The exported kinds are recordings of a file per trial, whose "
+                        "ends are real boundaries")
     p.add_argument("--gfpinj_cache", default="",
                    help="gfpinj kind: folder for the fields' whole-trial summaries (default OUT/gfpinj_cache)")
     p.add_argument("--session_shares", choices=["equal", "trials"], default="equal",

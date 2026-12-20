@@ -1,0 +1,161 @@
+"""Context across the cuts of continuous recordings (S9 plan, 3b).
+
+The trial-table builder cuts a continuous acquisition (one recording per path, in ``-CYCLE-`` chunks: 885233,
+WISC_TEST_REC, the GFP sessions of December 2026) into trials, so their ends are artificial: the recording goes on,
+but each trial is registered and predicted alone, and its last and first frames lose half their context (the
+network then sets the baseline 2-4% high at trial ends, ``docs/plan.md``, "Bias at trial edges"). A recording made
+of one file per trial (``-TRIALnnnnnn.dat``) has real trial boundaries, and they keep today's behaviour.
+
+**Which ends are cuts.** In the trial table, trials ``t`` and ``t + 1`` of a path are a cut of one acquisition when
+they read the same recording file and the next trial starts where the trial ends (``slap2_info/first_line`` of the
+next within a line of ``last_line``; the builder repeats the boundary line).
+
+**Grids.** Each trial is registered alone, and contiguous trials' registered grids lie up to about 1.5 px apart
+(WISC_TEST_REC: 0.3-1.4 px). Registration reads the raw raster at ``i - margin + motion`` for the registered pixel
+``i``, and the brain does not jump at the cut, so a point that trial ``t``'s last frames show at ``i`` the next
+trial's first frames show at ``i + s``, ``s = motion_t(end) - motion_next(start)`` (medians over ``EDGE_FRAMES``
+frames on either side). The neighbour's frames are moved onto the trial's grid by ``s`` (bilinear), with their own
+motion discards and valid pixels; the trial's whole-trial inputs (mean image, variance, maps) stay its own.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+
+import h5py
+import numpy as np
+
+EDGE_FRAMES = 8
+"""Frames on either side of a cut whose motion gives the grids' offset."""
+LINE_TOL = 1.0
+"""How far (lines) the next trial's first line may lie from the trial's last for the two to be one recording."""
+
+
+@dataclass
+class Neighbour:
+    """A trial-path's neighbour across a cut: its stem, which side (``before`` or ``after``), and the offset
+    ``shift`` (row, col) of its grid against the trial's (a point at ``i`` on the trial's grid is at ``i + shift``
+    on the neighbour's)."""
+
+    stem: str
+    side: str
+    shift: np.ndarray
+
+
+def table_cuts(trial_table) -> dict:
+    """The cuts of a trial table: ``{(path, trial): {"before": trial or None, "after": trial or None}}`` with
+    one-based paths and trials (the stems' ``T<trial>DMD<path>``) for the trial-paths that have a contiguous
+    neighbour of the same recording."""
+    from giant_python.io.hdf5 import load_struct_h5
+
+    t = load_struct_h5(trial_table)
+    names = np.atleast_2d(np.asarray(t["filename"], dtype=object))
+    first = np.atleast_2d(np.asarray(t["slap2_info"]["first_line"], dtype=float)).reshape(names.shape)
+    last = np.atleast_2d(np.asarray(t["slap2_info"]["last_line"], dtype=float)).reshape(names.shape)
+    out: dict = {}
+    for d in range(names.shape[0]):
+        for k in range(names.shape[1] - 1):
+            a, b = str(names[d, k]).strip(), str(names[d, k + 1]).strip()
+            if a and a == b and abs(first[d, k + 1] - last[d, k]) <= LINE_TOL:
+                out.setdefault((d + 1, k + 1), {"before": None, "after": None})["after"] = k + 2
+                out.setdefault((d + 1, k + 2), {"before": None, "after": None})["before"] = k + 1
+    return out
+
+
+def _motion(adata) -> Optional[np.ndarray]:
+    with h5py.File(adata, "r") as f:
+        if "motionDSr" not in f or "motionDSc" not in f:
+            return None
+        return np.stack([np.asarray(f["motionDSr"], float).ravel(), np.asarray(f["motionDSc"], float).ravel()], 1)
+
+
+def cut_shift(adata_first, adata_second, n: int = EDGE_FRAMES) -> Optional[np.ndarray]:
+    """The offset of the second trial's grid against the first's across their cut, ``motion_first(end) -
+    motion_second(start)`` (medians over ``n`` frames with motion on either side); None without motion."""
+    a, b = _motion(adata_first), _motion(adata_second)
+    if a is None or b is None:
+        return None
+    a, b = a[np.isfinite(a).all(1)], b[np.isfinite(b).all(1)]
+    if not len(a) or not len(b):
+        return None
+    return np.median(a[-n:], 0) - np.median(b[:n], 0)
+
+
+def neighbours(moco: Path, stem: str, trial_table) -> list:
+    """The trial-path's neighbours across cuts (``Neighbour``), from the trial table and the alignment files in
+    ``moco``; none at real boundaries."""
+    import re
+
+    m = re.match(r"^(?P<epoch>.+?)T(?P<trial>\d+)DMD(?P<path>\d+)$", stem)
+    if m is None or trial_table is None or not Path(trial_table).exists():
+        return []
+    cuts = table_cuts(trial_table).get((int(m["path"]), int(m["trial"])))
+    if not cuts:
+        return []
+    out = []
+    own = Path(moco) / f"{stem}_ALIGNMENTDATA.h5"
+    for side in ("before", "after"):
+        t = cuts[side]
+        if t is None:
+            continue
+        other = f"{m['epoch']}T{t}DMD{m['path']}"
+        adata = Path(moco) / f"{other}_ALIGNMENTDATA.h5"
+        movie = Path(moco) / f"{other}_REGISTERED_DOWNSAMPLED-80Hz.h5"
+        if not (adata.exists() and movie.exists()):
+            continue
+        s = cut_shift(own, adata) if side == "after" else cut_shift(adata, own)
+        if s is None:
+            continue
+        # cut_shift gives the later grid against the earlier: on the neighbour's grid, the trial's i lies at i + s
+        out.append(Neighbour(other, side, s if side == "after" else -s))
+    return out
+
+
+def moved_frames(frames: np.ndarray, shift: np.ndarray) -> np.ndarray:
+    """Frames ``(n, rows, cols)`` of a neighbour on the trial's grid: ``out(i) = frames(i + shift)``, bilinear, NaN
+    where any of the four pixels has no data or lies off the grid."""
+    from scipy import ndimage
+
+    shift = np.asarray(shift, np.float64)
+    out = np.empty(frames.shape, np.float32)
+    for k, f in enumerate(frames):
+        ok = np.isfinite(f)
+        x = ndimage.shift(np.where(ok, f, 0.0), -shift, order=1, mode="constant", cval=0.0)
+        w = ndimage.shift(ok.astype(np.float64), -shift, order=1, mode="constant", cval=0.0)
+        out[k] = np.where(w > 1 - 1e-6, x, np.nan)
+    return out
+
+
+def edge_frames(moco: Path, nb: Neighbour, n: int, channel: int = 0, rule: str = "focus",
+                fast_read: bool = False, **thresholds) -> dict:
+    """A neighbour's ``n`` frames next to the cut (its last ones before the trial, its first ones after it),
+    prepared as ``registered.load_registered`` prepares a trial (its own motion discards as NaN) and moved onto
+    the trial's grid: ``movie`` ``(n', rows, cols)``, ``discard`` ``(n',)``, ``subpixel`` ``(n', 2)``."""
+    from .io import subpixel_blur
+    from .registered import motion_discards, read_pages_direct
+
+    adata = Path(moco) / f"{nb.stem}_ALIGNMENTDATA.h5"
+    movie = Path(moco) / f"{nb.stem}_REGISTERED_DOWNSAMPLED-80Hz.h5"
+    with h5py.File(adata, "r") as f:
+        n_ch = int(np.asarray(f["numChannels"]).ravel()[0])
+        hz = float(np.asarray(f["alignHz"]).ravel()[0])
+        rne = np.asarray(f["recNegErr"]).ravel()
+        mr = np.asarray(f["motionDSr"]).ravel() if "motionDSr" in f else None
+        mc = np.asarray(f["motionDSc"]).ravel() if "motionDSc" in f else None
+    with h5py.File(movie, "r") as f:
+        data = f[next(iter(f.keys()))]
+        total = data.shape[0] // n_ch
+        k = min(int(n), total)
+        idx = np.arange(total - k, total) if nb.side == "before" else np.arange(k)
+        pages = read_pages_direct(data, [i * n_ch + channel for i in idx]) if fast_read else None
+        if pages is None:
+            pages = np.stack([data[i * n_ch + channel] for i in idx]) if k else np.zeros((0,) + data.shape[1:])
+    frames = pages.astype(np.float32).transpose(0, 2, 1)
+    disc, _ = motion_discards(adata.parent, nb.stem, total, hz, rne, rule=rule, **thresholds)
+    d = np.asarray(disc, bool)[idx]
+    frames[d] = np.nan
+    sub = (subpixel_blur(mr[:total], mc[:total], disc)[idx] if mr is not None and mc is not None
+           else np.zeros((k, 2), np.float32))
+    return {"movie": moved_frames(frames, nb.shift), "discard": d, "subpixel": np.asarray(sub, np.float32)}
