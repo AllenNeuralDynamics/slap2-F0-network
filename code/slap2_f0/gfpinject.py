@@ -183,6 +183,8 @@ class Injection:
         layout's), size.
     sigma_px, radius_px : the footprints (Gaussian, zero beyond the radius).
     raw_per_photon : raw units per photon (None: unknown).
+    tau_s, rise_s, photon_scale : the events' decay and rise and the raw counts of a size unit (a truth file's;
+        None: the ``InjectConfig``'s).
     """
 
     positions: np.ndarray
@@ -194,6 +196,9 @@ class Injection:
     radius_px: float = 5.32
     raw_per_photon: Optional[float] = None
     design: str = ""
+    tau_s: Optional[float] = None  # the events' kinetics and size unit where they differ from the config's
+    rise_s: Optional[float] = None
+    photon_scale: Optional[float] = None
 
     def __len__(self) -> int:
         return int(self.positions.shape[0])
@@ -226,7 +231,10 @@ def truth_events(truth_file, dmd: int, trial: int) -> Injection:
                         sigma_px=float(settings.get("sigma_px", 1.33)),
                         radius_px=float(settings.get("radius_sigmas", 4.0)) * float(settings.get("sigma_px", 1.33)),
                         raw_per_photon=float(g.attrs["raw_per_photon"]) if "raw_per_photon" in g.attrs else None,
-                        design=Path(str(truth_file)).parent.name)
+                        design=Path(str(truth_file)).parent.name,
+                        tau_s=float(settings["tau_s"]) if "tau_s" in settings else None,
+                        rise_s=float(settings["rise_s"]) if "rise_s" in settings else None,
+                        photon_scale=float(settings["photon_scale"]) if "photon_scale" in settings else None)
     if settings.get("size_reference", "frames") != "frames":
         out.scale = np.ones_like(out.scale)  # sizes are the tissue amplitudes themselves
     return out
@@ -332,16 +340,17 @@ def traces(inj: Injection, engine: FrameEngine, line_period_s: float, cfg: Injec
     n_lines = engine.n_cycles * engine.p
     first = engine.cycle0 * engine.p + 1
     out = np.zeros((len(inj), n_lines))
-    extent = (cfg.tau_s * 6 * math.log(10)
-              + (0 if cfg.rise_s <= 0 else cfg.tau_s * cfg.rise_s / (cfg.tau_s - cfg.rise_s)
-                 * math.log(cfg.tau_s / cfg.rise_s))) / line_period_s
+    tau = cfg.tau_s if inj.tau_s is None else inj.tau_s  # a truth file's kinetics where it has them
+    rise = cfg.rise_s if inj.rise_s is None else inj.rise_s
+    extent = (tau * 6 * math.log(10)
+              + (0 if rise <= 0 else tau * rise / (tau - rise) * math.log(tau / rise))) / line_period_s
     for j, t0, a in zip(inj.source, inj.onset_line, inj.size):
         l0 = max(first, math.ceil(t0))
         l1 = min(first + n_lines - 1, math.floor(t0 + extent))
         if l1 < l0:
             continue
         u = (np.arange(l0, l1 + 1) - t0) * line_period_s
-        out[j, l0 - first:l1 - first + 1] += a * inj.scale[j] * time_course(u, cfg.tau_s, cfg.rise_s)
+        out[j, l0 - first:l1 - first + 1] += a * inj.scale[j] * time_course(u, tau, rise)
     return out
 
 
@@ -537,6 +546,18 @@ def _key(paths: Sequence, extra: str) -> str:
     return h.hexdigest()[:16]
 
 
+def summary_files(fl: Field, rule: str = "focus") -> list:
+    """The files a field's summary depends on: its movie, alignment and statistics files and, with the focal-shift
+    rule, which pools the trial's paths, the other paths' alignment and focus files of the same trial."""
+    files = [str(fl.movie), str(fl.adata), str(fl.stats)]
+    m = STEM.match(fl.stem)
+    if rule == "focus" and m:
+        moco = Path(fl.adata).parent
+        files += sorted(str(p) for pat in ("ALIGNMENTDATA.h5", "FOCUS-80Hz.h5")
+                        for p in moco.glob(f"{m['epoch']}T{m['trial']}DMD*_{pat}") if str(p) != str(fl.adata))
+    return files
+
+
 def field_summary(fl: Field, nan_thresh: float = 0.33, rule: str = "focus", cache: Optional[Path] = None) -> dict:
     """The whole-trial quantities of a field, as ``predict-registered`` prepares the trial: ``discard``
     (frames), ``valid`` (pixels), ``mean_image`` and ``var_map`` over the kept frames at the valid pixels,
@@ -549,8 +570,8 @@ def field_summary(fl: Field, nan_thresh: float = 0.33, rule: str = "focus", cach
 
     keyfile = None
     if cache is not None:
-        keyfile = Path(cache) / (f"{fl.stem}_{_key((fl.movie, fl.adata, fl.stats), f'v{SUMMARY_VERSION}|{nan_thresh}|{rule}|'
-                                                         f'{fl.channel}')}.npz")
+        keyfile = Path(cache) / (f"{fl.stem}_{_key(summary_files(fl, rule), f'v{SUMMARY_VERSION}|{nan_thresh}|'
+                                                                          f'{rule}|{fl.channel}')}.npz")
         if keyfile.exists():
             with np.load(keyfile) as d:
                 return {k: (d[k] if d[k].ndim else d[k].item()) for k in d.files}
@@ -745,7 +766,7 @@ def render_events(fl: Field, layout: dict, box: Sequence[int], inj: Injection, c
         return out
     period = float(at["line_period_s"])
     courses = traces(inj, eng, period, cfg)
-    e = expected_counts(eng, inj, courses, cfg.photon_scale)
+    e = expected_counts(eng, inj, courses, cfg.photon_scale if inj.photon_scale is None else inj.photon_scale)
     g = inj.raw_per_photon
     if cfg.photons == "tool" and not g:
         g = raw_per_photon_of(fl.stats, fl.channel)
