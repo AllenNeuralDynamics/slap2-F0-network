@@ -260,13 +260,14 @@ class ModelConfig:
     session_maps: bool = False
 
     def stats_input_parts(self) -> list[tuple[str, int]]:
-        """Input parts of ``StatsEncoder.inp`` in channel order: ``(name, count)``; the session part has the
-        trial parts' channels made from the session maps."""
+        """Input parts of ``StatsEncoder.inp`` in channel order: ``(name, count)``; the session parts
+        (``session_<group>``) are the trial groups' channels made from the session maps."""
         trial = [("base", self.n_stats),
                  ("campbell", 2 if self.campbell_features else 0),
                  ("counts", 4 if self.count_features else 0),
                  ("svd", 5 if self.svd_features else 0)]
-        return trial + [("session", sum(n for _, n in trial) if self.session_maps else 0)]
+        # the session's features in the same groups, each a part of its own (a group added later warm-starts too)
+        return trial + [(f"session_{name}", n if self.session_maps else 0) for name, n in trial]
 
     @property
     def stats_inputs(self) -> int:

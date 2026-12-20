@@ -46,6 +46,13 @@ def shifted(img, s):
     return ndimage.shift(img, np.asarray(s), order=3)[20:20 + R, 20:20 + C]
 
 
+def test_shift_of_without_structure():
+    """Mean images without structure (or without overlap) give no shift, not the search's corner."""
+    flat = np.full((R, C), 7.0)
+    np.testing.assert_array_equal(sm.shift_of(flat, flat), [0.0, 0.0])
+    np.testing.assert_array_equal(sm.shift_of(flat, np.full((R, C), np.nan)), [0.0, 0.0])
+
+
 def test_shift_of_recovers_sub_pixel_shifts():
     base = texture()
     ref = base[20:20 + R, 20:20 + C]
@@ -66,8 +73,11 @@ def test_pooled_maps(tmp_path):
     folder = tmp_path / "motion_correction"
     files = []
     for k, (s, n) in enumerate(zip(shifts, nval)):
+        n_fast = np.full((R, C), 10.0 * (k + 1))
+        if k:
+            n_fast[30:, 40:] = np.nan  # only the first trial has counts there
         maps = {"mean": shifted(base, s), "n_valid": np.full((R, C), n), "slow_rel": (k + 1) * shifted(slow, s),
-                "n_fast": np.full((R, C), 10.0 * (k + 1)), "svd_w1": (-1) ** k * (k + 1) * shifted(svd, s)}
+                "n_fast": n_fast, "svd_w1": (-1) ** k * (k + 1) * shifted(svd, s)}
         files.append(folder / f"E1T{k + 1}DMD1_REGSTATS-80Hz.h5")
         write_stats(files[-1], maps)
     write_stats(folder / "E1T1DMD2_REGSTATS-80Hz.h5", {"mean": base[:R, :C], "n_valid": np.ones((R, C)),
@@ -80,7 +90,8 @@ def test_pooled_maps(tmp_path):
         inner = (slice(6, R - 6), slice(6, C - 6))
         want_slow = sum(w[j] * (j + 1) for j in range(3)) * shifted(slow, shifts[k])
         assert np.abs(got["sess_slow_rel"][inner] - want_slow[inner]).max() < 0.05 * np.abs(want_slow).max()
-        np.testing.assert_allclose(got["sess_n_fast"][inner], 60.0, rtol=1e-6)
+        np.testing.assert_allclose(got["sess_n_fast"][6:24, 6:30], 60.0, rtol=1e-6)  # summed over the trials
+        assert np.nanmax(np.abs(got["sess_n_fast"][36:R - 6, 46:C - 6] - 10.0)) < 0.5  # one trial's: not three times
         want_svd = np.sqrt(sum(w[j] * (j + 1) ** 2 for j in range(3))) * np.abs(shifted(svd, shifts[k]))
         away = np.abs(want_svd[inner]) > 0.25 * want_svd.max()  # interpolated squares bend at zero crossings
         assert np.abs(got["sess_svd_w1"][inner] - want_svd[inner])[away].max() < 0.06 * want_svd.max()
@@ -105,7 +116,8 @@ def test_session_part_warm_starts_exactly():
     zero, and the outputs are the checkpoint's whatever the session maps are."""
     cfg = ModelConfig(**model_kw(), session_maps=True)
     parts = dict(cfg.stats_input_parts())
-    assert parts["session"] == parts["base"] + parts["campbell"] + parts["counts"] + parts["svd"]
+    for g in ("base", "campbell", "counts", "svd"):  # each group of the session's features a part of its own
+        assert parts[f"session_{g}"] == parts[g]
     assert "sess_mean" in cfg.needed_maps() and "sess_svd_w3" in cfg.needed_maps()
     assert not any(k.startswith("sess_") for k in ModelConfig(**model_kw()).needed_maps())
     torch.manual_seed(0)
@@ -131,6 +143,18 @@ def test_session_part_warm_starts_exactly():
     for u, v, z in zip(a, b, c):
         torch.testing.assert_close(u, v)
         torch.testing.assert_close(u, z)
+    # a session-maps checkpoint warm-starts a model with a group more (its trial and session columns start at 0)
+    kw = dict(model_kw(), count_features=False)
+    small = SlabBlindSpotNet(ModelConfig(**kw, session_maps=True)).double().eval()
+    for p in small.parameters():
+        torch.nn.init.normal_(p, std=0.2)
+    grown = SlabBlindSpotNet(ModelConfig(**model_kw(), session_maps=True)).double().eval()
+    load_compatible(grown, small.state_dict(), small.cfg)
+    with torch.no_grad():
+        e = small(x, scale, gain, region, stats=make_stats_from_maps(mean, scale, gain, maps, small.cfg))
+        f = grown(x, scale, gain, region, stats=make_stats_from_maps(mean, scale, gain, maps, grown.cfg))
+    for u_, v_ in zip(e, f):
+        torch.testing.assert_close(u_, v_)
     # once trained, the session part counts
     torch.nn.init.normal_(new.stats.inp.weight, std=0.2)
     with torch.no_grad():
@@ -163,20 +187,38 @@ def test_injected_session_maps(tmp_path, session):
     box = (2, 18, 3, 19)
     tr = ds.render_trial(0, box, injection(size=8.0), np.random.default_rng(3))
     mi, mo = tr["maps_inj"], tr["maps_orig"]
-    share = 1.0 if session == "fixed" else 0.5
+    if session == "fixed":
+        share = 1.0
+    else:  # this trial's valid frames over the session's, at each pixel (about a half: two trials of one length)
+        w = read_maps(fl.stats, ("n_valid", "sess_n_valid"), 0, box)
+        share = np.nan_to_num(w["n_valid"] / w["sess_n_valid"])
+        assert abs(np.median(share[share > 0]) - 0.5) < 0.01
     d = np.nan_to_num(mi["fast_rel"] - mo["fast_rel"])
     assert np.nanmax(np.abs(d)) > 0.1
     np.testing.assert_allclose(np.nan_to_num(mi["sess_fast_rel"] - mo["sess_fast_rel"]), share * d, atol=1e-9)
     np.testing.assert_array_equal(mi["sess_n_fast"], mo["sess_n_fast"])
     assert np.nanmax(mi["sess_mean"] - mo["sess_mean"]) > 0
-    if session == "fixed":  # the same design and placement give the same sources in every trial of the session
-        _, summ, layout, _, _ = ds._field(0)
-        a = ds.draw_injection(summ, layout, np.random.default_rng(1), (0, 20, 0, 24), SESSION)
-        b = ds.draw_injection(summ, layout, np.random.default_rng(1), (0, 20, 0, 24), SESSION)
-        assert np.array_equal(a.positions, b.positions)
-        seen = {tuple(map(tuple, ds.draw_injection(summ, layout, np.random.default_rng(s), (0, 20, 0, 24),
-                                                   SESSION).positions)) for s in range(40)}
-        assert len(seen) <= ds.inject.placements * len(gi.DESIGNS)
+    if session == "fixed":  # a session's placements: the same tissue in every trial of the session
+        f5 = [f for f in gi.find_fields([tmp_path]) if f.trial == 5][0]
+        both = gi.GFPInjectDataset([fl, f5], cfg, gi.InjectConfig(session=session, label_factor=1.0, edge_px=1.0),
+                                   length=4, map_names=names, rule="recnegerr")
+        got = []
+        for i in (0, 1):
+            _, summ, layout, _, _ = both._field(i)
+            _, shift = both._session_candidates(both.fields[i])
+            a = both.draw_injection(summ, layout, np.random.default_rng(1), (-50, 80, -50, 80), both.fields[i])
+            got.append(a.positions - shift)  # back on the session's reference grid
+        assert len(got[0]) and np.allclose(got[0], got[1])
+        seen = {tuple(map(tuple, both.draw_injection(summ, layout, np.random.default_rng(s), (-50, 80, -50, 80),
+                                                     both.fields[1]).positions)) for s in range(40)}
+        assert len(seen) <= both.inject.placements * len(gi.DESIGNS)
+        # without session maps the sources are each trial's own
+        plain = gi.GFPInjectDataset([fl], cfg, gi.InjectConfig(session=session, label_factor=1.0, edge_px=1.0),
+                                    length=4, map_names=("slow_rel",), rule="recnegerr")
+        _, summ, layout, _, _ = plain._field(0)
+        own = {tuple(map(tuple, plain.draw_injection(summ, layout, np.random.default_rng(s), (-50, 80, -50, 80),
+                                                     plain.fields[0]).positions)) for s in range(40)}
+        assert len(own) > plain.inject.placements * len(gi.DESIGNS)
 
 
 def test_train_with_session_maps(tmp_path, capsys):

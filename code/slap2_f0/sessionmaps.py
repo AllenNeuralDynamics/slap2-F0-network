@@ -104,7 +104,8 @@ def _ncc(a: np.ndarray, b: np.ndarray, ok_a: np.ndarray, ok_b: np.ndarray, dr: i
 def shift_of(ref: np.ndarray, img: np.ndarray, max_shift: float = MAX_SHIFT) -> np.ndarray:
     """The shift ``s`` (row, col) with ``img(p + s) = ref(p)``: the integer shift within ``max_shift`` that
     maximises the normalised cross-correlation of the high-passed images (NaN as no data), refined by a parabola
-    per axis and then by Gauss-Newton steps on the bilinearly interpolated image."""
+    per axis and then by Gauss-Newton steps on the bilinearly interpolated image. Images without structure or
+    overlap to align give 0 (the registrations' grids as they are)."""
     from scipy import ndimage
 
     img = _fit(img, ref.shape)
@@ -115,6 +116,8 @@ def shift_of(ref: np.ndarray, img: np.ndarray, max_shift: float = MAX_SHIFT) -> 
     for i, dr in enumerate(range(-lim, lim + 1)):
         for j, dc in enumerate(range(-lim, lim + 1)):
             score[i, j] = _ncc(a, b, ok_a, ok_b, dr, dc)
+    if not np.isfinite(score).any():  # featureless or no overlap: the registrations' grids as they are
+        return np.zeros(2)
     i, j = np.unravel_index(int(np.argmax(score)), score.shape)
     out = np.array([i - lim, j - lim], np.float64)
     for ax, (k, line) in enumerate(((i, score[:, j]), (j, score[i, :]))):
@@ -197,8 +200,8 @@ def pooled(files: Sequence, names: Sequence[str], channel: int = 0) -> dict:
     out = {}
     with np.errstate(invalid="ignore", divide="ignore"):
         for k in names:
-            if k in SUMMED:  # the sum over the trials: their mean where present times the trials present
-                out[k] = np.where(den[k] > 0.5, num[k] / den[k] * len(files), np.nan)
+            if k in SUMMED:  # the sum over the trials of their moved counts, where any trial has some
+                out[k] = np.where(den[k] > 0.5, num[k], np.nan)
             elif k in SQUARED:
                 out[k] = np.where(den[k] > 0, np.sqrt(np.maximum(num[k] / den[k], 0.0)), np.nan)
             else:

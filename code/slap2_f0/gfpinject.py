@@ -51,11 +51,14 @@ The original window's maps are the statistics file's, as the network reads them 
 ``session``:
 
 * ``fixed`` (default): a session's sources are fixed (``placements`` placements per session and design, one drawn
-  per rendered trial) and every trial has its own events, as synapses are fixed and active through a session; every
-  trial's maps then change alike in expectation, so the session maps take the rendered trial's whole change (the
-  original's session maps plus the change of the trial's maps);
-* ``cumulant``: only the rendered trial has events, so the session maps take its share of the change (one over the
-  session's trials).
+  per rendered trial, placed on the session's reference grid and moved onto each trial's) and every trial has its
+  own events, as synapses are fixed and active through a session; every trial's maps then change alike in
+  expectation, so the session maps take the rendered trial's whole change (the original's session maps plus the
+  change of the trial's maps);
+* ``cumulant``: only the rendered trial has events, so the session maps take its share of the change (its valid
+  frames over the session's at each pixel).
+
+Without session maps the sources are the rendered trial's own, whatever ``session`` says.
 
 Counts do not change; the shared-mode weights' session sizes (a root of a mean of squares) take the change of the
 squares.
@@ -875,6 +878,9 @@ class GFPInjectDataset(Dataset):
             self._shares = SessionShares({g: [int(i) for i in m] for g, m in groups.items()}, group_weights)
         self._open: dict = {}
         self._last: tuple = (None, None)
+        self._ref_cands: dict = {}
+        # sources fixed per session only where the session maps take them (module docstring)
+        self._fixed = self.inject.session == "fixed" and any(k.startswith("sess_") for k in self.map_names)
 
     def __len__(self) -> int:
         return self.length
@@ -898,19 +904,22 @@ class GFPInjectDataset(Dataset):
         return self._open[i]
 
     def draw_injection(self, summ: dict, layout: dict, rng: np.random.Generator, box: Sequence[int],
-                       session: str = "") -> Injection:
+                       field_: Optional[Field] = None) -> Injection:
         """A design's sources over the whole field and their events in the trial, kept where they reach the
-        box. With ``session`` fixed the sources are one of the session's ``placements`` for the design (the
-        same in every trial of the session), else the trial's own."""
+        box. With session maps and ``session`` fixed the sources are one of the session's ``placements`` for the
+        design, placed on the session's reference grid (its first trial's) and moved onto the trial's (the same
+        tissue in every trial of the session); else the trial's own."""
         k = int(rng.choice(len(self._designs), p=self._design_p))
         name = self._designs[k]
         d = self.inject.designs[name]
-        place_rng = rng
-        if self.inject.session == "fixed":
+        n_src, sep = int(d.get("n_sources", 60)), float(d.get("min_separation_px", 6.0))
+        if self._fixed and field_ is not None:
             variant = int(rng.integers(max(self.inject.placements, 1)))
-            place_rng = np.random.default_rng((self.seed, zlib.crc32(session.encode()), k, variant))
-        pos = place(np.asarray(summ["candidates"]), int(d.get("n_sources", 60)), float(d.get("min_separation_px", 6.0)),
-                    place_rng)
+            cands, shift = self._session_candidates(field_)
+            place_rng = np.random.default_rng((self.seed, zlib.crc32(field_.session.encode()), field_.path, k, variant))
+            pos = place(cands, n_src, sep, place_rng) + shift  # on the reference grid, then on the trial's
+        else:
+            pos = place(np.asarray(summ["candidates"]), n_src, sep, rng)
         at = layout["attrs"]
         first = float(at.get("first_line", at["cycle0"] * at["lines_per_cycle"] + 1))
         last = float(at.get("last_line", at["total_lines"]))  # total_lines: the recording's last line
@@ -975,13 +984,36 @@ class GFPInjectDataset(Dataset):
                 "subpixel": np.asarray(summ["subpixel"], np.float32)[:n], "scale": float(summ["scale"]),
                 "gain": float(summ["gain"]), "n": n, "injection": inj}
 
+    def _session_candidates(self, fl: Field) -> tuple:
+        """Where a session's fixed sources may go, on its reference grid (the first trial's statistics file:
+        labeled pixels with data in most frames), and the shift that moves a reference-grid position onto this
+        trial's grid (``sessionmaps.pooled``'s)."""
+        from .sessionmaps import pooled, siblings
+
+        files = siblings(fl.stats)
+        key = str(files[0])
+        if key not in self._ref_cands:
+            ref = read_maps(files[0], ("mean", "n_valid"), fl.channel)
+            nv = np.nan_to_num(ref["n_valid"])
+            valid = np.isfinite(ref["mean"]) & (nv >= (1 - self.nan_thresh) * max(float(nv.max()), 1.0))
+            self._ref_cands[key] = candidates(ref["mean"], valid, self.inject)
+        shifts = pooled(files, ("mean",), fl.channel)["shifts"]
+        s = next((v for k, v in shifts.items() if Path(k).resolve() == Path(fl.stats).resolve()), np.zeros(2))
+        return self._ref_cands[key], np.asarray(s, np.float64)
+
     def session_change(self, fl: Field, box: Sequence[int], sess: Sequence[str], maps_inj: dict,
                        maps_orig: dict) -> dict:
         """The injected session maps ``sess``: the original's plus the change of the rendered trial's maps (all of
-        it with ``session`` fixed, one over the session's trials with cumulant; module docstring)."""
-        from .sessionmaps import SQUARED, SUMMED, siblings
+        it with ``session`` fixed; with cumulant this trial's share of the session's pooled frames at each pixel,
+        its valid frames over the session's; module docstring)."""
+        from .sessionmaps import SQUARED, SUMMED
 
-        share = 1.0 if self.inject.session == "fixed" else 1.0 / max(len(siblings(fl.stats)), 1)
+        if self.inject.session == "fixed":
+            share = 1.0
+        else:
+            w = read_maps(fl.stats, ("n_valid", "sess_n_valid"), fl.channel, box)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                share = np.nan_to_num(np.where(w["sess_n_valid"] > 0, w["n_valid"] / w["sess_n_valid"], 0.0))
         own = read_maps(fl.stats, tuple(dict.fromkeys(["mean"] + [k[5:] for k in sess if k != "sess_mean"])),
                         fl.channel, box)
         out = {}
@@ -1033,7 +1065,7 @@ class GFPInjectDataset(Dataset):
         k = int(rng.integers(rows.size))
         r0, c0 = int(rows[k]) - ns // 2, int(cols[k]) - ns // 2
         box = (r0, r0 + ns, c0, c0 + ns)
-        inj = self.draw_injection(summ, layout, rng, box, self.fields[i].session)
+        inj = self.draw_injection(summ, layout, rng, box, self.fields[i])
         trial = self.render_trial(i, box, inj, rng)
         self._last = (group, trial)
         return trial
