@@ -100,7 +100,7 @@ def test_pair_loss_definition_and_gradients():
     with torch.no_grad():
         ob, mu_o, var_o = _forward(net, ob, dev, None, region)
     w = b["weight"][(sel,) + region]
-    want_mu = (w * (mu[sel] - mu_o) ** 2 / _ref_var(ob, region)).sum() / w.sum()
+    want_mu = (w * (mu[sel] - mu_o) ** 2 / _ref_var(b, region)[sel]).sum() / w.sum()  # the baseline loss's weight
     want_var = (w * (var[sel].log() - var_o.log()) ** 2).sum() / w.sum()
     torch.testing.assert_close(p_mu, want_mu)
     torch.testing.assert_close(p_var, want_var)
@@ -172,3 +172,20 @@ def test_train_with_the_paired_loss(tmp_path, capsys):
     with pytest.raises(SystemExit, match="must be a weight"):
         main(["train", str(tmp_path / "reg"), "--out", str(tmp_path / "o3"), "--shares", "gfpinj=1",
               "--gfpinj_root", str(tmp_path / "reg"), "--pair_w_var", "-1"] + MODEL)
+
+
+def test_mixed_kinds_without_statistics_files(tmp_path, capsys):
+    """Sensor windows and loader-injected GFP windows in one run without --regstats (no statistics encoder): the
+    batches carry no maps, with and without the paired loss."""
+    from slap2_f0.cli import main
+    from test_gfpinject import MODEL, SESSION, write_field
+    from test_mixdata import SESSIONS, make_data
+
+    data, _, _, _ = make_data(tmp_path, sessions=SESSIONS[:3], gfp=False)
+    root = tmp_path / "gfpreg" / SESSION / "motion_correction"
+    write_field(root, stem="E1T4DMD1", seed=0)
+    run = ["--shares", "real=0.5,gfpinj=0.5", "--gfpinj_root", str(tmp_path / "gfpreg"), "--val_sessions", SESSIONS[2],
+           "--real_edge_s", "0.5"] + MODEL
+    main(["train", str(data), "--out", str(tmp_path / "out")] + run)
+    main(["train", str(data), "--out", str(tmp_path / "out2"), "--pair_w_mu", "1"] + run)
+    assert "; pair mu " in capsys.readouterr().out

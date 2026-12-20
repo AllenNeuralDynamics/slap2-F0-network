@@ -393,3 +393,66 @@ def test_parity_helpers():
     off = tool.paired(x, 1.2 * x)
     assert abs(off["ratio"] - 1.2) < 1e-9 and off["diff_ci"][0] > 0
     assert tool.paired(np.array([1.0, np.nan]), np.array([1.0, 2.0])) == {"n": 1}
+
+
+def test_review_fixes(tmp_path):
+    """Per-frame variance factors as at inference; events within the recording's lines without first/last line
+    attributes; the summary's cache key holds the statistics file; the parity tool refuses an empty suffix and
+    describes every loader trial-path made so far."""
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    fl, _ = write_field(tmp_path / SESSION / "orig")
+    with h5py.File(fl.adata, "r+") as f:  # a per-frame factor (frames, cols, rows), as registration stores it
+        f["slap2/varFacDS"] = np.linspace(1.0, 3.0, N_FRAMES)[:, None, None] * np.ones((N_FRAMES, 24, 20), np.float32)
+    cfg = WindowConfig(out_frames=32, out_px=8, t_reach=20, s_reach=4, frame_varfac=True)
+    ds = gi.GFPInjectDataset([fl], cfg, gi.InjectConfig(), length=2, rule="recnegerr", map_names=(),
+                             cache=str(tmp_path / "cache"), flip="none")
+    it = ds[0]
+    v = it["varfac"]
+    assert v.shape == it["movie"].shape
+    frames = torch.isfinite(it["movie"]).flatten(1).any(1)
+    per = v.flatten(1).max(1).values
+    assert (per[frames] > 0).all() and per[frames].std() > 0  # it changes from frame to frame
+    dense = gi.GFPInjectDataset([fl], cfg, gi.InjectConfig(edge_px=1.0, label_factor=1.0), length=2, rule="recnegerr",
+                                map_names=(), cache=str(tmp_path / "cache"))
+    _, summ, layout, _, _ = dense._field(0)
+    inj = dense.draw_injection(summ, layout, np.random.default_rng(0), (0, 20, 0, 24))
+    at = layout["attrs"]
+    assert "last_line" not in at and inj.onset_line.size
+    assert inj.onset_line.max() <= at["total_lines"] - ds.inject.edge_s / at["line_period_s"]
+    assert inj.onset_line.min() >= at["cycle0"] * at["lines_per_cycle"] + 1
+    assert len(list((tmp_path / "cache").glob("*.npz"))) == 1
+    with h5py.File(fl.stats, "r+") as f:  # another statistics file: another summary
+        f.attrs["touched"] = 1
+    gi.field_summary(fl, rule="recnegerr", cache=tmp_path / "cache")
+    assert len(list((tmp_path / "cache").glob("*.npz"))) == 2
+    tools = Path(__file__).resolve().parents[2] / "tools"
+    sys.path.insert(0, str(tools))
+    spec = importlib.util.spec_from_file_location("inject_parity", tools / "inject_parity.py")
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    root = tmp_path / "root"
+    (root / "base").mkdir(parents=True)
+    (root / "base" / "copy.json").write_text("{}")
+    (root / "small_busy").mkdir()
+    (root / "small_busy" / "copy.json").write_text("{}")
+    with pytest.raises(SystemExit, match="must not be empty"):
+        tool.check_suffix(root, ["base"], "")
+    with pytest.raises(SystemExit, match="is a stored copy"):
+        tool.check_suffix(root, ["small"], "_busy")
+    tool.check_suffix(root, ["base"], "_loader")
+    with h5py.File(root / "base" / "injection_truth.h5", "w") as f:
+        for t in (4, 5):
+            d = f.create_group(f"path1/trials_detail/T{t}")
+            d["positions_rc"] = np.array([[1.0, 2.0]]) * t
+            d["positions_copy_rc"] = np.array([[1.5, 2.5]]) * t
+            d["copy_shift_rc"] = np.array([0.5, 0.5])
+    (root / "base_loader" / "motion_correction").mkdir(parents=True)
+    tool.write_truth(root, "base", "_loader", ["E1T4DMD1", "E1T5DMD1"])
+    with h5py.File(root / "base_loader" / "injection_truth.h5", "r") as f:
+        for t in (4, 5):
+            d = f[f"path1/trials_detail/T{t}"]
+            np.testing.assert_array_equal(d["positions_copy_rc"][()], d["positions_rc"][()])
+            assert not d["copy_shift_rc"][()].any()
