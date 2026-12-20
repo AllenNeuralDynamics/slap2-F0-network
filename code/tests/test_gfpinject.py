@@ -556,6 +556,13 @@ def test_fields_without_valid_pixels(tmp_path):
     ds._open[0] = (fl_, dict(summ, valid=np.zeros_like(summ["valid"])), layout, model, curves)
     with pytest.raises(ValueError, match="no GFP field with valid pixels"):
         ds[0]
+    # a recording without a valid pixel at all: its summary has no gain to measure (NaN), and the draw moves on
+    # instead of the summary failing before the retries
+    ds = gi.GFPInjectDataset([fl], cfg, gi.InjectConfig(), length=2, rule="recnegerr", map_names=(), nan_thresh=0.0)
+    summ = ds._field(0)[1]
+    assert not np.asarray(summ["valid"]).any() and np.isnan(summ["gain"])
+    with pytest.raises(ValueError, match="no GFP field with valid pixels"):
+        ds[0]
 
 
 def test_shared_modes_of_the_whole_injected_field(tmp_path):
