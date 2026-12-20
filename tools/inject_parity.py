@@ -14,9 +14,9 @@ the injected maps, a truth file whose copy positions are the original's), and co
              correlation over sources, and the paired difference with its 95% bootstrap interval over sources;
              the same at the controls, where nothing is injected
 ``compare``  with network baselines of the original and both copies (``slap2-f0 predict-registered --sd``):
-             ``injection_invariance`` of each copy against the original, and the paired differences (loader less
-             stored) of the injected activity, the leak (overall and by size class) and the noise ratios, with 95%
-             bootstrap intervals over sources (the same sources and events in both copies)
+             ``injection_invariance`` of each copy against the original, and the paired comparisons (loader against
+             stored) of the injected activity (ratio), the leak (overall and by size class) and the noise ratios
+             (differences), with 95% bootstrap intervals over sources (the same sources and events in both copies)
 
 "Within noise": a paired interval that holds 0, or a difference smaller than the one between two loader copies
 of the same events with other photons (``make --seed``, ``--suffix``), which is what photon noise alone gives.
@@ -341,13 +341,25 @@ def paired_leak(s_stored: dict, s_loader: dict, n: int = 1000, seed: int = 0) ->
             boot = stat(ka[part][d], kb[part][d])
         out[f"leak, {name}"] = {"n": int(part.size), "stored": float(la), "loader": float(lb), "diff": float(lb - la),
                                 "diff_ci": [float(v) for v in np.nanquantile(boot, (0.025, 0.975))]}
+    d = rng.integers(len(common), size=(n, len(common)))  # the same sources resampled for both copies
+
+    def ci(f):
+        with np.errstate(invalid="ignore", divide="ignore"):
+            return [float(v) for v in np.nanquantile(f(ka[d], kb[d]), (0.025, 0.975))]
+
     ia_ = a["inj"][ka].sum() / a["mo"][ka].sum()
     ib_ = b["inj"][kb].sum() / b["mo"][kb].sum()
-    out["injected %"] = {"stored": 100 * float(ia_), "loader": 100 * float(ib_), "ratio": float(ib_ / ia_)}
+    out["injected %"] = {"stored": 100 * float(ia_), "loader": 100 * float(ib_), "ratio": float(ib_ / ia_),
+                         "ratio_ci": ci(lambda sa, sb: (b["inj"][sb].sum(1) / b["mo"][sb].sum(1))
+                                        / (a["inj"][sa].sum(1) / a["mo"][sa].sum(1)))}
     for key, (num, den) in (("noise, event frames", ("vc_ev", "vo_ev")), ("noise, quiet frames", ("vc_qu", "vo_qu"))):
         if num in a and num in b:
-            out[key] = {"stored": float(np.nansum(a[num][ka]) / np.nansum(a[den][ka])),
-                        "loader": float(np.nansum(b[num][kb]) / np.nansum(b[den][kb]))}
+            ra = np.nan_to_num(a[num]), np.nan_to_num(a[den])
+            rb = np.nan_to_num(b[num]), np.nan_to_num(b[den])
+            out[key] = {"stored": float(ra[0][ka].sum() / ra[1][ka].sum()),
+                        "loader": float(rb[0][kb].sum() / rb[1][kb].sum()),
+                        "diff_ci": ci(lambda sa, sb: rb[0][sb].sum(1) / rb[1][sb].sum(1)
+                                      - ra[0][sa].sum(1) / ra[1][sa].sum(1))}
     return out
 
 
@@ -384,7 +396,9 @@ def report_compare(res: dict, log=print) -> None:
             log(f"\n{copy} ({name}, {p.get('n', 0)} source-trials): stored / loader")
             for k in ("injected %",):
                 if k in p:
-                    log(f"  {k:34s}{p[k]['stored']:+9.3f} / {p[k]['loader']:+9.3f}  (ratio {p[k]['ratio']:.3f})")
+                    ci = p[k]["ratio_ci"]
+                    log(f"  {k:34s}{p[k]['stored']:+9.3f} / {p[k]['loader']:+9.3f}  (ratio {p[k]['ratio']:.3f} "
+                        f"[{ci[0]:.3f}, {ci[1]:.3f}])")
             for k, v in p.items():
                 if k.startswith("leak"):
                     ci, label = v["diff_ci"], f"{k} ({v['n']})"
@@ -392,7 +406,9 @@ def report_compare(res: dict, log=print) -> None:
                         f"{v['diff']:+.3f} [{ci[0]:+.3f}, {ci[1]:+.3f}]")
             for k in ("noise, event frames", "noise, quiet frames"):
                 if k in p:
-                    log(f"  {k:34s}{p[k]['stored']:9.3f} / {p[k]['loader']:9.3f}")
+                    ci = p[k]["diff_ci"]
+                    log(f"  {k:34s}{p[k]['stored']:9.3f} / {p[k]['loader']:9.3f}  diff "
+                        f"{p[k]['loader'] - p[k]['stored']:+.3f} [{ci[0]:+.3f}, {ci[1]:+.3f}]")
             for k in ("control injected %", "control baseline change %", "following"):
                 s, lo = r["stored"].get(k), r["loader"].get(k)
                 if s is not None and lo is not None:
