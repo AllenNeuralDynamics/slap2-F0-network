@@ -54,17 +54,38 @@ def base_name(name: str) -> str:
     return name[len(PREFIX):] if is_session(name) else name
 
 
+_FAILED: dict = {}
+
+
+def failed_of(folder) -> set:
+    """The (path, trial) pairs that the session's trial table (``trial_table.h5`` in ``folder`` or the folder above
+    it) marks as failed to register (``gfpinject.failed_registrations``); none without a table."""
+    folder = Path(folder)
+    table = next((t for t in (folder / "trial_table.h5", folder.parent / "trial_table.h5") if t.exists()), None)
+    if table is None:
+        return set()
+    key = (str(table), table.stat().st_mtime_ns)
+    if key not in _FAILED:
+        from .gfpinject import failed_registrations
+
+        _FAILED[key] = failed_registrations(table)
+    return _FAILED[key]
+
+
 def siblings(stats_file) -> list:
     """The statistics files of the trials of ``stats_file``'s session and path: the files beside it with the same
-    epoch, path and rate, in trial order."""
+    epoch, path and rate, in trial order, without the trials the session's trial table marks as failed to register
+    (a failed registration can leave files behind: S9 plan, 0)."""
     p = Path(stats_file)
     m = STATS.match(p.name)
     if m is None:
         return [p]
+    failed = failed_of(p.parent)
     out = []
     for q in p.parent.glob(f"{m['epoch']}T*DMD{m['path']}_REGSTATS-{m['hz']}Hz.h5"):
         n = STATS.match(q.name)
-        if n and n["epoch"] == m["epoch"] and n["path"] == m["path"]:
+        if n and n["epoch"] == m["epoch"] and n["path"] == m["path"] \
+                and (int(n["path"]), int(n["trial"])) not in failed:
             out.append((int(n["trial"]), q))
     return [q for _, q in sorted(out)] or [p]
 

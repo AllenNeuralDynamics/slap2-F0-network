@@ -63,6 +63,22 @@ def test_shift_of_recovers_sub_pixel_shifts():
         assert np.abs(got - s).max() < 0.08, (s, got)
 
 
+def test_failed_registrations_left_out(tmp_path):
+    """Trials the session's trial table marks as failed to register are not siblings: neither pooled nor the
+    reference grid, though their files lie beside the others."""
+    giant = pytest.importorskip("giant_python.io.hdf5")
+    folder = tmp_path / "sess" / "motion_correction"
+    files = [folder / f"E1T{k}DMD1_REGSTATS-80Hz.h5" for k in (1, 2, 3)]
+    for k, f in enumerate(files):
+        write_stats(f, {"mean": texture(k)[:R, :C], "n_valid": np.ones((R, C))})
+    assert sm.siblings(files[2]) == files
+    giant.save_struct_h5(tmp_path / "sess" / "trial_table.h5", {
+        "filename": np.array([["a.dat", "b.dat", "c.dat"]], dtype=object),
+        "motion_correction": {"registration_failed": np.array([[1.0, 0.0, 0.0]])}})
+    assert sm.siblings(files[2]) == files[1:]
+    assert sm.siblings(files[0]) == files[1:]  # a failed trial's session maps come from the others
+
+
 def test_pooled_maps(tmp_path):
     """Three trials of path 1 (and one of path 2, not pooled), on grids shifted from each other: the mean-type
     maps are the n_valid-weighted mean, the counts the sum, the shared-mode weights the root of the weighted mean
