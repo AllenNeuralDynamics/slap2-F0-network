@@ -41,6 +41,30 @@ def test_which_ends_are_cuts(tmp_path):
     assert cuts.table_cuts(gap) == {}
 
 
+def test_trial_table_read_with_h5py(tmp_path):
+    """The trial table is read with h5py alone, as GIAnT-Python's load_struct_h5 reads it: a row-major table as
+    GIAnT-Python writes it and a column-major one as MATLAB writes it give the same cuts."""
+    from giant_python.io.hdf5 import load_struct_h5
+
+    names = [["a_DMD1-CYCLE-000000.dat"] * 3, ["a_DMD2-CYCLE-000000.dat"] * 3]
+    first, last = [[1, 1000, 2000]] * 2, [[1000, 2000, 3000]] * 2
+    rm = table(tmp_path, names, first, last)
+    got = cuts.read_table(rm, ["filename", "slap2_info/first_line", "nothing"])
+    ref = load_struct_h5(rm)
+    np.testing.assert_array_equal(got["filename"], ref["filename"])
+    np.testing.assert_array_equal(got["slap2_info/first_line"], ref["slap2_info"]["first_line"])
+    assert got["nothing"] is None
+    cm = tmp_path / "matlab.h5"
+    with h5py.File(cm, "w") as f:  # MATLAB's writer: no row_major flag, 2-D datasets transposed
+        f["filename"] = np.array(names, dtype=object).astype("S").T
+        f["slap2_info/first_line"] = np.array(first, float).T
+        f["slap2_info/last_line"] = np.array(last, float).T
+        f["motion_correction/registration_failed"] = np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 0.0]]).T
+    assert cuts.table_cuts(cm) == cuts.table_cuts(rm)
+    assert cuts.failed_in(cm) == {(1, 3)}
+    assert cuts.failed_in(rm) == set()
+
+
 def tissue(shape, seed=0):
     g = np.random.default_rng(seed)
     return ndimage.gaussian_filter(g.standard_normal(shape), 1.5) * 8 + 40
@@ -127,6 +151,13 @@ def test_neighbours_and_their_frames(tmp_path):
     assert (np.corrcoef(mean[inner].ravel(), imgs[0][inner].ravel())[0, 1]
             > np.corrcoef(raw[inner].ravel(), imgs[0][inner].ravel())[0, 1])  # better than unmoved
     assert cuts.neighbours(moco, "E1T1DMD1", tmp_path / "nowhere.h5") == []
+    # a neighbour the trial table marks as failed to register is no context, though its files are there
+    save_struct_h5(tmp_path / "s" / "failed.h5", {
+        "filename": np.array([["r_DMD1-CYCLE-000000.dat"] * 2], dtype=object),
+        "slap2_info": {"first_line": np.array([[1.0, 5000.0]]), "last_line": np.array([[5000.0, 10000.0]])},
+        "motion_correction": {"registration_failed": np.array([[0.0, 1.0]])}})
+    assert cuts.neighbours(moco, "E1T1DMD1", tmp_path / "s" / "failed.h5") == []
+    assert [n.side for n in cuts.neighbours(moco, "E1T2DMD1", tmp_path / "s" / "failed.h5")] == ["before"]
 
 
 def ckpt(tmp_path):
@@ -210,7 +241,12 @@ def test_gfpinj_windows_read_through_cuts(tmp_path, files):
         if through and files == "one recording":
             # the input's reach past the furthest output frame a window may hold
             assert set(ext) == {"after"}
-            assert ext["after"]["movie"].shape[0] == cfg.t_reach + max(cfg.out_frames // 2, cfg.edge_frames)
+            assert ext["after"]["movie"].shape[0] == cfg.t_reach + max((cfg.out_frames + 1) // 2, cfg.edge_frames)
+            odd = gi.GFPInjectDataset(fields, WindowConfig(out_frames=33, out_px=8, t_reach=20, s_reach=4),
+                                      gi.InjectConfig(), length=2, rule="recnegerr", map_names=(), through_cuts=True,
+                                      cache=str(tmp_path / "cache"))
+            # the sampler's earliest output starts ceil(33 / 2) = 17 frames before the trial: 37 frames of input
+            assert odd._through_cuts(fields[0], (2, 18, 3, 19), valid)["after"]["movie"].shape[0] == 37
             alone = gi.GFPInjectDataset(fields[:1], cfg, gi.InjectConfig(), length=2, rule="recnegerr", map_names=(),
                                         through_cuts=True, cache=str(tmp_path / "cache"))
             assert alone._through_cuts(fields[0], (2, 18, 3, 19), valid) == {}  # trial 5 not of its split

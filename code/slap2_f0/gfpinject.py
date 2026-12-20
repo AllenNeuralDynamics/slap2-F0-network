@@ -1174,10 +1174,10 @@ class GFPInjectDataset(Dataset):
             return {}
         moco = Path(fl.movie).parent
         out = {}
-        # a window's output may start up to out_frames // 2 (or edge_frames) before the trial or end as far past
+        # a window's output may start up to ceil(out_frames / 2) (or edge_frames) before the trial or end as far past
         # it, and its input runs t_reach further: the neighbour frames that keep such a window free of padding
         c = self.cfg
-        n_ext = int(c.t_reach) + max(int(c.out_frames) // 2, int(c.edge_frames) if c.edge_frac > 0 else 0)
+        n_ext = int(c.t_reach) + max((int(c.out_frames) + 1) // 2, int(c.edge_frames) if c.edge_frac > 0 else 0)
         for nb in neighbours(moco, fl.stem, fl.table):
             if (fl.session, nb.stem) not in self._own:  # a trial of another split (held out, say): not read
                 continue

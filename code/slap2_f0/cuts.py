@@ -47,16 +47,51 @@ class Neighbour:
     limit: Optional[float] = None
 
 
+def _decode(x) -> str:
+    return x.decode("utf-8", "replace") if isinstance(x, (bytes, np.bytes_)) else str(x)
+
+
+def read_table(trial_table, keys) -> dict:
+    """Datasets of a trial table (``keys``: HDF5 paths such as ``slap2_info/first_line``) in MATLAB's orientation
+    (``giant_python.io.hdf5.load_struct_h5``'s: the 2-D+ datasets of a column-major file transposed, strings
+    decoded into object arrays), with h5py alone; None for a missing key."""
+    out = {}
+    with h5py.File(trial_table, "r") as f:
+        row_major = bool(np.asarray(f["row_major"][()]).reshape(-1)[0]) if "row_major" in f else False
+        for k in keys:
+            if k not in f:
+                out[k] = None
+                continue
+            ds = f[k]
+            val = np.asarray(ds[()])
+            if ds.dtype.kind in "SOU" or h5py.check_string_dtype(ds.dtype) is not None:
+                val = np.vectorize(_decode, otypes=[object])(val) if val.size else val.astype(object)
+            if not row_major and val.ndim >= 2:
+                val = val.T
+            out[k] = val
+    return out
+
+
+def failed_in(trial_table) -> set:
+    """The (path, trial) pairs (one-based) a trial table marks as failed to register
+    (``motion_correction/registration_failed``); none without the flag."""
+    flag = read_table(trial_table, ["motion_correction/registration_failed"])["motion_correction/registration_failed"]
+    if flag is None:
+        return set()
+    a = np.atleast_2d(np.asarray(flag, dtype=float))
+    return {(d + 1, t + 1) for d, t in zip(*np.nonzero(np.nan_to_num(a) > 0))}
+
+
 def table_cuts(trial_table) -> dict:
     """The cuts of a trial table: ``{(path, trial): {"before": trial or None, "after": trial or None}}`` with
     one-based paths and trials (the stems' ``T<trial>DMD<path>``) for the trial-paths that have a contiguous
     neighbour of the same recording."""
-    from giant_python.io.hdf5 import load_struct_h5
-
-    t = load_struct_h5(trial_table)
+    t = read_table(trial_table, ["filename", "slap2_info/first_line", "slap2_info/last_line"])
+    if any(v is None for v in t.values()):
+        return {}
     names = np.atleast_2d(np.asarray(t["filename"], dtype=object))
-    first = np.atleast_2d(np.asarray(t["slap2_info"]["first_line"], dtype=float)).reshape(names.shape)
-    last = np.atleast_2d(np.asarray(t["slap2_info"]["last_line"], dtype=float)).reshape(names.shape)
+    first = np.atleast_2d(np.asarray(t["slap2_info/first_line"], dtype=float)).reshape(names.shape)
+    last = np.atleast_2d(np.asarray(t["slap2_info/last_line"], dtype=float)).reshape(names.shape)
     out: dict = {}
     for d in range(names.shape[0]):
         for k in range(names.shape[1] - 1):
@@ -113,7 +148,8 @@ def context_frames(nb: Neighbour, adata, total: int, n: int) -> np.ndarray:
 
 def neighbours(moco: Path, stem: str, trial_table) -> list:
     """The trial-path's neighbours across cuts (``Neighbour``), from the trial table and the alignment files in
-    ``moco``; none at real boundaries."""
+    ``moco``; none at real boundaries, and none that the trial table marks as failed to register (a failed
+    registration can leave files behind)."""
     import re
 
     m = re.match(r"^(?P<epoch>.+?)T(?P<trial>\d+)DMD(?P<path>\d+)$", stem)
@@ -123,11 +159,12 @@ def neighbours(moco: Path, stem: str, trial_table) -> list:
     if not cuts:
         return []
     out = []
+    failed = failed_in(trial_table)
     own = Path(moco) / f"{stem}_ALIGNMENTDATA.h5"
     own_lines = _frame_lines(own)
     for side in ("before", "after"):
         t = cuts[side]
-        if t is None:
+        if t is None or (int(m["path"]), int(t)) in failed:
             continue
         other = f"{m['epoch']}T{t}DMD{m['path']}"
         adata = Path(moco) / f"{other}_ALIGNMENTDATA.h5"
