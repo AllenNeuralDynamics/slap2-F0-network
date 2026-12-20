@@ -1373,8 +1373,8 @@ def train(args) -> None:
             return parts
 
         keys = (ITEM_KEYS + (("subpixel",) if mcfg.subpixel_features else ())
-                + (map_names if found is not None or inj_cfg is not None else ())
-                + (pair_keys(map_names if found is not None or inj_cfg is not None else ()) if pairs_on else ()))
+                + (map_names if found is not None else ())  # the maps only with --regstats, as every kind has them then
+                + (pair_keys(map_names if found is not None else ()) if pairs_on else ()))
 
         def mixed(seed, n, cfg, flip, train=False):
             parts = kind_parts(train_files, kd["gfp_train"], cfg, seed, n, flip, train)
