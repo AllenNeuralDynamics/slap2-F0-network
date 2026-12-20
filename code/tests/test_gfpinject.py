@@ -474,18 +474,20 @@ def test_review_fixes(tmp_path, monkeypatch):
         except (OSError, NotImplementedError):
             linked = None
     if linked is not None:
-        with pytest.raises(SystemExit, match="motion_correction is a link"):
-            tool.check_suffix(root, ["base"], "_junction")
-        with monkeypatch.context() as mp:  # Python before 3.12: no Path.is_junction, the reparse tag instead
-            for cls in type(linked).__mro__:
-                if "is_junction" in vars(cls):
-                    mp.delattr(cls, "is_junction")
-            assert not hasattr(linked, "is_junction")
-            assert tool.is_junction(linked) == junction and not tool.is_junction(root / "orig")
+        try:  # the link is taken away whatever happens (a junction left behind outlives the test folder)
             with pytest.raises(SystemExit, match="motion_correction is a link"):
                 tool.check_suffix(root, ["base"], "_junction")
-            tool.check_suffix(root, ["base"], "_loader")
-        os.rmdir(linked) if os.name == "nt" else linked.unlink()  # the link only
+            with monkeypatch.context() as mp:  # Python before 3.12: no Path.is_junction, the reparse tag instead
+                for cls in type(linked).__mro__:
+                    if "is_junction" in vars(cls):
+                        mp.delattr(cls, "is_junction")
+                assert not hasattr(linked, "is_junction")
+                assert tool.is_junction(linked) == junction and not tool.is_junction(root / "orig")
+                with pytest.raises(SystemExit, match="motion_correction is a link"):
+                    tool.check_suffix(root, ["base"], "_junction")
+                tool.check_suffix(root, ["base"], "_loader")
+        finally:
+            os.rmdir(linked) if os.name == "nt" else linked.unlink()  # the link only
         assert (root / "orig" / "motion_correction" / "E1T4DMD1_ALIGNMENTDATA.h5").read_bytes() == b"original"
     (root / "base_hard" / "motion_correction").mkdir(parents=True)
     os.link(root / "orig" / "motion_correction" / "E1T4DMD1_ALIGNMENTDATA.h5",
@@ -656,3 +658,48 @@ def test_motion_reach_bounds_every_sample():
     want = np.abs(FrameEngine(comp, (0, 1, 0, 1)).line_motion()).max()
     assert gi.motion_reach(comp) == pytest.approx(want)
     assert gi.motion_reach(comp) > np.nanmax(np.abs(comp["frames/motion"]))  # the frames' motion alone falls short
+
+
+def test_loader_copy_statistics_describe_its_movie(tmp_path):
+    """A loader copy's statistics file names the movie written beside it (its size, which GIAnT-Python's
+    reg-stats checks), and records what was recomputed: the shared-mode weights on the original's modes, and with
+    svd full the re-estimated weight_ph. A field summary is made anew when a file is rewritten within a second."""
+    import importlib.util
+    import os
+    import sys
+    from pathlib import Path
+
+    tools = Path(__file__).resolve().parents[2] / "tools"
+    sys.path.insert(0, str(tools))
+    spec = importlib.util.spec_from_file_location("inject_parity", tools / "inject_parity.py")
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    root = tmp_path / SESSION
+    fl, _ = write_field(root / "orig" / "motion_correction", stem="E1T4DMD1")
+    (root / "base").mkdir()
+    (root / "base" / "copy.json").write_text("{}")
+    inj = injection(size=8.0)
+    with h5py.File(root / "base" / "injection_truth.h5", "w") as f:
+        f.attrs["settings"] = json.dumps({"channel": 0, "tau_s": 0.024, "sigma_px": 1.33})
+        g = f.create_group("path1")
+        g.create_group("trials_detail/T4")["positions_rc"] = inj.positions
+        ev = g.create_group("events")
+        ev["trial"], ev["source"] = np.full(inj.source.size, 4.0), inj.source
+        ev["onset_line"], ev["size"] = inj.onset_line, inj.size
+    for svd, suffix in (("fixed", "_loader"), ("full", "_loaderF")):
+        tool.make_copy(root, "base", "E1T4DMD1", suffix, gi.InjectConfig(), 0, svd=svd)
+        moco = root / f"base{suffix}" / "motion_correction"
+        movie = moco / f"E1T4DMD1{gi.MOVIE_SUFFIX}"
+        with h5py.File(moco / "E1T4DMD1_REGSTATS-80Hz.h5", "r") as f:
+            assert f.attrs["movie"] == movie.name
+            assert int(f.attrs["movie_size"]) == movie.stat().st_size != Path(fl.movie).stat().st_size
+            done, kept = json.loads(f.attrs["recomputed"]), json.loads(f.attrs["original"])
+            assert {"mean", "var", "svd/weight", "svd/weight_ph"} <= set(done)
+            assert not set(done) & {k.split("/", 1)[1] if k.startswith("maps/") else k for k in kept}
+            assert ("estimated again" in f.attrs["shared_modes"]) == (svd == "full")
+        assert not list(moco.glob("*.part"))
+    p = Path(fl.stats)
+    before = gi._key([p], "")
+    st = p.stat()
+    os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns + 1000))  # rewritten within the same second, same size
+    assert gi._key([p], "") != before
