@@ -1062,7 +1062,7 @@ class GFPInjectDataset(Dataset):
         from .sessionmaps import pooled, siblings
 
         files = siblings(fl.stats)
-        key = str(files[0])
+        key = (str(files[0]), int(fl.channel))  # the reference's tissue in this field's channel
         if key not in self._ref_cands:
             ref = read_maps(files[0], ("mean", "n_valid"), fl.channel)
             nv = np.nan_to_num(ref["n_valid"])
