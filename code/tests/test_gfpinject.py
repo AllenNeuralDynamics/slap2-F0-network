@@ -456,3 +456,41 @@ def test_review_fixes(tmp_path):
             d = f[f"path1/trials_detail/T{t}"]
             np.testing.assert_array_equal(d["positions_copy_rc"][()], d["positions_rc"][()])
             assert not d["copy_shift_rc"][()].any()
+
+
+def test_truth_kinetics_and_the_cache_key_of_the_trials_paths(tmp_path):
+    """A truth file's decay, rise and size unit are rendered (not the config's); a field summary with the
+    focal-shift rule, which pools the trial's paths, is made anew when another path's alignment file appears."""
+    fl, _ = write_field(tmp_path / SESSION / "orig")
+    layout = read_layout(fl.layout)
+    eng = FrameEngine(layout, (0, 20, 0, 24))
+    cfg = gi.InjectConfig()
+    inj = injection(n=1)
+    slow = gi.Injection(**{**inj.__dict__, "tau_s": 0.06, "photon_scale": 50.0})
+    a = gi.traces(inj, eng, 1e-3, cfg)
+    b = gi.traces(slow, eng, 1e-3, cfg)
+    t0 = int(np.ceil(inj.onset_line[0])) - (eng.cycle0 * eng.p + 1)
+    k = t0 + 40  # 40 ms after the first onset: exp(-40/24) against exp(-40/60)
+    assert abs(b[0, k] / a[0, k] - np.exp(40 / 24 - 40 / 60)) < 0.05  # a single event's decay so far
+    box = (0, 20, 0, 24)
+    e1 = gi.render_events(fl, layout, box, inj, cfg, np.random.default_rng(0))["mean_frames"]
+    e2 = gi.render_events(fl, layout, box, gi.Injection(**{**inj.__dict__, "photon_scale": 50.0}), cfg,
+                          np.random.default_rng(0))["mean_frames"]
+    ok = np.isfinite(e1) & (e1 > 0)
+    np.testing.assert_allclose(e2[ok] / e1[ok], 2.0, rtol=1e-5)
+    with h5py.File(tmp_path / "t.h5", "w") as f:
+        f.attrs["settings"] = json.dumps({"tau_s": 0.05, "rise_s": 0.001, "photon_scale": 30.0})
+        g = f.create_group("path1")
+        g.create_group("trials_detail/T1")["positions_rc"] = np.zeros((1, 2))
+        ev = g.create_group("events")
+        for kk in ("trial", "source", "onset_line", "size"):
+            ev[kk] = np.array([1.0 if kk != "source" else 0])
+    got = gi.truth_events(tmp_path / "t.h5", 1, 1)
+    assert (got.tau_s, got.rise_s, got.photon_scale) == (0.05, 0.001, 30.0)
+    other = tmp_path / SESSION / "orig" / "E1T4DMD2_ALIGNMENTDATA.h5"
+    assert gi.summary_files(fl, "focus") == [fl.movie, fl.adata, fl.stats]
+    with h5py.File(other, "w") as f:  # another path of the same trial: its focus loss pools into the discards
+        f["numChannels"] = np.array([[1.0]])
+    (tmp_path / SESSION / "orig" / "E1T5DMD2_ALIGNMENTDATA.h5").write_bytes(b"")  # another trial: not
+    assert gi.summary_files(fl, "focus") == [fl.movie, fl.adata, fl.stats, str(other)]
+    assert gi.summary_files(fl, "recnegerr") == [fl.movie, fl.adata, fl.stats]
