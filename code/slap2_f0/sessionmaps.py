@@ -13,7 +13,8 @@ beside each other), on the trial's own registered grid. They are named ``sess_<m
 the two mean images (the normalised cross-correlation of the high-passed images, refined to a fraction of a
 pixel, ``shift_of``;
 bilinear interpolation of the maps and of their weights), pooled there, and moved onto the trial's grid by its own
-shift. Grids of other shapes are cropped or padded at the far edges.
+shift. They are pooled on a canvas ``PAD`` px wider than the first trial's grid on every side, so the pixels a
+trial's shift moves off that grid are kept. Grids of other shapes are cropped or padded at the far edges.
 
 **How each map pools** (``POOL``):
 
@@ -87,6 +88,9 @@ def siblings(stats_file) -> list:
         if n and n["epoch"] == m["epoch"] and n["path"] == m["path"] \
                 and (int(n["path"]), int(n["trial"])) not in failed:
             out.append((int(n["trial"]), q))
+    if not out and (int(m["path"]), int(m["trial"])) in failed:
+        raise ValueError(f"{p}: no trial of this session and path registered (the trial table marks them all "
+                         "failed): no session maps")
     return [q for _, q in sorted(out)] or [p]
 
 
@@ -105,6 +109,20 @@ def _fit(a: np.ndarray, shape: tuple) -> np.ndarray:
     out = np.full(shape, np.nan)
     r, c = min(shape[0], a.shape[0]), min(shape[1], a.shape[1])
     out[:r, :c] = a[:r, :c]
+    return out
+
+
+PAD = int(np.ceil(MAX_SHIFT)) + 1
+"""Margin (px) of the canvas the session maps are pooled on, around the first trial's grid: a trial's pixels that
+its shift moves off that grid are kept, and come back onto the trial's own grid."""
+
+
+def _on_canvas(a: np.ndarray, shape: tuple) -> np.ndarray:
+    """``a`` (a grid of origin the reference's) on the canvas of the reference grid ``shape`` with ``PAD`` px
+    around it (canvas index = grid index + PAD), NaN where it has no data."""
+    out = np.full((shape[0] + 2 * PAD, shape[1] + 2 * PAD), np.nan)
+    r, c = min(shape[0] + PAD, a.shape[0]), min(shape[1] + PAD, a.shape[1])
+    out[PAD:PAD + r, PAD:PAD + c] = a[:r, :c]
     return out
 
 
@@ -187,8 +205,9 @@ def _read(path, names: Sequence[str], channel: int) -> dict:
 
 
 def pooled(files: Sequence, names: Sequence[str], channel: int = 0) -> dict:
-    """The session maps of ``names`` (base names) on the first file's grid (``POOL`` in the module docstring),
-    and each file's shift from that grid (``shifts``: file -> (row, col))."""
+    """The session maps of ``names`` (base names) on the canvas of the first file's grid (``PAD`` px around it,
+    so no trial's pixels are lost to its shift; ``POOL`` in the module docstring), and each file's shift from that
+    grid (``shifts``: file -> (row, col))."""
     key = (tuple(str(Path(f).resolve()) for f in files), tuple(sorted(names)), int(channel),
            tuple(Path(f).stat().st_mtime_ns for f in files))
     if key in _CACHE:
@@ -207,9 +226,9 @@ def pooled(files: Sequence, names: Sequence[str], channel: int = 0) -> dict:
         else:
             s = shift_of(ref, maps["mean"])
         shifts[str(f)] = s
-        wv = np.nan_to_num(_fit(maps["n_valid"], ref.shape))
+        wv = np.nan_to_num(_on_canvas(maps["n_valid"], ref.shape))
         for k in names:
-            m = _fit(maps[k], ref.shape)
+            m = _on_canvas(maps[k], ref.shape)
             if k in SUMMED:
                 a, b = moved(m, s)
             elif k in SQUARED:
@@ -227,7 +246,7 @@ def pooled(files: Sequence, names: Sequence[str], channel: int = 0) -> dict:
                 out[k] = np.where(den[k] > 0, np.sqrt(np.maximum(num[k] / den[k], 0.0)), np.nan)
             else:
                 out[k] = np.where(den[k] > 0, num[k] / den[k], np.nan)
-    res = {"maps": out, "shifts": shifts, "shape": ref.shape, "trials": len(files)}
+    res = {"maps": out, "shifts": shifts, "shape": ref.shape, "pad": PAD, "trials": len(files)}
     _CACHE[key] = res
     while len(_CACHE) > CACHE_SIZE:
         _CACHE.popitem(last=False)
@@ -246,13 +265,15 @@ def session_maps(stats_file, names: Sequence[str], channel: int = 0, files: Opti
     if key is not None:
         s = pool["shifts"][key]
     else:  # a trial outside the pooled files: aligned by its own mean image
-        s = shift_of(pool["maps"]["mean"] if "mean" in pool["maps"] else _read(files[0], ("mean",), channel)["mean"],
-                     _read(stats_file, ("mean",), channel)["mean"])
+        P, (R0, C0) = pool["pad"], pool["shape"]
+        s = shift_of(pool["maps"]["mean"][P:P + R0, P:P + C0] if "mean" in pool["maps"]
+                     else _read(files[0], ("mean",), channel)["mean"], _read(stats_file, ("mean",), channel)["mean"])
     own_shape = _read(stats_file, ("mean",), channel)["mean"].shape
     out = {}
     for n in names:
         m = pool["maps"][base_name(n)]
-        a, b = moved(m, -s)  # onto the trial's grid: out(q) = pooled(q - s)
+        a, b = moved(m, -s)  # onto the trial's grid: out(q) = pooled(q - s), on the canvas
+        P = pool["pad"]
         with np.errstate(invalid="ignore", divide="ignore"):
-            out[n] = _fit(np.where(b > 0.5, a / b, np.nan), own_shape)
+            out[n] = _fit(np.where(b > 0.5, a / b, np.nan)[P:, P:], own_shape)
     return out
