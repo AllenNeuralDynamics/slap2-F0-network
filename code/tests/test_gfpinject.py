@@ -551,6 +551,13 @@ def test_truth_kinetics_and_the_cache_key_of_the_trials_paths(tmp_path):
     (tmp_path / SESSION / "orig" / "E1T5DMD2_ALIGNMENTDATA.h5").write_bytes(b"")  # another trial: not
     assert gi.summary_files(fl, "focus") == [fl.movie, fl.adata, fl.stats, str(other)]
     assert gi.summary_files(fl, "recnegerr") == [fl.movie, fl.adata, fl.stats]
+    # the movie the focus loss may come from (a TIFF first, at any rate) and its sidecar, of any path of the trial
+    tif = tmp_path / SESSION / "orig" / "E1T4DMD1_REGISTERED_DOWNSAMPLED-200Hz.tif"
+    side = tmp_path / SESSION / "orig" / "E1T4DMD2_FOCUS-200Hz.h5"
+    for p in (tif, side):
+        p.write_bytes(b"")
+    assert set(gi.summary_files(fl, "focus")) == {fl.movie, fl.adata, fl.stats, str(other), str(tif), str(side)}
+    assert gi.summary_files(fl, "recnegerr") == [fl.movie, fl.adata, fl.stats]
 
 
 def test_failed_registrations_and_parity_intervals(tmp_path):

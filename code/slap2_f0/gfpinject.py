@@ -590,14 +590,16 @@ def _key(paths: Sequence, extra: str) -> str:
 
 def summary_files(fl: Field, rule: str = "focus") -> list:
     """The files a field's summary depends on: its movie, alignment and statistics files and, with the focal-shift
-    rule, which pools the trial's paths, the other paths' alignment, focus and movie files of the same trial."""
+    rule, which pools the trial's paths, every path's alignment, focus and registered-movie files of the same trial
+    (the loss comes from the movie ``focus.registered_movie`` picks, a TIFF before an HDF5 file at any rate, or its
+    sidecar: every candidate, so one added or changed gives a new summary)."""
     files = [str(fl.movie), str(fl.adata), str(fl.stats)]
     m = STEM.match(fl.stem)
-    if rule == "focus" and m:  # their alignment and focus files, and their movies (the loss can come from them)
+    if rule == "focus" and m:
         moco = Path(fl.adata).parent
-        files += sorted(str(p) for pat in ("ALIGNMENTDATA.h5", "FOCUS-80Hz.h5", "REGISTERED_DOWNSAMPLED-80Hz.h5")
-                        for p in moco.glob(f"{m['epoch']}T{m['trial']}DMD*_{pat}")
-                        if str(p) not in (str(fl.adata), str(fl.movie)))
+        files += sorted({str(p) for pat in ("ALIGNMENTDATA.h5", "FOCUS-*.h5", "REGISTERED_DOWNSAMPLED-*.h5",
+                                            "REGISTERED_DOWNSAMPLED-*.tif")
+                         for p in moco.glob(f"{m['epoch']}T{m['trial']}DMD*_{pat}")} - set(files))
     return files
 
 
