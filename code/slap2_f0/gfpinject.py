@@ -687,7 +687,8 @@ def field_summary(fl: Field, nan_thresh: float = 0.33, rule: str = "focus", cach
                if "motionDSr" in f and "motionDSc" in f else np.zeros((n, 2), np.float32))
     varfac = np.nan_to_num(vf.T.astype(np.float32)) if vf is not None else np.ones((R, C), np.float32)
     okv = valid & (varfac > 0)
-    st = {"mean_movie": mean.astype(np.float32), "var_movie": var.astype(np.float32)}
+    # gain NaN without a valid pixel to measure it on: the field gives no window (GFPInjectDataset._trial)
+    st = {"mean_movie": mean.astype(np.float32), "var_movie": var.astype(np.float32), "gain": np.nan}
     out = {"discard": discard, "valid": valid, "mean_image": mean.astype(np.float32),
            "var_map": var.astype(np.float32), "varfac": varfac,
            "varfac_ref": float(np.median(varfac[okv])) if okv.any() else 1.0,
@@ -1236,7 +1237,7 @@ class GFPInjectDataset(Dataset):
             i = int(rng.integers(len(self.fields))) if self._shares is None else int(self._shares.draw(rng))
             _, summ, layout, _, _ = self._field(i)
             rows, cols = np.nonzero(np.asarray(summ["valid"]))
-            if rows.size:
+            if rows.size and np.isfinite(summ["gain"]):
                 break
         else:
             raise ValueError(f"no GFP field with valid pixels in {MAX_FIELD_TRIES} draws (e.g. {self.fields[i].movie})")
