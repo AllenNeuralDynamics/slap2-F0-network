@@ -206,31 +206,51 @@ def _read(path, names: Sequence[str], channel: int) -> dict:
     return read_maps(path, tuple(names), channel)
 
 
-def pooled(files: Sequence, names: Sequence[str], channel: int = 0) -> dict:
-    """The session maps of ``names`` (base names) on the canvas of the first file's grid (``PAD`` px around it,
-    so no trial's pixels are lost to its shift; ``POOL`` in the module docstring), and each file's shift from that
-    grid (``shifts``: file -> (row, col))."""
-    key = (tuple(str(Path(f).resolve()) for f in files), tuple(sorted(names)), int(channel),
+def _session(files: Sequence, channel: int) -> dict:
+    """A session's (``files``, ``channel``) grids, cached apart from the maps asked for: each file's shift from the
+    first file's grid (``shift_of`` of the mean images, the expensive part), the canvas, and the pooled ``mean``.
+    The maps pooled so far are kept in it (``maps``, and their weight sums ``den``), so asking for other maps of
+    the same session neither aligns the trials again nor pools a map twice."""
+    key = (tuple(str(Path(f).resolve()) for f in files), int(channel),
            tuple(Path(f).stat().st_mtime_ns for f in files))
     if key in _CACHE:
         _CACHE.move_to_end(key)
         return _CACHE[key]
-    want = tuple(dict.fromkeys(tuple(names) + ("mean", "n_valid")))
-    ref = None
-    num = {k: None for k in names}
-    den = {k: None for k in names}
-    shifts = {}
+    ref, shifts, read = None, {}, {}
     for f in files:
-        maps = _read(f, want, channel)
+        maps = _read(f, ("mean", "n_valid"), channel)
         if ref is None:
             ref = maps["mean"]
             s = np.zeros(2)
         else:
             s = shift_of(ref, maps["mean"])
         shifts[str(f)] = s
-        wv = np.nan_to_num(_on_canvas(maps["n_valid"], ref.shape))
+        read[str(f)] = maps
+    e = {"files": [str(f) for f in files], "channel": int(channel), "shifts": shifts, "shape": ref.shape,
+         "pad": PAD, "trials": len(files), "maps": {}, "den": {}}
+    _pool(e, ("mean",), read)
+    _CACHE[key] = e
+    while len(_CACHE) > CACHE_SIZE:
+        _CACHE.popitem(last=False)
+    return e
+
+
+def _pool(e: dict, names: Sequence[str], read: Optional[dict] = None) -> None:
+    """Pools the maps ``names`` of session ``e`` (``_session``) into it (``POOL`` in the module docstring):
+    ``maps[k]`` on the canvas and ``den[k]``, the sum of the trials' moved weights (for the normalised maps and
+    the shared-mode weights the frames pooled at each canvas pixel: a trial whose map has no value there adds
+    none)."""
+    if not names:
+        return
+    want = tuple(dict.fromkeys(tuple(names) + ("n_valid",)))
+    num = {k: None for k in names}
+    den = {k: None for k in names}
+    for f in e["files"]:
+        maps = read[f] if read is not None else _read(f, want, e["channel"])
+        s = e["shifts"][f]
+        wv = np.nan_to_num(_on_canvas(maps["n_valid"], e["shape"]))
         for k in names:
-            m = _on_canvas(maps[k], ref.shape)
+            m = _on_canvas(maps[k], e["shape"])
             if k in SUMMED:  # the trial's count where it has any support (interpolated, not cut by the support)
                 a, b = moved(m, s)
                 with np.errstate(invalid="ignore", divide="ignore"):
@@ -242,41 +262,48 @@ def pooled(files: Sequence, names: Sequence[str], channel: int = 0) -> dict:
                 a, b = moved(m, s, wv)
             num[k] = a if num[k] is None else num[k] + a
             den[k] = b if den[k] is None else den[k] + b
-    out = {}
     with np.errstate(invalid="ignore", divide="ignore"):
         for k in names:
             if k in SUMMED:  # the sum over the trials of their moved counts, where any trial has some
-                out[k] = np.where(den[k] > 0, num[k], np.nan)
+                e["maps"][k] = np.where(den[k] > 0, num[k], np.nan)
             elif k in SQUARED:
-                out[k] = np.where(den[k] > SUPPORT, np.sqrt(np.maximum(num[k] / den[k], 0.0)), np.nan)
+                e["maps"][k] = np.where(den[k] > SUPPORT, np.sqrt(np.maximum(num[k] / den[k], 0.0)), np.nan)
             else:
-                out[k] = np.where(den[k] > SUPPORT, num[k] / den[k], np.nan)
-    res = {"maps": out, "shifts": shifts, "shape": ref.shape, "pad": PAD, "trials": len(files)}
-    _CACHE[key] = res
-    while len(_CACHE) > CACHE_SIZE:
-        _CACHE.popitem(last=False)
-    return res
+                e["maps"][k] = np.where(den[k] > SUPPORT, num[k] / den[k], np.nan)
+            e["den"][k] = den[k]
 
 
-def session_maps(stats_file, names: Sequence[str], channel: int = 0, files: Optional[Sequence] = None) -> dict:
+def pooled(files: Sequence, names: Sequence[str], channel: int = 0) -> dict:
+    """The session maps of ``names`` (base names) on the canvas of the first file's grid (``PAD`` px around it,
+    so no trial's pixels are lost to its shift; ``POOL`` in the module docstring), their weight sums (``den``),
+    and each file's shift from that grid (``shifts``: file -> (row, col)). The alignment is cached per session
+    and channel, and each map once pooled is kept (``_session``)."""
+    e = _session(files, channel)
+    _pool(e, [k for k in dict.fromkeys(names) if k not in e["maps"]])
+    return {"maps": {k: e["maps"][k] for k in names}, "den": {k: e["den"][k] for k in names},
+            "shifts": e["shifts"], "shape": e["shape"], "pad": e["pad"], "trials": e["trials"]}
+
+
+def session_maps(stats_file, names: Sequence[str], channel: int = 0, files: Optional[Sequence] = None,
+                 weights: bool = False) -> dict:
     """The session maps ``names`` (``sess_<map>`` or base names) of the trial of ``stats_file``, on its own grid,
     ``(rows, cols)`` float64, NaN where no trial has data (``files``: the session's statistics files; default
-    ``siblings``)."""
+    ``siblings``). ``weights``: their weight sums instead (``pooled``'s ``den``: for the normalised maps and the
+    shared-mode weights the frames pooled into the map at each pixel), on the trial's grid the same way."""
     files = list(files) if files is not None else siblings(stats_file)
     bases = tuple(dict.fromkeys(base_name(n) for n in names))
-    pool = pooled(files, bases, channel)
+    pool = pooled(files, bases + ("mean",), channel)
     target = str(Path(stats_file))
     key = next((k for k in pool["shifts"] if Path(k).resolve() == Path(target).resolve()), None)
     if key is not None:
         s = pool["shifts"][key]
-    else:  # a trial outside the pooled files: aligned by its own mean image
+    else:  # a trial outside the pooled files: aligned by its own mean image to the session's
         P, (R0, C0) = pool["pad"], pool["shape"]
-        s = shift_of(pool["maps"]["mean"][P:P + R0, P:P + C0] if "mean" in pool["maps"]
-                     else _read(files[0], ("mean",), channel)["mean"], _read(stats_file, ("mean",), channel)["mean"])
+        s = shift_of(pool["maps"]["mean"][P:P + R0, P:P + C0], _read(stats_file, ("mean",), channel)["mean"])
     own_shape = _read(stats_file, ("mean",), channel)["mean"].shape
     out = {}
     for n in names:
-        m = pool["maps"][base_name(n)]
+        m = pool["den" if weights else "maps"][base_name(n)]
         a, b = moved(m, -s)  # onto the trial's grid: out(q) = pooled(q - s), on the canvas
         P = pool["pad"]
         with np.errstate(invalid="ignore", divide="ignore"):

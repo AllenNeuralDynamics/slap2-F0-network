@@ -230,10 +230,18 @@ def test_injected_session_maps(tmp_path, session):
     mi, mo = tr["maps_inj"], tr["maps_orig"]
     if session == "fixed":
         share = 1.0
-    else:  # this trial's valid frames over the session's, at each pixel (about a half: two trials of one length)
-        w = read_maps(fl.stats, ("n_valid", "sess_n_valid"), 0, box)
-        share = np.nan_to_num(w["n_valid"] / w["sess_n_valid"])
+    else:  # this trial's valid frames over those pooled into the map, at each pixel (about a half: two trials
+        # of one length), close to its frames over the session's
+        from slap2_f0.trialmaps import _crop_box
+
+        w = read_maps(fl.stats, ("n_valid", "sess_n_valid", "fast_rel"), 0, box)
+        den = _crop_box(sm.session_maps(fl.stats, ("sess_fast_rel",), 0, weights=True)["sess_fast_rel"], box)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            share = np.clip(np.nan_to_num(np.where(den > 0, w["n_valid"] / den, 0.0)), 0, 1)
+            frames = np.nan_to_num(w["n_valid"] / w["sess_n_valid"])
         assert abs(np.median(share[share > 0]) - 0.5) < 0.01
+        here = np.isfinite(w["fast_rel"])  # where the trial's map has a value (elsewhere it changes nothing)
+        assert np.abs(share - frames)[here].max() < 0.02
     d = np.nan_to_num(mi["fast_rel"] - mo["fast_rel"])
     assert np.nanmax(np.abs(d)) > 0.1
     np.testing.assert_allclose(np.nan_to_num(mi["sess_fast_rel"] - mo["sess_fast_rel"]), share * d, atol=1e-9)
@@ -260,6 +268,78 @@ def test_injected_session_maps(tmp_path, session):
         own = {tuple(map(tuple, plain.draw_injection(summ, layout, np.random.default_rng(s), (-50, 80, -50, 80),
                                                      plain.fields[0]).positions)) for s in range(40)}
         assert len(own) > plain.inject.placements * len(gi.DESIGNS)
+
+
+def test_cumulant_share_per_map(tmp_path):
+    """With session cumulant, a trial's share of a session map is its frames over those pooled into that map: a
+    sibling whose map has no value adds no frames (the trial takes all of that map's change) while it still
+    halves the change of a map both trials have."""
+    from slap2_f0 import gfpinject as gi
+    from slap2_f0.data import WindowConfig
+    from test_gfpinject import SESSION, injection, write_field
+
+    root = tmp_path / SESSION / "motion_correction"
+    fl, _ = write_field(root, stem="E1T4DMD1", seed=0)
+    write_field(root, stem="E1T5DMD1", seed=1)
+    with h5py.File(root / "E1T5DMD1_REGSTATS-80Hz.h5", "r+") as f:  # the sibling has no slow_rel anywhere
+        f["maps"]["slow_rel"][...] = np.nan
+    names = ("slow_rel", "fast_rel", "sess_slow_rel", "sess_fast_rel")
+    cfg = WindowConfig(out_frames=32, out_px=8, t_reach=20, s_reach=4)
+    ds = gi.GFPInjectDataset([fl], cfg, gi.InjectConfig(session="cumulant"), length=4, map_names=names,
+                             rule="recnegerr")
+    tr = ds.render_trial(0, (2, 18, 3, 19), injection(size=8.0), np.random.default_rng(3))
+    mi, mo = tr["maps_inj"], tr["maps_orig"]
+    for k, share in (("slow_rel", 1.0), ("fast_rel", 0.5)):
+        d = np.nan_to_num(mi[k] - mo[k])
+        moved = np.nan_to_num(mi[f"sess_{k}"] - mo[f"sess_{k}"])
+        big = np.abs(d) > 0.05 * np.abs(d).max()
+        assert big.sum() > 5, k
+        assert abs(np.median(moved[big] / d[big]) - share) < 0.02, k
+    np.testing.assert_allclose(np.nan_to_num(mi["sess_slow_rel"] - mo["sess_slow_rel"]),
+                               np.nan_to_num(mi["slow_rel"] - mo["slow_rel"]), atol=1e-9)
+
+
+def test_session_only_shared_modes_and_one_alignment(tmp_path, monkeypatch):
+    """svd full with only session shared-mode maps asked for: the modes are estimated again on the whole injected
+    field (the sources kept over the whole field), as when the trial's map is asked for too. A session is aligned
+    once, whatever maps are asked for afterwards, and the pooled maps do not depend on what was asked before."""
+    from slap2_f0 import gfpinject as gi
+    from slap2_f0.data import WindowConfig
+    from test_gfpinject import SESSION, injection, write_field
+
+    root = tmp_path / SESSION / "motion_correction"
+    fl, _ = write_field(root, stem="E1T4DMD1", seed=0)
+    write_field(root, stem="E1T5DMD1", seed=1)
+    cfg = WindowConfig(out_frames=32, out_px=8, t_reach=20, s_reach=4)
+    box = (2, 18, 3, 19)
+    got = {}
+    for label, svd, names in (("session", "full", ("sess_svd_w1",)), ("both", "full", ("svd_w1", "sess_svd_w1")),
+                              ("fixed", "fixed", ("sess_svd_w1",))):
+        ds = gi.GFPInjectDataset([fl], cfg, gi.InjectConfig(svd=svd), length=2, rule="recnegerr", map_names=names)
+        assert ds._full_svd() == (svd == "full")
+        got[label] = ds.render_trial(0, box, injection(size=8.0), np.random.default_rng(5))["maps_inj"]["sess_svd_w1"]
+        kept = []
+        monkeypatch.setattr(ds, "draw_injection", lambda *a, keep_all=False, _d=ds.draw_injection, **k:
+                            kept.append(keep_all) or _d(*a, keep_all=keep_all, **k))
+        ds[0]
+        assert kept == [svd == "full"], label
+    np.testing.assert_allclose(got["session"], got["both"], rtol=1e-12, atol=1e-12)
+    assert np.nanmax(np.abs(got["session"] - got["fixed"])) > 0
+    # the alignment is cached per session and channel: other maps reuse it, and pool alike in any order
+    sm._CACHE.clear()
+    calls = []
+    real = sm.shift_of
+    monkeypatch.setattr(sm, "shift_of", lambda *a, **k: calls.append(1) or real(*a, **k))
+    files = sm.siblings(fl.stats)
+    first = sm.pooled(files, ("mean",), 0)["shifts"]
+    a = sm.pooled(files, ("slow_rel", "n_valid"), 0)
+    sm.session_maps(fl.stats, ("sess_fast_rel",), 0)
+    assert len(calls) == 1  # one sibling aligned to the first, once
+    sm._CACHE.clear()
+    b = sm.pooled(files, ("n_valid", "slow_rel", "var_ph"), 0)
+    for k in ("slow_rel", "n_valid"):
+        np.testing.assert_array_equal(a["maps"][k], b["maps"][k])
+    assert all(np.array_equal(first[f], b["shifts"][f]) for f in first)
 
 
 def test_train_with_session_maps(tmp_path, capsys):

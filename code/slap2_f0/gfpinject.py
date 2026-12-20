@@ -63,7 +63,7 @@ The original window's maps are the statistics file's, as the network reads them 
   expectation, so the session maps take the rendered trial's whole change (the original's session maps plus the
   change of the trial's maps);
 * ``cumulant``: only the rendered trial has events, so the session maps take its share of the change (its valid
-  frames over the session's at each pixel).
+  frames over the frames pooled into each map at each pixel: a trial whose map has no value there is not pooled).
 
 Without session maps the sources are the rendered trial's own, whatever ``session`` says.
 
@@ -1061,13 +1061,19 @@ class GFPInjectDataset(Dataset):
         reach = self.inject.radius + m + 2
         return inj.select(near_box(inj, box, reach))
 
+    def _full_svd(self) -> bool:
+        """Whether the shared modes are estimated again on the whole injected field: ``svd`` full and a shared-mode
+        map asked for, the trial's or the session's (``sess_svd_w1`` pools the trials' ``svd_w1``)."""
+        return self.inject.svd == "full" and any((k[5:] if k.startswith("sess_") else k) in SVD_MAPS
+                                                 for k in self.map_names)
+
     def render_trial(self, i: int, box: Sequence[int], inj: Injection, rng: np.random.Generator) -> dict:
         """The original and the injected trial of field ``i`` at ``box`` (whole trial): prepared movies, maps,
         means and variances."""
         fl, summ, layout, model, curves = self._field(i)
         R, C = (int(v) for v in summ["shape"])
         names = tuple(self.map_names)
-        full = self.inject.svd == "full" and any(k in SVD_MAPS for k in names)
+        full = self._full_svd()
         if full:  # the whole field's events and movie: the shared modes are estimated again on them
             ev_full = render_events(fl, layout, (0, R, 0, C), inj, self.inject, rng, model)
             raw_full = _read_box(Path(fl.movie), int(summ["n_ch"]), fl.channel, (0, R, 0, C), (R, C))
@@ -1148,15 +1154,19 @@ class GFPInjectDataset(Dataset):
                        maps_orig: dict) -> dict:
         """The injected session maps ``sess``: the original's plus the change of the rendered trial's maps (all of
         it with ``session`` fixed; with cumulant this trial's share of the session's pooled frames at each pixel,
-        its valid frames over the session's; module docstring)."""
-        from .sessionmaps import SQUARED, SUMMED
+        its valid frames over those pooled into that map, which leave out the trials where the map has no value;
+        module docstring)."""
+        from .sessionmaps import SQUARED, SUMMED, session_maps
+        from .trialmaps import _crop_box
 
-        if self.inject.session == "fixed":
-            share = 1.0
-        else:
-            w = read_maps(fl.stats, ("n_valid", "sess_n_valid"), fl.channel, box)
-            with np.errstate(invalid="ignore", divide="ignore"):
-                share = np.nan_to_num(np.where(w["sess_n_valid"] > 0, w["n_valid"] / w["sess_n_valid"], 0.0))
+        share = {k: 1.0 for k in sess}
+        if self.inject.session == "cumulant":
+            nv = np.nan_to_num(read_maps(fl.stats, ("n_valid",), fl.channel, box)["n_valid"])
+            pooled_frames = session_maps(fl.stats, [k for k in sess if k[5:] not in SUMMED], fl.channel, weights=True)
+            for k, den in pooled_frames.items():
+                den = np.nan_to_num(_crop_box(den, box))
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    share[k] = np.clip(np.where(den > 0, nv / den, 0.0), 0.0, 1.0)
         own = read_maps(fl.stats, tuple(dict.fromkeys(["mean"] + [k[5:] for k in sess if k != "sess_mean"])),
                         fl.channel, box)
         out = {}
@@ -1168,9 +1178,9 @@ class GFPInjectDataset(Dataset):
             d = np.nan_to_num(np.asarray(maps_inj[base], np.float64) - own[base])
             if base in SQUARED:
                 d = np.nan_to_num(np.asarray(maps_inj[base], np.float64) ** 2 - own[base] ** 2)
-                out[k] = np.sqrt(np.maximum(maps_orig[k] ** 2 + share * d, 0.0))
+                out[k] = np.sqrt(np.maximum(maps_orig[k] ** 2 + share[k] * d, 0.0))
             else:
-                out[k] = maps_orig[k] + share * d
+                out[k] = maps_orig[k] + share[k] * d
         return out
 
     def _through_cuts(self, fl: Field, box: Sequence[int], valid: np.ndarray) -> dict:
@@ -1256,8 +1266,7 @@ class GFPInjectDataset(Dataset):
         k = int(rng.integers(rows.size))
         r0, c0 = int(rows[k]) - ns // 2, int(cols[k]) - ns // 2
         box = (r0, r0 + ns, c0, c0 + ns)
-        full = self.inject.svd == "full" and any(k in SVD_MAPS for k in self.map_names)
-        inj = self.draw_injection(summ, layout, rng, box, self.fields[i], keep_all=full)
+        inj = self.draw_injection(summ, layout, rng, box, self.fields[i], keep_all=self._full_svd())
         trial = self.render_trial(i, box, inj, rng)
         self._last = (group, trial)
         return trial
