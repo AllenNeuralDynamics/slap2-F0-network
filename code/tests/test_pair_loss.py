@@ -92,10 +92,12 @@ def test_pair_loss_definition_and_gradients():
     region = loss_region(cfg)
     dev = torch.device("cpu")
     b = batch()
-    b["weight"][0, :, :2] = 0  # some voxels without weight
     b, mu, var = _forward(net, b, dev, None, region)
+    full_mu, full_var, _ = _pair_losses(net, b, mu, var, dev, None, region)
+    rows = region[1]
+    b["weight"][0, :, rows.start:rows.start + 3] = 0  # voxels without weight inside the loss region
     p_mu, p_var, n = _pair_losses(net, b, mu, var, dev, None, region)
-    assert n == 2
+    assert n == 2 and (p_mu != full_mu) and (p_var != full_var)  # the weights count
     ob, sel = pair_batch(b)
     with torch.no_grad():
         ob, mu_o, var_o = _forward(net, ob, dev, None, region)
