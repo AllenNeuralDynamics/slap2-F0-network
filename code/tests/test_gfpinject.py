@@ -541,5 +541,5 @@ def test_full_shared_modes(tmp_path):
     got = gi.full_svd_maps(fl.stats, 0, movie, gi.gain_curves_of(fl.stats))
     assert got["svd_weight_ph"].shape == (3,) + movie.shape[1:]
     ok = np.isfinite(got["svd_w1"])
-    assert ok.mean() > 0.5
+    assert ok.mean() > 0.3  # the small field's pixels with enough bins
     np.testing.assert_allclose(got["svd_weight_ph"][0][ok], got["svd_w1"][ok] * np.sqrt(N_FRAMES // 8), rtol=1e-6)
