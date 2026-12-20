@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import sys
 import time
@@ -173,15 +174,26 @@ def write_truth(root: Path, copy: str, suffix: str, done: list) -> None:
             d.attrs["alignment"] = str(root / "orig" / "motion_correction" / f"{stem}_ALIGNMENTDATA.h5")
 
 
+FOLDER = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
 def check_suffix(root: Path, copies, suffix: str) -> None:
-    """A loader copy's folder must be its own: an empty suffix (or one naming a stored copy) would write over the
-    stored copy that the parity is measured against."""
+    """A loader copy's folder must be its own, a plain folder beside the copies: an empty suffix (or one naming a
+    stored copy), a path (``_x/../orig``) or a link that leads elsewhere would write over the original or a stored
+    copy that the parity is measured against."""
     if not suffix:
         raise SystemExit("--suffix must not be empty: the loader copies would overwrite the stored copies")
+    base = Path(root).resolve()
+    protected = {(base / "orig").resolve()} | {q.resolve() for q in base.iterdir() if (q / "copy.json").exists()}
     for c in copies:
-        dest = root / f"{c}{suffix}"
-        if (dest / "copy.json").exists() or dest.name in copies:
+        name = f"{c}{suffix}"
+        if not FOLDER.match(name):
+            raise SystemExit(f"{name!r}: a loader copy's folder name has letters, digits, _ and - only")
+        dest = base / name
+        if (dest / "copy.json").exists() or name in copies or name == "orig":
             raise SystemExit(f"{dest} is a stored copy: give another --suffix")
+        if dest.is_symlink() or (dest.exists() and (dest.resolve() != dest or dest.resolve() in protected)):
+            raise SystemExit(f"{dest} is a link to another folder: give another --suffix")
 
 
 def cmd_make(a) -> None:

@@ -442,6 +442,19 @@ def test_review_fixes(tmp_path):
     with pytest.raises(SystemExit, match="is a stored copy"):
         tool.check_suffix(root, ["small"], "_busy")
     tool.check_suffix(root, ["base"], "_loader")
+    (root / "orig").mkdir()
+    for bad in ("_loader/../orig", "_x/../../elsewhere", "/../orig", "_a b"):  # paths out of the copies' folder
+        with pytest.raises(SystemExit, match="letters, digits"):
+            tool.check_suffix(root, ["base"], bad)
+    import os
+
+    try:  # a link to the original under a loader copy's name
+        os.symlink(root / "orig", root / "base_link", target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pass  # no symlinks here (Windows without the privilege)
+    else:
+        with pytest.raises(SystemExit, match="link to another folder"):
+            tool.check_suffix(root, ["base"], "_link")
     with h5py.File(root / "base" / "injection_truth.h5", "w") as f:
         for t in (4, 5):
             d = f.create_group(f"path1/trials_detail/T{t}")
