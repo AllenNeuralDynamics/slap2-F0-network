@@ -49,7 +49,8 @@ into channel 2), which must be the channel the baselines were predicted in. The 
 registrations are those the truth file records for it (``alignment``, ``copy_alignment``), so a copy whose trials
 are numbered otherwise than the original's is read right; --epoch is used only for files without them. Frames
 are discarded by the rule the baseline files record (--motion_discards auto): baselines predicted before the
-focal-shift rule (17 December 2026) were predicted with recNegErr's.
+focal-shift rule (17 December 2026) were predicted with recNegErr's. Baseline files that record different rules
+or thresholds are refused: give the rule.
 
 Intervals are 95% bootstrap intervals over sources (a source in a trial is one unit). The first and last 2 s of
 a trial and frames discarded for motion in either registration are left out; a frame counts for a window only
@@ -134,7 +135,7 @@ def original_of(copy_dir: Path) -> str | None:
 def baseline_rule(files: list) -> tuple:
     """The discard rule the baseline files record, if they all record the same: (rule, keyword arguments of
     registered.motion_discards). A file without a rule was predicted before the focal-shift rule, with
-    recNegErr's (threshold 2). (None, {}) where the files disagree."""
+    recNegErr's (threshold 2). (None, {}) where the files disagree (``run`` then refuses)."""
     rules = set()
     for fn in files:
         with h5py.File(fn, "r") as f:
@@ -435,10 +436,9 @@ def run(models: list, inj: Path, copy: str, orig: str | None = None, trials=None
                 continue
             if rule == "auto":
                 use, kw = baseline_rule(list(files.values()))
-                if use is None:
-                    use, kw = "focus", {}
-                    log(f"{stem}: the baseline files record different discard rules; frames discarded by SILo's "
-                        "default (focus)")
+                if use is None:  # no rule is right for every model: the scores would count frames otherwise
+                    raise ValueError(f"{stem}: the baseline files record different discard rules or thresholds; "
+                                     "give the rule (--motion_discards focus or recnegerr)")
             else:
                 use, kw = rule, {}
             rules[stem], chans[stem] = {"rule": use, **kw}, ch + 1
@@ -534,7 +534,8 @@ def main():
     p.add_argument("--out", type=Path, default=None, help="write the scores to this JSON file")
     p.add_argument("--motion_discards", default="auto", choices=["auto", "focus", "recnegerr"],
                    help="frames left out as SILo discards them: auto (the rule the baseline files record, with "
-                        "its thresholds; recnegerr for files made before the focal-shift rule), focus (the loss "
+                        "its thresholds; recnegerr for files made before the focal-shift rule; files that disagree "
+                        "are refused), focus (the loss "
                         "of in-focus structure, SILo's default since December 2026) or recnegerr (recNegErr's "
                         "rule)")
     a = p.parse_args()

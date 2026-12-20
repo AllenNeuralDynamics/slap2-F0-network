@@ -314,7 +314,7 @@ def test_qc_inject_sets(tmp_path):
 
 def test_discard_rule_from_the_baseline_files(tmp_path):
     """--motion_discards auto: the rule (and thresholds) the baseline files record; recNegErr's for files
-    without one (made before the focal-shift rule); SILo's default where the files disagree, which is said."""
+    without one (made before the focal-shift rule); files that disagree are refused (a rule must be given)."""
     tool = load_tool()
     focus = {"motion_discards": "focus", "focus_loss_thresh": 0.2, "focus_z_thresh": 5.0}
     inj_dir, root, _ = make(tmp_path / "f", (0.0, 0.0), rules={"orig": focus, "copy": focus})
@@ -324,9 +324,12 @@ def test_discard_rule_from_the_baseline_files(tmp_path):
     out = tool.run([("m", root)], inj_dir, "copy", "orig", dmds=(1,), log=lambda *a: None)
     assert out["discards"]["E1T1DMD1"] == {"rule": "recnegerr", "motion_thresh": 2.0}
     inj_dir, root, _ = make(tmp_path / "d", (0.0, 0.0), rules={"orig": focus})
-    lines = []
-    out = tool.run([("m", root)], inj_dir, "copy", "orig", dmds=(1,), log=lines.append)
-    assert out["discards"]["E1T1DMD1"] == {"rule": "focus"} and "different discard rules" in lines[0]
+    with pytest.raises(ValueError, match="different discard rules or thresholds"):
+        tool.run([("m", root)], inj_dir, "copy", "orig", dmds=(1,), log=lambda *a: None)
+    other = dict(focus, focus_z_thresh=4.0)  # the same rule with other thresholds
+    inj_dir, root, _ = make(tmp_path / "e", (0.0, 0.0), rules={"orig": focus, "copy": other})
+    with pytest.raises(ValueError, match="different discard rules or thresholds"):
+        tool.run([("m", root)], inj_dir, "copy", "orig", dmds=(1,), log=lambda *a: None)
     # a rule given is used as given
     out = tool.run([("m", root)], inj_dir, "copy", "orig", dmds=(1,), rule="recnegerr", log=lambda *a: None)
     assert out["discards"]["E1T1DMD1"] == {"rule": "recnegerr"}
