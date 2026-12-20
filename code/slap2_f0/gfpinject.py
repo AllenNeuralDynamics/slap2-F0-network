@@ -549,7 +549,8 @@ def field_summary(fl: Field, nan_thresh: float = 0.33, rule: str = "focus", cach
 
     keyfile = None
     if cache is not None:
-        keyfile = Path(cache) / f"{fl.stem}_{_key((fl.movie, fl.adata), f'v{SUMMARY_VERSION}|{nan_thresh}|{rule}|{fl.channel}')}.npz"
+        keyfile = Path(cache) / (f"{fl.stem}_{_key((fl.movie, fl.adata, fl.stats), f'v{SUMMARY_VERSION}|{nan_thresh}|{rule}|'
+                                                         f'{fl.channel}')}.npz")
         if keyfile.exists():
             with np.load(keyfile) as d:
                 return {k: (d[k] if d[k].ndim else d[k].item()) for k in d.files}
@@ -866,7 +867,7 @@ class GFPInjectDataset(Dataset):
                     rng)
         at = layout["attrs"]
         first = float(at.get("first_line", at["cycle0"] * at["lines_per_cycle"] + 1))
-        last = float(at.get("last_line", first + at["total_lines"] - 1))
+        last = float(at.get("last_line", at["total_lines"]))  # total_lines: the recording's last line
         src, on, sz = draw_events(pos.shape[0], first, last, float(at["line_period_s"]), d, self.inject, rng)
         inj = Injection(positions=pos, scale=np.full(pos.shape[0], 1.0 / self.inject.keep), source=src,
                         onset_line=on, size=sz, sigma_px=self.inject.sigma_px, radius_px=self.inject.radius,
@@ -913,13 +914,38 @@ class GFPInjectDataset(Dataset):
         keep = ~discard
         mean_i, var_i = _mean_var(injm[keep], valid)
         act, _ = _mean_var(np.where(np.isfinite(injm), np.nan_to_num(expected), np.nan)[keep], valid)
+        fvf = self._frame_varfac(fl, summ, box, valid, discard, n) if self.cfg.frame_varfac else None
         return {"orig": orig, "inj": injm, "maps_inj": maps_inj, "maps_orig": maps_orig, "valid": valid,
+                "frame_varfac": fvf,
                 "mean_inj": mean_i, "var_inj": var_i, "mean_orig": crop(np.asarray(summ["mean_image"])),
                 "var_orig": crop(np.asarray(summ["var_map"])), "mean_act": act,
                 "support": support_mask(inj, box) & valid, "labeled": crop(labeled(np.asarray(summ["stats_mean"])), False)
                 .astype(bool) & valid, "varfac": crop(np.asarray(summ["varfac"]), 0.0) / np.float32(summ["varfac_ref"]),
                 "subpixel": np.asarray(summ["subpixel"], np.float32)[:n], "scale": float(summ["scale"]),
                 "gain": float(summ["gain"]), "n": n, "injection": inj}
+
+    @staticmethod
+    def _frame_varfac(fl: Field, summ: dict, box: Sequence[int], valid: np.ndarray, discard: np.ndarray,
+                      n: int) -> Optional[np.ndarray]:
+        """The alignment file's per-frame variance factor at ``box`` over the trial, as ``registered.prepare_unit``
+        gives it at inference (over the trial's median, 0 at invalid pixels, discarded frames and where it has
+        none); None where the file has no per-frame factor."""
+        with h5py.File(fl.adata, "r") as f:
+            ds = f["slap2/varFacDS"] if "slap2/varFacDS" in f else None
+            if ds is None or ds.ndim != 3:
+                return None
+            R, C = (int(v) for v in summ["shape"])
+            r0, r1, c0, c1 = (int(v) for v in box)
+            a0, a1, b0, b1 = max(r0, 0), min(r1, R), max(c0, 0), min(c1, C)
+            out = np.zeros((n, r1 - r0, c1 - c0), np.float32)
+            m = min(n, int(ds.shape[0]))
+            if a0 < a1 and b0 < b1 and m:
+                out[:m, a0 - r0:a1 - r0, b0 - c0:b1 - c0] = np.asarray(ds[:m, b0:b1, a0:a1], np.float32).transpose(0, 2, 1)
+        out /= np.float32(summ["varfac_ref"])
+        np.nan_to_num(out, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+        out[:, ~valid] = 0.0
+        out[np.asarray(discard, bool)[:n]] = 0.0
+        return out
 
     def _trial(self, group: int) -> dict:
         if self._last[0] == group:
@@ -971,6 +997,7 @@ class GFPInjectDataset(Dataset):
                   "pair_mean_image": tr["mean_orig"], "pair_var_map": tr["var_orig"]}
         planes.update({k: np.asarray(tr["maps_inj"][k], np.float32) for k in self.map_names})
         planes.update({f"pair_{k}": np.asarray(tr["maps_orig"][k], np.float32) for k in self.map_names})
+        axes = []
         if self.flip != "none":
             axes = [ax for ax in ((1, 2) if self.flip == "both" else (1,)) if rng.random() < 0.5]
             if axes:
@@ -979,8 +1006,15 @@ class GFPInjectDataset(Dataset):
                 planes = {k: np.ascontiguousarray(np.flip(v, [ax - 1 for ax in axes])) for k, v in planes.items()}
         s = np.float32(tr["scale"])
         varfac = planes.pop("varfac")
-        if c.frame_varfac:  # the trial's mean variance factor in every frame with data (no per-frame factor here)
-            varfac = np.where(np.isfinite(cut["orig"]), varfac[None], 0.0).astype(np.float32)
+        if c.frame_varfac:  # the per-frame factor as at inference; without one, the trial's mean in every frame
+            if tr["frame_varfac"] is not None:
+                varfac = np.zeros((nt,) + varfac.shape, np.float32)
+                if ts < te:
+                    varfac[ts - t0:te - t0] = tr["frame_varfac"][ts:te]
+                if self.flip != "none" and axes:
+                    varfac = np.ascontiguousarray(np.flip(varfac, axes))
+            else:
+                varfac = np.where(np.isfinite(cut["orig"]), varfac[None], 0.0).astype(np.float32)
         item = {
             "movie": torch.from_numpy(cut["inj"]),
             "varfac": torch.from_numpy(np.asarray(varfac, np.float32)),
