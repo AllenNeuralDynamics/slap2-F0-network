@@ -556,3 +556,28 @@ def test_fields_without_valid_pixels(tmp_path):
     ds._open[0] = (fl_, dict(summ, valid=np.zeros_like(summ["valid"])), layout, model, curves)
     with pytest.raises(ValueError, match="no GFP field with valid pixels"):
         ds[0]
+
+
+def test_shared_modes_of_the_whole_injected_field(tmp_path):
+    """svd full: the events rendered over the whole field and the shared modes estimated again on the whole
+    injected movie; the window's shared-mode maps are those of full_svd_maps, cut to the window. svd fixed keeps
+    the original's modes, and its maps differ where the events are."""
+    fl, movie = write_field(tmp_path / SESSION / "orig")
+    cfg = WindowConfig(out_frames=32, out_px=8, t_reach=20, s_reach=4)
+    box = (2, 18, 3, 19)
+    inj = injection(size=8.0)
+    got = {}
+    for svd in ("full", "fixed"):
+        ds = gi.GFPInjectDataset([fl], cfg, gi.InjectConfig(svd=svd), length=2, rule="recnegerr", map_names=ALL_MAPS)
+        got[svd] = ds.render_trial(0, box, inj, np.random.default_rng(5))
+    layout = read_layout(fl.layout)
+    ev = gi.render_events(fl, layout, (0, 20, 0, 24), inj, gi.InjectConfig(), np.random.default_rng(5))["frames"]
+    whole = np.where(np.isfinite(movie), movie + np.nan_to_num(ev), np.nan)
+    want = gi.full_svd_maps(fl.stats, 0, whole, gi.gain_curves_of(fl.stats))
+    for k in SVD_MAPS:
+        np.testing.assert_allclose(got["full"]["maps_inj"][k], want[k][2:18, 3:19], rtol=1e-6, atol=1e-9, err_msg=k)
+    assert np.array_equal(np.isfinite(got["full"]["inj"]), np.isfinite(got["fixed"]["inj"]))
+    d = np.nan_to_num(got["full"]["maps_inj"]["svd_var_share"] - got["fixed"]["maps_inj"]["svd_var_share"])
+    assert np.abs(d).max() > 0
+    with pytest.raises(ValueError, match="svd must be"):
+        gi.InjectConfig(svd="other")
