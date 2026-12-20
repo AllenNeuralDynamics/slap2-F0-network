@@ -910,6 +910,16 @@ def _mean_var(movie: np.ndarray, valid: np.ndarray) -> tuple:
     return np.where(ok, mean, np.nan).astype(np.float32), np.where(ok, np.maximum(var, 0.0), np.nan).astype(np.float32)
 
 
+def motion_reach(layout: dict) -> float:
+    """The largest displacement (px, either axis) the registration gives any of the trial's samples: the engine's
+    line motion (``FrameEngine.line_motion``, what ``expected_counts`` places the samples by). With online
+    compensation that is the frames' motion less each line's own offset, which the frames' motion alone does not
+    bound."""
+    m = FrameEngine(layout, (0, 1, 0, 1)).line_motion()
+    ok = np.isfinite(m).all(1)
+    return float(np.abs(m[ok]).max()) if ok.any() else 0.0
+
+
 def near_box(inj: Injection, box: Sequence[int], reach: float) -> np.ndarray:
     """The sources within ``reach`` px of ``box``: a mask."""
     pos = inj.positions
@@ -1030,11 +1040,12 @@ class GFPInjectDataset(Dataset):
         inj = Injection(positions=pos, scale=np.full(pos.shape[0], 1.0 / self.inject.keep), source=src,
                         onset_line=on, size=sz, sigma_px=self.inject.sigma_px, radius_px=self.inject.radius,
                         design=name)
-        # the registration moves a sample by up to the trial's motion: sources that can reach the box
-        m = np.abs(np.nan_to_num(np.asarray(layout["frames/motion"], np.float64))).max() if len(pos) else 0.0
-        reach = self.inject.radius + m + 2
         if keep_all:
             return inj
+        # the registration moves a sample by up to its line's motion: sources that can reach the box
+        m = max(motion_reach(layout), float(np.abs(np.nan_to_num(np.asarray(layout["frames/motion"], np.float64)))
+                                            .max(initial=0.0))) if len(pos) else 0.0
+        reach = self.inject.radius + m + 2
         return inj.select(near_box(inj, box, reach))
 
     def render_trial(self, i: int, box: Sequence[int], inj: Injection, rng: np.random.Generator) -> dict:
