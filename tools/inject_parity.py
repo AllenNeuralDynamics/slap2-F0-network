@@ -48,7 +48,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import injection_invariance as inv  # noqa: E402
 
 from slap2_f0 import gfpinject as gi  # noqa: E402
-from slap2_f0.rawsim import read_layout  # noqa: E402
+from slap2_f0.rawsim import PhotonModel, read_layout  # noqa: E402
 from slap2_f0.trialmaps import ALL_MAPS, read_maps  # noqa: E402
 
 COPIES = ("base", "sparse", "busy", "small", "large", "dense", "dense_busy", "small_busy", "sync")
@@ -95,7 +95,8 @@ def make_copy(root: Path, copy: str, stem: str, suffix: str, cfg: gi.InjectConfi
         n, C, R = d.shape[0] // n_ch, d.shape[1], d.shape[2]
         chunks, comp, copts, dtype = d.chunks, d.compression, d.compression_opts, d.dtype
     rng = np.random.default_rng((seed, int(m["path"]), int(m["trial"]), sum(map(ord, copy))))
-    ev = gi.render_events(fl, layout, (0, R, 0, C), inj, cfg, rng, expected=False)["frames"]
+    model = PhotonModel.from_layout(layout, ch) if cfg.photons == "model" else None
+    ev = gi.render_events(fl, layout, (0, R, 0, C), inj, cfg, rng, model, expected=False)["frames"]
     if ev.shape[0] < n:  # frames beyond the layout's: no events
         ev = np.concatenate([ev, np.zeros((n - ev.shape[0], R, C), np.float32)])
     t1 = time.time()

@@ -1138,6 +1138,12 @@ def gfpinj_fields(args) -> tuple:
     if not roots:
         raise SystemExit("--shares gfpinj: give the GFP recordings' original registrations (--gfpinj_root)")
     fields = find_fields(roots, _folders(getattr(args, "gfpinj_layouts", "")))
+    skip = {s for s in (getattr(args, "exclude", "") or "").split(",") if s}
+    if skip:  # --exclude keeps a session out of every kind
+        gone = sorted({f.session for f in fields if f.session in skip})
+        fields = [f for f in fields if f.session not in skip]
+        if gone:
+            print(f"gfpinj: excluded {', '.join(gone)}", flush=True)
     if not fields:
         raise SystemExit(f"--gfpinj_root: no registered movie with its alignment, statistics and layout files under "
                          f"{', '.join(roots)}")
