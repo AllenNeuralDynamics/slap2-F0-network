@@ -102,11 +102,15 @@ def make_copy(root: Path, copy: str, stem: str, suffix: str, cfg: gi.InjectConfi
     if ev.shape[0] < n:  # frames beyond the layout's: no events
         ev = np.concatenate([ev, np.zeros((n - ev.shape[0], R, C), np.float32)])
     t1 = time.time()
-    dest = root / f"{copy}{suffix}" / "motion_correction"
+    folder = Path(root).resolve() / f"{copy}{suffix}"
+    problem = own_folder(folder)
+    if problem:
+        raise SystemExit(problem)
+    dest = folder / "motion_correction"
     dest.mkdir(parents=True, exist_ok=True)
     out_movie = dest / f"{stem}{gi.MOVIE_SUFFIX}"
     raw = np.empty((n, R, C), np.float32)  # the original's channel, for the maps
-    with h5py.File(fl.movie, "r") as f, h5py.File(out_movie.with_suffix(".part"), "w") as g:
+    with h5py.File(fl.movie, "r") as f, h5py.File(part(out_movie), "w") as g:
         src = f[name]
         dst = g.create_dataset(name, shape=src.shape, dtype=dtype, chunks=chunks, compression=comp,
                                compression_opts=copts)
@@ -121,13 +125,15 @@ def make_copy(root: Path, copy: str, stem: str, suffix: str, cfg: gi.InjectConfi
         for k, v in f[name].attrs.items():
             dst.attrs[k] = v
     out_movie.with_suffix(".part").replace(out_movie)
-    shutil.copy2(fl.adata, dest / Path(fl.adata).name)
+    out_adata = dest / Path(fl.adata).name
+    shutil.copy2(fl.adata, part(out_adata))
+    out_adata.with_suffix(".part").replace(out_adata)
     events = np.where(np.isfinite(raw), np.nan_to_num(ev[:n]), np.nan).astype(np.float32)
     del ev
     t2 = time.time()
     curves = gi.gain_curves_of(fl.stats, ch)
     st_out = dest / Path(fl.stats).name
-    shutil.copy2(fl.stats, st_out.with_suffix(".part"))
+    shutil.copy2(fl.stats, part(st_out))
     with h5py.File(st_out.with_suffix(".part"), "r+") as f:
         have = set(f["maps"])
         for r0 in range(0, R, STRIP):
@@ -163,8 +169,8 @@ def write_truth(root: Path, copy: str, suffix: str, done: list) -> None:
     """The stored copy's truth file for the loader copy: the copy's positions are the original's (the same
     registration), its alignment files the loader copy's."""
     src, dest = root / copy / "injection_truth.h5", root / f"{copy}{suffix}" / "injection_truth.h5"
-    shutil.copy2(src, dest)
-    with h5py.File(dest, "r+") as f:
+    shutil.copy2(src, part(dest))
+    with h5py.File(dest.with_suffix(".part"), "r+") as f:
         for stem in done:
             m = gi.STEM.match(stem)
             d = f[f"path{m['path']}/trials_detail/T{m['trial']}"]
@@ -172,6 +178,43 @@ def write_truth(root: Path, copy: str, suffix: str, done: list) -> None:
             d["copy_shift_rc"][...] = 0.0
             d.attrs["copy_alignment"] = str(root / f"{copy}{suffix}" / "motion_correction" / f"{stem}_ALIGNMENTDATA.h5")
             d.attrs["alignment"] = str(root / "orig" / "motion_correction" / f"{stem}_ALIGNMENTDATA.h5")
+    dest.with_suffix(".part").replace(dest)
+
+
+def part(path: Path) -> Path:
+    """The temporary name beside ``path`` that a file is written under before it is moved into place, any old one
+    removed first (a link only unlinked): a link at either name is replaced, never written through."""
+    tmp = path.with_suffix(".part")
+    tmp.unlink(missing_ok=True)
+    return tmp
+
+
+def linked_entry(folder: Path) -> Path | None:
+    """The first entry under ``folder`` that writing into it would reach something else through: a symbolic
+    link, a junction, or a file that shares its data with another name (a hard link); None if there is none."""
+    for p in sorted(folder.iterdir()):
+        if p.is_symlink() or p.is_junction() or p.resolve() != p:
+            return p
+        if p.is_dir():
+            inner = linked_entry(p)
+            if inner is not None:
+                return inner
+        elif p.stat().st_nlink > 1:
+            return p
+    return None
+
+
+def own_folder(dest: Path, protected=()) -> str | None:
+    """Why a loader copy must not be written to ``dest`` (an absolute path in the copies' folder), or None: it
+    is a link or one of the protected folders, or something in it (``motion_correction``, a file) is linked."""
+    if dest.is_symlink() or dest.is_junction() or (dest.exists() and (dest.resolve() != dest
+                                                                       or dest.resolve() in protected)):
+        return f"{dest} is a link to another folder: give another --suffix"
+    bad = linked_entry(dest) if dest.is_dir() else None
+    if bad is not None:
+        return (f"{bad} is a link (or shares its data with another file): a loader copy would write through it; "
+                "remove it or give another --suffix")
+    return None
 
 
 FOLDER = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -179,8 +222,8 @@ FOLDER = re.compile(r"^[A-Za-z0-9_-]+$")
 
 def check_suffix(root: Path, copies, suffix: str) -> None:
     """A loader copy's folder must be its own, a plain folder beside the copies: an empty suffix (or one naming a
-    stored copy), a path (``_x/../orig``) or a link that leads elsewhere would write over the original or a stored
-    copy that the parity is measured against."""
+    stored copy), a path (``_x/../orig``) or a link that leads elsewhere (the folder, its ``motion_correction`` or
+    a file in it) would write over the original or a stored copy that the parity is measured against."""
     if not suffix:
         raise SystemExit("--suffix must not be empty: the loader copies would overwrite the stored copies")
     base = Path(root).resolve()
@@ -192,8 +235,9 @@ def check_suffix(root: Path, copies, suffix: str) -> None:
         dest = base / name
         if (dest / "copy.json").exists() or name in copies or name == "orig":
             raise SystemExit(f"{dest} is a stored copy: give another --suffix")
-        if dest.is_symlink() or (dest.exists() and (dest.resolve() != dest or dest.resolve() in protected)):
-            raise SystemExit(f"{dest} is a link to another folder: give another --suffix")
+        problem = own_folder(dest, protected)
+        if problem:
+            raise SystemExit(problem)
 
 
 def cmd_make(a) -> None:
@@ -216,9 +260,11 @@ def cmd_make(a) -> None:
             moco = root / f"{copy}{a.suffix}" / "motion_correction"
             made = sorted(f.name[: -len(gi.MOVIE_SUFFIX)] for f in moco.glob("*" + gi.MOVIE_SUFFIX))
             write_truth(root, copy, a.suffix, made)
-            (root / f"{copy}{a.suffix}" / "loader.json").write_text(json.dumps(
+            rec = root / f"{copy}{a.suffix}" / "loader.json"
+            part(rec).write_text(json.dumps(
                 {"copy": copy, "seed": a.seed, "svd": a.svd, "inject": gi.config_record(cfg), "stems": made}, indent=1,
                 default=str))
+            rec.with_suffix(".part").replace(rec)
     print(json.dumps(rep, indent=1))
 
 
