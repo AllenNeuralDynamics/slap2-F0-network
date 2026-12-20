@@ -35,11 +35,17 @@ def tissue(rr, cc):
     return out
 
 
-def make(tmp_path, shift, kappa=0.0, name="m", seed=0, said=None, motion=True):
+def make(tmp_path, shift, kappa=0.0, name="m", seed=0, said=None, motion=True, channels=1, channel=0,
+         copy_stem="E1T1DMD1", recorded=False, orig="orig", rules=None):
     """The original and the copy (grid shifted by ``shift``), a model's baselines and noise SDs, the truth.
     ``said``: the copy's shift as the truth file has it, where its positions on the original's grid are those
     of another registration of the original (default: this one's). ``motion``: whether the alignment files
-    hold the frames' shifts, which differ between the two registrations by the grids' shift."""
+    hold the frames' shifts, which differ between the two registrations by the grids' shift. ``channels``: the
+    movies' channels, the events injected into ``channel`` (zero-based; the others hold other tissue, without
+    events). ``copy_stem``: the stem of the copy's files; ``recorded``: the truth file records the two
+    registrations' alignment files (as the injection tool writes them). ``orig``: the original's folder; a name
+    other than "orig" also gets a recipe.json in the copy that names it (a qc_inject set's). ``rules``: the
+    discard rule each baseline file records, {"orig": attrs, "copy": attrs} (default: none recorded)."""
     rng = np.random.default_rng(seed)
     rr, cc = np.mgrid[0:ROWS, 0:COLS].astype(float)
     pos_o = np.array([[16.3, 18.6], [16.8, 58.2], [46.1, 20.4], [47.4, 60.9], [31.2, 39.5], [30.7, 8.1]])
@@ -65,30 +71,43 @@ def make(tmp_path, shift, kappa=0.0, name="m", seed=0, said=None, motion=True):
     baselines = {"orig": (1 - LOW) * base_o, "copy": (1 - LOW) * base_c + LEAK * mean_inj + FOLLOW * (inj - mean_inj)}
     variances = {"orig": 0.5 * base_o, "copy": 0.5 * (base_c + kappa * inj)}
     inj_dir = tmp_path / "inj"
+    folder = {"orig": orig, "copy": "copy"}
+    stems = {"orig": "E1T1DMD1", "copy": copy_stem}
+    # what the channels without events hold: other tissue, on each registration's own grid
+    other = {"orig": 1.5 * tissue(rr, cc), "copy": 1.5 * tissue(rr - shift[0], cc - shift[1])}
     for ds in ("orig", "copy"):
-        moco = inj_dir / ds / "motion_correction"
+        moco = inj_dir / folder[ds] / "motion_correction"
         moco.mkdir(parents=True, exist_ok=True)
-        with h5py.File(moco / "E1T1DMD1_ALIGNMENTDATA.h5", "w") as f:
-            f["numChannels"] = np.array([[1.0]])
+        with h5py.File(moco / f"{stems[ds]}_ALIGNMENTDATA.h5", "w") as f:
+            f["numChannels"] = np.array([[float(channels)]])
             f["alignHz"] = np.array([[HZ]])
             f["recNegErr"] = (-0.5 + 0.001 * rng.standard_normal(T))[None]
             if motion:
                 f["motionDSr"], f["motionDSc"] = moved[ds][:, 0][None], moved[ds][:, 1][None]
-        with h5py.File(moco / "E1T1DMD1_REGISTERED_DOWNSAMPLED-80Hz.h5", "w") as f:
-            f["data"] = movies[ds].transpose(0, 2, 1).astype(np.float32)  # pages (cols, rows)
-        root = tmp_path / name / ds
+        with h5py.File(moco / f"{stems[ds]}_REGISTERED_DOWNSAMPLED-80Hz.h5", "w") as f:
+            pages = np.stack([movies[ds] if c == channel else other[ds][None] + 0 * movies[ds]
+                              for c in range(channels)], 1).reshape(-1, ROWS, COLS)  # frames x channels
+            f["data"] = pages.transpose(0, 2, 1).astype(np.float32)  # pages (cols, rows)
+        root = tmp_path / name / folder[ds]
         root.mkdir(parents=True, exist_ok=True)
-        with h5py.File(root / "E1T1DMD1_BASELINE-80Hz.h5", "w") as f:
+        with h5py.File(root / f"{stems[ds]}_BASELINE-80Hz.h5", "w") as f:
             f["baseline"] = baselines[ds].transpose(0, 2, 1).astype(np.float32)
             f["sd"] = np.sqrt(variances[ds]).transpose(0, 2, 1).astype(np.float32)
+            for k, v in ((rules or {}).get(ds) or {}).items():
+                f.attrs[k] = v
     with h5py.File(inj_dir / "copy" / "injection_truth.h5", "w") as f:
-        f.attrs["settings"] = json.dumps({"sigma_px": SIGMA, "radius_sigmas": 4.0})
+        f.attrs["settings"] = json.dumps({"sigma_px": SIGMA, "radius_sigmas": 4.0, "channel": channel})
         g = f.create_group("path1")
         g["trials"] = np.array([1])
         d = g.create_group("trials_detail/T1")
         d["positions_rc"] = pos_c - said
         d["positions_copy_rc"] = pos_c
         d["copy_shift_rc"] = said
+        if recorded:  # paths of the machine that made it
+            d.attrs["alignment"] = f"C:\\build\\{orig}\\motion_correction\\E1T1DMD1_ALIGNMENTDATA.h5"
+            d.attrs["copy_alignment"] = f"/build/copy/motion_correction/{copy_stem}_ALIGNMENTDATA.h5"
+    if orig != "orig":
+        (inj_dir / "copy" / "recipe.json").write_text(json.dumps({"set": "copy", "original": orig}))
     return inj_dir, tmp_path / name, float((inj[160:T - 160]).mean() / base_o.mean())
 
 
@@ -255,3 +274,59 @@ def test_noise_that_follows_the_events_and_refusals(tmp_path):
     wide = tool.clearance(4 * 4.0, 4.0)
     far, _ = tool.controls(np.array([[40.0, 40.0]]), wide)
     assert wide == 16 + 12 + 0.5 and np.hypot(*(far - 40.0).T).min() >= wide
+
+
+def test_qc_inject_sets(tmp_path):
+    """A set of GIAnT source-extraction QC (code/run --mode qc_inject) as the asset holds it: the original
+    named by the set's recipe.json, the events injected into channel 2 of a two-channel recording (WISC_TEST_REC's
+    set), the two registrations' stems as the truth file records them (here the copy's trial is numbered 7), and
+    baselines that record their discard rule. Read so, the scores are those of a one-channel recording; read in
+    the other channel, the injected activity is gone."""
+    tool = load_tool()
+    rules = {"orig": {"motion_discards": "recnegerr", "motion_thresh": 2.0},
+             "copy": {"motion_discards": "recnegerr", "motion_thresh": 2.0}}
+    inj_dir, root, _ = make(tmp_path / "qc", (0.4, -0.7), channels=2, channel=1, copy_stem="E1T7DMD1",
+                            recorded=True, orig="wisc_orig", rules=rules)
+    assert tool.stem_of("C:\\a\\b\\E2T3DMD2_ALIGNMENTDATA.h5") == "E2T3DMD2" and tool.stem_of(None) is None
+    assert tool.original_of(inj_dir / "copy") == "wisc_orig" and tool.original_of(tmp_path) is None
+    lines = []
+    out = tool.run([("m", root)], inj_dir, "copy", truth=True, dmds=(1,), log=lines.append)
+    got = out["models"]["m"]["pooled"]
+    assert out["orig"] == "wisc_orig" and out["channel"] == {"E1T1DMD1": 2}
+    assert out["discards"]["E1T1DMD1"] == {"rule": "recnegerr", "motion_thresh": 2.0}
+    assert "(copy E1T7DMD1)" in lines[0] and "channel 2" in lines[0]
+    ref_dir, ref_root, _ = make(tmp_path / "one", (0.4, -0.7))  # the same recording with one channel
+    ref = tool.run([("m", ref_root)], ref_dir, "copy", "orig", truth=True, dmds=(1,), rule="recnegerr",
+                   log=lambda *a: None)["models"]["m"]["pooled"]
+    for k in ("leak", "following", "injected %", "control injected %", "bias at sources, original %"):
+        assert got[k] == pytest.approx(ref[k], abs=1e-9), k
+    # the first channel holds no events: read there, nothing is injected
+    wrong = tool.run([("m", root)], inj_dir, "copy", truth=True, dmds=(1,), channel=1, log=lambda *a: None)
+    assert abs(wrong["models"]["m"]["pooled"]["injected %"]) < 0.05 * got["injected %"]
+    # a channel the movie does not have is refused
+    with pytest.raises(ValueError, match="channel 3"):
+        tool.run([("m", root)], inj_dir, "copy", truth=True, dmds=(1,), channel=3, log=lambda *a: None)
+    # no original named and no recipe.json: refused
+    plain_dir, plain_root, _ = make(tmp_path / "plain", (0.0, 0.0))
+    with pytest.raises(ValueError, match="recipe.json"):
+        tool.run([("m", plain_root)], plain_dir, "copy", dmds=(1,), log=lambda *a: None)
+
+
+def test_discard_rule_from_the_baseline_files(tmp_path):
+    """--motion_discards auto: the rule (and thresholds) the baseline files record; recNegErr's for files
+    without one (made before the focal-shift rule); SILo's default where the files disagree, which is said."""
+    tool = load_tool()
+    focus = {"motion_discards": "focus", "focus_loss_thresh": 0.2, "focus_z_thresh": 5.0}
+    inj_dir, root, _ = make(tmp_path / "f", (0.0, 0.0), rules={"orig": focus, "copy": focus})
+    out = tool.run([("m", root)], inj_dir, "copy", "orig", dmds=(1,), log=lambda *a: None)
+    assert out["discards"]["E1T1DMD1"] == {"rule": "focus", "focus_loss_thresh": 0.2, "focus_z_thresh": 5.0}
+    inj_dir, root, _ = make(tmp_path / "n", (0.0, 0.0))
+    out = tool.run([("m", root)], inj_dir, "copy", "orig", dmds=(1,), log=lambda *a: None)
+    assert out["discards"]["E1T1DMD1"] == {"rule": "recnegerr", "motion_thresh": 2.0}
+    inj_dir, root, _ = make(tmp_path / "d", (0.0, 0.0), rules={"orig": focus})
+    lines = []
+    out = tool.run([("m", root)], inj_dir, "copy", "orig", dmds=(1,), log=lines.append)
+    assert out["discards"]["E1T1DMD1"] == {"rule": "focus"} and "different discard rules" in lines[0]
+    # a rule given is used as given
+    out = tool.run([("m", root)], inj_dir, "copy", "orig", dmds=(1,), rule="recnegerr", log=lambda *a: None)
+    assert out["discards"]["E1T1DMD1"] == {"rule": "recnegerr"}
