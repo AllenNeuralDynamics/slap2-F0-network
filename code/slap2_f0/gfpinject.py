@@ -133,6 +133,8 @@ STEM = re.compile(r"^(?P<epoch>.+?)T(?P<trial>\d+)DMD(?P<path>\d+)$")
 MOVIE_SUFFIX = "_REGISTERED_DOWNSAMPLED-80Hz.h5"
 SUMMARY_VERSION = 1
 """Bump when a field's cached summary changes."""
+MAX_FIELD_TRIES = 50
+"""Fields drawn for a rendered trial before giving up when none has valid pixels."""
 
 
 @dataclass
@@ -803,6 +805,44 @@ def injected_maps(stats_file, channel: int, box, names: Sequence[str], curves: d
     return out
 
 
+def full_svd_maps(stats_file, channel: int, movie: np.ndarray, curves: dict) -> dict:
+    """The shared-mode maps of a whole registered movie ``(frames, rows, cols)`` (all of its pixels: the modes
+    themselves are estimated again, as registration estimates them; ``trialmaps.shared_modes_from_bins``), with
+    the statistics file's geometry terms and the recording's gain curves: ``SVD_MAPS`` and ``svd_weight_ph``
+    ``(3, rows, cols)``. The loader's maps keep the original's modes (``injected_maps``); the parity tool's
+    ``--svd full`` uses this to see what re-estimated modes change."""
+    from .trialmaps import read_svd_geometry, shared_modes_from_bins
+
+    n_t, h, w = movie.shape
+    nb = n_t // SVD_BIN
+    part = movie[: nb * SVD_BIN].reshape(nb, SVD_BIN, h * w)
+    valid = np.isfinite(part)
+    cnt = valid.sum(1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        bins = np.where(cnt >= SVD_BIN_VALID, np.where(valid, part, 0.0).sum(1, dtype=np.float64)
+                        / np.maximum(cnt, 1), np.nan).astype(np.float32)
+        n = np.isfinite(movie).sum(0)
+        mu = np.where(n > 0, np.where(np.isfinite(movie), movie, 0.0).sum(0, dtype=np.float64) / np.maximum(n, 1),
+                      np.nan)
+    geo = read_maps(stats_file, ("var_q", "var_qa"), channel)
+    g = gains_at(curves, np.nan_to_num(mu))
+    svd_geo = read_svd_geometry(stats_file, channel)
+    if not svd_geo:  # a file without the 8-frame terms: from its own 8-frame photon SD (as _sigma8)
+        m = read_maps(stats_file, ("sigma8_ph", "mean"), channel)
+        g_o = gains_at(curves, np.nan_to_num(m["mean"]))
+        with h5py.File(stats_file, "r") as f:
+            kappa = float(f.attrs.get("spatial_factor", 1.0))
+            lam = float(f.attrs.get("pair_bin_factor", 0.0))
+        with np.errstate(invalid="ignore", divide="ignore"):
+            r = np.where(geo["var_q"] > 0, geo["var_qa"] / geo["var_q"], 0.0)
+            v8 = m["sigma8_ph"] ** 2 / (m["mean"] * (g_o["g2"] + 2 * g_o["c2"] * r))
+        svd_geo = {"v8_q": v8, "v8_qa": r * v8, "spatial_factor": kappa if np.isfinite(kappa) else 1.0,
+                   "pair_bin_factor": lam if np.isfinite(lam) else 0.0}
+    out = shared_modes_from_bins(bins, cnt, mu, g, geo, svd_geo)
+    out["svd_weight_ph"] = np.stack([out[f"svd_w{j}"] for j in (1, 2, 3)]) * np.sqrt(max(nb, 1))
+    return out
+
+
 # ------------------------------------------------------------------ one injected trial
 
 
@@ -1035,7 +1075,7 @@ class GFPInjectDataset(Dataset):
         from .sessionmaps import pooled, siblings
 
         files = siblings(fl.stats)
-        key = str(files[0])
+        key = (str(files[0]), int(fl.channel))  # the reference's tissue in this field's channel
         if key not in self._ref_cands:
             ref = read_maps(files[0], ("mean", "n_valid"), fl.channel)
             nv = np.nan_to_num(ref["n_valid"])
@@ -1138,10 +1178,15 @@ class GFPInjectDataset(Dataset):
             return self._last[1]
         rng = np.random.default_rng((self.seed, group, 0))
         c = self.cfg
-        i = int(rng.integers(len(self.fields))) if self._shares is None else int(self._shares.draw(rng))
-        _, summ, layout, _, _ = self._field(i)
+        for _ in range(MAX_FIELD_TRIES):  # a field without valid pixels (all discarded, say) gives no window
+            i = int(rng.integers(len(self.fields))) if self._shares is None else int(self._shares.draw(rng))
+            _, summ, layout, _, _ = self._field(i)
+            rows, cols = np.nonzero(np.asarray(summ["valid"]))
+            if rows.size:
+                break
+        else:
+            raise ValueError(f"no GFP field with valid pixels in {MAX_FIELD_TRIES} draws (e.g. {self.fields[i].movie})")
         ns = c.out_px + 2 * c.s_reach
-        rows, cols = np.nonzero(np.asarray(summ["valid"]))
         k = int(rng.integers(rows.size))
         r0, c0 = int(rows[k]) - ns // 2, int(cols[k]) - ns // 2
         box = (r0, r0 + ns, c0, c0 + ns)
