@@ -145,6 +145,8 @@
 #   ./run --mode qc_inject --qc_recipes gfp_inj60,gfp_pairs,gfp_dim,gfp_ext,
 #         gfp_footprints,gfp_sync  [--giant_python_ref fc1d72e]
 #   (847983 attached), or --qc_recipes inj5,inj5b (780125), i885 (885233).
+#   S9 held-out GFP fields: g890_base,g890_small_busy,g890_full (890919_2026-12-16 attached),
+#   g895_base,g895_small_busy,g895_full (895958_2026-12-15).
 #   Results in results/qc_inject: one folder per set and per original used
 #   (see code/qc_inject.py), one data asset per run. giant_python_ref
 #   defaults here to GIAnT-Python dev fc1d72e (#113: compensation default).

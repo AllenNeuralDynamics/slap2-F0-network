@@ -747,3 +747,27 @@ def test_xset_own_sources_keep_full_precision_activities(monkeypatch, tmp_path):
     _, _, info = mod.own_sources(tmp_path, 1, [1], [None], None, None)
     act = np.array(info["activity"], float)
     assert act[1] < np.quantile(act, 0.5) < act[2]
+
+
+def test_held_out_sets_use_the_847983_copies_settings():
+    """The S9 plan's held-out GFP sets: gfp_copies' base and small_busy settings (so held-out scores compare with the
+    847983 copies), each set its own seed, on the two held-out sessions only, without a SILo plan; the short sets
+    take the first 20 trials, the full ones every trial."""
+    import gfp_copies
+
+    sets = {k: v for k, v in qi.RECIPES.items() if k.startswith(("g890_", "g895_"))}
+    assert sorted(sets) == ["g890_base", "g890_full", "g890_small_busy", "g895_base", "g895_full", "g895_small_busy"]
+    seeds = []
+    for name, recipe in sets.items():
+        kind = "small_busy" if name.endswith("small_busy") else "base"
+        cli = recipe["cli"]
+        seed = int(cli[cli.index("--seed") + 1])
+        seeds.append(seed)
+        assert cli == gfp_copies.inject_args(gfp_copies.COPIES[kind], seed)
+        orig = qi.ORIGINALS[recipe["original"]]
+        assert orig["session"] == (qi.G890 if name.startswith("g890") else qi.G895)
+        assert orig["plan"] is False and orig["channel"] == 1
+        assert orig["first"] == (qi.ALL_TRIALS if name.endswith("_full") else qi.HELD_OUT_TRIALS)
+    assert len(set(seeds)) == len(seeds)
+    small = qi.RECIPES["g890_small_busy"]["cli"]
+    assert small[small.index("--rate-hz") + 1] == "3.0" and small[small.index("--sizes") + 1:][:3] == ["0.25", "0.5", "1.0"]

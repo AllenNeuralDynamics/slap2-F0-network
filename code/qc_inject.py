@@ -61,7 +61,7 @@ import sys
 import time
 from pathlib import Path
 
-from gfp_copies import TRIAL_FILE, _link, raw_bytes
+from gfp_copies import COPIES, TRIAL_FILE, _link, inject_args, raw_bytes
 from predict_registered import _git_commit
 from register_gpu import _sessions
 
@@ -75,6 +75,13 @@ GFP = "847983_2026-02-24_08-47-45"
 R780 = "780125_2025-03-14_09-30-06"
 R885 = "885233_2026-10-02_14-34-25"
 WISC = "WISC_TEST_REC"
+# the S9 plan's held-out GFP sessions (decision 1, 2026-12-19: one session per mouse, never used for training)
+G890 = "890919_2026-12-16_15-27-11"
+G895 = "895958_2026-12-15_16-27-45"
+HELD_OUT_TRIALS = 20
+"""Trials of the short held-out sets (about 3 min of each 20-min recording, both paths)."""
+ALL_TRIALS = 1_000_000
+"""``first`` for a whole recording (pick_trials, select_columns and slim_chunks keep what there is)."""
 
 ORIGINALS = {
     # session (folder under DATA), trials (the lowest `first` trial numbers, or the trial `numbers`), the SILo
@@ -90,6 +97,12 @@ ORIGINALS = {
     "i885_40n_orig": dict(session=R885, first=40, channel=1, plan=True, workers=8),  # the same trials, for i885_40n
     "i885_40s_orig": dict(session=R885, first=40, channel=1, plan=True, workers=8),  # the same trials, for i885_40s
     "wisc_orig": dict(session=WISC, first=5, channel=2, plan=True, raw="raw_dat", refs="ref_stacks"),
+    # the held-out GFP sessions (continuous recordings in -CYCLE- chunks, cut into trials by the builder): their
+    # first 20 trials, and the whole recording
+    "g890_orig": dict(session=G890, first=HELD_OUT_TRIALS, channel=1, plan=False),
+    "g895_orig": dict(session=G895, first=HELD_OUT_TRIALS, channel=1, plan=False),
+    "g890_full_orig": dict(session=G890, first=ALL_TRIALS, channel=1, plan=False),
+    "g895_full_orig": dict(session=G895, first=ALL_TRIALS, channel=1, plan=False),
 }
 """The originals the sets are injected into. The local sets used: 847983's five trials (all it holds locally);
 780125's trials 2-6 (inj5: the first five of its MATLAB-built table) and 20-24 (inj5b); 885233's one local
@@ -131,6 +144,16 @@ RECIPES = {
     # the same, each source 2-3 px from a more active own source (shoulders beside brighter sources)
     "i885_40s": dict(original="i885_40s_orig", xset=True),
     "wisc": dict(original="wisc_orig", xset=True),  # injected into channel 2 (xset_inject.py's CFG)
+    # the S9 plan's held-out GFP fields (step 1b): the settings of gfp_copies' copies of 847983, so the network's
+    # held-out scores (tools/injection_invariance.py) compare with its 847983 copies: base (isolated sources) and
+    # small_busy (the leak class: small events at 3 Hz) on the first 20 trials, and base on the whole recording
+    # (seed counts against session length); each set its own seed
+    "g890_base": dict(original="g890_orig", cli=inject_args(COPIES["base"], 20261216)),
+    "g890_small_busy": dict(original="g890_orig", cli=inject_args(COPIES["small_busy"], 20261217)),
+    "g890_full": dict(original="g890_full_orig", cli=inject_args(COPIES["base"], 20261218)),
+    "g895_base": dict(original="g895_orig", cli=inject_args(COPIES["base"], 20261215)),
+    "g895_small_busy": dict(original="g895_orig", cli=inject_args(COPIES["small_busy"], 20261219)),
+    "g895_full": dict(original="g895_full_orig", cli=inject_args(COPIES["base"], 20261220)),
 }
 """The sets. ``steps``: vendored scripts and their arguments ({out}: the set's folder, {design}: its design folder);
 ``cli``: options of the injection tool's ``inject``; ``xset``: ``qc_inject/xset_inject.py <set>``. ``needs``: a set
