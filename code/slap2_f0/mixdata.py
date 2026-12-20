@@ -90,7 +90,11 @@ class MixedWindows(Dataset):
         dataset's ``per_trial``, 1 without it).
     keys : sequence of str, optional
         The fields of an item (default: whatever each dataset gives; the
-        kinds must then agree, or the batches cannot be formed).
+        kinds must then agree, or the batches cannot be formed). An item
+        without the paired fields of ``gfpinject`` items (``pair``,
+        ``pair_<field>``) gets ``pair`` 0 and zeros shaped as its own
+        ``<field>`` (``fill_pairs``), so that kinds with and without an
+        original window share a batch.
 
     An item also carries ``kind``: the index of its kind in ``names``.
     """
@@ -138,7 +142,22 @@ class MixedWindows(Dataset):
         if self.keys is not None:
             missing = [key for key in self.keys if key not in item]
             if missing:
+                item = {**item, **fill_pairs(item, missing)}
+                missing = [key for key in self.keys if key not in item]
+            if missing:
                 raise KeyError(f"items of kind {name} lack {', '.join(missing)}")
             item = {key: item[key] for key in self.keys}
         item["kind"] = torch.tensor(k, dtype=torch.uint8)
         return item
+
+
+def fill_pairs(item: dict, missing: Sequence[str]) -> dict:
+    """The paired fields (``gfpinject.pair_keys``) an item lacks: ``pair`` 0 (no original window) and
+    ``pair_<field>`` zeros shaped as the item's ``<field>``. Other missing fields are not filled."""
+    out = {}
+    for key in missing:
+        if key == "pair":
+            out[key] = torch.tensor(0.0)
+        elif key.startswith("pair_") and key[len("pair_"):] in item:
+            out[key] = torch.zeros_like(item[key[len("pair_"):]])
+    return out

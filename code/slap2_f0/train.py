@@ -31,7 +31,17 @@ GFP control kept for testing) out of training and validation.
 Loss (``_losses``): squared error of the baseline weighted by 1 / photon-
 noise variance, which is minimized by the mean (unbiased at any brightness),
 plus ``w_var`` times a Gaussian NLL for the noise head around the detached
-baseline.
+baseline. With ``--pair_w_mu`` / ``--pair_w_var`` (S9 plan 2a-2b; off by
+default) the ``gfpinj`` windows also carry their original window, and the
+paired injection-invariance loss (``_pair_losses``) adds, at their loss
+pixels, ``pair_w_mu`` times the squared difference of the baseline on the
+injected window and on the original (``f(injected) - stopgrad(f(original))``,
+weighted by 1 / photon variance as the baseline loss is) and ``pair_w_var``
+times the squared difference of the log variances. The original's outputs are
+computed without gradients. Both windows hold the same photons of the
+recording, so the difference holds no photon noise: the small events' leak
+into the baseline, and the variance they add to the noise estimate, become a
+strong signal.
 
 Files are split into training and validation by session when there are at
 least three sessions (so validation measures generalization to unseen
@@ -90,7 +100,7 @@ from .model import (ModelConfig, SlabBlindSpotNet, blind_window_stats, config_fr
 from .regmaps import find_statistics
 from .simulate import SimConfig, excess_summary
 from .stats import load_stats
-from .gfpinject import GFPInjectDataset, InjectConfig, find_fields, held_out, parse_holdout, read_designs
+from .gfpinject import GFPInjectDataset, InjectConfig, find_fields, held_out, pair_keys, parse_holdout, read_designs
 from .virtual import EventConfig
 from .virtualdata import VirtualWindowDataset, attach_event_stats, find_templates
 
@@ -539,6 +549,39 @@ def _losses(args, b, mu, var, region):
     return args.w_mu * mu_loss + args.w_var * var_loss, mu_loss, var_loss
 
 
+def pair_batch(b: dict) -> tuple:
+    """The original windows of a batch's paired items (``gfpinject`` items with ``pair``): a batch of them with
+    the shared fields (variance factor, scale, gain, sub-pixel features, ...) and the original's movie, mean
+    image, variance map and maps (``pair_*``), and the items' selection. (None, None) without paired items."""
+    if "pair" not in b:
+        return None, None
+    sel = b["pair"] > 0
+    if not bool(sel.any()):
+        return None, None
+    n = sel.shape[0]
+    ob = {k: v[sel] for k, v in b.items()
+          if not k.startswith("pair") and torch.is_tensor(v) and v.dim() >= 1 and v.shape[0] == n}
+    ob.update({k[len("pair_"):]: v[sel] for k, v in b.items() if k.startswith("pair_")})
+    return ob, sel
+
+
+def _pair_losses(net, b, mu, var, device, amp_dtype, region) -> tuple:
+    """The paired injection-invariance loss of a batch (module docstring): (baseline term, log-variance term,
+    number of paired items); zeros without paired items. ``mu``, ``var``: the model's outputs on the batch (the
+    injected windows) at the loss region. The original windows run without gradients (the stop-gradient)."""
+    ob, sel = pair_batch(b)
+    if ob is None:
+        z = mu.new_zeros(())
+        return z, z, 0
+    with torch.no_grad():
+        ob, mu_o, var_o = _forward(net, ob, device, amp_dtype, region)
+    w = b["weight"][(sel,) + region]
+    d_mu = (mu[sel] - mu_o) ** 2 / _ref_var(ob, region)
+    d_lv = (torch.log(var[sel].clamp_min(1e-8)) - torch.log(var_o.clamp_min(1e-8))) ** 2
+    n = w.sum().clamp_min(1.0)
+    return (w * d_mu).sum() / n, (w * d_lv).sum() / n, int(sel.sum())
+
+
 def _forward(model, b, device, amp_dtype, region, aux=False):
     """Model outputs on the loss region only (mu, var: (B, frames, rows, cols))."""
     b = {k: v.to(device, non_blocking=True) for k, v in b.items()}
@@ -731,6 +774,20 @@ def evaluate(model, loader, region, device, amp_dtype, args, per_window: list | 
         tot["r8_num"] += (w8 * r8 ** 2).sum().item()
         tot["r8_den"] += (w8 * v).sum().item()
         tot["mix"] += (w * aux["mix"]).sum().item()
+        ob, psel = pair_batch(b)
+        if ob is not None:  # paired windows: what the events change in the outputs (gfpinj with pairs)
+            with torch.no_grad():
+                ob, mu_o, var_o = _forward(model, ob, device, amp_dtype, region)
+            pw, ps = w[psel], sup[psel].float()
+            dm = m[psel] - mu_o
+            tot["pair_n"] += pw.sum().item()
+            tot["pair_mu"] += (pw * dm ** 2 / _ref_var(ob, region)).sum().item()
+            tot["pair_var"] += (pw * (torch.log(v[psel].clamp_min(1e-8)) - torch.log(var_o.clamp_min(1e-8))) ** 2
+                                ).sum().item()
+            tot["pair_leak_db"] += (pw * ps * dm).sum().item()  # the baseline's change at the sources
+            tot["pair_leak_act"] += (pw * ps * act[psel]).sum().item()  # the injected activity there
+            tot["pair_vratio"] += (pw * ps * v[psel] / var_o.clamp_min(1e-12)).sum().item()
+            tot["pair_sup_n"] += (pw * ps).sum().item()
     model.train()
     return evaluate_totals(tot) if finish else tot
 
@@ -756,6 +813,13 @@ def evaluate_totals(tot: dict) -> dict[str, float]:
     for cname in ("", "sup_", "bg_", "lab_"):  # mean target: bias_* / mean_target is the bias as a share of it
         if tot.get(cname + "n", 0.0) > 0:
             out[f"{cname}mean_target"] = tot[cname + "target"] / tot[cname + "n"]
+    if tot.get("pair_n", 0.0) > 0:  # paired windows: the injection-invariance terms, the leak, the noise ratio
+        out["pair_mu"] = tot["pair_mu"] / tot["pair_n"]
+        out["pair_var"] = tot["pair_var"] / tot["pair_n"]
+        if tot.get("pair_sup_n", 0.0) > 0:
+            act = tot["pair_leak_act"]
+            out["pair_leak"] = tot["pair_leak_db"] / act if abs(act) > 1e-12 else math.nan
+            out["pair_vratio"] = tot["pair_vratio"] / tot["pair_sup_n"]
     return out
 
 
@@ -1148,6 +1212,15 @@ def train(args) -> None:
     inj_train, inj_val, inj_cfg = [], [], None
     if shares is not None and "gfpinj" in shares:
         inj_train, inj_val, inj_cfg = gfpinj_fields(args)
+    for k in ("pair_w_mu", "pair_w_var"):
+        v = float(getattr(args, k, 0.0))
+        if not (math.isfinite(v) and v >= 0):
+            raise SystemExit(f"--{k} must be a weight >= 0 (0: off), not {v}")
+    pairs_on = float(getattr(args, "pair_w_mu", 0.0)) > 0 or float(getattr(args, "pair_w_var", 0.0)) > 0
+    if pairs_on and not inj_cfg:
+        raise SystemExit("--pair_w_mu/--pair_w_var: the paired loss needs windows with their original, the gfpinj "
+                         "kind (--shares gfpinj=..., --gfpinj_root)")
+    args.gfpinj_pairs = pairs_on
     # the real and the virtual kind need sensor trials; the GFP kinds alone do not
     sensorless = shares is not None and not ({"real", "virtual"} & set(shares))
     if not files and not sensorless:
@@ -1294,7 +1367,8 @@ def train(args) -> None:
             return parts
 
         keys = (ITEM_KEYS + (("subpixel",) if mcfg.subpixel_features else ())
-                + (map_names if found is not None else ()))
+                + (map_names if found is not None or inj_cfg is not None else ())
+                + (pair_keys(map_names if found is not None or inj_cfg is not None else ()) if pairs_on else ()))
 
         def mixed(seed, n, cfg, flip, train=False):
             parts = kind_parts(train_files, kd["gfp_train"], cfg, seed, n, flip, train)
@@ -1377,6 +1451,7 @@ def train(args) -> None:
     fields = None
     best = math.inf
     ema = None
+    pair_ema = None  # with the paired loss: the running mean of its two terms
     kind_ema: dict[int, float] = {}  # with --shares: the mean loss of each kind's windows
 
     def weights():  # with --ema the average is the model; the raw weights are kept beside it
@@ -1439,6 +1514,12 @@ def train(args) -> None:
             waits.got()
             b, mu, var = _forward(net, b, device, amp_dtype, region)
             loss, mu_loss, var_loss = _losses(args, b, mu, var, region)
+            if pairs_on:
+                p_mu, p_var, n_pairs = _pair_losses(net, b, mu, var, device, amp_dtype, region)
+                if n_pairs:
+                    loss = loss + args.pair_w_mu * p_mu + args.pair_w_var * p_var
+                    pair_ema = ((p_mu.item(), p_var.item()) if pair_ema is None else
+                                (0.98 * pair_ema[0] + 0.02 * p_mu.item(), 0.98 * pair_ema[1] + 0.02 * p_var.item()))
             scaler.scale(loss / args.accum).backward()
             if micro % args.accum:
                 waits.idle()
@@ -1471,6 +1552,7 @@ def train(args) -> None:
                 print(f"step {step} mu_loss {mu_loss.item():.4f} (avg {ema:.4f}) var_loss {var_loss.item():.4f} "
                       f"lr {sched.get_last_lr()[0]:.2e} {time.time() - t0:.0f} s{mem}; data wait {wait:.1f} of "
                       f"{interval:.1f} s"
+                      + (f"; pair mu {pair_ema[0]:.4g} var {pair_ema[1]:.4g}" if pair_ema is not None else "")
                       + ("; " + " ".join(f"{dl.dataset.names[k]} {v:.4f}" for k, v in sorted(kind_ema.items()))
                          if kind_ema else ""), flush=True)
             last_step = step == args.steps or (args.max_hours and time.time() - t0 > 3600 * args.max_hours)
@@ -1972,6 +2054,13 @@ def add_arguments(p) -> None:
     p.add_argument("--gfpinj_per_trial", type=int, default=4, help="gfpinj kind: windows cut from one rendered trial")
     p.add_argument("--gfpinj_discards", choices=["focus", "recnegerr"], default="focus",
                    help="gfpinj kind: frames discarded as SILo discards them (focus: its default since December 2026)")
+    p.add_argument("--pair_w_mu", type=float, default=0.0,
+                   help="paired injection-invariance loss (S9 plan 2a): weight of the squared difference of the "
+                        "baseline on a gfpinj window and on its original (stop-gradient), weighted by 1 / photon "
+                        "variance as the baseline loss is (0: off)")
+    p.add_argument("--pair_w_var", type=float, default=0.0,
+                   help="paired injection-invariance loss (S9 plan 2b): weight of the squared difference of the log "
+                        "predicted variance on a gfpinj window and on its original (0: off)")
     p.add_argument("--gfpinj_cache", default="",
                    help="gfpinj kind: folder for the fields' whole-trial summaries (default OUT/gfpinj_cache)")
     p.add_argument("--session_shares", choices=["equal", "trials"], default="equal",

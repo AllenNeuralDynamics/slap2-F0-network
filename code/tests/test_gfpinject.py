@@ -55,6 +55,7 @@ def write_field(folder, seed=0, stem="E1T4DMD1", layout_folder=None):
     shape = eng.shape[1:]
     rr, cc = np.mgrid[0:shape[0], 0:shape[1]]
     tissue = 0.4 + 0.3 * np.exp(-((rr - 9.0) ** 2 + (cc - 8.0) ** 2) / 12.0) + 0.2 * (cc < 12)
+    tissue = tissue + 1.6 * (np.abs(rr - 10.0) < 1.5)  # a bright dendrite: labeled pixels for the sources
     area = eng.tissue_area()
     pad = max(0, -area[0], -area[2], area[1] - shape[0], area[3] - shape[1])
     grid = np.pad(tissue, pad, mode="edge")[area[0] + pad:area[1] + pad, area[2] + pad:area[3] + pad]
