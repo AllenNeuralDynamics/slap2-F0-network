@@ -51,11 +51,14 @@ The original window's maps are the statistics file's, as the network reads them 
 ``session``:
 
 * ``fixed`` (default): a session's sources are fixed (``placements`` placements per session and design, one drawn
-  per rendered trial) and every trial has its own events, as synapses are fixed and active through a session; every
-  trial's maps then change alike in expectation, so the session maps take the rendered trial's whole change (the
-  original's session maps plus the change of the trial's maps);
-* ``cumulant``: only the rendered trial has events, so the session maps take its share of the change (one over the
-  session's trials).
+  per rendered trial, placed on the session's reference grid and moved onto each trial's) and every trial has its
+  own events, as synapses are fixed and active through a session; every trial's maps then change alike in
+  expectation, so the session maps take the rendered trial's whole change (the original's session maps plus the
+  change of the trial's maps);
+* ``cumulant``: only the rendered trial has events, so the session maps take its share of the change (its valid
+  frames over the session's at each pixel).
+
+Without session maps the sources are the rendered trial's own, whatever ``session`` says.
 
 Counts do not change; the shared-mode weights' session sizes (a root of a mean of squares) take the change of the
 squares.
@@ -207,6 +210,8 @@ class Injection:
         layout's), size.
     sigma_px, radius_px : the footprints (Gaussian, zero beyond the radius).
     raw_per_photon : raw units per photon (None: unknown).
+    tau_s, rise_s, photon_scale : the events' decay and rise and the raw counts of a size unit (a truth file's;
+        None: the ``InjectConfig``'s).
     """
 
     positions: np.ndarray
@@ -218,6 +223,9 @@ class Injection:
     radius_px: float = 5.32
     raw_per_photon: Optional[float] = None
     design: str = ""
+    tau_s: Optional[float] = None  # the events' kinetics and size unit where they differ from the config's
+    rise_s: Optional[float] = None
+    photon_scale: Optional[float] = None
 
     def __len__(self) -> int:
         return int(self.positions.shape[0])
@@ -250,7 +258,10 @@ def truth_events(truth_file, dmd: int, trial: int) -> Injection:
                         sigma_px=float(settings.get("sigma_px", 1.33)),
                         radius_px=float(settings.get("radius_sigmas", 4.0)) * float(settings.get("sigma_px", 1.33)),
                         raw_per_photon=float(g.attrs["raw_per_photon"]) if "raw_per_photon" in g.attrs else None,
-                        design=Path(str(truth_file)).parent.name)
+                        design=Path(str(truth_file)).parent.name,
+                        tau_s=float(settings["tau_s"]) if "tau_s" in settings else None,
+                        rise_s=float(settings["rise_s"]) if "rise_s" in settings else None,
+                        photon_scale=float(settings["photon_scale"]) if "photon_scale" in settings else None)
     if settings.get("size_reference", "frames") != "frames":
         out.scale = np.ones_like(out.scale)  # sizes are the tissue amplitudes themselves
     return out
@@ -356,16 +367,17 @@ def traces(inj: Injection, engine: FrameEngine, line_period_s: float, cfg: Injec
     n_lines = engine.n_cycles * engine.p
     first = engine.cycle0 * engine.p + 1
     out = np.zeros((len(inj), n_lines))
-    extent = (cfg.tau_s * 6 * math.log(10)
-              + (0 if cfg.rise_s <= 0 else cfg.tau_s * cfg.rise_s / (cfg.tau_s - cfg.rise_s)
-                 * math.log(cfg.tau_s / cfg.rise_s))) / line_period_s
+    tau = cfg.tau_s if inj.tau_s is None else inj.tau_s  # a truth file's kinetics where it has them
+    rise = cfg.rise_s if inj.rise_s is None else inj.rise_s
+    extent = (tau * 6 * math.log(10)
+              + (0 if rise <= 0 else tau * rise / (tau - rise) * math.log(tau / rise))) / line_period_s
     for j, t0, a in zip(inj.source, inj.onset_line, inj.size):
         l0 = max(first, math.ceil(t0))
         l1 = min(first + n_lines - 1, math.floor(t0 + extent))
         if l1 < l0:
             continue
         u = (np.arange(l0, l1 + 1) - t0) * line_period_s
-        out[j, l0 - first:l1 - first + 1] += a * inj.scale[j] * time_course(u, cfg.tau_s, cfg.rise_s)
+        out[j, l0 - first:l1 - first + 1] += a * inj.scale[j] * time_course(u, tau, rise)
     return out
 
 
@@ -567,6 +579,18 @@ def _key(paths: Sequence, extra: str) -> str:
     return h.hexdigest()[:16]
 
 
+def summary_files(fl: Field, rule: str = "focus") -> list:
+    """The files a field's summary depends on: its movie, alignment and statistics files and, with the focal-shift
+    rule, which pools the trial's paths, the other paths' alignment and focus files of the same trial."""
+    files = [str(fl.movie), str(fl.adata), str(fl.stats)]
+    m = STEM.match(fl.stem)
+    if rule == "focus" and m:
+        moco = Path(fl.adata).parent
+        files += sorted(str(p) for pat in ("ALIGNMENTDATA.h5", "FOCUS-80Hz.h5")
+                        for p in moco.glob(f"{m['epoch']}T{m['trial']}DMD*_{pat}") if str(p) != str(fl.adata))
+    return files
+
+
 def field_summary(fl: Field, nan_thresh: float = 0.33, rule: str = "focus", cache: Optional[Path] = None) -> dict:
     """The whole-trial quantities of a field, as ``predict-registered`` prepares the trial: ``discard``
     (frames), ``valid`` (pixels), ``mean_image`` and ``var_map`` over the kept frames at the valid pixels,
@@ -579,8 +603,8 @@ def field_summary(fl: Field, nan_thresh: float = 0.33, rule: str = "focus", cach
 
     keyfile = None
     if cache is not None:
-        keyfile = Path(cache) / (f"{fl.stem}_{_key((fl.movie, fl.adata, fl.stats), f'v{SUMMARY_VERSION}|{nan_thresh}|{rule}|'
-                                                         f'{fl.channel}')}.npz")
+        keyfile = Path(cache) / (f"{fl.stem}_{_key(summary_files(fl, rule), f'v{SUMMARY_VERSION}|{nan_thresh}|'
+                                                                          f'{rule}|{fl.channel}')}.npz")
         if keyfile.exists():
             with np.load(keyfile) as d:
                 return {k: (d[k] if d[k].ndim else d[k].item()) for k in d.files}
@@ -775,7 +799,7 @@ def render_events(fl: Field, layout: dict, box: Sequence[int], inj: Injection, c
         return out
     period = float(at["line_period_s"])
     courses = traces(inj, eng, period, cfg)
-    e = expected_counts(eng, inj, courses, cfg.photon_scale)
+    e = expected_counts(eng, inj, courses, cfg.photon_scale if inj.photon_scale is None else inj.photon_scale)
     g = inj.raw_per_photon
     if cfg.photons == "tool" and not g:
         g = raw_per_photon_of(fl.stats, fl.channel)
@@ -867,6 +891,9 @@ class GFPInjectDataset(Dataset):
             self._shares = SessionShares({g: [int(i) for i in m] for g, m in groups.items()}, group_weights)
         self._open: dict = {}
         self._last: tuple = (None, None)
+        self._ref_cands: dict = {}
+        # sources fixed per session only where the session maps take them (module docstring)
+        self._fixed = self.inject.session == "fixed" and any(k.startswith("sess_") for k in self.map_names)
 
     def __len__(self) -> int:
         return self.length
@@ -890,19 +917,22 @@ class GFPInjectDataset(Dataset):
         return self._open[i]
 
     def draw_injection(self, summ: dict, layout: dict, rng: np.random.Generator, box: Sequence[int],
-                       session: str = "") -> Injection:
+                       field_: Optional[Field] = None) -> Injection:
         """A design's sources over the whole field and their events in the trial, kept where they reach the
-        box. With ``session`` fixed the sources are one of the session's ``placements`` for the design (the
-        same in every trial of the session), else the trial's own."""
+        box. With session maps and ``session`` fixed the sources are one of the session's ``placements`` for the
+        design, placed on the session's reference grid (its first trial's) and moved onto the trial's (the same
+        tissue in every trial of the session); else the trial's own."""
         k = int(rng.choice(len(self._designs), p=self._design_p))
         name = self._designs[k]
         d = self.inject.designs[name]
-        place_rng = rng
-        if self.inject.session == "fixed":
+        n_src, sep = int(d.get("n_sources", 60)), float(d.get("min_separation_px", 6.0))
+        if self._fixed and field_ is not None:
             variant = int(rng.integers(max(self.inject.placements, 1)))
-            place_rng = np.random.default_rng((self.seed, zlib.crc32(session.encode()), k, variant))
-        pos = place(np.asarray(summ["candidates"]), int(d.get("n_sources", 60)), float(d.get("min_separation_px", 6.0)),
-                    place_rng)
+            cands, shift = self._session_candidates(field_)
+            place_rng = np.random.default_rng((self.seed, zlib.crc32(field_.session.encode()), field_.path, k, variant))
+            pos = place(cands, n_src, sep, place_rng) + shift  # on the reference grid, then on the trial's
+        else:
+            pos = place(np.asarray(summ["candidates"]), n_src, sep, rng)
         at = layout["attrs"]
         first = float(at.get("first_line", at["cycle0"] * at["lines_per_cycle"] + 1))
         last = float(at.get("last_line", at["total_lines"]))  # total_lines: the recording's last line
@@ -968,13 +998,36 @@ class GFPInjectDataset(Dataset):
                 "subpixel": np.asarray(summ["subpixel"], np.float32)[:n], "scale": float(summ["scale"]),
                 "gain": float(summ["gain"]), "n": n, "injection": inj}
 
+    def _session_candidates(self, fl: Field) -> tuple:
+        """Where a session's fixed sources may go, on its reference grid (the first trial's statistics file:
+        labeled pixels with data in most frames), and the shift that moves a reference-grid position onto this
+        trial's grid (``sessionmaps.pooled``'s)."""
+        from .sessionmaps import pooled, siblings
+
+        files = siblings(fl.stats)
+        key = str(files[0])
+        if key not in self._ref_cands:
+            ref = read_maps(files[0], ("mean", "n_valid"), fl.channel)
+            nv = np.nan_to_num(ref["n_valid"])
+            valid = np.isfinite(ref["mean"]) & (nv >= (1 - self.nan_thresh) * max(float(nv.max()), 1.0))
+            self._ref_cands[key] = candidates(ref["mean"], valid, self.inject)
+        shifts = pooled(files, ("mean",), fl.channel)["shifts"]
+        s = next((v for k, v in shifts.items() if Path(k).resolve() == Path(fl.stats).resolve()), np.zeros(2))
+        return self._ref_cands[key], np.asarray(s, np.float64)
+
     def session_change(self, fl: Field, box: Sequence[int], sess: Sequence[str], maps_inj: dict,
                        maps_orig: dict) -> dict:
         """The injected session maps ``sess``: the original's plus the change of the rendered trial's maps (all of
-        it with ``session`` fixed, one over the session's trials with cumulant; module docstring)."""
-        from .sessionmaps import SQUARED, SUMMED, siblings
+        it with ``session`` fixed; with cumulant this trial's share of the session's pooled frames at each pixel,
+        its valid frames over the session's; module docstring)."""
+        from .sessionmaps import SQUARED, SUMMED
 
-        share = 1.0 if self.inject.session == "fixed" else 1.0 / max(len(siblings(fl.stats)), 1)
+        if self.inject.session == "fixed":
+            share = 1.0
+        else:
+            w = read_maps(fl.stats, ("n_valid", "sess_n_valid"), fl.channel, box)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                share = np.nan_to_num(np.where(w["sess_n_valid"] > 0, w["n_valid"] / w["sess_n_valid"], 0.0))
         own = read_maps(fl.stats, tuple(dict.fromkeys(["mean"] + [k[5:] for k in sess if k != "sess_mean"])),
                         fl.channel, box)
         out = {}
@@ -1062,7 +1115,7 @@ class GFPInjectDataset(Dataset):
         k = int(rng.integers(rows.size))
         r0, c0 = int(rows[k]) - ns // 2, int(cols[k]) - ns // 2
         box = (r0, r0 + ns, c0, c0 + ns)
-        inj = self.draw_injection(summ, layout, rng, box, self.fields[i].session)
+        inj = self.draw_injection(summ, layout, rng, box, self.fields[i])
         trial = self.render_trial(i, box, inj, rng)
         self._last = (group, trial)
         return trial
