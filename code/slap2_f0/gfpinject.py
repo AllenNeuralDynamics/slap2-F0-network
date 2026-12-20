@@ -492,16 +492,40 @@ def _session_of(p: Path) -> str:
     return p.parent.parent.name if p.parent.name == "motion_correction" else p.parent.name
 
 
+def failed_registrations(table) -> set:
+    """The (path, trial) pairs (one-based) that a trial table marks as failed to register
+    (``motion_correction/registration_failed``); none without the flag."""
+    try:
+        from giant_python.io.hdf5 import load_struct_h5
+    except ImportError:  # without GIAnT-Python: read the flag with h5py where it is a plain dataset
+        load_struct_h5 = None
+    try:
+        if load_struct_h5 is not None:
+            flag = load_struct_h5(table).get("motion_correction", {}).get("registration_failed")
+        else:
+            with h5py.File(table, "r") as f:
+                flag = f["motion_correction/registration_failed"][()] if "motion_correction/registration_failed" in f \
+                    else None
+    except (OSError, KeyError, ValueError):
+        return set()
+    if flag is None:
+        return set()
+    a = np.atleast_2d(np.asarray(flag, dtype=float))
+    return {(d + 1, t + 1) for d, t in zip(*np.nonzero(np.nan_to_num(a) > 0))}
+
+
 def find_fields(roots: Iterable, layout_roots: Iterable = (), channel: int = 0) -> list:
     """Original registrations under ``roots``: every ``<stem>_REGISTERED_DOWNSAMPLED-80Hz.h5`` with its
     ``_ALIGNMENTDATA.h5`` and ``_REGSTATS-80Hz.h5`` beside it and its ``_F0LAYOUT.h5`` beside it or under one of
     ``layout_roots`` in a folder of the same session (``giant export-f0-layout`` writes them apart from the
-    registration asset). Registrations of copies (a folder with ``injection_truth.h5``) are left out."""
+    registration asset). Registrations of copies (a folder with ``injection_truth.h5``) are left out, and so are
+    the trial-paths the session's trial table marks as failed to register (S9 plan, 0: a failed registration can
+    leave files behind)."""
     layouts: dict = {}
     for root in [Path(r) for r in layout_roots if str(r)]:
         for f in root.rglob("*_F0LAYOUT.h5"):
             layouts.setdefault((_session_of(f), f.name[: -len("_F0LAYOUT.h5")]), f)
-    out = []
+    out, failed = [], {}
     for root in [Path(r) for r in roots if str(r)]:
         for mv in sorted(root.rglob("*" + MOVIE_SUFFIX)):
             folder, stem = mv.parent, mv.name[: -len(MOVIE_SUFFIX)]
@@ -515,8 +539,13 @@ def find_fields(roots: Iterable, layout_roots: Iterable = (), channel: int = 0) 
             if not (adata.exists() and stats.exists() and lay is not None):
                 continue
             m = STEM.match(stem)
-            table = next((str(t) for t in (folder / "trial_table.h5", folder.parent / "trial_table.h5") if t.exists()),
-                         "")
+            table = next((t for t in (folder / "trial_table.h5", folder.parent / "trial_table.h5") if t.exists()), None)
+            if m and table is not None:
+                if str(table) not in failed:
+                    failed[str(table)] = failed_registrations(table)
+                if (int(m.group("path")), int(m.group("trial"))) in failed[str(table)]:
+                    continue
+            table = "" if table is None else str(table)
             out.append(Field(str(mv), str(adata), str(stats), str(lay), session,
                              int(m.group("trial")) if m else 0, int(m.group("path")) if m else 0, channel, table))
     return out
@@ -581,13 +610,14 @@ def _key(paths: Sequence, extra: str) -> str:
 
 def summary_files(fl: Field, rule: str = "focus") -> list:
     """The files a field's summary depends on: its movie, alignment and statistics files and, with the focal-shift
-    rule, which pools the trial's paths, the other paths' alignment and focus files of the same trial."""
+    rule, which pools the trial's paths, the other paths' alignment, focus and movie files of the same trial."""
     files = [str(fl.movie), str(fl.adata), str(fl.stats)]
     m = STEM.match(fl.stem)
-    if rule == "focus" and m:
+    if rule == "focus" and m:  # their alignment and focus files, and their movies (the loss can come from them)
         moco = Path(fl.adata).parent
-        files += sorted(str(p) for pat in ("ALIGNMENTDATA.h5", "FOCUS-80Hz.h5")
-                        for p in moco.glob(f"{m['epoch']}T{m['trial']}DMD*_{pat}") if str(p) != str(fl.adata))
+        files += sorted(str(p) for pat in ("ALIGNMENTDATA.h5", "FOCUS-80Hz.h5", "REGISTERED_DOWNSAMPLED-80Hz.h5")
+                        for p in moco.glob(f"{m['epoch']}T{m['trial']}DMD*_{pat}")
+                        if str(p) not in (str(fl.adata), str(fl.movie)))
     return files
 
 
