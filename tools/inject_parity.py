@@ -445,9 +445,9 @@ def main(argv=None):
             q.add_argument("--seed", type=int, default=0, help="the photons' seed")
             q.add_argument("--photons", choices=["tool", "model"], default="tool")
             q.add_argument("--maps", choices=["recompute", "cumulant"], default="recompute")
-            q.add_argument("--svd", choices=["fixed", "full"], default="fixed",
-                           help="the shared-mode maps: the original's modes kept (the loader's), or estimated again on "
-                                "the whole injected movie (full)")
+            q.add_argument("--svd", choices=["full", "fixed"], default="full",
+                           help="the shared-mode maps: estimated again on the whole injected movie (full, the loader's "
+                                "default) or the original's modes kept (fixed, the loader's --gfpinj_svd fixed)")
         else:
             q.add_argument("--out", default="", help="write the results to this JSON file")
     a = p.parse_args(argv)
