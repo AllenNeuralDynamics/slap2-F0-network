@@ -66,7 +66,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
+import uuid
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Iterable, Optional, Sequence
@@ -360,8 +362,10 @@ def expected_counts(engine: FrameEngine, inj: Injection, courses: np.ndarray, ph
     active = np.flatnonzero(np.any(courses != 0, axis=1))
     for j in active:
         pr, pc = inj.positions[j]
-        rows = np.flatnonzero((y0 - hi[0] >= pr - rad - 1) & (y0 - lo[0] <= pr + rad + 1)
-                              & (x0 - hi[1] >= pc - rad - 1) & (x0 - lo[1] <= pc + rad + 1))
+        # a slot's samples lie at y0 - motion, in [y0 - hi, y0 - lo] over the trial: every slot whose range
+        # overlaps the footprint's (the distance test below drops the samples outside it)
+        rows = np.flatnonzero((y0 - lo[0] >= pr - rad - 1) & (y0 - hi[0] <= pr + rad + 1)
+                              & (x0 - lo[1] >= pc - rad - 1) & (x0 - hi[1] <= pc + rad + 1))
         if rows.size == 0:
             continue
         y, x, lines = engine._where(rows, (0, 0), motion)
@@ -383,8 +387,13 @@ def draw_photons(expected: np.ndarray, how: str, rng: np.random.Generator, raw_p
         nz = expected > 0
         out[nz] = rng.poisson(expected[nz] / g).astype(np.float32) * np.float32(g)
         return out
-    rate = np.maximum(expected, 0.0) / (model.own + model.spill)
-    return model.draw(rate, slot_next, rng, background=False)
+    return model.draw(model_rate(expected, model), slot_next, rng, background=False)
+
+
+def model_rate(expected: np.ndarray, model: PhotonModel) -> np.ndarray:
+    """Photon events per sample of the pulse model whose own and spilled parts add up to ``expected`` raw counts
+    per sample where nothing changes (``virtual.tissue_rate`` without the background)."""
+    return np.maximum(expected, 0.0) / (model.own + model.spill)
 
 
 def raw_per_photon_of(stats_file, channel: int = 0) -> float:
@@ -588,11 +597,11 @@ def field_summary(fl: Field, nan_thresh: float = 0.33, rule: str = "focus", cach
            "scale": float(np.nanmedian(mean[good])) if good.any() else 1.0, "gain": float(movie_gain(st, valid)),
            "subpixel": np.asarray(sub, np.float32), "hz": hz, "n_ch": n_ch, "shape": np.array([R, C])}
     out["stats_mean"] = read_maps(fl.stats, ("mean",), fl.channel)["mean"].astype(np.float32)
-    if keyfile is not None:
+    if keyfile is not None:  # workers may make the same summary at once: each writes its own file, then publishes
         keyfile.parent.mkdir(parents=True, exist_ok=True)
-        tmp = keyfile.with_suffix(".tmp.npz")
+        tmp = keyfile.with_name(f"{keyfile.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp.npz")
         np.savez(tmp, **out)
-        tmp.replace(keyfile)
+        os.replace(tmp, keyfile)
     return out
 
 
@@ -674,6 +683,9 @@ def injected_maps(stats_file, channel: int, box, names: Sequence[str], curves: d
                           + 3 * (g["c3a"] * geometry["fast_q3a"] + g["c3b"] * geometry["fast_q3b"]))
             ph2 = out["fast_var_ph"]
             out["fast_skew_rel"] = np.where(ph2 > 0, (mom["fast_m3"] - ph3) / ph2 ** 1.5, np.nan)
+        # the moments and expectations themselves, as trial_maps gives them (a statistics file stores them)
+        out.update({k: v for k, v in mom.items() if k != "mean"}, n_valid=stored["n_valid"], fast_m3_ph=ph3,
+                   **{f"gain_{k}": np.where(np.isfinite(mean), v, np.nan) for k, v in g.items()})
     if any(k in SVD_MAPS for k in names):
         u, n_bins = _svd_time_courses(stats_file, channel)
         h, w = raw_events.shape[1:]
@@ -736,11 +748,15 @@ def render_events(fl: Field, layout: dict, box: Sequence[int], inj: Injection, c
     g = inj.raw_per_photon
     if cfg.photons == "tool" and not g:
         g = raw_per_photon_of(fl.stats, fl.channel)
+    if cfg.photons == "model" and model is None:
+        raise ValueError("photons 'model' needs the recording's PhotonModel")
     samples = draw_photons(e, cfg.photons, rng, g, model, eng.photon_next)
     place = (slice(None), slice(inner[0] - r0, inner[1] - r0), slice(inner[2] - c0, inner[3] - c0))
     out["frames"][place] = eng.frames(samples)
-    if expected:
-        out["mean_frames"][place] = eng.frames(e)
+    if expected:  # the expectation of what was drawn (the pulse model's spill into the next sample included)
+        mean_samples = e if cfg.photons == "tool" else model.expected(model_rate(e, model), eng.photon_next,
+                                                                       background=False).astype(np.float32)
+        out["mean_frames"][place] = eng.frames(mean_samples)
     out["raw_per_photon"] = g
     return out
 
@@ -871,9 +887,10 @@ class GFPInjectDataset(Dataset):
         ev = render_events(fl, layout, box, inj, self.inject, rng, model)
         raw = _read_box(Path(fl.movie), int(summ["n_ch"]), fl.channel, box, (R, C))
         n = raw.shape[0]
-        events = ev["frames"][:n]
+        events, expected = ev["frames"][:n], ev["mean_frames"][:n]
         if events.shape[0] < n:  # a layout with fewer frames than the movie: no events in the rest
-            events = np.concatenate([events, np.zeros((n - events.shape[0],) + events.shape[1:], np.float32)])
+            pad = np.zeros((n - events.shape[0],) + events.shape[1:], np.float32)
+            events, expected = np.concatenate([events, pad]), np.concatenate([expected, pad])
         events = np.where(np.isfinite(raw), np.nan_to_num(events), np.nan).astype(np.float32)
         names = tuple(self.map_names)
         maps_inj = injected_maps(fl.stats, fl.channel, box, names, curves,
@@ -895,7 +912,7 @@ class GFPInjectDataset(Dataset):
         injm = orig + events
         keep = ~discard
         mean_i, var_i = _mean_var(injm[keep], valid)
-        act, _ = _mean_var(np.where(np.isfinite(injm), np.nan_to_num(ev["mean_frames"][:n]), np.nan)[keep], valid)
+        act, _ = _mean_var(np.where(np.isfinite(injm), np.nan_to_num(expected), np.nan)[keep], valid)
         return {"orig": orig, "inj": injm, "maps_inj": maps_inj, "maps_orig": maps_orig, "valid": valid,
                 "mean_inj": mean_i, "var_inj": var_i, "mean_orig": crop(np.asarray(summ["mean_image"])),
                 "var_orig": crop(np.asarray(summ["var_map"])), "mean_act": act,

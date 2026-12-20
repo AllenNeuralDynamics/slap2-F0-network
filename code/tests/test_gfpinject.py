@@ -126,12 +126,23 @@ def test_events_are_added_to_the_original_and_the_frames_are_linear(tmp_path):
     np.testing.assert_allclose((tr["inj"] - tr["orig"])[both], np.nan_to_num(ev["frames"])[both], atol=1e-3)
     np.testing.assert_array_equal(np.isfinite(tr["inj"]), np.isfinite(tr["orig"]))
     assert np.nanmax(ev["frames"]) > 1.0 and tr["support"].any()
-    # the drawn photons have the expectation's mean (Poisson x raw units per photon)
-    many = [gi.render_events(fl, layout, box, inj, gi.InjectConfig(), np.random.default_rng(s))["frames"]
-            for s in range(6)]
-    drawn, expected = np.mean(many, 0), ev["mean_frames"]
-    sel = np.isfinite(expected) & (expected > 0.2 * np.nanmax(expected))
-    assert abs(drawn[sel].sum() / expected[sel].sum() - 1) < 0.03
+    # the drawn photons have the expectation's mean (Poisson x raw units per photon; the pulse model's events,
+    # parts of which spill into the next sample)
+    model = PhotonModel.from_layout(layout)
+    for photons, mdl in (("tool", None), ("model", model)):
+        c = gi.InjectConfig(photons=photons)
+        ref = gi.render_events(fl, layout, box, inj, c, np.random.default_rng(0), mdl)
+        many = [gi.render_events(fl, layout, box, inj, c, np.random.default_rng(s), mdl)["frames"] for s in range(8)]
+        drawn, expected = np.mean(many, 0), ref["mean_frames"]
+        sel = np.isfinite(expected) & (expected > 0.2 * np.nanmax(expected))
+        assert abs(drawn[sel].sum() / expected[sel].sum() - 1) < 0.03, photons
+    with pytest.raises(ValueError, match="PhotonModel"):
+        gi.render_events(fl, layout, box, inj, gi.InjectConfig(photons="model"), np.random.default_rng(0))
+    # a layout with fewer frames than the movie: no events in the rest, the trial is still made
+    short = dict(layout, **{"frames/lines": layout["frames/lines"][:-40], "frames/motion": layout["frames/motion"][:-40]})
+    ds._open[0] = (ds._open[0][0], ds._open[0][1], short) + ds._open[0][3:]
+    cut = ds.render_trial(0, box, inj, np.random.default_rng(7))
+    assert cut["n"] == N_FRAMES and np.nanmax(np.abs(cut["inj"] - cut["orig"])[-40:]) == 0
 
 
 def test_expected_counts_follow_the_injection_tools_definition(tmp_path):
@@ -151,11 +162,14 @@ def test_expected_counts_follow_the_injection_tools_definition(tmp_path):
         dt = (lines - t0) * period
         direct += np.where(dt >= 0, a / 0.59 * np.exp(-np.maximum(dt, 0) / cfg.tau_s), 0.0)
     np.testing.assert_allclose(courses[0], direct, rtol=1e-6, atol=1e-5)  # the tool's kernel ends below 1e-6 of the peak
-    motion = eng.line_motion()
-    y, x, ln = eng._where(np.arange(eng.photon_slots.size), (0, 0), motion)
-    d2 = (y - inj.positions[0, 0]) ** 2 + (x - inj.positions[0, 1]) ** 2
-    want = np.where(d2 > inj.radius_px ** 2, 0, cfg.photon_scale * np.exp(-d2 / (2 * inj.sigma_px ** 2))) * courses[0][ln]
-    np.testing.assert_allclose(e, want, rtol=1e-5, atol=1e-6)
+    for motion in (eng.line_motion(),  # and a motion of several pixels: slots that reach the footprint part-time
+                   eng.line_motion() + np.linspace(-4, 4, courses.shape[1])[:, None] * np.array([[1.0, -0.6]])):
+        e = gi.expected_counts(eng, inj, courses, cfg.photon_scale, motion)
+        y, x, ln = eng._where(np.arange(eng.photon_slots.size), (0, 0), motion)
+        d2 = (y - inj.positions[0, 0]) ** 2 + (x - inj.positions[0, 1]) ** 2
+        want = (np.where(d2 > inj.radius_px ** 2, 0, cfg.photon_scale * np.exp(-d2 / (2 * inj.sigma_px ** 2)))
+                * courses[0][ln])
+        np.testing.assert_allclose(e, want, rtol=1e-5, atol=1e-6)
 
 
 def test_truth_events_and_drawn_events(tmp_path):
@@ -242,6 +256,11 @@ def test_maps_of_the_injected_movie(tmp_path, how):
         has = np.isfinite(ref["var_rel"]) & (n >= 64)
         np.testing.assert_allclose(((ref["var_rel"] - got["var_rel"]) * var_ph)[has], 2 * cov[has], rtol=1e-4,
                                    atol=1e-4)
+        # and it returns the moments and expectations a statistics file stores, as recompute does
+        for k in ("var", "slow_var", "fast_var", "fast_m3", "fast_m3_ph", "var_ph", "slow_var_ph", "fast_var_ph",
+                  "gain_g2", "gain_c2", "n_valid", "n_fast", "n_blocks"):
+            assert k in got and k in ref, k
+        np.testing.assert_allclose((ref["var"] - got["var"])[has], 2 * cov[has], rtol=1e-4, atol=1e-4)
 
 
 def test_items_carry_both_windows(tmp_path):
@@ -342,6 +361,9 @@ def test_train_on_injected_gfp_fields(tmp_path, capsys):
     assert "gfpinj: 2 training and 0 held-out fields" in capsys.readouterr().out
     with pytest.raises(SystemExit, match="--gfpinj_root"):
         main(["train", str(tmp_path / "reg"), "--out", str(tmp_path / "o3"), "--shares", "gfpinj=1"] + MODEL)
+    with pytest.raises(SystemExit, match="no registered movie"):  # --exclude keeps the session out of this kind too
+        main(["train", str(tmp_path / "reg"), "--out", str(tmp_path / "o5"), "--shares", "gfpinj=1", "--gfpinj_root",
+              str(tmp_path / "reg"), "--exclude", SESSION] + MODEL)
     with pytest.raises(SystemExit, match="holds out every GFP field"):
         main(["train", str(tmp_path / "reg"), "--out", str(tmp_path / "o4"), "--shares", "gfpinj=1", "--gfpinj_root",
               str(tmp_path / "reg"), "--gfpinj_holdout", "4,5"] + MODEL)
