@@ -56,13 +56,13 @@ code/
   run_export.m         per session: trial table -> trim -> MultiRoiRegistration -> SILo -> export
   startup.m            MATLAB path for the capsule (SLAP2 reader, NoRMCorre, Fast_Tiff_Write)
   matlab/              exportF0TrainingData.m, trimTrialTableSLAP2.m
-  slap2_f0/            Python package: io, stats, simulate, rawsim, virtual, trialmaps, virtualdata, regmaps, data, mixdata, model, losses, train, ceiling, predict, stream, registered, checkpoints, view, cli
+  slap2_f0/            Python package: io, stats, simulate, rawsim, virtual, trialmaps, virtualdata, gfpinject, regmaps, data, mixdata, model, losses, train, ceiling, predict, stream, registered, checkpoints, view, cli
   tests/               pytest (blind-spot exactness, GFP copies, virtual renderer, streaming parity, likelihoods, reader, training smoke tests)
 environment/           Dockerfile and postInstall (MATLAB R2023b, Slap2DataReader, GIAnT-MATLAB, PyTorch)
 .codeocean/            the capsule's machine (each capsule keeps its own; see below)
 metadata/              Code Ocean capsule metadata
 sessions/              list of qualifying sessions and the survey scripts that made it
-tools/                 ground-truth and held-out benchmarks (injection_invariance.py, trusted_scores.py, gfp_check.py, gfp_mse.py, measure/)
+tools/                 ground-truth and held-out benchmarks (injection_invariance.py, inject_parity.py, trusted_scores.py, gfp_check.py, gfp_mse.py, measure/)
 docs/                  plan.md (design, phases, S6–S8 results) and variance_and_interpolation.md
 ```
 
@@ -149,6 +149,7 @@ Older exports (without `activitySlope`) also scaled the activity by the disk-flu
     - **`gfp` (`--gfp_root`, `--gfp_holdout 4,5`):** in vivo GFP recordings with events injected into raw samples (`gfp_injected`). Every valid pixel—at active injected synapses and on quiet dendrite alike—has an exact event-free ground-truth target under real SLAP2 noise, motion, and registration.
     - **`virtual` (`--layouts`, `--regstats`):** virtual trials rendered on the fly from real sensor sessions' raster layouts, motion trajectories, and measured pulse-height models (`slap2_f0/virtual.py`, `virtualdata.py`), including unannotated sub-threshold background release (`--sub_rate_factor`) and synchronous bursts (`--sync_prob`), with exact baseline targets across 30 diverse brains.
     - **`real` (`--activity_mask`, `--mask_support`):** exported iGluSnFR4f sensor movies trained directly against the movie on quiet frames outside active footprint supports, anchoring real-sensor quiet-frame baseline and `/sd` calibration while leaving active-synapse supervision to `gfp` and `virtual`.
+    - **`gfpinj` (`--gfpinj_root`, S9 plan 1b; off unless named in `--shares`):** GFP recordings' original registrations (registered movie, alignment, statistics and layout files) with events injected by the loader (`slap2_f0/gfpinject.py`): the original registered window plus the frame engine's render of the events' photons on the original registration (frames are an exact linear map of the raw samples), with the trial's maps recomputed with the events (`--gfpinj_maps recompute`, or the events' cumulants added, `cumulant`). The events are drawn per rendered trial from the nine `gfp_copies` designs (`--gfpinj_designs`, `--gfpinj_design_weights`), placed and sized as GIAnT-Python's injection tool does (`--gfpinj_photons tool`, or the recording's pulse model, `model`). The target is the original recording, so the original and the injected window share every photon of the recording; with `pairs` the items carry the original window too (`pair_*`) for a paired loss. `--gfpinj_holdout` (all sessions `4,5`, or per session prefix `847983=4,5`) gives the kind its own validation set. What it leaves out against a stored copy (re-registration, invalid samples, detector saturation) is measured by `tools/inject_parity.py` on the nine stored 847983 copies.
   - **Legacy two-stage mode (`--data`, used up to `s7_ft`):**
     - `sim` (default): simulated windows built from exported trials (`slap2_f0/simulate.py`), for pretraining.
     - `real`: real windows with movie − activity as the target (or movie alone with `--activity_mask`, S7), for fine-tuning (`--init best.pt`).

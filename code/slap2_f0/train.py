@@ -12,8 +12,11 @@ instead of ``--data``): ``real`` (exported sensor trials; with
 ``--activity_mask`` the loss is masked during activity), ``gfp`` (GFP
 recordings with injected events, ``--gfp_root`` or under the root: the
 target is the recording itself; the original trials of ``--gfp_holdout``
-are a validation set) and ``virtual`` (virtual trials rendered from the
-training trials' layout and statistics files, ``virtualdata``). Every kind
+are a validation set), ``virtual`` (virtual trials rendered from the
+training trials' layout and statistics files, ``virtualdata``) and ``gfpinj``
+(GFP recordings' original registrations, ``--gfpinj_root``, with events
+injected by the loader: ``gfpinject``; the trials of ``--gfpinj_holdout`` are
+a validation set of the same kind). Every kind
 has its share of each batch's windows (``mixdata.MixedWindows``) and, with
 ``--session_shares equal``, every session an equal share of its kind's.
 ``--regstats`` names the folders of registration's statistics files: every
@@ -87,10 +90,11 @@ from .model import (ModelConfig, SlabBlindSpotNet, blind_window_stats, config_fr
 from .regmaps import find_statistics
 from .simulate import SimConfig, excess_summary
 from .stats import load_stats
+from .gfpinject import GFPInjectDataset, InjectConfig, find_fields, held_out, parse_holdout, read_designs
 from .virtual import EventConfig
 from .virtualdata import VirtualWindowDataset, attach_event_stats, find_templates
 
-KINDS = ("real", "virtual", "gfp")
+KINDS = ("real", "virtual", "gfp", "gfpinj")
 """The kinds of training windows that ``--shares`` knows, in the order in
 which their validation sets are taken for the checkpoint's choice."""
 ITEM_KEYS = ("movie", "mean_image", "varfac", "var_map", "mean_act", "scale", "gain", "target", "noisy", "weight",
@@ -1063,6 +1067,58 @@ def sim_config(args, free: bool = False) -> SimConfig:
                      focus_sd_px2=pair(args.focus_sd), local_sd_px=pair(args.local_sd))
 
 
+def gfpinj_fields(args) -> tuple:
+    """The GFP fields of the ``gfpinj`` kind (``--gfpinj_root``, ``--gfpinj_layouts``) split by
+    ``--gfpinj_holdout`` into training and validation fields, and the injection's settings."""
+    roots = _folders(getattr(args, "gfpinj_root", ""))
+    if not roots:
+        raise SystemExit("--shares gfpinj: give the GFP recordings' original registrations (--gfpinj_root)")
+    fields = find_fields(roots, _folders(getattr(args, "gfpinj_layouts", "")))
+    skip = {s for s in (getattr(args, "exclude", "") or "").split(",") if s}
+    if skip:  # --exclude keeps a session out of every kind
+        gone = sorted({f.session for f in fields if f.session in skip})
+        fields = [f for f in fields if f.session not in skip]
+        if gone:
+            print(f"gfpinj: excluded {', '.join(gone)}", flush=True)
+    if not fields:
+        raise SystemExit(f"--gfpinj_root: no registered movie with its alignment, statistics and layout files under "
+                         f"{', '.join(roots)}")
+    hold = parse_holdout(getattr(args, "gfpinj_holdout", ""))
+    val = [f for f in fields if held_out(f, hold)]
+    train = [f for f in fields if not held_out(f, hold)]
+    if not train:
+        raise SystemExit("--gfpinj_holdout holds out every GFP field")
+    weights = None
+    if getattr(args, "gfpinj_design_weights", ""):
+        weights = {k: float(v) for k, _, v in (part.partition("=") for part in args.gfpinj_design_weights.split(","))
+                   if k}
+    cfg = InjectConfig(designs=read_designs(getattr(args, "gfpinj_designs", "")), design_weights=weights,
+                       photons=getattr(args, "gfpinj_photons", "tool"), maps=getattr(args, "gfpinj_maps", "recompute"),
+                       keep=float(getattr(args, "gfpinj_keep", 0.59)), svd=getattr(args, "gfpinj_svd", "full"))
+    sessions = sorted({f.session for f in fields})
+    print(f"gfpinj: {len(train)} training and {len(val)} held-out fields of {len(sessions)} sessions ("
+          + ", ".join(sessions) + f"); designs {', '.join(cfg.designs)}; photons {cfg.photons}; maps {cfg.maps}",
+          flush=True)
+    return train, val, cfg
+
+
+def gfpinj_set(fields, cfg, seed, n, flip, args, inject, map_names, out, equal, per_trial=None):
+    """The ``gfpinj`` windows of these fields (``gfpinject.GFPInjectDataset``); with ``equal`` every session an
+    equal share."""
+    groups = None
+    if equal:
+        groups = defaultdict(list)
+        for i, f in enumerate(fields):
+            groups[f.session].append(i)
+        groups = dict(groups)
+    cache = getattr(args, "gfpinj_cache", "") or str(Path(out) / "gfpinj_cache")
+    return GFPInjectDataset(fields, cfg, inject, length=n, seed=seed,
+                            per_trial=per_trial or getattr(args, "gfpinj_per_trial", 4), flip=flip,
+                            map_names=map_names, pairs=getattr(args, "gfpinj_pairs", False), groups=groups,
+                            cache=cache, rule=getattr(args, "gfpinj_discards", "focus"),
+                            max_open=getattr(args, "max_open", 32))
+
+
 def train(args) -> None:
     if not (math.isfinite(args.ema) and 0 <= args.ema < 1):
         raise SystemExit(f"--ema must be a decay in [0, 1) (0: off), not {args.ema}")
@@ -1095,7 +1151,10 @@ def train(args) -> None:
                                                       for s in sorted(skip & set(g))))
         files = [f for s, fl in groups.items() if s not in skip for f in fl]
         gfp_files = [f for s, fl in gfp_groups.items() if s not in skip for f in fl]
-    # the real and the virtual kind need sensor trials; the GFP kind alone does not
+    inj_train, inj_val, inj_cfg = [], [], None
+    if shares is not None and "gfpinj" in shares:
+        inj_train, inj_val, inj_cfg = gfpinj_fields(args)
+    # the real and the virtual kind need sensor trials; the GFP kinds alone do not
     sensorless = shares is not None and not ({"real", "virtual"} & set(shares))
     if not files and not sensorless:
         raise SystemExit(f"no trial files under {args.root}")
@@ -1194,7 +1253,7 @@ def train(args) -> None:
     if shares is None:
         dl = mk(train_files, n_items, args.seed, sim, frac)
     else:
-        every = train_files + val_files + kd["gfp_train"] + kd["gfp_val"]
+        every = train_files + val_files + (kd["gfp_train"] + kd["gfp_val"] if kd is not None else [])
         label = {str(f): g for g, fl in session_groups(every).items() for f in fl}
         equal = getattr(args, "session_shares", "equal") == "equal"
 
@@ -1235,6 +1294,9 @@ def train(args) -> None:
                 parts["virtual"] = virtual_set(
                     fl, cfg, seed + 2, n, args.per_trial, flip,
                     events_cfg=ev_cfg if train else EventConfig())
+            if "gfpinj" in shares:
+                parts["gfpinj"] = gfpinj_set(inj_train, cfg, seed + 3, n, flip, args, inj_cfg, map_names, out,
+                                             equal)
             return parts
 
         keys = (ITEM_KEYS + (("subpixel",) if mcfg.subpixel_features else ())
@@ -1271,8 +1333,12 @@ def train(args) -> None:
         default_on = "real" if args.data == "mix" else args.data
     else:
         evals["tr"] = {"all": mixed(30_000 + args.seed, args.val_windows, wcfg, "none")}
-        if kd["gfp_val"]:  # the held-out trials of the GFP recordings: exact targets
+        if kd is not None and kd["gfp_val"]:  # the held-out trials of the GFP recordings: exact targets
             evals["gfp"] = {"all": mk(kd["gfp_val"], args.val_windows, 80_000 + args.seed, None)}
+        if inj_val:  # held-out trials of the GFP fields, events injected by the loader: exact targets
+            vds = gfpinj_set(inj_val, wcfg, 90_000 + args.seed, args.val_windows, "none", args, inj_cfg, map_names,
+                             out, False, per_trial=max(args.batch, 1))
+            evals["gfpinj"] = {"all": DataLoader(vds, batch_size=args.batch, persistent_workers=False, **kw)}
         if "virtual" in shares:  # virtual trials of the validation sessions; every batch is one rendered trial
             vsets = {g: virtual_set(fl, wcfg, 60_000 + args.seed, args.val_windows, max(args.batch, 1), "none",
                                     events_cfg=EventConfig())
@@ -1300,8 +1366,12 @@ def train(args) -> None:
         "train_seconds": secs,
         "kinds": None if shares is None else {
             "shares": shares, "session_shares": getattr(args, "session_shares", "equal"),
-            "gfp_train": [str(f) for f in kd["gfp_train"]], "gfp_val": [str(f) for f in kd["gfp_val"]],
-            "templates": {k: list(v[:2]) + [v[2] is not None, v[3]] for k, v in kd["templates"].items()}},
+            "gfp_train": [str(f) for f in kd["gfp_train"]] if kd else [],
+            "gfp_val": [str(f) for f in kd["gfp_val"]] if kd else [],
+            "templates": {k: list(v[:2]) + [v[2] is not None, v[3]] for k, v in kd["templates"].items()} if kd else {},
+            "gfpinj": None if inj_cfg is None else {
+                "train": [asdict(f) for f in inj_train], "val": [asdict(f) for f in inj_val],
+                "inject": asdict(inj_cfg)}},
         "regstats": found,
     }, indent=2, default=str))
     what = f"{args.data} data" if shares is None else "the kinds " + ", ".join(f"{k} {v:g}" for k, v in shares.items())
@@ -1880,6 +1950,40 @@ def add_arguments(p) -> None:
     p.add_argument("--gfp_holdout", default="4,5",
                    help="original trials of the GFP recordings kept out of training (validation set gfp)")
     p.add_argument("--per_trial", type=int, default=3, help="virtual kind: windows cut from one rendered trial")
+    p.add_argument("--gfpinj_root", default="",
+                   help="gfpinj kind: comma-separated folders with GFP recordings' original registrations "
+                        "(<stem>_REGISTERED_DOWNSAMPLED-80Hz.h5 with its _ALIGNMENTDATA.h5 and _REGSTATS-80Hz.h5, at "
+                        "any depth; copies, folders with injection_truth.h5, are left out); events are injected by "
+                        "the loader (gfpinject)")
+    p.add_argument("--gfpinj_layouts", default="",
+                   help="gfpinj kind: folders with the registrations' layout files (<stem>_F0LAYOUT.h5 in a folder "
+                        "of the same session), where they are not beside the movies")
+    p.add_argument("--gfpinj_holdout", default="",
+                   help="gfpinj kind: trials held out as its validation set, of every session ('4,5') or per session "
+                        "prefix ('847983=4,5;890919_2026-12-15=')")
+    p.add_argument("--gfpinj_designs", default="",
+                   help="gfpinj kind: the event designs drawn per rendered trial: comma-separated names of the nine "
+                        "gfp_copies copies (default all) or a JSON file {name: settings}")
+    p.add_argument("--gfpinj_design_weights", default="",
+                   help="gfpinj kind: design weights, e.g. 'small=2,small_busy=2' (default alike; unnamed designs 0)")
+    p.add_argument("--gfpinj_photons", choices=["tool", "model"], default="tool",
+                   help="gfpinj kind: photons as the injection tool draws them (tool) or of the recording's pulse "
+                        "model, shared with the next sample (model)")
+    p.add_argument("--gfpinj_maps", choices=["recompute", "cumulant"], default="recompute",
+                   help="gfpinj kind: the injected trial's maps recomputed from the movie (recompute) or the events' "
+                        "moments added to the statistics file's (cumulant)")
+    p.add_argument("--gfpinj_svd", choices=["full", "fixed"], default="full",
+                   help="gfpinj kind: the shared-mode maps with the modes estimated again on the whole injected field "
+                        "(full: as registration would, parity with the stored copies; a whole-field render per "
+                        "rendered trial) or the original's modes kept (fixed: cheaper)")
+    p.add_argument("--gfpinj_keep", type=float, default=0.59,
+                   help="gfpinj kind: an event's share of its peak that SILo's 200 Hz frames keep (sizes are peaks "
+                        "in those frames; injection tool on 847983: 0.55-0.64)")
+    p.add_argument("--gfpinj_per_trial", type=int, default=4, help="gfpinj kind: windows cut from one rendered trial")
+    p.add_argument("--gfpinj_discards", choices=["focus", "recnegerr"], default="focus",
+                   help="gfpinj kind: frames discarded as SILo discards them (focus: its default since December 2026)")
+    p.add_argument("--gfpinj_cache", default="",
+                   help="gfpinj kind: folder for the fields' whole-trial summaries (default OUT/gfpinj_cache)")
     p.add_argument("--session_shares", choices=["equal", "trials"], default="equal",
                    help="with --shares: every session has the same share of its kind's windows (equal), or sessions "
                         "count by their trials, as without --shares (trials)")
