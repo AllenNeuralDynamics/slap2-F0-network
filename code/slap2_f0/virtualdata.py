@@ -60,6 +60,7 @@ from .data import SessionShares, WindowConfig, _dilate_time
 from .io import _path_id, _scalar, subpixel_blur
 from .rawsim import FrameEngine, PhotonModel, read_layout
 from .regmaps import SESSION, STATS_NAME
+from .sessionmaps import SQUARED, base_name, is_session
 from .trialmaps import (GEOMETRY, MAPS, SVD_MAPS, gain_curves, gains_at, read_maps, read_svd_geometry,
                         shared_modes_from_bins, svd_geometry_from_engine, trial_maps)
 from .virtual import (EventConfig, EventStats, SceneConfig, draw_scene, draw_sources, labeled_pixels, labeled_threshold,
@@ -509,6 +510,15 @@ def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, e
     return out
 
 
+def session_plane(maps: dict, name: str) -> np.ndarray:
+    """A map of a virtual trial by name: its own, or for ``sess_<map>`` its session's, which is itself (a session
+    of one trial; the shared-mode weights sign-free, as ``sessionmaps`` pools them)."""
+    if not is_session(name):
+        return maps[name]
+    base = base_name(name)
+    return np.abs(maps[base]) if base in SQUARED else maps[base]
+
+
 class VirtualWindowDataset(Dataset):
     """Each item is a window of a virtual trial; ``per_trial`` consecutive
     items share one virtual trial (module docstring).
@@ -557,6 +567,10 @@ class VirtualWindowDataset(Dataset):
         self.events = events or EventConfig()
         self.per_trial, self.flip, self.max_open, self.channel = max(int(per_trial), 1), flip, int(max_open), channel
         self.map_names = tuple(map_names)
+        # the trial's own maps that are rendered: the requested ones and the bases of the session's (a virtual trial
+        # is a session of one trial: its session maps are its own, ``session_plane``)
+        self._trial_names = tuple(dict.fromkeys(
+            [base_name(k) for k in self.map_names if base_name(k) != "mean"]))
         self._shares = None
         if groups is not None:
             self._shares = SessionShares({g: [int(i) for i in m] for g, m in groups.items()}, group_weights)
@@ -592,7 +606,7 @@ class VirtualWindowDataset(Dataset):
         rows, cols = np.nonzero(tp.valid)  # centred on a valid pixel, where the data are
         k = int(rng.integers(rows.size))
         r0, c0 = int(rows[k]) - ns // 2, int(cols[k]) - ns // 2
-        trial = virtual_trial(tp, (r0, r0 + ns, c0, c0 + ns), self.scene, self.events, rng, map_names=self.map_names,
+        trial = virtual_trial(tp, (r0, r0 + ns, c0, c0 + ns), self.scene, self.events, rng, map_names=self._trial_names,
                               frame_varfac=c.frame_varfac)
         self._last = (group, (tp, trial))
         return self._last[1]
@@ -641,7 +655,7 @@ class VirtualWindowDataset(Dataset):
                   "support": trial["support"], "labeled": trial["labeled"] & trial["valid"]}
         if not c.frame_varfac:
             planes["varfac"] = trial["varfac"]
-        planes.update({k: maps[k] for k in self.map_names})
+        planes.update({k: session_plane(maps, k) for k in self.map_names})
         if self.flip != "none":
             axes = [ax for ax in ((1, 2) if self.flip == "both" else (1,)) if rng.random() < 0.5]
             if axes:

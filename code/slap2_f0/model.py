@@ -253,13 +253,21 @@ class ModelConfig:
     frame_varfac: bool = False
     # pass 2 frame-level subpixel bilinear blur channels [4*fr*(1-fr), 4*fc*(1-fc)] into fusion
     subpixel_features: bool = False
+    # session-level statistics maps (S9 plan 3a; ``sessionmaps``): the statistics encoder also reads the same
+    # features made from the session's maps (``sess_<map>``: frame-weighted means over the session's trials of the
+    # path, counts summed); a part of its input of its own, whose weights start at 0 when a checkpoint without it
+    # is loaded, so the warm start is exact
+    session_maps: bool = False
 
     def stats_input_parts(self) -> list[tuple[str, int]]:
-        """Input parts of ``StatsEncoder.inp`` in channel order: ``(name, count)``."""
-        return [("base", self.n_stats),
-                ("campbell", 2 if self.campbell_features else 0),
-                ("counts", 4 if self.count_features else 0),
-                ("svd", 5 if self.svd_features else 0)]
+        """Input parts of ``StatsEncoder.inp`` in channel order: ``(name, count)``; the session parts
+        (``session_<group>``) are the trial groups' channels made from the session maps."""
+        trial = [("base", self.n_stats),
+                 ("campbell", 2 if self.campbell_features else 0),
+                 ("counts", 4 if self.count_features else 0),
+                 ("svd", 5 if self.svd_features else 0)]
+        # the session's features in the same groups, each a part of its own (a group added later warm-starts too)
+        return trial + [(f"session_{name}", n if self.session_maps else 0) for name, n in trial]
 
     @property
     def stats_inputs(self) -> int:
@@ -267,8 +275,12 @@ class ModelConfig:
         return sum(n for _, n in self.stats_input_parts())
 
     def needed_maps(self) -> tuple[str, ...]:
-        """Trial map names required from ``regstats`` / ``trialmaps`` when ``stats_width > 0``."""
-        return MAPS + (COUNT_MAPS if self.count_features else ()) + (SVD_MAPS if self.svd_features else ())
+        """Trial map names required from ``regstats`` / ``trialmaps`` when ``stats_width > 0``; with
+        ``session_maps`` also the session's (``sess_<map>`` and ``sess_mean``)."""
+        trial = MAPS + (COUNT_MAPS if self.count_features else ()) + (SVD_MAPS if self.svd_features else ())
+        if not self.session_maps:
+            return trial
+        return trial + tuple(f"sess_{k}" for k in trial) + ("sess_mean",)
 
     @property
     def n_pool_weighted(self) -> int:
@@ -1242,12 +1254,22 @@ def make_stats(mean_image: torch.Tensor, scale: torch.Tensor, gain: torch.Tensor
 
 def make_stats_from_maps(mean_image: torch.Tensor, scale: torch.Tensor, gain: torch.Tensor, maps: dict,
                          cfg: ModelConfig | None = None) -> torch.Tensor:
-    """``make_stats`` reading the maps requested by ``cfg`` from a ``dict``."""
-    extra = {}
-    if cfg is not None:
-        if cfg.count_features:
-            extra.update(n_fast=maps["n_fast"], n_blocks=maps["n_blocks"])
-        if cfg.svd_features:
-            extra.update(svd_var_share=maps["svd_var_share"], svd_w1=maps["svd_w1"],
-                         svd_w2=maps["svd_w2"], svd_w3=maps["svd_w3"])
-    return make_stats(mean_image, scale, gain, *(maps[k] for k in MAPS), cfg=cfg, **extra)
+    """``make_stats`` reading the maps requested by ``cfg`` from a ``dict``; with ``cfg.session_maps`` the same
+    features of the session maps (``sess_<map>``, with ``sess_mean`` as their mean image) follow."""
+
+    def part(prefix: str, mean: torch.Tensor) -> torch.Tensor:
+        extra = {}
+        if cfg is not None:
+            if cfg.count_features:
+                extra.update(n_fast=maps[prefix + "n_fast"], n_blocks=maps[prefix + "n_blocks"])
+            if cfg.svd_features:
+                extra.update(svd_var_share=maps[prefix + "svd_var_share"], svd_w1=maps[prefix + "svd_w1"],
+                             svd_w2=maps[prefix + "svd_w2"], svd_w3=maps[prefix + "svd_w3"])
+        return make_stats(mean, scale, gain, *(maps[prefix + k] for k in MAPS), cfg=cfg, **extra)
+
+    out = part("", mean_image)
+    if cfg is not None and cfg.session_maps:  # the session part where the trial has data: the same pixels at
+        # training (the loader masks the trial's mean image) and inference (every map masked by the valid pixels)
+        sess_mean = torch.where(torch.isfinite(mean_image), maps["sess_mean"], torch.full_like(mean_image, float("nan")))
+        out = torch.cat([out, part("sess_", sess_mean)], 1)
+    return out

@@ -54,6 +54,22 @@ regression above), at a fraction of the cost.
 
 The original window's maps are the statistics file's, as the network reads them at inference.
 
+**Session maps** (``sess_<map>``, ``sessionmaps``; models with ``session_maps``) depend on every trial's events.
+``session``:
+
+* ``fixed`` (default): a session's sources are fixed (``placements`` placements per session and design, one drawn
+  per rendered trial, placed on the session's reference grid and moved onto each trial's) and every trial has its
+  own events, as synapses are fixed and active through a session; every trial's maps then change alike in
+  expectation, so the session maps take the rendered trial's whole change (the original's session maps plus the
+  change of the trial's maps);
+* ``cumulant``: only the rendered trial has events, so the session maps take its share of the change (its valid
+  frames over the frames pooled into each map at each pixel: a trial whose map has no value there is not pooled).
+
+Without session maps the sources are the rendered trial's own, whatever ``session`` says.
+
+Counts do not change; the shared-mode weights' session sizes (a root of a mean of squares) take the change of the
+squares.
+
 **Items** (``GFPInjectDataset``) have the fields of ``data.WindowDataset``'s gfp_injected items: ``movie`` the
 injected window, ``target`` and ``noisy`` the original (the recording without events, the exact target, noise
 included), ``weight`` 1 at every valid sample (the trial's ends included, ``edge_frac``), ``mean_image``,
@@ -76,6 +92,7 @@ import math
 import os
 import re
 import uuid
+import zlib
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Iterable, Optional, Sequence
@@ -139,6 +156,8 @@ class InjectConfig:
     label_factor: float = 3.0
     photons: str = "tool"  # tool | model
     maps: str = "recompute"  # recompute | cumulant
+    session: str = "fixed"  # how the session maps take the events (module docstring): fixed | cumulant
+    placements: int = 4  # with session fixed: the source placements a session has per design
     svd: str = "full"  # the shared-mode maps: modes estimated again on the whole injected field (full) | kept (fixed)
 
     def __post_init__(self):
@@ -146,6 +165,8 @@ class InjectConfig:
             raise ValueError(f"photons must be tool or model, not {self.photons!r}")
         if self.maps not in ("recompute", "cumulant"):
             raise ValueError(f"maps must be recompute or cumulant, not {self.maps!r}")
+        if self.session not in ("fixed", "cumulant"):
+            raise ValueError(f"session must be fixed or cumulant, not {self.session!r}")
         if self.svd not in ("full", "fixed"):
             raise ValueError(f"svd must be full or fixed, not {self.svd!r}")
         if not self.designs:
@@ -971,6 +992,9 @@ class GFPInjectDataset(Dataset):
             self._shares = SessionShares({g: [int(i) for i in m] for g, m in groups.items()}, group_weights)
         self._open: dict = {}
         self._last: tuple = (None, None)
+        self._ref_cands: dict = {}
+        # sources fixed per session only where the session maps take them (module docstring)
+        self._fixed = self.inject.session == "fixed" and any(k.startswith("sess_") for k in self.map_names)
 
     def __len__(self) -> int:
         return self.length
@@ -994,13 +1018,23 @@ class GFPInjectDataset(Dataset):
         return self._open[i]
 
     def draw_injection(self, summ: dict, layout: dict, rng: np.random.Generator, box: Sequence[int],
-                       keep_all: bool = False) -> Injection:
+                       field_: Optional[Field] = None, keep_all: bool = False) -> Injection:
         """A design's sources over the whole field and their events in the trial, kept where they reach the
-        box (``keep_all``: every source, for maps of the whole field)."""
-        name = self._designs[int(rng.choice(len(self._designs), p=self._design_p))]
+        box (``keep_all``: every source, for maps of the whole field). With session maps and ``session`` fixed the
+        sources are one of the session's ``placements`` for the design, placed on the session's reference grid
+        (its first trial's) and moved onto the trial's (the same tissue in every trial of the session); else the
+        trial's own."""
+        k = int(rng.choice(len(self._designs), p=self._design_p))
+        name = self._designs[k]
         d = self.inject.designs[name]
-        pos = place(np.asarray(summ["candidates"]), int(d.get("n_sources", 60)), float(d.get("min_separation_px", 6.0)),
-                    rng)
+        n_src, sep = int(d.get("n_sources", 60)), float(d.get("min_separation_px", 6.0))
+        if self._fixed and field_ is not None:
+            variant = int(rng.integers(max(self.inject.placements, 1)))
+            cands, shift = self._session_candidates(field_)
+            place_rng = np.random.default_rng((self.seed, zlib.crc32(field_.session.encode()), field_.path, k, variant))
+            pos = place(cands, n_src, sep, place_rng) + shift  # on the reference grid, then on the trial's
+        else:
+            pos = place(np.asarray(summ["candidates"]), n_src, sep, rng)
         at = layout["attrs"]
         first = float(at.get("first_line", at["cycle0"] * at["lines_per_cycle"] + 1))
         last = float(at.get("last_line", at["total_lines"]))  # total_lines: the recording's last line
@@ -1016,13 +1050,19 @@ class GFPInjectDataset(Dataset):
         reach = self.inject.radius + m + 2
         return inj.select(near_box(inj, box, reach))
 
+    def _full_svd(self) -> bool:
+        """Whether the shared modes are estimated again on the whole injected field: ``svd`` full and a shared-mode
+        map asked for, the trial's or the session's (``sess_svd_w1`` pools the trials' ``svd_w1``)."""
+        return self.inject.svd == "full" and any((k[5:] if k.startswith("sess_") else k) in SVD_MAPS
+                                                 for k in self.map_names)
+
     def render_trial(self, i: int, box: Sequence[int], inj: Injection, rng: np.random.Generator) -> dict:
         """The original and the injected trial of field ``i`` at ``box`` (whole trial): prepared movies, maps,
         means and variances."""
         fl, summ, layout, model, curves = self._field(i)
         R, C = (int(v) for v in summ["shape"])
         names = tuple(self.map_names)
-        full = self.inject.svd == "full" and any(k in SVD_MAPS for k in names)
+        full = self._full_svd()
         if full:  # the whole field's events and movie: the shared modes are estimated again on them
             ev_full = render_events(fl, layout, (0, R, 0, C), inj, self.inject, rng, model)
             raw_full = _read_box(Path(fl.movie), int(summ["n_ch"]), fl.channel, (0, R, 0, C), (R, C))
@@ -1044,11 +1084,16 @@ class GFPInjectDataset(Dataset):
             pad = np.zeros((n - events.shape[0],) + events.shape[1:], np.float32)
             events, expected = np.concatenate([events, pad]), np.concatenate([expected, pad])
         events = np.where(np.isfinite(raw), np.nan_to_num(events), np.nan).astype(np.float32)
-        maps_inj = injected_maps(fl.stats, fl.channel, box, names, curves,
+        sess = [k for k in names if k.startswith("sess_")]
+        trial_names = tuple(dict.fromkeys([k for k in names if not k.startswith("sess_")]
+                                          + [k[5:] for k in sess if k != "sess_mean"]))
+        maps_inj = injected_maps(fl.stats, fl.channel, box, trial_names, curves,
                                  raw if self.inject.maps == "recompute" else None, events, self.inject.maps)
         if full:
             maps_inj.update({k: _crop_frames(svd_full[k][None], box)[0] for k in SVD_MAPS})
         maps_orig = read_maps(fl.stats, names, fl.channel, box) if names else {}
+        if sess:
+            maps_inj.update(self.session_change(fl, box, sess, maps_inj, maps_orig))
 
         def crop(a, fill=np.nan):
             out = np.full((box[1] - box[0], box[3] - box[2]), fill, dtype=a.dtype if fill is not np.nan else np.float32)
@@ -1075,6 +1120,56 @@ class GFPInjectDataset(Dataset):
                 .astype(bool) & valid, "varfac": crop(np.asarray(summ["varfac"]), 0.0) / np.float32(summ["varfac_ref"]),
                 "subpixel": np.asarray(summ["subpixel"], np.float32)[:n], "scale": float(summ["scale"]),
                 "gain": float(summ["gain"]), "n": n, "injection": inj}
+
+    def _session_candidates(self, fl: Field) -> tuple:
+        """Where a session's fixed sources may go, on its reference grid (the first trial's statistics file:
+        labeled pixels with data in most frames), and the shift that moves a reference-grid position onto this
+        trial's grid (``sessionmaps.pooled``'s)."""
+        from .sessionmaps import pooled, siblings
+
+        files = siblings(fl.stats)
+        key = (str(files[0]), int(fl.channel))  # the reference's tissue in this field's channel
+        if key not in self._ref_cands:
+            ref = read_maps(files[0], ("mean", "n_valid"), fl.channel)
+            nv = np.nan_to_num(ref["n_valid"])
+            valid = np.isfinite(ref["mean"]) & (nv >= (1 - self.nan_thresh) * max(float(nv.max()), 1.0))
+            self._ref_cands[key] = candidates(ref["mean"], valid, self.inject)
+        shifts = pooled(files, ("mean",), fl.channel)["shifts"]
+        s = next((v for k, v in shifts.items() if Path(k).resolve() == Path(fl.stats).resolve()), np.zeros(2))
+        return self._ref_cands[key], np.asarray(s, np.float64)
+
+    def session_change(self, fl: Field, box: Sequence[int], sess: Sequence[str], maps_inj: dict,
+                       maps_orig: dict) -> dict:
+        """The injected session maps ``sess``: the original's plus the change of the rendered trial's maps (all of
+        it with ``session`` fixed; with cumulant this trial's share of the session's pooled frames at each pixel,
+        its valid frames over those pooled into that map, which leave out the trials where the map has no value;
+        module docstring)."""
+        from .sessionmaps import SQUARED, SUMMED, session_maps
+        from .trialmaps import _crop_box
+
+        share = {k: 1.0 for k in sess}
+        if self.inject.session == "cumulant":
+            nv = np.nan_to_num(read_maps(fl.stats, ("n_valid",), fl.channel, box)["n_valid"])
+            pooled_frames = session_maps(fl.stats, [k for k in sess if k[5:] not in SUMMED], fl.channel, weights=True)
+            for k, den in pooled_frames.items():
+                den = np.nan_to_num(_crop_box(den, box))
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    share[k] = np.clip(np.where(den > 0, nv / den, 0.0), 0.0, 1.0)
+        own = read_maps(fl.stats, tuple(dict.fromkeys(["mean"] + [k[5:] for k in sess if k != "sess_mean"])),
+                        fl.channel, box)
+        out = {}
+        for k in sess:
+            base = k[5:]
+            if base in SUMMED:
+                out[k] = maps_orig[k]
+                continue
+            d = np.nan_to_num(np.asarray(maps_inj[base], np.float64) - own[base])
+            if base in SQUARED:
+                d = np.nan_to_num(np.asarray(maps_inj[base], np.float64) ** 2 - own[base] ** 2)
+                out[k] = np.sqrt(np.maximum(maps_orig[k] ** 2 + share[k] * d, 0.0))
+            else:
+                out[k] = maps_orig[k] + share[k] * d
+        return out
 
     @staticmethod
     def _frame_varfac(fl: Field, summ: dict, box: Sequence[int], valid: np.ndarray, discard: np.ndarray,
@@ -1116,8 +1211,7 @@ class GFPInjectDataset(Dataset):
         k = int(rng.integers(rows.size))
         r0, c0 = int(rows[k]) - ns // 2, int(cols[k]) - ns // 2
         box = (r0, r0 + ns, c0, c0 + ns)
-        full = self.inject.svd == "full" and any(k in SVD_MAPS for k in self.map_names)
-        inj = self.draw_injection(summ, layout, rng, box, keep_all=full)
+        inj = self.draw_injection(summ, layout, rng, box, self.fields[i], keep_all=self._full_svd())
         trial = self.render_trial(i, box, inj, rng)
         self._last = (group, trial)
         return trial

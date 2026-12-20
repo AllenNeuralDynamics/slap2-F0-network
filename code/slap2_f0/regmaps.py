@@ -232,6 +232,9 @@ def export_maps(record: dict, names: Sequence[str] = MAPS) -> dict:
     squared."""
     maps = read_maps(record["file"], names, record["channel"], record["box"])
     out = {k: v.astype(np.float32) for k, v in maps.items()}
-    if "var_ph" in out:
-        out["var_ph"] *= np.float32(record["scale"] ** 2)
+    for k in ("var_ph", "sess_var_ph"):  # photon variances in the export's units squared, means in its units
+        if k in out:
+            out[k] *= np.float32(record["scale"] ** 2)
+    if "sess_mean" in out:
+        out["sess_mean"] *= np.float32(record["scale"])
     return out

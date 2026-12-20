@@ -61,12 +61,13 @@ def _model(kind: str) -> tuple[SlabBlindSpotNet, WindowConfig]:
         cfg = ModelConfig(**{**asdict(cfg), "hp_shared": True})
     if kind == "edge_motion":
         cfg = ModelConfig(**{**asdict(cfg), "edge_features": True, "motion_features": True})
-    if kind == "stats_all":
+    if kind in ("stats_all", "stats_session"):
         cfg = ModelConfig(**{
             **asdict(cfg), "edge_features": True, "motion_features": True,
             "stats_width": 6, "campbell_features": True, "count_features": True, "svd_features": True,
             "mask_branch_inputs": True, "hp_mod_in": True, "norm_channels": True,
             "pool_weights": 2, "quiet_pool_weight": True, "pool_to_arms": True, "arm_scales": [2],
+            "session_maps": kind == "stats_session",
         })
     model = SlabBlindSpotNet(cfg).eval()
     _activate_box(model)
@@ -79,19 +80,20 @@ def _model(kind: str) -> tuple[SlabBlindSpotNet, WindowConfig]:
                 torch.nn.init.normal_(layer.bias, std=0.1)
     for head in [model.head_mu, model.head_var, model.head_mix] + ([model.head_edge] if model.head_edge else []):
         torch.nn.init.normal_(head.weight, std=0.3)
-    s_reach = max(cfg.spatial_reach, 14) if kind == "stats_all" else cfg.spatial_reach
+    s_reach = max(cfg.spatial_reach, 14) if kind in ("stats_all", "stats_session") else cfg.spatial_reach
     wcfg = WindowConfig(out_frames=16, out_px=8, t_reach=cfg.gap + 1 + cfg.temporal_reach, s_reach=s_reach)
     return model, wcfg
 
 
 def _synth_maps(R: int, C: int, seed: int = 9) -> dict[str, np.ndarray]:
-    """Synthetic trial maps covering ALL_MAPS for StatsEncoder parity tests."""
+    """Synthetic trial maps covering ALL_MAPS (and the session's, ``sess_<map>`` and ``sess_mean``) for
+    StatsEncoder parity tests."""
     from slap2_f0.trialmaps import ALL_MAPS
     g = np.random.default_rng(seed)
     out = {}
-    for k in ALL_MAPS:
+    for k in ALL_MAPS + tuple(f"sess_{k}" for k in ALL_MAPS) + ("sess_mean",):
         a = g.standard_normal((R, C)).astype(np.float32)
-        if k in ("var_ph", "n_fast", "n_blocks"):
+        if k in ("var_ph", "n_fast", "n_blocks", "sess_var_ph", "sess_n_fast", "sess_n_blocks", "sess_mean"):
             a = np.abs(a) * 20.0 + 2.0
         elif k in ("excess_var_ratio", "fast_skew", "svd_var_share"):
             a = np.abs(a) * 0.5
@@ -120,7 +122,7 @@ def test_rectangles_hold_every_tile_window():
     assert len(plan_rects(want, op, sR, 900)) > len(plan_rects(want, op, sR, 0))
 
 
-@pytest.mark.parametrize("kind", ["slab", "box", "shared", "edge_motion", "stats_all"])
+@pytest.mark.parametrize("kind", ["slab", "box", "shared", "edge_motion", "stats_all", "stats_session"])
 @pytest.mark.parametrize("chunk,max_px,layout", [(7, 0, "ncdhw"), (5, 0, "cl"), (40, 600, "cl"), (400, 0, "cl")])
 def test_stream_matches_predict_trial(tmp_path, kind, chunk, max_px, layout):
     """Same baselines and variances as the reference tiling (float32, CPU), for
