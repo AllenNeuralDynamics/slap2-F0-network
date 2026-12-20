@@ -587,3 +587,16 @@ def test_shared_modes_of_the_whole_injected_field(tmp_path):
     assert np.abs(d).max() > 0
     with pytest.raises(ValueError, match="svd must be"):
         gi.InjectConfig(svd="other")
+
+
+def test_motion_reach_bounds_every_sample():
+    """Sources are kept for a window by the largest displacement of any sample (the engine's line motion): with
+    online compensation the lines' own offsets move samples further than the frames' motion says."""
+    from test_rawsim import compensate
+
+    plain = make_layout(seed=4)
+    assert gi.motion_reach(plain) == pytest.approx(np.nanmax(np.abs(plain["frames/motion"])))
+    comp = compensate(make_layout(seed=4))
+    want = np.abs(FrameEngine(comp, (0, 1, 0, 1)).line_motion()).max()
+    assert gi.motion_reach(comp) == pytest.approx(want)
+    assert gi.motion_reach(comp) > np.nanmax(np.abs(comp["frames/motion"]))  # the frames' motion alone falls short
