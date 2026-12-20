@@ -112,6 +112,8 @@ def _fit(a: np.ndarray, shape: tuple) -> np.ndarray:
     return out
 
 
+SUPPORT = 1e-6
+"""Least bilinear support (sum of the weights of pixels with data) at which a moved map has a value: any."""
 PAD = int(np.ceil(MAX_SHIFT)) + 1
 """Margin (px) of the canvas the session maps are pooled on, around the first trial's grid: a trial's pixels that
 its shift moves off that grid are kept, and come back onto the trial's own grid."""
@@ -229,8 +231,11 @@ def pooled(files: Sequence, names: Sequence[str], channel: int = 0) -> dict:
         wv = np.nan_to_num(_on_canvas(maps["n_valid"], ref.shape))
         for k in names:
             m = _on_canvas(maps[k], ref.shape)
-            if k in SUMMED:
+            if k in SUMMED:  # the trial's count where it has any support (interpolated, not cut by the support)
                 a, b = moved(m, s)
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    a = np.where(b > SUPPORT, a / np.maximum(b, SUPPORT), 0.0)
+                b = (b > SUPPORT).astype(np.float64)
             elif k in SQUARED:
                 a, b = moved(m * m, s, wv)
             else:
@@ -241,11 +246,11 @@ def pooled(files: Sequence, names: Sequence[str], channel: int = 0) -> dict:
     with np.errstate(invalid="ignore", divide="ignore"):
         for k in names:
             if k in SUMMED:  # the sum over the trials of their moved counts, where any trial has some
-                out[k] = np.where(den[k] > 0.5, num[k], np.nan)
+                out[k] = np.where(den[k] > 0, num[k], np.nan)
             elif k in SQUARED:
-                out[k] = np.where(den[k] > 0, np.sqrt(np.maximum(num[k] / den[k], 0.0)), np.nan)
+                out[k] = np.where(den[k] > SUPPORT, np.sqrt(np.maximum(num[k] / den[k], 0.0)), np.nan)
             else:
-                out[k] = np.where(den[k] > 0, num[k] / den[k], np.nan)
+                out[k] = np.where(den[k] > SUPPORT, num[k] / den[k], np.nan)
     res = {"maps": out, "shifts": shifts, "shape": ref.shape, "pad": PAD, "trials": len(files)}
     _CACHE[key] = res
     while len(_CACHE) > CACHE_SIZE:
@@ -275,5 +280,5 @@ def session_maps(stats_file, names: Sequence[str], channel: int = 0, files: Opti
         a, b = moved(m, -s)  # onto the trial's grid: out(q) = pooled(q - s), on the canvas
         P = pool["pad"]
         with np.errstate(invalid="ignore", divide="ignore"):
-            out[n] = _fit(np.where(b > 0.5, a / b, np.nan)[P:, P:], own_shape)
+            out[n] = _fit(np.where(b > SUPPORT, a / b, np.nan)[P:, P:], own_shape)
     return out
