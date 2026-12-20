@@ -616,7 +616,7 @@ def _key(paths: Sequence, extra: str) -> str:
     h = hashlib.sha1(extra.encode())
     for p in paths:
         st = Path(p).stat()
-        h.update(f"{Path(p).resolve()}|{st.st_size}|{int(st.st_mtime)}".encode())
+        h.update(f"{Path(p).resolve()}|{st.st_size}|{st.st_mtime_ns}".encode())  # a rewrite within a second too
     return h.hexdigest()[:16]
 
 

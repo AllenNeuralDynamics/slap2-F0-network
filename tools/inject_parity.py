@@ -138,6 +138,7 @@ def make_copy(root: Path, copy: str, stem: str, suffix: str, cfg: gi.InjectConfi
     shutil.copy2(fl.stats, part(st_out))
     with h5py.File(st_out.with_suffix(".part"), "r+") as f:
         have = set(f["maps"])
+        wrote, maps_done = set(), set()  # the shared-mode datasets written on the original's modes; the maps
         for r0 in range(0, R, STRIP):
             r1 = min(R, r0 + STRIP)
             mp = gi.injected_maps(fl.stats, ch, (r0, r1, 0, C), ALL_MAPS, curves, raw[:, r0:r1], events[:, r0:r1],
@@ -145,23 +146,33 @@ def make_copy(root: Path, copy: str, stem: str, suffix: str, cfg: gi.InjectConfi
             for k in WRITTEN:
                 if k in have and k in mp:
                     f["maps"][k][ch, :, r0:r1] = np.asarray(mp[k], np.float32).T  # (cols, rows)
+                    maps_done.add(k)
             for key, ds in (("svd_weight", "weight"), ("svd_weight_ph", "weight_ph")):
                 if key in mp and ds in f["svd"]:
                     k = f["svd"][ds].shape[1]
                     f["svd"][ds][ch, :, :, r0:r1] = np.swapaxes(np.asarray(mp[key][:k], np.float32), -1, -2)
+                    wrote.add(f"svd/{ds}")
         if svd == "full":  # the shared modes estimated again on the whole injected movie, as registration does
             full = gi.full_svd_maps(fl.stats, ch, raw + np.nan_to_num(events), curves)
             k = f["svd"]["weight_ph"].shape[1]
             f["svd"]["weight_ph"][ch] = np.swapaxes(np.asarray(full["svd_weight_ph"][:k], np.float32), -1, -2)
         f.attrs["source"] = (f"loader copy of {copy} (tools/inject_parity.py; photons {cfg.photons}, maps {cfg.maps}, "
                              f"shared modes {svd})")
+        # the movie these statistics describe: the loader copy's (GIAnT-Python's reg-stats takes a file whose
+        # movie_size is not its movie's as stale); the alignment is the original's, copied, so its digest holds
+        f.attrs["movie"] = out_movie.name
+        f.attrs["movie_size"] = np.int64(out_movie.stat().st_size)
         # what describes the injected movie, and what is still the original's (the network reads only the first)
-        done = sorted(set(k for k in WRITTEN if k in have) | {"svd/weight_ph"} | ({"svd/weight"} if svd == "fixed"
-                                                                                  else set()))
-        kept = sorted(f"maps/{k}" for k in have if k not in WRITTEN) + sorted(
+        full_ph = {"svd/weight_ph"} if svd == "full" else set()
+        done = sorted(maps_done | wrote | full_ph)
+        kept = sorted(f"maps/{k}" for k in have if k not in maps_done) + sorted(
             f"svd/{k}" for k in f["svd"] if f"svd/{k}" not in done) + sorted(f"gain/{k}" for k in f.get("gain", {}))
         f.attrs["recomputed"] = json.dumps(done)
         f.attrs["original"] = json.dumps(kept)
+        f.attrs["shared_modes"] = "; ".join(
+            [f"{k}: the injected movie on the original's modes (svd/time_courses)" for k in sorted(wrote - full_ph)]
+            + [f"{k}: modes estimated again on the whole injected movie (their time courses are not stored)"
+               for k in sorted(full_ph)])
     st_out.with_suffix(".part").replace(st_out)
     return {"render_s": t1 - t0, "write_s": t2 - t1, "maps_s": time.time() - t2, "events": int(inj.source.size),
             "sources": len(inj)}
