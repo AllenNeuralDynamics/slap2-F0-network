@@ -77,6 +77,31 @@ def test_failed_registrations_left_out(tmp_path):
         "motion_correction": {"registration_failed": np.array([[1.0, 0.0, 0.0]])}})
     assert sm.siblings(files[2]) == files[1:]
     assert sm.siblings(files[0]) == files[1:]  # a failed trial's session maps come from the others
+    # every trial failed (a one-trial session, say): an error, not the failed registration's maps
+    one = tmp_path / "one" / "motion_correction" / "E1T1DMD1_REGSTATS-80Hz.h5"
+    write_stats(one, {"mean": texture(0)[:R, :C], "n_valid": np.ones((R, C))})
+    giant.save_struct_h5(tmp_path / "one" / "trial_table.h5", {
+        "filename": np.array([["a.dat"]], dtype=object),
+        "motion_correction": {"registration_failed": np.array([[1.0]])}})
+    with pytest.raises(ValueError, match="no trial of this session and path registered"):
+        sm.siblings(one)
+
+
+def test_shifted_trials_keep_their_edges(tmp_path):
+    """The session maps are pooled on a canvas around the first trial's grid: a trial shifted by a row keeps its
+    first row's data in its own session maps (on the first trial's grid alone that row falls off)."""
+    base = texture(0)
+    folder = tmp_path / "motion_correction"
+    files = []
+    for k, s in enumerate(((0.0, 0.0), (1.0, 0.0))):
+        files.append(folder / f"E1T{k + 1}DMD1_REGSTATS-80Hz.h5")
+        write_stats(files[-1], {"mean": shifted(base, s), "n_valid": np.full((R, C), 100.0)})
+    got = sm.session_maps(files[1], ("sess_mean", "sess_n_valid"))
+    inner = slice(6, C - 6)
+    assert np.isfinite(got["sess_mean"][0, inner]).all()
+    assert np.abs(got["sess_mean"][0, inner] - shifted(base, (1.0, 0.0))[0, inner]).max() < 0.05 * np.ptp(base)
+    np.testing.assert_allclose(got["sess_n_valid"][0, inner], 100.0, rtol=0.05)  # this trial's frames alone
+    np.testing.assert_allclose(got["sess_n_valid"][R // 2, inner], 200.0, rtol=0.05)  # both trials'
 
 
 def test_pooled_maps(tmp_path):
