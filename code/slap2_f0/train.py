@@ -576,7 +576,7 @@ def _pair_losses(net, b, mu, var, device, amp_dtype, region) -> tuple:
     with torch.no_grad():
         ob, mu_o, var_o = _forward(net, ob, device, amp_dtype, region)
     w = b["weight"][(sel,) + region]
-    d_mu = (mu[sel] - mu_o) ** 2 / _ref_var(ob, region)
+    d_mu = (mu[sel] - mu_o) ** 2 / _ref_var(b, region)[sel]  # the item's own baseline-loss weight
     d_lv = (torch.log(var[sel].clamp_min(1e-8)) - torch.log(var_o.clamp_min(1e-8))) ** 2
     n = w.sum().clamp_min(1.0)
     return (w * d_mu).sum() / n, (w * d_lv).sum() / n, int(sel.sum())
@@ -781,7 +781,7 @@ def evaluate(model, loader, region, device, amp_dtype, args, per_window: list | 
             pw, ps = w[psel], sup[psel].float()
             dm = m[psel] - mu_o
             tot["pair_n"] += pw.sum().item()
-            tot["pair_mu"] += (pw * dm ** 2 / _ref_var(ob, region)).sum().item()
+            tot["pair_mu"] += (pw * dm ** 2 / _ref_var(b, region)[psel]).sum().item()
             tot["pair_var"] += (pw * (torch.log(v[psel].clamp_min(1e-8)) - torch.log(var_o.clamp_min(1e-8))) ** 2
                                 ).sum().item()
             tot["pair_leak_db"] += (pw * ps * dm).sum().item()  # the baseline's change at the sources

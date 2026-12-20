@@ -100,7 +100,7 @@ def test_pair_loss_definition_and_gradients():
     with torch.no_grad():
         ob, mu_o, var_o = _forward(net, ob, dev, None, region)
     w = b["weight"][(sel,) + region]
-    want_mu = (w * (mu[sel] - mu_o) ** 2 / _ref_var(ob, region)).sum() / w.sum()
+    want_mu = (w * (mu[sel] - mu_o) ** 2 / _ref_var(b, region)[sel]).sum() / w.sum()  # the baseline loss's weight
     want_var = (w * (var[sel].log() - var_o.log()) ** 2).sum() / w.sum()
     torch.testing.assert_close(p_mu, want_mu)
     torch.testing.assert_close(p_var, want_var)
