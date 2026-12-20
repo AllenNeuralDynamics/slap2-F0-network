@@ -41,18 +41,30 @@ Alignment files without the motion leave only the file's positions. Windows plac
 registration they do not belong to sit a fraction of a pixel off the sources, which on a recording with fine
 structure moves a window's mean by several per cent: more than the injected activity.
 
+Sets of GIAnT source-extraction QC (`code/run --mode qc_inject`) are read as they are: DIR is the asset's folder
+(OUT), COPY a set and ORIG its original, which the set's recipe.json names when --orig is not given. The original
+there is the registration the injection was planned on, so the truth file's positions are its own. The movie is
+read in the channel the events were injected into (the truth file's settings; WISC_TEST_REC's set is injected
+into channel 2), which must be the channel the baselines were predicted in. The stems of a trial's two
+registrations are those the truth file records for it (``alignment``, ``copy_alignment``), so a copy whose trials
+are numbered otherwise than the original's is read right; --epoch is used only for files without them. Frames
+are discarded by the rule the baseline files record (--motion_discards auto): baselines predicted before the
+focal-shift rule (17 December 2026) were predicted with recNegErr's. Baseline files that record different rules
+or thresholds are refused: give the rule.
+
 Intervals are 95% bootstrap intervals over sources (a source in a trial is one unit). The first and last 2 s of
 a trial and frames discarded for motion in either registration are left out; a frame counts for a window only
 where every pixel of the window is observed in both movies and both baselines, and a window only if that holds
 in most kept frames.
 
-usage: python tools/injection_invariance.py NAME=BASELINE_ROOT [...] --inj DIR --copy COPY --orig ORIG
-           [--trials 4,5] [--epoch E1] [--sigma PX] [--truth] [--cache DIR] [--out FILE.json]
+usage: python tools/injection_invariance.py NAME=BASELINE_ROOT [...] --inj DIR --copy COPY [--orig ORIG]
+           [--trials 4,5] [--epoch E1] [--channel C] [--sigma PX] [--truth] [--cache DIR] [--out FILE.json]
 
 DIR holds the folders COPY and ORIG, each with motion_correction/<stem>_ALIGNMENTDATA.h5 and
 <stem>_REGISTERED_DOWNSAMPLED-80Hz.h5 (stem = <epoch>T<trial>DMD<path>); COPY also holds injection_truth.h5.
 Each BASELINE_ROOT holds `slap2-f0 predict-registered` outputs for both: BASELINE_ROOT/COPY/<stem>_BASELINE-80Hz.h5
-and the same under ORIG. --cache keeps the movies at the windows' pixels (reading them takes a minute a trial).
+and the same under ORIG (a `predict_registered` run on a qc_inject asset writes them so: OUT/<set>, OUT/<original>).
+--cache keeps the movies at the windows' pixels (reading them takes a minute a trial).
 """
 import argparse
 import hashlib
@@ -82,39 +94,80 @@ MOTION_FRAMES = 20
 """Frames with motion in both registrations that the measured shift needs."""
 
 
-def read_truth(copy_dir: Path, dmd: int) -> dict:
+def stem_of(alignment_file) -> str | None:
+    """The stem of a registration's alignment file as the truth file records it (a path from the machine that
+    made it, Windows or POSIX): ``<stem>_ALIGNMENTDATA.h5`` -> ``<stem>``; None where there is none."""
+    name = str(alignment_file or "").replace("\\", "/").rsplit("/", 1)[-1]
+    return name[: -len("_ALIGNMENTDATA.h5")] if name.endswith("_ALIGNMENTDATA.h5") else None
+
+
+def read_truth(copy_dir: Path, dmd: int, epoch: str = "E1") -> dict:
     """The injected sources of one path: its trials, each trial's source positions on the original's and on
-    the copy's registered grid (zero-based row, col), the injected footprint's width and the radius at which
-    it ends (px)."""
+    the copy's registered grid (zero-based row, col), the stems of the trial's two registrations (those the
+    file records, else <epoch>T<trial>DMD<path> for both), the injected footprint's width and the radius at
+    which it ends (px), and the channel the events were injected into (zero-based)."""
     with h5py.File(Path(copy_dir) / "injection_truth.h5", "r") as f:
         g = f[f"path{dmd}"]
         trials = [int(t) for t in g["trials"][:]]
         settings = json.loads(f.attrs["settings"]) if "settings" in f.attrs else {}
         sigma = float(settings.get("sigma_px", 1.33))
         radius = float(settings.get("radius_sigmas", 4.0)) * sigma
-        pos = {}
+        pos, stems = {}, {}
         for n in trials:
             d = g[f"trials_detail/T{n}"]
             pos[n] = (np.asarray(d["positions_rc"][:], float), np.asarray(d["positions_copy_rc"][:], float),
                       np.asarray(d["copy_shift_rc"][:], float))
-    return {"trials": trials, "positions": pos, "sigma": sigma, "radius": radius}
+            fallback = f"{epoch}T{n}DMD{dmd}"
+            stems[n] = (stem_of(d.attrs.get("alignment")) or fallback,
+                        stem_of(d.attrs.get("copy_alignment")) or fallback)
+    return {"trials": trials, "positions": pos, "stems": stems, "sigma": sigma, "radius": radius,
+            "channel": int(settings.get("channel", 0) or 0)}
 
 
-def measured_shift(orig_dir: Path, copy_dir: Path, stem: str):
+def original_of(copy_dir: Path) -> str | None:
+    """The original a qc_inject set was injected into (its recipe.json), or None."""
+    f = Path(copy_dir) / "recipe.json"
+    if not f.is_file():
+        return None
+    return json.loads(f.read_text()).get("original") or None
+
+
+def baseline_rule(files: list) -> tuple:
+    """The discard rule the baseline files record, if they all record the same: (rule, keyword arguments of
+    registered.motion_discards). A file without a rule was predicted before the focal-shift rule, with
+    recNegErr's (threshold 2). (None, {}) where the files disagree (``run`` then refuses)."""
+    rules = set()
+    for fn in files:
+        with h5py.File(fn, "r") as f:
+            a = f.attrs
+            rule = str(a.get("motion_discards", "recnegerr"))
+            if rule == "recnegerr":
+                rules.add((rule, (("motion_thresh", float(a.get("motion_thresh", 2.0))),)))
+            else:
+                rules.add((rule, (("focus_loss_thresh", float(a.get("focus_loss_thresh", 0.1))),
+                                  ("focus_z_thresh", float(a.get("focus_z_thresh", 4.0))))))
+    if len(rules) != 1:
+        return None, {}
+    rule, kw = rules.pop()
+    return rule, dict(kw)
+
+
+def measured_shift(orig_dir: Path, copy_dir: Path, stem: str, copy_stem: str | None = None):
     """The copy's registered grid against the original's, from the two registrations' motion: (row, col) px,
     the median over the frames that both found motion for, of the original's shift less the copy's. Both
     register the same raster, so a frame's content lies on the copy's grid where it lies on the original's plus
     this. None where it cannot be told: an alignment file without the motion (older files), registered pages of
-    different shapes, or too few frames with motion in both."""
+    different shapes, or too few frames with motion in both. ``copy_stem``: the copy's stem, where it is not
+    ``stem``."""
     mot, shapes = [], []
-    for folder in (orig_dir, copy_dir):
+    for folder, s in ((orig_dir, stem), (copy_dir, copy_stem or stem)):
         moco = Path(folder) / "motion_correction"
-        with h5py.File(moco / f"{stem}_ALIGNMENTDATA.h5", "r") as f:
+        with h5py.File(moco / f"{s}_ALIGNMENTDATA.h5", "r") as f:
             if "motionDSr" not in f or "motionDSc" not in f:
                 return None
             mot.append(np.stack([np.asarray(f["motionDSr"], float).ravel(),
                                  np.asarray(f["motionDSc"], float).ravel()], 1))
-        with h5py.File(moco / f"{stem}_REGISTERED_DOWNSAMPLED-80Hz.h5", "r") as f:
+        with h5py.File(moco / f"{s}_REGISTERED_DOWNSAMPLED-80Hz.h5", "r") as f:
             shapes.append(tuple(f["data"].shape[1:]))
     if shapes[0] != shapes[1]:
         return None
@@ -162,37 +215,41 @@ def controls(pos_rc: np.ndarray, clear: float) -> np.ndarray:
     return np.array(out).reshape(-1, 2), np.array(of, int)
 
 
-def pages_at(path: Path, name: str, idx: np.ndarray, n_ch: int = 1, chunk: int = 128) -> np.ndarray:
-    """A dataset of pages (frames x channels interleaved, cols, rows) at flat page indices, first channel:
-    (frames, len(idx)) float32."""
+def pages_at(path: Path, name: str, idx: np.ndarray, n_ch: int = 1, chunk: int = 128, channel: int = 0) -> np.ndarray:
+    """A dataset of pages (frames x channels interleaved, cols, rows) at flat page indices, in one channel
+    (zero-based): (frames, len(idx)) float32."""
+    if not 0 <= channel < n_ch:
+        raise ValueError(f"{path} has {n_ch} channel(s), not a channel {channel + 1}")
     with h5py.File(path, "r") as f:
         d = f[name]
         n = d.shape[0] // n_ch
         out = np.empty((n, len(idx)), np.float32)
         for i0 in range(0, n, chunk):
             i1 = min(n, i0 + chunk)
-            out[i0:i1] = d[i0 * n_ch:i1 * n_ch][::n_ch].reshape(i1 - i0, -1)[:, idx]
+            out[i0:i1] = d[i0 * n_ch:i1 * n_ch][channel::n_ch].reshape(i1 - i0, -1)[:, idx]
     return out
 
 
-def movie_at(folder: Path, stem: str, idx: np.ndarray, cache: Path | None = None, rule: str = "focus"):
-    """The registered movie's first channel at flat page indices, the frames discarded for motion (SILo's, by
-    ``rule``: registered.motion_discards), and the frame rate; the movie cached by movie and pixel set."""
+def movie_at(folder: Path, stem: str, idx: np.ndarray, cache: Path | None = None, rule: str = "focus",
+             channel: int = 0, **thresholds):
+    """The registered movie in one channel (zero-based) at flat page indices, the frames discarded for motion
+    (SILo's, by ``rule`` and its ``thresholds``: registered.motion_discards), and the frame rate; the movie
+    cached by movie, channel and pixel set."""
     moco = Path(folder) / "motion_correction"
     with h5py.File(moco / f"{stem}_ALIGNMENTDATA.h5", "r") as f:
         n_ch = int(np.asarray(f["numChannels"]).ravel()[0])
         hz = float(np.asarray(f["alignHz"]).ravel()[0])
         rne = np.asarray(f["recNegErr"]).ravel()
-    disc, _ = motion_discards(moco, stem, rne.size, hz, rne, rule=rule)
+    disc, _ = motion_discards(moco, stem, rne.size, hz, rne, rule=rule, **thresholds)
     movie = moco / f"{stem}_REGISTERED_DOWNSAMPLED-80Hz.h5"
     cf = None
     if cache is not None:
-        tag = hashlib.sha1((str(movie.resolve()) + str(movie.stat().st_size) + str(movie.stat().st_mtime_ns)).encode()
-                           + idx.tobytes()).hexdigest()[:12]
+        tag = hashlib.sha1((str(movie.resolve()) + str(movie.stat().st_size) + str(movie.stat().st_mtime_ns)
+                            + (f"/ch{channel}" if channel else "")).encode() + idx.tobytes()).hexdigest()[:12]
         cf = Path(cache) / f"{stem}_{len(idx)}_{tag}.npy"
         if cf.exists():
             return np.load(cf), disc, hz
-    out = pages_at(movie, "data", idx, n_ch)
+    out = pages_at(movie, "data", idx, n_ch, channel=channel)
     if cf is not None:
         cf.parent.mkdir(parents=True, exist_ok=True)
         np.save(cf, out)
@@ -337,8 +394,9 @@ def bootstrap(src: dict, n: int = 1000, seed: int = 0) -> dict:
         return {}
     rng = np.random.default_rng(seed)
     draws = ok[rng.integers(len(ok), size=(n, len(ok)))]
-    leak = src["db"][draws].sum(1) / src["inj"][draws].sum(1)
-    foll = src["sxy"][draws].sum(1) / src["sxx"][draws].sum(1)
+    with np.errstate(invalid="ignore", divide="ignore"):  # nothing injected: NaN, not a warning
+        leak = src["db"][draws].sum(1) / src["inj"][draws].sum(1)
+        foll = src["sxy"][draws].sum(1) / src["sxx"][draws].sum(1)
     return {"leak": [float(v) for v in np.quantile(leak, (0.025, 0.975))],
             "following": [float(v) for v in np.quantile(foll, (0.025, 0.975))]}
 
@@ -350,24 +408,41 @@ def pool(parts: list) -> dict:
     return {k: np.concatenate([p[k] for p in parts]) for k in keys}
 
 
-def run(models: list, inj: Path, copy: str, orig: str, trials=None, epoch: str = "E1", sigma: float | None = None,
-        truth: bool = False, cache: Path | None = None, dmds=(1, 2), log=print, rule: str = "focus") -> dict:
-    """The scores of every model (name, baseline root): pooled, and per path and trial."""
+def run(models: list, inj: Path, copy: str, orig: str | None = None, trials=None, epoch: str = "E1",
+        sigma: float | None = None, truth: bool = False, cache: Path | None = None, dmds=(1, 2), log=print,
+        rule: str = "auto", channel: int | None = None) -> dict:
+    """The scores of every model (name, baseline root): pooled, and per path and trial. ``orig``: the folder
+    of the original (default: the one the copy's recipe.json names, as a qc_inject set's does). ``rule``: the
+    frames' discard rule, 'focus', 'recnegerr' or 'auto' (the rule the baseline files record). ``channel``:
+    the movie's channel (one-based; default: the one the events were injected into)."""
+    if orig is None:
+        orig = original_of(inj / copy)
+        if orig is None:
+            raise ValueError(f"no original given, and {inj / copy} has no recipe.json that names one")
     res = {name: {"parts": {}, "src": [], "ctl": []} for name, _ in models}
-    shifts, placed = {}, {}
+    shifts, placed, rules, chans = {}, {}, {}, {}
     for dmd in dmds:
-        tr = read_truth(inj / copy, dmd)
+        tr = read_truth(inj / copy, dmd, epoch)
         s = sigma or tr["sigma"]
+        ch = tr["channel"] if channel is None else int(channel) - 1
         for n in (tr["trials"] if trials is None else [t for t in trials if t in tr["trials"]]):
-            stem = f"{epoch}T{n}DMD{dmd}"
+            stem, cstem = tr["stems"][n]
             pos_o, pos_c, cs = tr["positions"][n]
-            files = {(name, ds): Path(root) / ds / f"{stem}_BASELINE-80Hz.h5" for name, root in models
-                     for ds in (copy, orig)}
+            files = {(name, ds): Path(root) / ds / f"{stem if ds == orig else cstem}_BASELINE-80Hz.h5"
+                     for name, root in models for ds in (copy, orig)}
             missing = [str(f) for f in files.values() if not f.exists()]
             if missing:
                 log(f"{stem}: left out, no baseline file {missing[0]}")
                 continue
-            seen = measured_shift(inj / orig, inj / copy, stem)
+            if rule == "auto":
+                use, kw = baseline_rule(list(files.values()))
+                if use is None:  # no rule is right for every model: the scores would count frames otherwise
+                    raise ValueError(f"{stem}: the baseline files record different discard rules or thresholds; "
+                                     "give the rule (--motion_discards focus or recnegerr)")
+            else:
+                use, kw = rule, {}
+            rules[stem], chans[stem] = {"rule": use, **kw}, ch + 1
+            seen = measured_shift(inj / orig, inj / copy, stem, cstem)
             placed[stem], note = "file", ""
             if seen is not None:  # the two registrations' own motion places the original's windows
                 if np.abs(seen - cs).max() > GRID_TOL:
@@ -377,8 +452,8 @@ def run(models: list, inj: Path, copy: str, orig: str, trials=None, epoch: str =
             shifts[stem] = [float(v) for v in cs]
             so, sc = grid_shape(files[models[0][0], orig]), grid_shape(files[models[0][0], copy])
             ws = window_sets(pos_o, pos_c, s, so[1:], sc[1:], clearance(tr["radius"], s))
-            mo, do, hz = movie_at(inj / orig, stem, ws["orig"]["idx"], cache, rule)
-            mc, dc, _ = movie_at(inj / copy, stem, ws["copy"]["idx"], cache, rule)
+            mo, do, hz = movie_at(inj / orig, stem, ws["orig"]["idx"], cache, use, ch, **kw)
+            mc, dc, _ = movie_at(inj / copy, cstem, ws["copy"]["idx"], cache, use, ch, **kw)
             T = min(len(mo), len(mc), so[0], sc[0])
             keep = ~(do[:T] | dc[:T])
             e = int(round(EDGE_S * hz))
@@ -402,10 +477,12 @@ def run(models: list, inj: Path, copy: str, orig: str, trials=None, epoch: str =
                         None if vc is None else series(vc, *ws["copy"][kind]))
                     res[name][kind].append(part[kind])
                 res[name]["parts"][stem] = scores(part["src"], part["ctl"], truth)
-            log(f"{stem}: {len(ws['source']['src'])} of {len(pos_o)} sources and {len(ws['source']['ctl'])} controls "
-                f"on both grids, {int(keep.sum())} of {T} frames kept, the copy's grid shifted by "
-                f"({cs[0]:+.2f}, {cs[1]:+.2f}) px{note}")
-    out = {"copy": copy, "orig": orig, "copy_shift_rc": shifts, "positions": placed, "models": {}}
+            log(f"{stem}" + (f" (copy {cstem})" if cstem != stem else "")
+                + f": {len(ws['source']['src'])} of {len(pos_o)} sources and {len(ws['source']['ctl'])} controls "
+                f"on both grids, {int(keep.sum())} of {T} frames kept ({use} discards, channel {ch + 1}), the "
+                f"copy's grid shifted by ({cs[0]:+.2f}, {cs[1]:+.2f}) px{note}")
+    out = {"copy": copy, "orig": orig, "copy_shift_rc": shifts, "positions": placed, "discards": rules,
+           "channel": chans, "models": {}}
     for name, _ in models:
         if not res[name]["src"]:
             continue
@@ -441,21 +518,31 @@ def main():
     p.add_argument("models", nargs="+", metavar="NAME=BASELINE_ROOT")
     p.add_argument("--inj", type=Path, required=True, help="folder holding the copy and the original")
     p.add_argument("--copy", required=True, help="folder of the copy with injected events")
-    p.add_argument("--orig", required=True, help="folder of the original")
+    p.add_argument("--orig", default=None,
+                   help="folder of the original (default: the one the copy's recipe.json names, as in a qc_inject "
+                        "asset)")
     p.add_argument("--trials", default="", help="comma-separated trials (default: every injected trial)")
-    p.add_argument("--epoch", default="E1", help="prefix of the files' stems before T<trial> (default E1)")
+    p.add_argument("--epoch", default="E1",
+                   help="prefix of the files' stems before T<trial>, for truth files that do not record the "
+                        "registrations' files (default E1)")
+    p.add_argument("--channel", type=int, default=0,
+                   help="the movie's channel, one-based (default: the channel the events were injected into)")
     p.add_argument("--sigma", type=float, default=0.0, help="window width in px (default: the injected footprint's)")
     p.add_argument("--truth", action="store_true",
                    help="the original has no activity: also score both baselines against the original movie")
     p.add_argument("--cache", type=Path, default=None, help="folder for the movies at the windows' pixels")
     p.add_argument("--out", type=Path, default=None, help="write the scores to this JSON file")
-    p.add_argument("--motion_discards", default="focus", choices=["focus", "recnegerr"],
-                   help="frames left out as SILo discards them: focus (the loss of in-focus structure, SILo's "
-                        "default since December 2026) or recnegerr (recNegErr's rule)")
+    p.add_argument("--motion_discards", default="auto", choices=["auto", "focus", "recnegerr"],
+                   help="frames left out as SILo discards them: auto (the rule the baseline files record, with "
+                        "its thresholds; recnegerr for files made before the focal-shift rule; files that disagree "
+                        "are refused), focus (the loss "
+                        "of in-focus structure, SILo's default since December 2026) or recnegerr (recNegErr's "
+                        "rule)")
     a = p.parse_args()
     models = [tuple(m.split("=", 1)) for m in a.models]
     trials = [int(t) for t in a.trials.split(",") if t] or None
-    out = run(models, a.inj, a.copy, a.orig, trials, a.epoch, a.sigma or None, a.truth, a.cache, rule=a.motion_discards)
+    out = run(models, a.inj, a.copy, a.orig, trials, a.epoch, a.sigma or None, a.truth, a.cache,
+              rule=a.motion_discards, channel=a.channel or None)
     report(out)
     if a.out is not None:
         a.out.parent.mkdir(parents=True, exist_ok=True)
