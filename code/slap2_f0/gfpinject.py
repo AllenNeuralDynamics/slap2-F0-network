@@ -110,6 +110,8 @@ STEM = re.compile(r"^(?P<epoch>.+?)T(?P<trial>\d+)DMD(?P<path>\d+)$")
 MOVIE_SUFFIX = "_REGISTERED_DOWNSAMPLED-80Hz.h5"
 SUMMARY_VERSION = 1
 """Bump when a field's cached summary changes."""
+MAX_FIELD_TRIES = 50
+"""Fields drawn for a rendered trial before giving up when none has valid pixels."""
 
 
 @dataclass
@@ -1042,10 +1044,15 @@ class GFPInjectDataset(Dataset):
             return self._last[1]
         rng = np.random.default_rng((self.seed, group, 0))
         c = self.cfg
-        i = int(rng.integers(len(self.fields))) if self._shares is None else int(self._shares.draw(rng))
-        _, summ, layout, _, _ = self._field(i)
+        for _ in range(MAX_FIELD_TRIES):  # a field without valid pixels (all discarded, say) gives no window
+            i = int(rng.integers(len(self.fields))) if self._shares is None else int(self._shares.draw(rng))
+            _, summ, layout, _, _ = self._field(i)
+            rows, cols = np.nonzero(np.asarray(summ["valid"]))
+            if rows.size:
+                break
+        else:
+            raise ValueError(f"no GFP field with valid pixels in {MAX_FIELD_TRIES} draws (e.g. {self.fields[i].movie})")
         ns = c.out_px + 2 * c.s_reach
-        rows, cols = np.nonzero(np.asarray(summ["valid"]))
         k = int(rng.integers(rows.size))
         r0, c0 = int(rows[k]) - ns // 2, int(cols[k]) - ns // 2
         box = (r0, r0 + ns, c0, c0 + ns)

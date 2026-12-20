@@ -146,6 +146,13 @@ def make_copy(root: Path, copy: str, stem: str, suffix: str, cfg: gi.InjectConfi
             f["svd"]["weight_ph"][ch] = np.swapaxes(np.asarray(full["svd_weight_ph"][:k], np.float32), -1, -2)
         f.attrs["source"] = (f"loader copy of {copy} (tools/inject_parity.py; photons {cfg.photons}, maps {cfg.maps}, "
                              f"shared modes {svd})")
+        # what describes the injected movie, and what is still the original's (the network reads only the first)
+        done = sorted(set(k for k in WRITTEN if k in have) | {"svd/weight_ph"} | ({"svd/weight"} if svd == "fixed"
+                                                                                  else set()))
+        kept = sorted(f"maps/{k}" for k in have if k not in WRITTEN) + sorted(
+            f"svd/{k}" for k in f["svd"] if f"svd/{k}" not in done) + sorted(f"gain/{k}" for k in f.get("gain", {}))
+        f.attrs["recomputed"] = json.dumps(done)
+        f.attrs["original"] = json.dumps(kept)
     st_out.with_suffix(".part").replace(st_out)
     return {"render_s": t1 - t0, "write_s": t2 - t1, "maps_s": time.time() - t2, "events": int(inj.source.size),
             "sources": len(inj)}

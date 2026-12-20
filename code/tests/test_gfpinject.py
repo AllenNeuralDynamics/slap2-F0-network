@@ -543,3 +543,15 @@ def test_full_shared_modes(tmp_path):
     ok = np.isfinite(got["svd_w1"])
     assert ok.mean() > 0.3  # the small field's pixels with enough bins
     np.testing.assert_allclose(got["svd_weight_ph"][0][ok], got["svd_w1"][ok] * np.sqrt(N_FRAMES // 8), rtol=1e-6)
+
+
+def test_fields_without_valid_pixels(tmp_path):
+    """A field whose pixels are all invalid gives no window: another field is drawn, and with none usable the
+    error names the problem instead of a worker crashing on an empty draw."""
+    fl, _ = write_field(tmp_path / SESSION / "orig")
+    cfg = WindowConfig(out_frames=32, out_px=8, t_reach=20, s_reach=4)
+    ds = gi.GFPInjectDataset([fl], cfg, gi.InjectConfig(), length=2, rule="recnegerr", map_names=())
+    fl_, summ, layout, model, curves = ds._field(0)
+    ds._open[0] = (fl_, dict(summ, valid=np.zeros_like(summ["valid"])), layout, model, curves)
+    with pytest.raises(ValueError, match="no GFP field with valid pixels"):
+        ds[0]
