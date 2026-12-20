@@ -160,8 +160,20 @@ def write_truth(root: Path, copy: str, suffix: str, done: list) -> None:
             d.attrs["alignment"] = str(root / "orig" / "motion_correction" / f"{stem}_ALIGNMENTDATA.h5")
 
 
+def check_suffix(root: Path, copies, suffix: str) -> None:
+    """A loader copy's folder must be its own: an empty suffix (or one naming a stored copy) would write over the
+    stored copy that the parity is measured against."""
+    if not suffix:
+        raise SystemExit("--suffix must not be empty: the loader copies would overwrite the stored copies")
+    for c in copies:
+        dest = root / f"{c}{suffix}"
+        if (dest / "copy.json").exists() or dest.name in copies:
+            raise SystemExit(f"{dest} is a stored copy: give another --suffix")
+
+
 def cmd_make(a) -> None:
     root = Path(a.root)
+    check_suffix(root, a.copies, a.suffix)
     cfg = gi.InjectConfig(photons=a.photons, maps=a.maps)
     rep = {}
     for copy in a.copies:
@@ -175,10 +187,12 @@ def cmd_make(a) -> None:
             rep[f"{copy}/{stem}"] = t
             print(f"{copy}{a.suffix} {stem}: {t['sources']} sources, {t['events']} events; render "
                   f"{t['render_s']:.0f} s, movie {t['write_s']:.0f} s, maps {t['maps_s']:.0f} s", flush=True)
-        if done:
-            write_truth(root, copy, a.suffix, done)
+        if done:  # every trial-path made so far (an earlier run's too): the truth file is written anew
+            moco = root / f"{copy}{a.suffix}" / "motion_correction"
+            made = sorted(f.name[: -len(gi.MOVIE_SUFFIX)] for f in moco.glob("*" + gi.MOVIE_SUFFIX))
+            write_truth(root, copy, a.suffix, made)
             (root / f"{copy}{a.suffix}" / "loader.json").write_text(json.dumps(
-                {"copy": copy, "seed": a.seed, "inject": gi.config_record(cfg), "stems": done}, indent=1, default=str))
+                {"copy": copy, "seed": a.seed, "inject": gi.config_record(cfg), "stems": made}, indent=1, default=str))
     print(json.dumps(rep, indent=1))
 
 
