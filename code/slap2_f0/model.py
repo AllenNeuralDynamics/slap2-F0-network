@@ -1268,6 +1268,8 @@ def make_stats_from_maps(mean_image: torch.Tensor, scale: torch.Tensor, gain: to
         return make_stats(mean, scale, gain, *(maps[prefix + k] for k in MAPS), cfg=cfg, **extra)
 
     out = part("", mean_image)
-    if cfg is not None and cfg.session_maps:
-        out = torch.cat([out, part("sess_", maps["sess_mean"])], 1)
+    if cfg is not None and cfg.session_maps:  # the session part where the trial has data: the same pixels at
+        # training (the loader masks the trial's mean image) and inference (every map masked by the valid pixels)
+        sess_mean = torch.where(torch.isfinite(mean_image), maps["sess_mean"], torch.full_like(mean_image, float("nan")))
+        out = torch.cat([out, part("sess_", sess_mean)], 1)
     return out

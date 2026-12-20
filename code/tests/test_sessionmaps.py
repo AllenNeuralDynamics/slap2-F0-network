@@ -335,3 +335,37 @@ def test_predict_registered_reads_the_session(tmp_path):
     assert ok.mean() > 0.8
     assert np.abs(got["a"] - got["b"])[ok].max() > 1e-2  # the other trial's maps are read
     np.testing.assert_allclose(got["fast"][ok], got["a"][ok], rtol=2 ** -10, atol=1e-6)
+
+
+def test_fractional_shifts_keep_the_corners(tmp_path):
+    """Two fully valid trials a fraction of a pixel apart along both axes: every pixel of each trial, its corners
+    included, has session maps and a session count (no support cut-off at the canvas's partial pixels)."""
+    base = texture(0)
+    folder = tmp_path / "motion_correction"
+    files = []
+    for k, s in enumerate(((0.0, 0.0), (0.4, 0.4))):
+        files.append(folder / f"E1T{k + 1}DMD1_REGSTATS-80Hz.h5")
+        write_stats(files[-1], {"mean": shifted(base, s), "n_valid": np.full((R, C), 100.0)})
+    for f in files:
+        got = sm.session_maps(f, ("sess_mean", "sess_n_valid"))
+        assert np.isfinite(got["sess_mean"]).all() and np.isfinite(got["sess_n_valid"]).all()
+        assert got["sess_n_valid"].min() >= 100.0 - 1e-6  # at least the trial's own frames
+        np.testing.assert_allclose(got["sess_n_valid"][R // 2, C // 2], 200.0)
+
+
+def test_session_part_masked_like_the_trial():
+    """The session part has no data where the trial's mean image has none (the loader's rejected pixels), as at
+    inference, where every map is masked by the valid pixels: finite session maps there change nothing."""
+    cfg = ModelConfig(**model_kw(), session_maps=True)
+    g = torch.Generator().manual_seed(2)
+    H = W = 8
+    mean = 20 + torch.rand(1, H, W, generator=g, dtype=torch.float64)
+    mean[0, 2, 3] = float("nan")
+    scale, gain = torch.tensor([20.0], dtype=torch.float64), torch.tensor([1.0], dtype=torch.float64)
+    maps = {k: torch.rand(1, H, W, generator=g, dtype=torch.float64) * 3 + 0.5 for k in cfg.needed_maps()}
+    maps["sess_mean"] = mean.nan_to_num(21.0) * 1.1  # finite where the trial has no data
+    masked = {k: (torch.where(torch.isfinite(mean), v, torch.full_like(v, float("nan"))) if k.startswith("sess_")
+                  else v) for k, v in maps.items()}
+    a = make_stats_from_maps(mean, scale, gain, maps, cfg)
+    b = make_stats_from_maps(mean, scale, gain, masked, cfg)
+    torch.testing.assert_close(a, b, equal_nan=True)
