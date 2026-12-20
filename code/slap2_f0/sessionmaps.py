@@ -1,0 +1,234 @@
+"""Session-level registration-statistics maps (S9 plan, 3a).
+
+A trial's maps (``trialmaps``) tell dim active pixels from quiet ones with one trial's photons. A 20-minute session
+has tens of times as many, which is the information S6 found missing for the leak. The session maps of a trial are
+the frame-weighted means, over the trials of its session and path, of the trials' maps (``<stem>_REGSTATS-80Hz.h5``
+beside each other), on the trial's own registered grid. They are named ``sess_<map>`` and served by
+``trialmaps.read_maps`` like the trial's own, so exports, stored copies, the loader's fields and
+``predict-registered`` read them the same way. Like the trial maps they contain the output frame with weight 1 /
+(the session's frames): a negligible temporal leak.
+
+**Grids.** A path's trials are registered one by one, and their registered frames lie up to about 1.7 px apart
+(847983: 0-1.7 px; 780125: 0-1 px). Each trial's maps are moved onto the first trial's grid by the shift that aligns
+the two mean images (the normalised cross-correlation of the high-passed images, refined to a fraction of a
+pixel, ``shift_of``;
+bilinear interpolation of the maps and of their weights), pooled there, and moved onto the trial's grid by its own
+shift. Grids of other shapes are cropped or padded at the far edges.
+
+**How each map pools** (``POOL``):
+
+* the normalised maps, ``var_ph``, ``svd_var_share`` and ``mean``: weighted by each pixel's valid frames
+  (``n_valid``), the frame-weighted mean;
+* the counts (``n_fast``, ``n_blocks``, ``n_valid``): summed, the session's count (what the session maps rest on);
+* the shared-mode weights ``svd_w1..3``: each trial's modes are its own (their sign and order), so a mean of the
+  weights has no meaning; the root of the frame-weighted mean of their squares (a sign-free size).
+"""
+
+from __future__ import annotations
+
+import re
+from collections import OrderedDict
+from pathlib import Path
+from typing import Optional, Sequence
+
+import numpy as np
+
+PREFIX = "sess_"
+STATS = re.compile(r"^(?P<epoch>.+?)T(?P<trial>\d+)DMD(?P<path>\d+)_REGSTATS-(?P<hz>\d+)Hz\.h5$")
+SUMMED = ("n_fast", "n_blocks", "n_valid")
+SQUARED = ("svd_w1", "svd_w2", "svd_w3")
+MAX_SHIFT = 4.0
+"""Largest shift between two trials' grids that ``shift_of`` looks for (px)."""
+HIGHPASS = 4.0
+"""Sigma (px) of the blur taken off the mean images before they are aligned."""
+_CACHE: "OrderedDict[tuple, dict]" = OrderedDict()
+CACHE_SIZE = 16
+"""Sessions and paths whose pooled maps a process keeps."""
+
+
+def is_session(name: str) -> bool:
+    return name.startswith(PREFIX)
+
+
+def base_name(name: str) -> str:
+    return name[len(PREFIX):] if is_session(name) else name
+
+
+def siblings(stats_file) -> list:
+    """The statistics files of the trials of ``stats_file``'s session and path: the files beside it with the same
+    epoch, path and rate, in trial order."""
+    p = Path(stats_file)
+    m = STATS.match(p.name)
+    if m is None:
+        return [p]
+    out = []
+    for q in p.parent.glob(f"{m['epoch']}T*DMD{m['path']}_REGSTATS-{m['hz']}Hz.h5"):
+        n = STATS.match(q.name)
+        if n and n["epoch"] == m["epoch"] and n["path"] == m["path"]:
+            out.append((int(n["trial"]), q))
+    return [q for _, q in sorted(out)] or [p]
+
+
+def _highpass(img: np.ndarray) -> np.ndarray:
+    from scipy import ndimage
+
+    ok = np.isfinite(img)
+    x = np.where(ok, img, 0.0)
+    w = ndimage.gaussian_filter(ok.astype(np.float64), HIGHPASS)
+    blur = ndimage.gaussian_filter(x, HIGHPASS) / np.maximum(w, 1e-6)
+    return np.where(ok, x - blur, 0.0)
+
+
+def _fit(a: np.ndarray, shape: tuple) -> np.ndarray:
+    """``a`` cropped or NaN-padded at the far edges to ``shape``."""
+    out = np.full(shape, np.nan)
+    r, c = min(shape[0], a.shape[0]), min(shape[1], a.shape[1])
+    out[:r, :c] = a[:r, :c]
+    return out
+
+
+def _ncc(a: np.ndarray, b: np.ndarray, ok_a: np.ndarray, ok_b: np.ndarray, dr: int, dc: int) -> float:
+    """Normalised cross-correlation of a(p) and b(p + d) over the pixels where both have data."""
+    H, W = a.shape
+    ra, rb = slice(max(0, -dr), min(H, H - dr)), slice(max(0, dr), min(H, H + dr))
+    ca, cb = slice(max(0, -dc), min(W, W - dc)), slice(max(0, dc), min(W, W + dc))
+    x, y = a[ra, ca], b[rb, cb]
+    m = ok_a[ra, ca] & ok_b[rb, cb]
+    if m.sum() < 16:
+        return -np.inf
+    x, y = x[m] - x[m].mean(), y[m] - y[m].mean()
+    den = np.sqrt((x * x).sum() * (y * y).sum())
+    return float((x * y).sum() / den) if den > 0 else -np.inf
+
+
+def shift_of(ref: np.ndarray, img: np.ndarray, max_shift: float = MAX_SHIFT) -> np.ndarray:
+    """The shift ``s`` (row, col) with ``img(p + s) = ref(p)``: the integer shift within ``max_shift`` that
+    maximises the normalised cross-correlation of the high-passed images (NaN as no data), refined by a parabola
+    per axis and then by Gauss-Newton steps on the bilinearly interpolated image."""
+    from scipy import ndimage
+
+    img = _fit(img, ref.shape)
+    ok_a, ok_b = np.isfinite(ref), np.isfinite(img)
+    a, b = _highpass(ref), _highpass(img)
+    lim = int(np.ceil(max_shift))
+    score = np.full((2 * lim + 1, 2 * lim + 1), -np.inf)
+    for i, dr in enumerate(range(-lim, lim + 1)):
+        for j, dc in enumerate(range(-lim, lim + 1)):
+            score[i, j] = _ncc(a, b, ok_a, ok_b, dr, dc)
+    i, j = np.unravel_index(int(np.argmax(score)), score.shape)
+    out = np.array([i - lim, j - lim], np.float64)
+    for ax, (k, line) in enumerate(((i, score[:, j]), (j, score[i, :]))):
+        if 0 < k < line.size - 1 and np.isfinite(line[k - 1:k + 2]).all():
+            den = line[k - 1] - 2 * line[k] + line[k + 1]
+            if den < 0:
+                out[ax] += float(np.clip(0.5 * (line[k - 1] - line[k + 1]) / den, -0.5, 0.5))
+    # Gauss-Newton on sum (b(p + s) - a(p))^2 over the pixels with data, b and its gradient interpolated
+    rr, cc = np.mgrid[0:a.shape[0], 0:a.shape[1]].astype(np.float64)
+    gr, gc = np.gradient(b)
+    for _ in range(5):
+        coords = [rr + out[0], cc + out[1]]
+        bs = ndimage.map_coordinates(b, coords, order=1, mode="constant", cval=np.nan)
+        ok = ok_a & np.isfinite(bs) & (ndimage.map_coordinates(ok_b.astype(np.float64), coords, order=1,
+                                                                 mode="constant", cval=0.0) > 0.999)
+        if ok.sum() < 16:
+            break
+        jr = ndimage.map_coordinates(gr, coords, order=1)[ok]
+        jc = ndimage.map_coordinates(gc, coords, order=1)[ok]
+        res = (bs - a)[ok]
+        jtj = np.array([[jr @ jr, jr @ jc], [jr @ jc, jc @ jc]])
+        if np.linalg.cond(jtj) > 1e8:
+            break
+        step = -np.linalg.solve(jtj, np.array([jr @ res, jc @ res]))
+        out += np.clip(step, -0.5, 0.5)
+        if np.abs(step).max() < 1e-3:
+            break
+    return out
+
+
+def moved(img: np.ndarray, s: np.ndarray, weight: Optional[np.ndarray] = None) -> tuple:
+    """``img`` and its weight moved by ``s``: ``out(p) = img(p + s)`` (bilinear; NaN as no data): (values x
+    weights, weights)."""
+    from scipy import ndimage
+
+    w = np.isfinite(img).astype(np.float64) if weight is None else np.where(np.isfinite(img), weight, 0.0)
+    x = np.where(np.isfinite(img), img, 0.0) * w
+    return (ndimage.shift(x, -np.asarray(s), order=1, mode="constant", cval=0.0),
+            ndimage.shift(w, -np.asarray(s), order=1, mode="constant", cval=0.0))
+
+
+def _read(path, names: Sequence[str], channel: int) -> dict:
+    from .trialmaps import read_maps
+
+    return read_maps(path, tuple(names), channel)
+
+
+def pooled(files: Sequence, names: Sequence[str], channel: int = 0) -> dict:
+    """The session maps of ``names`` (base names) on the first file's grid (``POOL`` in the module docstring),
+    and each file's shift from that grid (``shifts``: file -> (row, col))."""
+    key = (tuple(str(Path(f).resolve()) for f in files), tuple(sorted(names)), int(channel),
+           tuple(Path(f).stat().st_mtime_ns for f in files))
+    if key in _CACHE:
+        _CACHE.move_to_end(key)
+        return _CACHE[key]
+    want = tuple(dict.fromkeys(tuple(names) + ("mean", "n_valid")))
+    ref = None
+    num = {k: None for k in names}
+    den = {k: None for k in names}
+    shifts = {}
+    for f in files:
+        maps = _read(f, want, channel)
+        if ref is None:
+            ref = maps["mean"]
+            s = np.zeros(2)
+        else:
+            s = shift_of(ref, maps["mean"])
+        shifts[str(f)] = s
+        wv = np.nan_to_num(_fit(maps["n_valid"], ref.shape))
+        for k in names:
+            m = _fit(maps[k], ref.shape)
+            if k in SUMMED:
+                a, b = moved(m, s)
+            elif k in SQUARED:
+                a, b = moved(m * m, s, wv)
+            else:
+                a, b = moved(m, s, wv)
+            num[k] = a if num[k] is None else num[k] + a
+            den[k] = b if den[k] is None else den[k] + b
+    out = {}
+    with np.errstate(invalid="ignore", divide="ignore"):
+        for k in names:
+            if k in SUMMED:  # the sum over the trials: their mean where present times the trials present
+                out[k] = np.where(den[k] > 0.5, num[k] / den[k] * len(files), np.nan)
+            elif k in SQUARED:
+                out[k] = np.where(den[k] > 0, np.sqrt(np.maximum(num[k] / den[k], 0.0)), np.nan)
+            else:
+                out[k] = np.where(den[k] > 0, num[k] / den[k], np.nan)
+    res = {"maps": out, "shifts": shifts, "shape": ref.shape, "trials": len(files)}
+    _CACHE[key] = res
+    while len(_CACHE) > CACHE_SIZE:
+        _CACHE.popitem(last=False)
+    return res
+
+
+def session_maps(stats_file, names: Sequence[str], channel: int = 0, files: Optional[Sequence] = None) -> dict:
+    """The session maps ``names`` (``sess_<map>`` or base names) of the trial of ``stats_file``, on its own grid,
+    ``(rows, cols)`` float64, NaN where no trial has data (``files``: the session's statistics files; default
+    ``siblings``)."""
+    files = list(files) if files is not None else siblings(stats_file)
+    bases = tuple(dict.fromkeys(base_name(n) for n in names))
+    pool = pooled(files, bases, channel)
+    target = str(Path(stats_file))
+    key = next((k for k in pool["shifts"] if Path(k).resolve() == Path(target).resolve()), None)
+    if key is not None:
+        s = pool["shifts"][key]
+    else:  # a trial outside the pooled files: aligned by its own mean image
+        s = shift_of(pool["maps"]["mean"] if "mean" in pool["maps"] else _read(files[0], ("mean",), channel)["mean"],
+                     _read(stats_file, ("mean",), channel)["mean"])
+    own_shape = _read(stats_file, ("mean",), channel)["mean"].shape
+    out = {}
+    for n in names:
+        m = pool["maps"][base_name(n)]
+        a, b = moved(m, -s)  # onto the trial's grid: out(q) = pooled(q - s)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            out[n] = _fit(np.where(b > 0.5, a / b, np.nan), own_shape)
+    return out

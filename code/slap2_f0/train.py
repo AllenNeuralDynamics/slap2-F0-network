@@ -897,6 +897,7 @@ def _model_config(args) -> ModelConfig:
     mcfg.campbell_features = getattr(args, "campbell_features", False)
     mcfg.count_features = getattr(args, "count_features", False)
     mcfg.svd_features = getattr(args, "svd_features", False)
+    mcfg.session_maps = getattr(args, "session_maps", False)
     mcfg.norm_channels = getattr(args, "norm_channels", False)
     mcfg.pool_weights = getattr(args, "pool_weights", 0)
     mcfg.pool_to_arms = getattr(args, "pool_to_arms", False)
@@ -1158,7 +1159,8 @@ def gfpinj_fields(args) -> tuple:
                    if k}
     cfg = InjectConfig(designs=read_designs(getattr(args, "gfpinj_designs", "")), design_weights=weights,
                        photons=getattr(args, "gfpinj_photons", "tool"), maps=getattr(args, "gfpinj_maps", "recompute"),
-                       keep=float(getattr(args, "gfpinj_keep", 0.59)))
+                       keep=float(getattr(args, "gfpinj_keep", 0.59)),
+                       session=getattr(args, "gfpinj_session", "fixed"))
     sessions = sorted({f.session for f in fields})
     print(f"gfpinj: {len(train)} training and {len(val)} held-out fields of {len(sessions)} sessions ("
           + ", ".join(sessions) + f"); designs {', '.join(cfg.designs)}; photons {cfg.photons}; maps {cfg.maps}",
@@ -1858,6 +1860,7 @@ def probe(args) -> None:
                            campbell_features=getattr(args, "campbell_features", False),
                            count_features=getattr(args, "count_features", False),
                            svd_features=getattr(args, "svd_features", False),
+                           session_maps=getattr(args, "session_maps", False),
                            norm_channels=args.norm_channels, pool_weights=args.pool_weights,
                            pool_to_arms=args.pool_to_arms,
                            mask_branch_inputs=getattr(args, "mask_branch_inputs", False),
@@ -1931,6 +1934,7 @@ def add_probe_arguments(p) -> None:
     p.add_argument("--campbell_features", action="store_true", help="Campbell cumulant channels in StatsEncoder")
     p.add_argument("--count_features", action="store_true", help="n_fast and n_blocks channels in StatsEncoder")
     p.add_argument("--svd_features", action="store_true", help="shared-mode SVD channels in StatsEncoder")
+    p.add_argument("--session_maps", action="store_true", help="the session's maps in StatsEncoder (sessionmaps)")
     p.add_argument("--norm_channels", action="store_true", help="the normalised movie channels in every branch")
     p.add_argument("--pool_weights", type=int, default=0, help="weightings of the same-frame pooling (0: none)")
     p.add_argument("--pool_to_arms", action="store_true", help="the pooled same-frame estimate in the temporal arms")
@@ -2169,6 +2173,14 @@ def add_arguments(p) -> None:
     p.add_argument("--svd_features", action="store_true",
                    help="statistics encoder: add length-normalised 8-frame shared-mode SVD variance share and "
                         "spatial weights (ModelConfig.svd_features); starts out exactly as --init")
+    p.add_argument("--session_maps", action="store_true",
+                   help="statistics encoder: also the session's maps (S9 plan 3a, ModelConfig.session_maps: "
+                        "frame-weighted means over the session's trials of the path, sessionmaps); starts out "
+                        "exactly as --init")
+    p.add_argument("--gfpinj_session", choices=["fixed", "cumulant"], default="fixed",
+                   help="gfpinj kind with --session_maps: the session's sources fixed and every trial with events "
+                        "(fixed: the session maps take the trial's whole change) or only the rendered trial with "
+                        "events (cumulant: its share)")
     p.add_argument("--pool_to_arms", action="store_true",
                    help="the past and future branches also read the pooled same-frame deviation of every frame "
                         "(ModelConfig.pool_to_arms; box model); starts out exactly as --init")

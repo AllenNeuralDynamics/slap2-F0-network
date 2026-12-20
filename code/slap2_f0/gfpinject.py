@@ -47,6 +47,19 @@ from one of the designs (``DESIGNS``: the nine copies of ``gfp_copies``, alike o
 
 The original window's maps are the statistics file's, as the network reads them at inference.
 
+**Session maps** (``sess_<map>``, ``sessionmaps``; models with ``session_maps``) depend on every trial's events.
+``session``:
+
+* ``fixed`` (default): a session's sources are fixed (``placements`` placements per session and design, one drawn
+  per rendered trial) and every trial has its own events, as synapses are fixed and active through a session; every
+  trial's maps then change alike in expectation, so the session maps take the rendered trial's whole change (the
+  original's session maps plus the change of the trial's maps);
+* ``cumulant``: only the rendered trial has events, so the session maps take its share of the change (one over the
+  session's trials).
+
+Counts do not change; the shared-mode weights' session sizes (a root of a mean of squares) take the change of the
+squares.
+
 **Items** (``GFPInjectDataset``) have the fields of ``data.WindowDataset``'s gfp_injected items: ``movie`` the
 injected window, ``target`` and ``noisy`` the original (the recording without events, the exact target, noise
 included), ``weight`` 1 at every valid sample (the trial's ends included, ``edge_frac``), ``mean_image``,
@@ -69,6 +82,7 @@ import math
 import os
 import re
 import uuid
+import zlib
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Iterable, Optional, Sequence
@@ -130,12 +144,16 @@ class InjectConfig:
     label_factor: float = 3.0
     photons: str = "tool"  # tool | model
     maps: str = "recompute"  # recompute | cumulant
+    session: str = "fixed"  # how the session maps take the events (module docstring): fixed | cumulant
+    placements: int = 4  # with session fixed: the source placements a session has per design
 
     def __post_init__(self):
         if self.photons not in ("tool", "model"):
             raise ValueError(f"photons must be tool or model, not {self.photons!r}")
         if self.maps not in ("recompute", "cumulant"):
             raise ValueError(f"maps must be recompute or cumulant, not {self.maps!r}")
+        if self.session not in ("fixed", "cumulant"):
+            raise ValueError(f"session must be fixed or cumulant, not {self.session!r}")
         if not self.designs:
             raise ValueError("no designs")
         for name, d in self.designs.items():
@@ -857,13 +875,20 @@ class GFPInjectDataset(Dataset):
                 self._open.pop(next(iter(self._open)))
         return self._open[i]
 
-    def draw_injection(self, summ: dict, layout: dict, rng: np.random.Generator, box: Sequence[int]) -> Injection:
+    def draw_injection(self, summ: dict, layout: dict, rng: np.random.Generator, box: Sequence[int],
+                       session: str = "") -> Injection:
         """A design's sources over the whole field and their events in the trial, kept where they reach the
-        box."""
-        name = self._designs[int(rng.choice(len(self._designs), p=self._design_p))]
+        box. With ``session`` fixed the sources are one of the session's ``placements`` for the design (the
+        same in every trial of the session), else the trial's own."""
+        k = int(rng.choice(len(self._designs), p=self._design_p))
+        name = self._designs[k]
         d = self.inject.designs[name]
+        place_rng = rng
+        if self.inject.session == "fixed":
+            variant = int(rng.integers(max(self.inject.placements, 1)))
+            place_rng = np.random.default_rng((self.seed, zlib.crc32(session.encode()), k, variant))
         pos = place(np.asarray(summ["candidates"]), int(d.get("n_sources", 60)), float(d.get("min_separation_px", 6.0)),
-                    rng)
+                    place_rng)
         at = layout["attrs"]
         first = float(at.get("first_line", at["cycle0"] * at["lines_per_cycle"] + 1))
         last = float(at.get("last_line", first + at["total_lines"] - 1))
@@ -893,9 +918,14 @@ class GFPInjectDataset(Dataset):
             events, expected = np.concatenate([events, pad]), np.concatenate([expected, pad])
         events = np.where(np.isfinite(raw), np.nan_to_num(events), np.nan).astype(np.float32)
         names = tuple(self.map_names)
-        maps_inj = injected_maps(fl.stats, fl.channel, box, names, curves,
+        sess = [k for k in names if k.startswith("sess_")]
+        trial_names = tuple(dict.fromkeys([k for k in names if not k.startswith("sess_")]
+                                          + [k[5:] for k in sess if k != "sess_mean"]))
+        maps_inj = injected_maps(fl.stats, fl.channel, box, trial_names, curves,
                                  raw if self.inject.maps == "recompute" else None, events, self.inject.maps)
         maps_orig = read_maps(fl.stats, names, fl.channel, box) if names else {}
+        if sess:
+            maps_inj.update(self.session_change(fl, box, sess, maps_inj, maps_orig))
 
         def crop(a, fill=np.nan):
             out = np.full((box[1] - box[0], box[3] - box[2]), fill, dtype=a.dtype if fill is not np.nan else np.float32)
@@ -921,6 +951,29 @@ class GFPInjectDataset(Dataset):
                 "subpixel": np.asarray(summ["subpixel"], np.float32)[:n], "scale": float(summ["scale"]),
                 "gain": float(summ["gain"]), "n": n, "injection": inj}
 
+    def session_change(self, fl: Field, box: Sequence[int], sess: Sequence[str], maps_inj: dict,
+                       maps_orig: dict) -> dict:
+        """The injected session maps ``sess``: the original's plus the change of the rendered trial's maps (all of
+        it with ``session`` fixed, one over the session's trials with cumulant; module docstring)."""
+        from .sessionmaps import SQUARED, SUMMED, siblings
+
+        share = 1.0 if self.inject.session == "fixed" else 1.0 / max(len(siblings(fl.stats)), 1)
+        own = read_maps(fl.stats, tuple(dict.fromkeys(["mean"] + [k[5:] for k in sess if k != "sess_mean"])),
+                        fl.channel, box)
+        out = {}
+        for k in sess:
+            base = k[5:]
+            if base in SUMMED:
+                out[k] = maps_orig[k]
+                continue
+            d = np.nan_to_num(np.asarray(maps_inj[base], np.float64) - own[base])
+            if base in SQUARED:
+                d = np.nan_to_num(np.asarray(maps_inj[base], np.float64) ** 2 - own[base] ** 2)
+                out[k] = np.sqrt(np.maximum(maps_orig[k] ** 2 + share * d, 0.0))
+            else:
+                out[k] = maps_orig[k] + share * d
+        return out
+
     def _trial(self, group: int) -> dict:
         if self._last[0] == group:
             return self._last[1]
@@ -933,7 +986,7 @@ class GFPInjectDataset(Dataset):
         k = int(rng.integers(rows.size))
         r0, c0 = int(rows[k]) - ns // 2, int(cols[k]) - ns // 2
         box = (r0, r0 + ns, c0, c0 + ns)
-        inj = self.draw_injection(summ, layout, rng, box)
+        inj = self.draw_injection(summ, layout, rng, box, self.fields[i].session)
         trial = self.render_trial(i, box, inj, rng)
         self._last = (group, trial)
         return trial

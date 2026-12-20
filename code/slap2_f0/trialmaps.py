@@ -174,8 +174,16 @@ def read_maps(path: Union[str, Path], names: Sequence[str], channel: int = 0,
     """Maps of a statistics file (``<stem>_REGSTATS-80Hz.h5``) for one
     channel, as ``(rows, cols)`` on the registered grid, or its part
     ``box`` (``r0, r1, c0, c1``; NaN beyond the grid). Also derives
-    ``SVD_MAPS`` from ``svd/weight_ph`` and ``svd/n_bins`` when requested."""
+    ``SVD_MAPS`` from ``svd/weight_ph`` and ``svd/n_bins`` when requested,
+    and the session's maps for names ``sess_<map>`` (``sessionmaps``)."""
     out = {}
+    session = [n for n in names if n.startswith("sess_")]
+    if session:  # the session's maps (sessionmaps), on this trial's grid
+        from .sessionmaps import session_maps
+
+        for k, v in session_maps(path, session, channel).items():
+            out[k] = _crop_box(v, box)
+        names = [n for n in names if not n.startswith("sess_")]
     svd = None
     with h5py.File(path, "r") as f:
         for name in names:
