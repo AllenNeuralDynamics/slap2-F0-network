@@ -3703,3 +3703,12 @@ S9 plan 3b. Code only; no compute released.
 - **Cost.** 2 x reach (263 frames each side for s8_ft) more frames through the network per trial-path: about +23% on 30 s trials, +4% on 3 min ones; the neighbours' focus discards come from their alignment files (or are computed from their movies). The stream engine still forms outputs on the context frames; skipping them would recover most of the cost (a follow-up).
 - **Still to do for SILo.** `giant silo --f0-ckpt` (GIAnT-Python's `predict_baselines`) passes a fixed command line; to read through cuts there it must pass `--through_cuts` (and SILo's trial table).
 
+## S9: do the maps tell the network the sampling at 29-49 Hz raster rates? (report, 2026-12-19)
+
+S9 plan 3c: check before building a samples-per-frame map. Nothing is built: the check passes on the data at hand; the direct test waits for the December GFP fields' QC intake.
+
+- **Where the sampling enters.** A frame value's photon variance per unit of its mean depends on how many samples the 80 Hz kernel weighs, which the raster rate sets (at 35.5 Hz a pixel is sampled every 28 ms, about 1-2 samples in a frame's kernel; at 164 Hz about 6). The network reads it three ways: the trial's `gain` (absolute: photon variance per unit mean of a frame value), `varfac` (registration's `varFacDS`, per pixel, relative to the trial's median) and the `var_ph` channel (`log(var_ph / (gain x mean))`, per pixel, relative). The count maps (`n_fast`, `n_blocks`) count frames, not samples, and do not carry it.
+- **What s8_ft was trained on.** The virtual kind rendered through 68 sensor-session layouts (34 sessions x 2 paths of `f0layout_*`): raster rates 13.3-164 Hz, median 59 Hz, 15 of them in 29-49 Hz. The GFP kind: 847983 at 35.5 Hz (DMD1) and 164 Hz (DMD2). The December GFP fields (29.2-48.8 Hz) lie inside that range.
+- **s8_ft on 847983's held-out original trials 4-5** (GFP: the movie is the truth; s8_ft with `/sd`, focal-shift discards, 2 s ends left out; 50 and 52 million samples): DMD1 (35.5 Hz) z_var 1.000, z_mean -0.001, bias -0.16% of the movie; DMD2 (164 Hz) z_var 0.988, z_mean -0.002, bias -0.19%. A 4.6x difference of raster rate leaves the noise calibration and the bias where they are.
+- **Still to do** with the intake's s8_ft baselines of the four new sessions: bias and z_var by path against the raster rate (41.9/33.8, 29.2/30.9, 45.3/32.8, 48.8/42.1 Hz), as above. A samples-per-frame map only if z_var or the bias moves with the rate there.
+
