@@ -236,5 +236,5 @@ def edge_frames(moco: Path, nb: Neighbour, n: int, channel: int = 0, rule: str =
     d = np.asarray(disc, bool)[idx]
     frames[d] = np.nan
     sub = (subpixel_blur(mr[:total], mc[:total], disc)[idx] if mr is not None and mc is not None
-           else np.zeros((k, 2), np.float32))
+           else np.zeros((idx.size, 2), np.float32))
     return {"movie": moved_frames(frames, nb.shift), "discard": d, "subpixel": np.asarray(sub, np.float32)}

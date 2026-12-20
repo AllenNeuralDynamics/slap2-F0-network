@@ -308,3 +308,14 @@ def test_frame_varfac_units_through_cuts(tmp_path):
         assert has.mean() > 0.5 and not has.all()
         np.testing.assert_allclose(ext[has], want[has], rtol=1e-6)
         assert (ext[~has] == 0).all()
+
+
+def test_edge_frames_without_motion(tmp_path):
+    """A neighbour whose alignment file has no motion gives zero sub-pixel features for its context frames."""
+    moco, _ = continuous(tmp_path)
+    nb = cuts.neighbours(moco, "E1T1DMD1", tmp_path / "s" / "trial_table.h5")[0]
+    with h5py.File(moco / "E1T2DMD1_ALIGNMENTDATA.h5", "r+") as f:
+        del f["motionDSr"]
+    got = cuts.edge_frames(moco, nb, 10, rule="recnegerr")
+    assert got["movie"].shape[0] == 10
+    np.testing.assert_array_equal(got["subpixel"], np.zeros((10, 2), np.float32))
