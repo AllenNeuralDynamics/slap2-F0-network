@@ -532,3 +532,27 @@ def test_failed_registrations_and_parity_intervals(tmp_path):
     lo, hi = got["noise, event frames"]["diff_ci"]
     assert lo <= got["noise, event frames"]["loader"] - got["noise, event frames"]["stored"] <= hi
     assert got["leak, all"]["diff_ci"][0] < 1e-9 < got["leak, all"]["diff_ci"][1] + 2e-9
+
+
+def test_full_shared_modes(tmp_path):
+    """The shared modes estimated again on a whole movie: finite maps on the pixels with data, weight_ph =
+    the length-normalised weights times sqrt(n_bins). (On 847983's original they reproduce the statistics file's
+    maps exactly; docs/plan.md, S9 parity.)"""
+    fl, movie = write_field(tmp_path / SESSION / "orig")
+    got = gi.full_svd_maps(fl.stats, 0, movie, gi.gain_curves_of(fl.stats))
+    assert got["svd_weight_ph"].shape == (3,) + movie.shape[1:]
+    ok = np.isfinite(got["svd_w1"])
+    assert ok.mean() > 0.3  # the small field's pixels with enough bins
+    np.testing.assert_allclose(got["svd_weight_ph"][0][ok], got["svd_w1"][ok] * np.sqrt(N_FRAMES // 8), rtol=1e-6)
+
+
+def test_fields_without_valid_pixels(tmp_path):
+    """A field whose pixels are all invalid gives no window: another field is drawn, and with none usable the
+    error names the problem instead of a worker crashing on an empty draw."""
+    fl, _ = write_field(tmp_path / SESSION / "orig")
+    cfg = WindowConfig(out_frames=32, out_px=8, t_reach=20, s_reach=4)
+    ds = gi.GFPInjectDataset([fl], cfg, gi.InjectConfig(), length=2, rule="recnegerr", map_names=())
+    fl_, summ, layout, model, curves = ds._field(0)
+    ds._open[0] = (fl_, dict(summ, valid=np.zeros_like(summ["valid"])), layout, model, curves)
+    with pytest.raises(ValueError, match="no GFP field with valid pixels"):
+        ds[0]
