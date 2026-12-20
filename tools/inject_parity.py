@@ -76,7 +76,8 @@ def field(root: Path, stem: str) -> gi.Field:
                     path=int(m["path"]))
 
 
-def make_copy(root: Path, copy: str, stem: str, suffix: str, cfg: gi.InjectConfig, seed: int, log=print) -> dict:
+def make_copy(root: Path, copy: str, stem: str, suffix: str, cfg: gi.InjectConfig, seed: int, log=print,
+              svd: str = "fixed") -> dict:
     """One trial-path of a loader copy of ``copy``'s events: movie, alignment, statistics; returns timings."""
     t0 = time.time()
     fl = field(root, stem)
@@ -139,7 +140,12 @@ def make_copy(root: Path, copy: str, stem: str, suffix: str, cfg: gi.InjectConfi
                 if key in mp and ds in f["svd"]:
                     k = f["svd"][ds].shape[1]
                     f["svd"][ds][ch, :, :, r0:r1] = np.swapaxes(np.asarray(mp[key][:k], np.float32), -1, -2)
-        f.attrs["source"] = f"loader copy of {copy} (tools/inject_parity.py; photons {cfg.photons}, maps {cfg.maps})"
+        if svd == "full":  # the shared modes estimated again on the whole injected movie, as registration does
+            full = gi.full_svd_maps(fl.stats, ch, raw + np.nan_to_num(events), curves)
+            k = f["svd"]["weight_ph"].shape[1]
+            f["svd"]["weight_ph"][ch] = np.swapaxes(np.asarray(full["svd_weight_ph"][:k], np.float32), -1, -2)
+        f.attrs["source"] = (f"loader copy of {copy} (tools/inject_parity.py; photons {cfg.photons}, maps {cfg.maps}, "
+                             f"shared modes {svd})")
     st_out.with_suffix(".part").replace(st_out)
     return {"render_s": t1 - t0, "write_s": t2 - t1, "maps_s": time.time() - t2, "events": int(inj.source.size),
             "sources": len(inj)}
@@ -182,7 +188,7 @@ def cmd_make(a) -> None:
             if not (root / copy / "motion_correction" / f"{stem}_ALIGNMENTDATA.h5").exists():
                 print(f"{copy} {stem}: no stored registration, skipped", flush=True)
                 continue
-            t = make_copy(root, copy, stem, a.suffix, cfg, a.seed)
+            t = make_copy(root, copy, stem, a.suffix, cfg, a.seed, svd=a.svd)
             done.append(stem)
             rep[f"{copy}/{stem}"] = t
             print(f"{copy}{a.suffix} {stem}: {t['sources']} sources, {t['events']} events; render "
@@ -192,7 +198,8 @@ def cmd_make(a) -> None:
             made = sorted(f.name[: -len(gi.MOVIE_SUFFIX)] for f in moco.glob("*" + gi.MOVIE_SUFFIX))
             write_truth(root, copy, a.suffix, made)
             (root / f"{copy}{a.suffix}" / "loader.json").write_text(json.dumps(
-                {"copy": copy, "seed": a.seed, "inject": gi.config_record(cfg), "stems": made}, indent=1, default=str))
+                {"copy": copy, "seed": a.seed, "svd": a.svd, "inject": gi.config_record(cfg), "stems": made}, indent=1,
+                default=str))
     print(json.dumps(rep, indent=1))
 
 
@@ -431,6 +438,9 @@ def main(argv=None):
             q.add_argument("--seed", type=int, default=0, help="the photons' seed")
             q.add_argument("--photons", choices=["tool", "model"], default="tool")
             q.add_argument("--maps", choices=["recompute", "cumulant"], default="recompute")
+            q.add_argument("--svd", choices=["fixed", "full"], default="fixed",
+                           help="the shared-mode maps: the original's modes kept (the loader's), or estimated again on "
+                                "the whole injected movie (full)")
         else:
             q.add_argument("--out", default="", help="write the results to this JSON file")
     a = p.parse_args(argv)

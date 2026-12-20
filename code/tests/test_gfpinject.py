@@ -531,3 +531,15 @@ def test_failed_registrations_and_parity_intervals(tmp_path):
     lo, hi = got["noise, event frames"]["diff_ci"]
     assert lo <= got["noise, event frames"]["loader"] - got["noise, event frames"]["stored"] <= hi
     assert got["leak, all"]["diff_ci"][0] < 1e-9 < got["leak, all"]["diff_ci"][1] + 2e-9
+
+
+def test_full_shared_modes(tmp_path):
+    """The shared modes estimated again on a whole movie: finite maps on the pixels with data, weight_ph =
+    the length-normalised weights times sqrt(n_bins). (On 847983's original they reproduce the statistics file's
+    maps exactly; docs/plan.md, S9 parity.)"""
+    fl, movie = write_field(tmp_path / SESSION / "orig")
+    got = gi.full_svd_maps(fl.stats, 0, movie, gi.gain_curves_of(fl.stats))
+    assert got["svd_weight_ph"].shape == (3,) + movie.shape[1:]
+    ok = np.isfinite(got["svd_w1"])
+    assert ok.mean() > 0.5
+    np.testing.assert_allclose(got["svd_weight_ph"][0][ok], got["svd_w1"][ok] * np.sqrt(N_FRAMES // 8), rtol=1e-6)
