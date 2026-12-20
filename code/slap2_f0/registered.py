@@ -349,17 +349,18 @@ def prepare_unit(movie_path: Path, adata: Path, channel: int = 0, nan_thresh: fl
            "focus_sources": info.get("focus_sources", {}), "own": None, "cuts": []}
     if cuts is not None:
         t4 = time.time()
-        out["own"], out["cuts"] = extend_through_cuts(tr, Path(adata).parent, Path(adata).name[: -len(
-            "_ALIGNMENTDATA.h5")], cuts[0], int(cuts[1]), channel, rule, fast_read,
-            focus_loss_thresh=focus_loss_thresh, focus_z_thresh=focus_z_thresh) if rule == "focus" else \
-            extend_through_cuts(tr, Path(adata).parent, Path(adata).name[: -len("_ALIGNMENTDATA.h5")], cuts[0],
-                                int(cuts[1]), channel, rule, fast_read, motion_thresh=motion_thresh)
+        thresholds = (dict(focus_loss_thresh=focus_loss_thresh, focus_z_thresh=focus_z_thresh) if rule == "focus"
+                      else dict(motion_thresh=motion_thresh))
+        out["own"], out["cuts"] = extend_through_cuts(
+            tr, Path(adata).parent, Path(adata).name[: -len("_ALIGNMENTDATA.h5")], cuts[0], int(cuts[1]), channel,
+            rule, fast_read, discard_initial_s=discard_initial_s, **thresholds)
         out["load_s"] += time.time() - t4
     return out
 
 
 def extend_through_cuts(tr: "ArrayTrial", moco: Path, stem: str, trial_table, frames: int, channel: int = 0,
-                        rule: str = "focus", fast_read: bool = False, **thresholds) -> tuple:
+                        rule: str = "focus", fast_read: bool = False, discard_initial_s: float = 0.0,
+                        **thresholds) -> tuple:
     """The trial's movie run on into its neighbours across cuts of a continuous recording (``cuts``): ``frames``
     of each neighbour's frames next to the cut, moved onto the trial's grid, with their own discards and sub-pixel
     features, before and after the trial's own frames; the trial's whole-trial inputs (mean image, variance,
@@ -374,7 +375,7 @@ def extend_through_cuts(tr: "ArrayTrial", moco: Path, stem: str, trial_table, fr
     movie = tr._f["movie"][0]
     parts = {"before": None, "after": None}
     for nb in nbs:
-        parts[nb.side] = edge_frames(moco, nb, frames, channel, rule, fast_read, **thresholds)
+        parts[nb.side] = edge_frames(moco, nb, frames, channel, rule, fast_read, discard_initial_s, **thresholds)
         parts[nb.side]["movie"][:, ~tr.valid] = np.nan  # the trial's valid pixels
     b, a = parts["before"], parts["after"]
     nb_, na = (len(b["movie"]) if b else 0), (len(a["movie"]) if a else 0)
@@ -383,7 +384,8 @@ def extend_through_cuts(tr: "ArrayTrial", moco: Path, stem: str, trial_table, fr
     tr.subpixel = np.concatenate([x for x in (b and b["subpixel"], tr.subpixel, a and a["subpixel"]) if x is not None])
     if tr.has_frame_varfac and "varfac" in tr._f:  # the neighbours' frames: the trial's mean factor
         fv = tr._f["varfac"]
-        mean = (tr.varfac * np.float32(tr.varfac_ref)).astype(fv.dtype)
+        # in the buffer's own units: prepare_unit's is normalised already (ready), an ArrayTrial's is not
+        mean = (tr.varfac if tr.frame_varfac_ready else tr.varfac * np.float32(tr.varfac_ref)).astype(fv.dtype)
         tr._f["varfac"] = np.concatenate([x for x in (np.broadcast_to(mean, (nb_,) + mean.shape) if nb_ else None, fv,
                                                        np.broadcast_to(mean, (na,) + mean.shape) if na else None)
                                           if x is not None])

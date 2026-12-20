@@ -35,13 +35,16 @@ LINE_TOL = 1.0
 
 @dataclass
 class Neighbour:
-    """A trial-path's neighbour across a cut: its stem, which side (``before`` or ``after``), and the offset
+    """A trial-path's neighbour across a cut: its stem, which side (``before`` or ``after``), the offset
     ``shift`` (row, col) of its grid against the trial's (a point at ``i`` on the trial's grid is at ``i + shift``
-    on the neighbour's)."""
+    on the neighbour's), its registered movie, and ``limit``: the trial's first frame's recording line (before)
+    or its last's (after), which the neighbour's context frames must not reach (``DSframes``; None without)."""
 
     stem: str
     side: str
     shift: np.ndarray
+    movie: Optional[Path] = None
+    limit: Optional[float] = None
 
 
 def table_cuts(trial_table) -> dict:
@@ -83,6 +86,31 @@ def cut_shift(adata_first, adata_second, n: int = EDGE_FRAMES) -> Optional[np.nd
     return np.median(a[-n:], 0) - np.median(b[:n], 0)
 
 
+def _frame_lines(adata) -> Optional[np.ndarray]:
+    """Each frame's recording line (``DSframes``), or None."""
+    with h5py.File(adata, "r") as f:
+        return np.asarray(f["DSframes"], float).ravel() if "DSframes" in f else None
+
+
+def movie_of(moco: Path, stem: str) -> Optional[Path]:
+    """A trial's registered movie (``.h5`` or ``.tif``, the newer where both are; ``registered.registered_movies``'
+    rule), or None."""
+    found = [p for p in (Path(moco) / f"{stem}_REGISTERED_DOWNSAMPLED-80Hz.{x}" for x in ("tif", "h5")) if p.exists()]
+    return max(found, key=lambda p: p.stat().st_mtime) if found else None
+
+
+def context_frames(nb: Neighbour, adata, total: int, n: int) -> np.ndarray:
+    """The neighbour's frame indices next to the cut: its last ``n`` before the trial or its first ``n`` after
+    it, leaving out any frame at or beyond the trial's own edge (``limit``: a frame both trials hold, or one
+    acquired within the trial's frames, would put the same time in twice)."""
+    idx = np.arange(total)
+    lines = _frame_lines(adata) if nb.limit is not None else None
+    if lines is not None and lines.size >= total:
+        lines = lines[:total]
+        idx = idx[lines > nb.limit] if nb.side == "after" else idx[lines < nb.limit]
+    return idx[:n] if nb.side == "after" else idx[max(idx.size - n, 0):]
+
+
 def neighbours(moco: Path, stem: str, trial_table) -> list:
     """The trial-path's neighbours across cuts (``Neighbour``), from the trial table and the alignment files in
     ``moco``; none at real boundaries."""
@@ -96,20 +124,23 @@ def neighbours(moco: Path, stem: str, trial_table) -> list:
         return []
     out = []
     own = Path(moco) / f"{stem}_ALIGNMENTDATA.h5"
+    own_lines = _frame_lines(own)
     for side in ("before", "after"):
         t = cuts[side]
         if t is None:
             continue
         other = f"{m['epoch']}T{t}DMD{m['path']}"
         adata = Path(moco) / f"{other}_ALIGNMENTDATA.h5"
-        movie = Path(moco) / f"{other}_REGISTERED_DOWNSAMPLED-80Hz.h5"
-        if not (adata.exists() and movie.exists()):
+        movie = movie_of(moco, other)
+        if not adata.exists() or movie is None:
             continue
         s = cut_shift(own, adata) if side == "after" else cut_shift(adata, own)
         if s is None:
             continue
+        limit = None if own_lines is None or not own_lines.size else float(
+            own_lines[-1] if side == "after" else own_lines[0])
         # cut_shift gives the later grid against the earlier: on the neighbour's grid, the trial's i lies at i + s
-        out.append(Neighbour(other, side, s if side == "after" else -s))
+        out.append(Neighbour(other, side, s if side == "after" else -s, movie, limit))
     return out
 
 
@@ -129,31 +160,42 @@ def moved_frames(frames: np.ndarray, shift: np.ndarray) -> np.ndarray:
 
 
 def edge_frames(moco: Path, nb: Neighbour, n: int, channel: int = 0, rule: str = "focus",
-                fast_read: bool = False, **thresholds) -> dict:
-    """A neighbour's ``n`` frames next to the cut (its last ones before the trial, its first ones after it),
-    prepared as ``registered.load_registered`` prepares a trial (its own motion discards as NaN) and moved onto
-    the trial's grid: ``movie`` ``(n', rows, cols)``, ``discard`` ``(n',)``, ``subpixel`` ``(n', 2)``."""
+                fast_read: bool = False, discard_initial_s: float = 0.0, **thresholds) -> dict:
+    """A neighbour's ``n`` frames next to the cut (its last ones before the trial, its first ones after it;
+    ``context_frames``), prepared as ``registered.load_registered`` prepares a trial (its own motion discards,
+    with ``discard_initial_s``, as NaN) and moved onto the trial's grid: ``movie`` ``(n', rows, cols)``,
+    ``discard`` ``(n',)``, ``subpixel`` ``(n', 2)``. HDF5 and TIFF movies."""
     from .io import subpixel_blur
     from .registered import motion_discards, read_pages_direct
 
     adata = Path(moco) / f"{nb.stem}_ALIGNMENTDATA.h5"
-    movie = Path(moco) / f"{nb.stem}_REGISTERED_DOWNSAMPLED-80Hz.h5"
+    movie = nb.movie if nb.movie is not None else movie_of(moco, nb.stem)
     with h5py.File(adata, "r") as f:
         n_ch = int(np.asarray(f["numChannels"]).ravel()[0])
         hz = float(np.asarray(f["alignHz"]).ravel()[0])
         rne = np.asarray(f["recNegErr"]).ravel()
         mr = np.asarray(f["motionDSr"]).ravel() if "motionDSr" in f else None
         mc = np.asarray(f["motionDSc"]).ravel() if "motionDSc" in f else None
-    with h5py.File(movie, "r") as f:
-        data = f[next(iter(f.keys()))]
-        total = data.shape[0] // n_ch
-        k = min(int(n), total)
-        idx = np.arange(total - k, total) if nb.side == "before" else np.arange(k)
-        pages = read_pages_direct(data, [i * n_ch + channel for i in idx]) if fast_read else None
-        if pages is None:
-            pages = np.stack([data[i * n_ch + channel] for i in idx]) if k else np.zeros((0,) + data.shape[1:])
+    if Path(movie).suffix == ".h5":
+        with h5py.File(movie, "r") as f:
+            data = f[next(iter(f.keys()))]
+            total = data.shape[0] // n_ch
+            idx = context_frames(nb, adata, total, int(n))
+            pages = read_pages_direct(data, [i * n_ch + channel for i in idx]) if fast_read and idx.size else None
+            if pages is None:
+                pages = (np.stack([data[i * n_ch + channel] for i in idx]) if idx.size
+                         else np.zeros((0,) + data.shape[1:]))
+    else:
+        import tifffile
+
+        with tifffile.TiffFile(movie) as t:
+            total = len(t.pages) // n_ch
+            idx = context_frames(nb, adata, total, int(n))
+            pages = (t.asarray(key=[int(i) * n_ch + channel for i in idx]).reshape(idx.size, *t.pages[0].shape)
+                     if idx.size else np.zeros((0,) + t.pages[0].shape))
     frames = pages.astype(np.float32).transpose(0, 2, 1)
-    disc, _ = motion_discards(adata.parent, nb.stem, total, hz, rne, rule=rule, **thresholds)
+    disc, _ = motion_discards(adata.parent, nb.stem, total, hz, rne, discard_initial_s=discard_initial_s, rule=rule,
+                              **thresholds)
     d = np.asarray(disc, bool)[idx]
     frames[d] = np.nan
     sub = (subpixel_blur(mr[:total], mc[:total], disc)[idx] if mr is not None and mc is not None

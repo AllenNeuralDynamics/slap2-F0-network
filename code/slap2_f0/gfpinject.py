@@ -950,6 +950,7 @@ class GFPInjectDataset(Dataset):
         self.cache = None if cache is None else Path(cache)
         self.nan_thresh, self.rule, self.max_open = float(nan_thresh), rule, int(max_open)
         self.through_cuts = bool(through_cuts)
+        self._own = {(f.session, f.stem) for f in self.fields}  # neighbours across cuts only from these
         names = list(self.inject.designs)
         w = np.array([1.0 if self.inject.design_weights is None else float(self.inject.design_weights.get(k, 0.0))
                       for k in names])
@@ -1120,7 +1121,7 @@ class GFPInjectDataset(Dataset):
         boundaries or without a trial table."""
         from scipy import ndimage
 
-        from .cuts import neighbours
+        from .cuts import context_frames, neighbours
 
         if not fl.table:
             return {}
@@ -1128,13 +1129,17 @@ class GFPInjectDataset(Dataset):
         out = {}
         n_ext = int(self.cfg.t_reach)
         for nb in neighbours(moco, fl.stem, fl.table):
+            if (fl.session, nb.stem) not in self._own:  # a trial of another split (held out, say): not read
+                continue
             other = Field(str(moco / f"{nb.stem}{MOVIE_SUFFIX}"), str(moco / f"{nb.stem}_ALIGNMENTDATA.h5"),
                           str(moco / f"{nb.stem}_REGSTATS-80Hz.h5"), fl.layout, fl.session, 0, fl.path, fl.channel)
             summ = field_summary(other, self.nan_thresh, self.rule, self.cache)
             R, C = (int(v) for v in summ["shape"])
             total = len(summ["discard"])
-            k = min(n_ext, total)
-            first = total - k if nb.side == "before" else 0
+            idx = context_frames(nb, other.adata, total, n_ext)  # contiguous, next to the cut
+            if not idx.size:
+                continue
+            first, k = int(idx[0]), int(idx.size)
             pad = int(np.ceil(np.abs(nb.shift).max())) + 2
             big = (box[0] - pad, box[1] + pad, box[2] - pad, box[3] + pad)
             raw = _read_box(Path(other.movie), int(summ["n_ch"]), fl.channel, big, (R, C), frames=(first, first + k))
