@@ -208,7 +208,9 @@ def test_gfpinj_windows_read_through_cuts(tmp_path, files):
         valid = np.ones((16, 16), bool)
         ext = ds._through_cuts(fields[0], (2, 18, 3, 19), valid) if through else {}
         if through and files == "one recording":
-            assert set(ext) == {"after"} and ext["after"]["movie"].shape[0] == 20
+            # the input's reach past the furthest output frame a window may hold
+            assert set(ext) == {"after"}
+            assert ext["after"]["movie"].shape[0] == cfg.t_reach + max(cfg.out_frames // 2, cfg.edge_frames)
             alone = gi.GFPInjectDataset(fields[:1], cfg, gi.InjectConfig(), length=2, rule="recnegerr", map_names=(),
                                         through_cuts=True, cache=str(tmp_path / "cache"))
             assert alone._through_cuts(fields[0], (2, 18, 3, 19), valid) == {}  # trial 5 not of its split
@@ -226,6 +228,27 @@ def test_gfpinj_windows_read_through_cuts(tmp_path, files):
         assert missing[True] < missing[False]
     else:
         assert missing[True] == missing[False]
+        return
+    # with per-frame variance factors: the neighbour's frames take the trial's mean factor wherever they have data
+    for f in fields:
+        with h5py.File(f.movie, "r") as m:
+            pages = m["data"].shape
+        with h5py.File(f.adata, "a") as a:
+            a["slap2/varFacDS"] = np.full(pages, 2.0, np.float32)
+    cfg_fv = WindowConfig(out_frames=32, out_px=8, t_reach=20, s_reach=4, edge_frac=1.0, edge_frames=4,
+                          frame_varfac=True)
+    ds = gi.GFPInjectDataset(fields, cfg_fv, gi.InjectConfig(), length=24, per_trial=24, rule="recnegerr",
+                             map_names=(), flip="both", through_cuts=True, cache=str(tmp_path / "cache_fv"))
+    crossed = 0
+    for i in range(24):
+        it = ds[i]
+        assert it["varfac"].ndim == 3
+        has = torch.isfinite(it["movie"])
+        torch.testing.assert_close(it["varfac"] > 0, has)
+        level = it["varfac"][has]
+        torch.testing.assert_close(level, torch.full_like(level, float(level[0])))  # one level, own frames or not
+        crossed += int(has[-1].any())  # the window's last frame lies past the trial's end, in the neighbour
+    assert crossed > 0
 
 
 def test_frame_varfac_units_through_cuts(tmp_path):
@@ -244,5 +267,8 @@ def test_frame_varfac_units_through_cuts(tmp_path):
         own, sides = extend_through_cuts(tr, moco, "E1T1DMD1", table_path, 12, rule="recnegerr")
         assert sides == ["after"] and own == (0, T)
         ext = tr._f["varfac"][T:]
-        want = tr.varfac if ready else tr.varfac * tr.varfac_ref
-        np.testing.assert_allclose(ext[0], want, rtol=1e-6)
+        want = np.broadcast_to(tr.varfac if ready else tr.varfac * tr.varfac_ref, ext.shape)
+        has = np.isfinite(tr._f["movie"][0][T:])  # 0 where the neighbour has no data, as in the trial's own frames
+        assert has.mean() > 0.5 and not has.all()
+        np.testing.assert_allclose(ext[has], want[has], rtol=1e-6)
+        assert (ext[~has] == 0).all()

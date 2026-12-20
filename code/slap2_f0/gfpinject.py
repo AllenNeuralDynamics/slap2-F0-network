@@ -1173,7 +1173,10 @@ class GFPInjectDataset(Dataset):
             return {}
         moco = Path(fl.movie).parent
         out = {}
-        n_ext = int(self.cfg.t_reach)
+        # a window's output may start up to out_frames // 2 (or edge_frames) before the trial or end as far past
+        # it, and its input runs t_reach further: the neighbour frames that keep such a window free of padding
+        c = self.cfg
+        n_ext = int(c.t_reach) + max(int(c.out_frames) // 2, int(c.edge_frames) if c.edge_frac > 0 else 0)
         for nb in neighbours(moco, fl.stem, fl.table):
             if (fl.session, nb.stem) not in self._own:  # a trial of another split (held out, say): not read
                 continue
@@ -1308,11 +1311,18 @@ class GFPInjectDataset(Dataset):
         varfac = planes.pop("varfac")
         if c.frame_varfac:  # the per-frame factor as at inference; without one, the trial's mean in every frame
             if tr["frame_varfac"] is not None:
+                plane = varfac
                 varfac = np.zeros((nt,) + varfac.shape, np.float32)
                 if ts < te:
                     varfac[ts - t0:te - t0] = tr["frame_varfac"][ts:te]
                 if self.flip != "none" and axes:
                     varfac = np.ascontiguousarray(np.flip(varfac, axes))
+                # the neighbours' frames across a cut: the trial's mean factor where they have data, as
+                # registered.extend_through_cuts gives them at inference (plane and window flipped alike)
+                for lo, hi in ((t0, min(0, t0 + nt)) if nb_ else (0, 0), (max(n, t0), t0 + nt) if na else (0, 0)):
+                    if lo < hi:
+                        seg = cut["orig"][lo - t0:hi - t0]
+                        varfac[lo - t0:hi - t0] = np.where(np.isfinite(seg), plane[None], 0.0)
             else:
                 varfac = np.where(np.isfinite(cut["orig"]), varfac[None], 0.0).astype(np.float32)
         item = {

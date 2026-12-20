@@ -386,9 +386,11 @@ def extend_through_cuts(tr: "ArrayTrial", moco: Path, stem: str, trial_table, fr
         fv = tr._f["varfac"]
         # in the buffer's own units: prepare_unit's is normalised already (ready), an ArrayTrial's is not
         mean = (tr.varfac if tr.frame_varfac_ready else tr.varfac * np.float32(tr.varfac_ref)).astype(fv.dtype)
-        tr._f["varfac"] = np.concatenate([x for x in (np.broadcast_to(mean, (nb_,) + mean.shape) if nb_ else None, fv,
-                                                       np.broadcast_to(mean, (na,) + mean.shape) if na else None)
-                                          if x is not None])
+
+        def side(part):  # 0 where the neighbour has no data (its discards, the trial's invalid pixels), as in its own
+            return None if part is None else np.where(np.isfinite(part["movie"]), mean, 0).astype(fv.dtype)
+
+        tr._f["varfac"] = np.concatenate([x for x in (side(b), fv, side(a)) if x is not None])
     tr.n_frames = nb_ + T + na
     return (nb_, nb_ + T), [nb.side for nb in nbs]
 
