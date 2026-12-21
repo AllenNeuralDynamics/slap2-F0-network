@@ -82,6 +82,11 @@ HELD_OUT_TRIALS = 20
 """Trials of the short held-out sets (about 3 min of each 20-min recording, both paths)."""
 ALL_TRIALS = 1_000_000
 """``first`` for a whole recording (pick_trials, select_columns and slim_chunks keep what there is)."""
+G890_LONG_TRIALS = 54
+"""Trials of g890_full: 890919's whole recording (66 trials, 102.3 GB raw) does not fit the stage capsule's results
+disk (the set needs ``ROOM_FACTOR`` x 102.3 = 307 GB beside the original's registration, 272 GB were free; run of
+2026-12-20). Its first 54 trials (about 84 GB raw) need about 251 GB, with room to spare for chunks that hold
+more than the trials kept."""
 
 ORIGINALS = {
     # session (folder under DATA), trials (the lowest `first` trial numbers, or the trial `numbers`), the SILo
@@ -98,10 +103,10 @@ ORIGINALS = {
     "i885_40s_orig": dict(session=R885, first=40, channel=1, plan=True, workers=8),  # the same trials, for i885_40s
     "wisc_orig": dict(session=WISC, first=5, channel=2, plan=True, raw="raw_dat", refs="ref_stacks"),
     # the held-out GFP sessions (continuous recordings in -CYCLE- chunks, cut into trials by the builder): their
-    # first 20 trials, and the whole recording
+    # first 20 trials, and the whole recording (890919: its first 54 trials, G890_LONG_TRIALS)
     "g890_orig": dict(session=G890, first=HELD_OUT_TRIALS, channel=1, plan=False),
     "g895_orig": dict(session=G895, first=HELD_OUT_TRIALS, channel=1, plan=False),
-    "g890_full_orig": dict(session=G890, first=ALL_TRIALS, channel=1, plan=False),
+    "g890_full_orig": dict(session=G890, first=G890_LONG_TRIALS, channel=1, plan=False),
     "g895_full_orig": dict(session=G895, first=ALL_TRIALS, channel=1, plan=False),
 }
 """The originals the sets are injected into. The local sets used: 847983's five trials (all it holds locally);
