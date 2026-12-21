@@ -475,3 +475,30 @@ def test_store_pin_memory_and_host_ram_oom_shrink(tmp_path, monkeypatch):
                 )
         assert seen_rects[0][0] == 24_576 and all(r.area <= 24_576 for r in seen_rects[0][1])
         assert seen_rects[1][0] > 24_576
+
+
+@pytest.mark.parametrize("kind", ["slab", "box", "shared", "edge_motion", "stats_all", "stats_session"])
+def test_fused_ops_match_predict_trial(tmp_path, kind):
+    """--fused_ops (GELU in place, one-pass residuals and modulation) gives the reference's baselines
+    to rounding (float32, CPU, channels-last)."""
+    from slap2_f0 import stream
+
+    fn = tmp_path / "s" / "Path1" / "trial_000.h5"
+    fn.parent.mkdir(parents=True)
+    _trial(fn, 2)
+    model, wcfg = _model(kind)
+    st = load_stats([fn])[str(fn)]
+    maps = _synth_maps(40, 58) if model.cfg.stats_width else None
+    cpu = torch.device("cpu")
+    with TrialFile(fn) as tr:
+        rows, cols = valid_index(tr)
+        mu_a, var_a = predict_trial(model, wcfg, tr, st, cpu, out_frames=40, rows=rows, cols=cols, maps=maps)
+        stream.set_fused(True)
+        try:
+            sp = StreamPredictor(model, wcfg, cpu, None, chunk=5, max_px=600, pixel_block=50, layout="cl")
+            with torch.no_grad():
+                mu_b, var_b = sp.predict(tr, st, rows, cols, maps=maps)
+        finally:
+            stream.set_fused(False)
+    np.testing.assert_allclose(mu_b, mu_a, rtol=2e-5, atol=2e-5)
+    np.testing.assert_allclose(var_b, var_a, rtol=2e-5, atol=2e-5)
