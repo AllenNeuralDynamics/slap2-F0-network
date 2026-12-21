@@ -586,7 +586,8 @@ def run(args: argparse.Namespace) -> None:
 
     sp = None
     if args.engine == "stream":
-        from .stream import StreamPredictor
+        from .stream import StreamPredictor, set_fused
+        set_fused(args.fused_ops)
         sp = StreamPredictor(model, wcfg, device, amp_dtype, chunk=args.stream_frames, max_px=args.stream_px,
                              layout=args.stream_layout)
     try:
@@ -717,6 +718,9 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("--batch", type=int, default=1,
                    help="--engine tiles: tiles per forward pass (split again when the GPU runs out of memory)")
     p.add_argument("--stream_frames", type=int, default=256, help="--engine stream: frames per chunk")
+    p.add_argument("--fused_ops", action="store_true",
+                   help="--engine stream: fused elementwise steps (GELU in place, one-pass residuals and "
+                        "modulation; the same baselines to float16 rounding)")
     p.add_argument("--stream_layout", default="cl", choices=["cl", "ncdhw"],
                    help="--engine stream: channels-last frames with 2-D convolutions (cl), or the model's 3-D layers")
     p.add_argument("--stream_px", type=int, default=0,
