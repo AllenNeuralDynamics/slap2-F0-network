@@ -502,3 +502,26 @@ def test_fused_ops_match_predict_trial(tmp_path, kind):
             stream.set_fused(False)
     np.testing.assert_allclose(mu_b, mu_a, rtol=2e-5, atol=2e-5)
     np.testing.assert_allclose(var_b, var_a, rtol=2e-5, atol=2e-5)
+
+
+def test_fused_residual_keeps_the_reference_promotion():
+    """With autocast-like dtypes (float32 alpha, half activations) the fused residual promotes as the
+    reference does; with one dtype it is one in-place add (the same values to rounding)."""
+    from slap2_f0 import stream
+    from slap2_f0.model import _residual
+
+    x = torch.randn(4, 3, 5, 8, dtype=torch.float16)
+    h = torch.randn(4, 3, 5, 8, dtype=torch.float16)
+    alpha = torch.tensor([0.37])
+    stream.set_fused(True)
+    try:
+        with torch.no_grad():
+            got = stream._residual_cl(x.clone(), alpha, h.clone())
+            assert got.dtype == _residual(x.clone(), alpha, h.clone()).dtype == torch.float32
+            same = stream._residual_cl(x.float(), alpha, h.float())
+        torch.testing.assert_close(same, x.float() + alpha * h.float())
+        gb = (torch.randn(1, 3, 5, 8), torch.randn(1, 3, 5, 8))
+        with torch.no_grad():
+            torch.testing.assert_close(stream._apply_mod_cl(h.float(), gb), h.float() * (1 + gb[0]) + gb[1])
+    finally:
+        stream.set_fused(False)

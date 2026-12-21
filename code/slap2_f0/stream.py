@@ -413,6 +413,8 @@ def _run_compiled(name: str, eager, *args):
         return eager(*args)
     try:
         return fn(*args)
+    except torch.cuda.OutOfMemoryError:
+        raise  # not a compilation failure: the engine's own retry (smaller chunks) handles it
     except Exception as e:  # noqa: BLE001  (compilation happens at the first call)
         print(f"--compile_ops: {name} runs eagerly ({type(e).__name__}: {str(e)[:300]})", flush=True)
         _COMPILED[name] = eager
@@ -450,8 +452,13 @@ def _alpha_value(alpha: torch.Tensor) -> float:
 
 
 def _residual_cl(x: torch.Tensor, alpha: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
-    """x + alpha * h (``model._residual``); one in-place pass over x when fused."""
-    if FUSED and not torch.is_grad_enabled() and x.dtype == h.dtype and alpha.numel() == 1:
+    """x + alpha * h (``model._residual``); one in-place pass over x when fused.
+
+    As ``model._residual``, in place only when x, h and alpha share their dtype: with autocast
+    (float32 alpha, half-precision activations) the reference promotes the stream to float32.
+    """
+    if (FUSED and not torch.is_grad_enabled() and x.dtype == h.dtype == alpha.dtype
+            and alpha.numel() == 1):
         return x.add_(h, alpha=_alpha_value(alpha))
     return _residual(x, alpha, h)
 
@@ -478,11 +485,12 @@ def _apply_mod_cl(h: torch.Tensor, gb: tuple[torch.Tensor, torch.Tensor] | None)
         return h
     g, b = gb
     if FUSED and not torch.is_grad_enabled():
+        if not isinstance(gb, _ModPair):  # a pair made for one call: nothing to keep, no copies
+            return torch.addcmul(b.to(h.dtype), h, 1 + g.to(h.dtype))
         cached = getattr(gb, "_fused", None)
         if cached is None or cached[0] != h.dtype:
             cached = (h.dtype, (1 + g.to(h.dtype)).contiguous(), b.to(h.dtype).contiguous())
-            if isinstance(gb, _ModPair):
-                gb._fused = cached
+            gb._fused = cached
         return torch.addcmul(cached[2], h, cached[1])
     return h * (1 + g.to(h.dtype)) + b.to(h.dtype)
 
