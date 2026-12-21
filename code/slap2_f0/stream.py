@@ -413,9 +413,11 @@ def _run_compiled(name: str, eager, *args):
         return eager(*args)
     try:
         return fn(*args)
-    except torch.cuda.OutOfMemoryError:
-        raise  # not a compilation failure: the engine's own retry (smaller chunks) handles it
     except Exception as e:  # noqa: BLE001  (compilation happens at the first call)
+        if _is_oom(e):
+            # not a compilation failure (also a driver's or a wrapped "out of memory", as the engine
+            # tells them): its own retry with smaller chunks handles it, with the compiled form
+            raise
         print(f"--compile_ops: {name} runs eagerly ({type(e).__name__}: {str(e)[:300]})", flush=True)
         _COMPILED[name] = eager
         return eager(*args)

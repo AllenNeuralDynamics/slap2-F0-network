@@ -529,8 +529,8 @@ def test_fused_residual_keeps_the_reference_promotion():
 
 def test_compiled_steps_reuse_fall_back_and_pass_oom(monkeypatch):
     """_run_compiled: one compiled form per step, reused; a step that fails to compile (at creation or at
-    its first call) runs eagerly from then on; a CUDA out-of-memory error is passed on, keeping the
-    compiled form (the engine's retry with smaller chunks uses it again)."""
+    its first call) runs eagerly from then on; a CUDA out-of-memory error (also a driver's) is passed on,
+    keeping the compiled form (the engine's retry with smaller chunks uses it again)."""
     from slap2_f0 import stream
 
     made = []
@@ -540,11 +540,11 @@ def test_compiled_steps_reuse_fall_back_and_pass_oom(monkeypatch):
 
         def compiled(*a):
             compiled.calls += 1
-            if compiled.oom:
-                raise torch.cuda.OutOfMemoryError("CUDA out of memory (test)")
+            if compiled.oom is not None:
+                raise compiled.oom
             return fn(*a) + 1  # marks the compiled path
 
-        compiled.calls, compiled.oom = 0, False
+        compiled.calls, compiled.oom = 0, None
         return compiled
 
     def eager(x):
@@ -556,11 +556,15 @@ def test_compiled_steps_reuse_fall_back_and_pass_oom(monkeypatch):
     assert torch.equal(stream._run_compiled("step", eager, x), x * 2 + 1)
     assert torch.equal(stream._run_compiled("step", eager, x), x * 2 + 1)
     assert len(made) == 1 and stream._COMPILED["step"].calls == 2  # compiled once, reused
-    stream._COMPILED["step"].oom = True
-    with pytest.raises(torch.cuda.OutOfMemoryError):
-        stream._run_compiled("step", eager, x)
-    assert stream._COMPILED["step"] is not eager  # kept for the retry
-    stream._COMPILED["step"].oom = False
+    for oom in (
+        torch.cuda.OutOfMemoryError("CUDA out of memory (test)"),
+        RuntimeError("CUDA driver error: out of memory (test)"),  # a driver's, as the engine's _is_oom
+    ):
+        stream._COMPILED["step"].oom = oom
+        with pytest.raises(type(oom)):
+            stream._run_compiled("step", eager, x)
+        assert stream._COMPILED["step"] is not eager  # kept for the retry
+    stream._COMPILED["step"].oom = None
     assert torch.equal(stream._run_compiled("step", eager, x), x * 2 + 1)
 
     def failing_call(fn, **kw):
