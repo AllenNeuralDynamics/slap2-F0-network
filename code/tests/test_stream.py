@@ -475,3 +475,111 @@ def test_store_pin_memory_and_host_ram_oom_shrink(tmp_path, monkeypatch):
                 )
         assert seen_rects[0][0] == 24_576 and all(r.area <= 24_576 for r in seen_rects[0][1])
         assert seen_rects[1][0] > 24_576
+
+
+@pytest.mark.parametrize("kind", ["slab", "box", "shared", "edge_motion", "stats_all", "stats_session"])
+def test_fused_ops_match_predict_trial(tmp_path, kind):
+    """--fused_ops (GELU in place, one-pass residuals and modulation) gives the reference's baselines
+    to rounding (float32, CPU, channels-last)."""
+    from slap2_f0 import stream
+
+    fn = tmp_path / "s" / "Path1" / "trial_000.h5"
+    fn.parent.mkdir(parents=True)
+    _trial(fn, 2)
+    model, wcfg = _model(kind)
+    st = load_stats([fn])[str(fn)]
+    maps = _synth_maps(40, 58) if model.cfg.stats_width else None
+    cpu = torch.device("cpu")
+    with TrialFile(fn) as tr:
+        rows, cols = valid_index(tr)
+        mu_a, var_a = predict_trial(model, wcfg, tr, st, cpu, out_frames=40, rows=rows, cols=cols, maps=maps)
+        stream.set_fused(True)
+        try:
+            sp = StreamPredictor(model, wcfg, cpu, None, chunk=5, max_px=600, pixel_block=50, layout="cl")
+            with torch.no_grad():
+                mu_b, var_b = sp.predict(tr, st, rows, cols, maps=maps)
+        finally:
+            stream.set_fused(False)
+    np.testing.assert_allclose(mu_b, mu_a, rtol=2e-5, atol=2e-5)
+    np.testing.assert_allclose(var_b, var_a, rtol=2e-5, atol=2e-5)
+
+
+def test_fused_residual_keeps_the_reference_promotion():
+    """With autocast-like dtypes (float32 alpha, half activations) the fused residual promotes as the
+    reference does; with one dtype it is one in-place add (the same values to rounding)."""
+    from slap2_f0 import stream
+    from slap2_f0.model import _residual
+
+    x = torch.randn(4, 3, 5, 8, dtype=torch.float16)
+    h = torch.randn(4, 3, 5, 8, dtype=torch.float16)
+    alpha = torch.tensor([0.37])
+    stream.set_fused(True)
+    try:
+        with torch.no_grad():
+            got = stream._residual_cl(x.clone(), alpha, h.clone())
+            assert got.dtype == _residual(x.clone(), alpha, h.clone()).dtype == torch.float32
+            same = stream._residual_cl(x.float(), alpha, h.float())
+        torch.testing.assert_close(same, x.float() + alpha * h.float())
+        gb = (torch.randn(1, 3, 5, 8), torch.randn(1, 3, 5, 8))
+        with torch.no_grad():
+            torch.testing.assert_close(stream._apply_mod_cl(h.float(), gb), h.float() * (1 + gb[0]) + gb[1])
+    finally:
+        stream.set_fused(False)
+
+
+def test_compiled_steps_reuse_fall_back_and_pass_oom(monkeypatch):
+    """_run_compiled: one compiled form per step, reused; a step that fails to compile (at creation or at
+    its first call) runs eagerly from then on; a CUDA out-of-memory error (also a driver's) is passed on,
+    keeping the compiled form (the engine's retry with smaller chunks uses it again)."""
+    from slap2_f0 import stream
+
+    made = []
+
+    def fake_compile(fn, **kw):
+        made.append(fn)
+
+        def compiled(*a):
+            compiled.calls += 1
+            if compiled.oom is not None:
+                raise compiled.oom
+            return fn(*a) + 1  # marks the compiled path
+
+        compiled.calls, compiled.oom = 0, None
+        return compiled
+
+    def eager(x):
+        return x * 2
+
+    monkeypatch.setattr(stream, "_COMPILED", {})
+    monkeypatch.setattr(torch, "compile", fake_compile)
+    x = torch.ones(3)
+    assert torch.equal(stream._run_compiled("step", eager, x), x * 2 + 1)
+    assert torch.equal(stream._run_compiled("step", eager, x), x * 2 + 1)
+    assert len(made) == 1 and stream._COMPILED["step"].calls == 2  # compiled once, reused
+    for oom in (
+        torch.cuda.OutOfMemoryError("CUDA out of memory (test)"),
+        RuntimeError("CUDA driver error: out of memory (test)"),  # a driver's, as the engine's _is_oom
+    ):
+        stream._COMPILED["step"].oom = oom
+        with pytest.raises(type(oom)):
+            stream._run_compiled("step", eager, x)
+        assert stream._COMPILED["step"] is not eager  # kept for the retry
+    stream._COMPILED["step"].oom = None
+    assert torch.equal(stream._run_compiled("step", eager, x), x * 2 + 1)
+
+    def failing_call(fn, **kw):
+        def compiled(*a):
+            raise RuntimeError("inductor failed (test)")
+        return compiled
+
+    monkeypatch.setattr(torch, "compile", failing_call)
+    assert torch.equal(stream._run_compiled("call", eager, x), x * 2)  # eager result, once
+    assert stream._COMPILED["call"] is eager
+    assert torch.equal(stream._run_compiled("call", eager, x), x * 2)
+
+    def failing_creation(fn, **kw):
+        raise RuntimeError("no backend (test)")
+
+    monkeypatch.setattr(torch, "compile", failing_creation)
+    assert torch.equal(stream._run_compiled("create", eager, x), x * 2)
+    assert stream._COMPILED["create"] is eager

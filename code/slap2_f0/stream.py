@@ -351,16 +351,134 @@ def _lin(x, conv):
     return out.reshape(*x.shape[:-1], out.shape[-1])
 
 
+# Fused elementwise steps (opt-in, ``--fused_ops``; :func:`set_fused`). The engine's GPU time goes mostly
+# to elementwise passes over the frames (GELU, residual scaling and adding, modulation; 2026-12-20, s8_ft
+# on the 4060 Ti: matrix products and convolutions ~21% of the CUDA time). Fused: GELU in place on a
+# fresh tensor, x + alpha * h in one pass (alpha read once per parameter), and the modulation
+# h * (1 + gamma) + beta as one addcmul with its factors cast once. The same values to float16 rounding
+# (each fused step rounds once instead of after every operation).
+FUSED = False
+
+
+def set_fused(on: bool) -> None:
+    """Turn the fused elementwise steps on or off (module-wide)."""
+    global FUSED
+    FUSED = bool(on)
+
+
+# Compiled elementwise steps (opt-in, ``--compile_ops``; Linux with Triton; implies the fused steps):
+# GELU joined to the residual add (x + alpha * GELU(t): one kernel) and to the concatenation after the
+# block's spatial layer (cat([cache, GELU(h)]): one kernel), by torch.compile with dynamic shapes. A step
+# whose compilation fails runs eagerly from then on.
+COMPILE = False
+_COMPILED: dict = {}
+
+
+def set_compiled(on: bool) -> None:
+    """Turn the compiled elementwise steps on or off (module-wide); on also turns the fused ones on."""
+    global COMPILE
+    COMPILE = bool(on)
+    if COMPILE:
+        set_fused(True)
+        import torch._dynamo
+
+        # dynamic shapes keep the variants few; the default limit (8) would send the rest to eager
+        torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 64)
+
+
+def _gelu_residual_eager(x: torch.Tensor, t: torch.Tensor, alpha: torch.Tensor) -> torch.Tensor:
+    """x + alpha * GELU(t), in place on x."""
+    return x.add_(F.gelu(t) * alpha)
+
+
+def _gelu_cat_eager(cache: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
+    """cat([cache, GELU(h)]) along the frames."""
+    return torch.cat([cache, F.gelu(h)], 0)
+
+
+def _run_compiled(name: str, eager, *args):
+    """Run a step through its compiled form (made once), or eagerly when it did not compile."""
+    fn = _COMPILED.get(name)
+    if fn is None:
+        try:
+            import os
+
+            backend = os.environ.get("SLAP2_F0_COMPILE_BACKEND", "inductor")  # aot_eager: tests without Triton
+            fn = torch.compile(eager, dynamic=True, backend=backend)
+        except Exception as e:  # noqa: BLE001
+            print(f"--compile_ops: {name} runs eagerly ({type(e).__name__}: {e})", flush=True)
+            fn = eager
+        _COMPILED[name] = fn
+    if fn is eager:
+        return eager(*args)
+    try:
+        return fn(*args)
+    except Exception as e:  # noqa: BLE001  (compilation happens at the first call)
+        if _is_oom(e):
+            # not a compilation failure (also a driver's or a wrapped "out of memory", as the engine
+            # tells them): its own retry with smaller chunks handles it, with the compiled form
+            raise
+        print(f"--compile_ops: {name} runs eagerly ({type(e).__name__}: {str(e)[:300]})", flush=True)
+        _COMPILED[name] = eager
+        return eager(*args)
+
+
+def _gelu_residual(x: torch.Tensor, alpha: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+    """x + alpha * GELU(t) (``_residual(x, alpha, GELU(t))``): one kernel when compiled."""
+    if COMPILE and not torch.is_grad_enabled() and x.dtype == t.dtype == alpha.dtype and x.is_cuda:
+        return _run_compiled("gelu_residual", _gelu_residual_eager, x, t, alpha)
+    return _residual_cl(x, alpha, _gelu_fresh(t))
+
+
+def _gelu_cat(cache: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
+    """cat([cache, GELU(h)], 0): one kernel when compiled."""
+    if COMPILE and not torch.is_grad_enabled() and cache.dtype == h.dtype and h.is_cuda:
+        return _run_compiled("gelu_cat", _gelu_cat_eager, cache, h)
+    return torch.cat([cache, _gelu_fresh(h)], 0)
+
+
+def _gelu_fresh(h: torch.Tensor) -> torch.Tensor:
+    """GELU of a tensor that nothing else holds (in place when fused)."""
+    if FUSED and not torch.is_grad_enabled():
+        return torch.ops.aten.gelu_(h)
+    return F.gelu(h)
+
+
+def _alpha_value(alpha: torch.Tensor) -> float:
+    """A one-element residual weight as a Python float, read from the device once."""
+    v = getattr(alpha, "_stream_value", None)
+    if v is None:
+        v = float(alpha.detach().float().reshape(-1)[0])
+        alpha._stream_value = v
+    return v
+
+
+def _residual_cl(x: torch.Tensor, alpha: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
+    """x + alpha * h (``model._residual``); one in-place pass over x when fused.
+
+    As ``model._residual``, in place only when x, h and alpha share their dtype: with autocast
+    (float32 alpha, half-precision activations) the reference promotes the stream to float32.
+    """
+    if (FUSED and not torch.is_grad_enabled() and x.dtype == h.dtype == alpha.dtype
+            and alpha.numel() == 1):
+        return x.add_(h, alpha=_alpha_value(alpha))
+    return _residual(x, alpha, h)
+
+
 def _pointwise_cl(blocks, x):
     """PointwiseBlocks on (..., C)."""
     for m in blocks or ():
-        x = _residual(x, m.alpha, _lin(F.gelu(_lin(x, m.w1)), m.w2))
+        x = _residual_cl(x, m.alpha, _lin(_gelu_fresh(_lin(x, m.w1)), m.w2))
     return x
+
+
+class _ModPair(tuple):
+    """``(gamma, beta)``, with ``(1 + gamma, beta)`` in the frames' dtype kept for the fused step."""
 
 
 def _mod_pair_cl(mod, idx: int, ctx: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Channels-last ``(gamma, beta)`` of shape ``(1, H, W, C)`` from ``mod.layers[idx](ctx)``."""
-    return mod.layers[idx](ctx).permute(0, 2, 3, 1).chunk(2, -1)
+    return _ModPair(mod.layers[idx](ctx).permute(0, 2, 3, 1).chunk(2, -1))
 
 
 def _apply_mod_cl(h: torch.Tensor, gb: tuple[torch.Tensor, torch.Tensor] | None) -> torch.Tensor:
@@ -368,6 +486,14 @@ def _apply_mod_cl(h: torch.Tensor, gb: tuple[torch.Tensor, torch.Tensor] | None)
     if gb is None or h.shape[0] == 0:
         return h
     g, b = gb
+    if FUSED and not torch.is_grad_enabled():
+        if not isinstance(gb, _ModPair):  # a pair made for one call: nothing to keep, no copies
+            return torch.addcmul(b.to(h.dtype), h, 1 + g.to(h.dtype))
+        cached = getattr(gb, "_fused", None)
+        if cached is None or cached[0] != h.dtype:
+            cached = (h.dtype, (1 + g.to(h.dtype)).contiguous(), b.to(h.dtype).contiguous())
+            gb._fused = cached
+        return torch.addcmul(cached[2], h, cached[1])
     return h * (1 + g.to(h.dtype)) + b.to(h.dtype)
 
 
@@ -387,18 +513,18 @@ class _CausalStateCL(_CausalState):
     def _block(blk, x, cache):
         if blk.spatial.kernel_size[1] > 1:
             pad = (blk.spatial.padding[1], blk.spatial.padding[2])
-            h = F.gelu(_conv_sp(x, blk.spatial, padding=pad))
+            h = _conv_sp(x, blk.spatial, padding=pad)
         else:
-            h = F.gelu(_lin(x, blk.spatial))
+            h = _lin(x, blk.spatial)
         d2 = blk.t_pad
         if cache is None:
             cache = h.new_zeros((d2,) + h.shape[1:])
-        hh = torch.cat([cache, h], 0)
+        hh = _gelu_cat(cache, h)
         del h
         new = hh[hh.shape[0] - d2:].clone()
         t = _conv_t(hh, blk.temporal)
         del hh
-        out = _residual(x, blk.alpha, F.gelu(t))
+        out = _gelu_residual(x, blk.alpha, t)
         return _pointwise_cl(blk.mlp, out), new
 
     def step(self, x):
@@ -440,10 +566,10 @@ class _SymBlockCL:
         if x.shape[0] == 0:
             return x
         H = x.shape[1]
-        h = F.gelu(_conv_sp(x, blk.spatial, padding=(blk.s_dil, blk.s_dil))[:, :H])  # rows r - d and r
+        h = _conv_sp(x, blk.spatial, padding=(blk.s_dil, blk.s_dil))[:, :H]  # rows r - d and r
         if self.hbuf is None:
             self.hbuf, self.xbuf = h.new_zeros((d,) + h.shape[1:]), x[:0]
-        hh = torch.cat([self.hbuf, h], 0)
+        hh = _gelu_cat(self.hbuf, h)
         del h
         xx = torch.cat([self.xbuf, x], 0)
         n = hh.shape[0] - 2 * d
@@ -453,7 +579,7 @@ class _SymBlockCL:
         t = _conv_t(hh, blk.temporal)  # valid: frames p .. p + n - 1
         self.hbuf, self.xbuf = hh[n:].clone(), xx[n:].clone()
         del hh
-        out = _residual(xx[:n], blk.alpha, F.gelu(t))
+        out = _gelu_residual(xx[:n], blk.alpha, t)
         return _pointwise_cl(blk.mlp, out)
 
 
@@ -516,8 +642,8 @@ def _half_plane_cl(br, x, ctx: torch.Tensor | None = None):
         d = blk.s_dil
         H = x.shape[1]
         hs = _conv_sp(x, blk.spatial, padding=(d, d))[:, :H]  # rows r - d and r
-        t = _conv_t(F.gelu(hs), blk.temporal, padding=blk.t_dil)
-        out = _residual(x, blk.alpha, F.gelu(t))
+        t = _conv_t(_gelu_fresh(hs), blk.temporal, padding=blk.t_dil)
+        out = _gelu_residual(x, blk.alpha, t)
         return _pointwise_cl(blk.mlp, out)
 
     for i, blk in enumerate(br.full):
@@ -1126,7 +1252,7 @@ class StreamPredictor:
         h = F.gelu(_lin(F.gelu(_lin(z, m.fuse[0])), m.fuse[2]))
         del z
         for i, blk in enumerate(m.fuse_more or ()):
-            h = _residual(h, blk.alpha, _lin(F.gelu(_lin(h, blk.w1)), blk.w2))
+            h = _residual_cl(h, blk.alpha, _lin(_gelu_fresh(_lin(h, blk.w1)), blk.w2))
             if fuse_gb is not None:
                 h = _apply_mod_cl(h, fuse_gb[i])
         mi = x[0, 2, :, :, 0].float()
