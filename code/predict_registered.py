@@ -129,7 +129,7 @@ def stage_records(folder: Path, data: Path) -> dict:
 # predict-registered options that --f0_args may pass: speed only, so that the records (settings,
 # checkpoint) still describe the prediction
 SPEED_FLAGS = {"--fast", "--async_write", "--valid_stats", "--fast_read", "--cudnn_benchmark", "--compile",
-               "--fused_ops"}
+               "--fused_ops", "--compile_ops"}
 SPEED_VALUES = {"--engine", "--stream_frames", "--stream_px", "--stream_layout", "--prefetch", "--batch"}
 
 

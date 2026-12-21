@@ -366,6 +366,73 @@ def set_fused(on: bool) -> None:
     FUSED = bool(on)
 
 
+# Compiled elementwise steps (opt-in, ``--compile_ops``; Linux with Triton; implies the fused steps):
+# GELU joined to the residual add (x + alpha * GELU(t): one kernel) and to the concatenation after the
+# block's spatial layer (cat([cache, GELU(h)]): one kernel), by torch.compile with dynamic shapes. A step
+# whose compilation fails runs eagerly from then on.
+COMPILE = False
+_COMPILED: dict = {}
+
+
+def set_compiled(on: bool) -> None:
+    """Turn the compiled elementwise steps on or off (module-wide); on also turns the fused ones on."""
+    global COMPILE
+    COMPILE = bool(on)
+    if COMPILE:
+        set_fused(True)
+        import torch._dynamo
+
+        # dynamic shapes keep the variants few; the default limit (8) would send the rest to eager
+        torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 64)
+
+
+def _gelu_residual_eager(x: torch.Tensor, t: torch.Tensor, alpha: torch.Tensor) -> torch.Tensor:
+    """x + alpha * GELU(t), in place on x."""
+    return x.add_(F.gelu(t) * alpha)
+
+
+def _gelu_cat_eager(cache: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
+    """cat([cache, GELU(h)]) along the frames."""
+    return torch.cat([cache, F.gelu(h)], 0)
+
+
+def _run_compiled(name: str, eager, *args):
+    """Run a step through its compiled form (made once), or eagerly when it did not compile."""
+    fn = _COMPILED.get(name)
+    if fn is None:
+        try:
+            import os
+
+            backend = os.environ.get("SLAP2_F0_COMPILE_BACKEND", "inductor")  # aot_eager: tests without Triton
+            fn = torch.compile(eager, dynamic=True, backend=backend)
+        except Exception as e:  # noqa: BLE001
+            print(f"--compile_ops: {name} runs eagerly ({type(e).__name__}: {e})", flush=True)
+            fn = eager
+        _COMPILED[name] = fn
+    if fn is eager:
+        return eager(*args)
+    try:
+        return fn(*args)
+    except Exception as e:  # noqa: BLE001  (compilation happens at the first call)
+        print(f"--compile_ops: {name} runs eagerly ({type(e).__name__}: {str(e)[:300]})", flush=True)
+        _COMPILED[name] = eager
+        return eager(*args)
+
+
+def _gelu_residual(x: torch.Tensor, alpha: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+    """x + alpha * GELU(t) (``_residual(x, alpha, GELU(t))``): one kernel when compiled."""
+    if COMPILE and not torch.is_grad_enabled() and x.dtype == t.dtype == alpha.dtype and x.is_cuda:
+        return _run_compiled("gelu_residual", _gelu_residual_eager, x, t, alpha)
+    return _residual_cl(x, alpha, _gelu_fresh(t))
+
+
+def _gelu_cat(cache: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
+    """cat([cache, GELU(h)], 0): one kernel when compiled."""
+    if COMPILE and not torch.is_grad_enabled() and cache.dtype == h.dtype and h.is_cuda:
+        return _run_compiled("gelu_cat", _gelu_cat_eager, cache, h)
+    return torch.cat([cache, _gelu_fresh(h)], 0)
+
+
 def _gelu_fresh(h: torch.Tensor) -> torch.Tensor:
     """GELU of a tensor that nothing else holds (in place when fused)."""
     if FUSED and not torch.is_grad_enabled():
@@ -436,18 +503,18 @@ class _CausalStateCL(_CausalState):
     def _block(blk, x, cache):
         if blk.spatial.kernel_size[1] > 1:
             pad = (blk.spatial.padding[1], blk.spatial.padding[2])
-            h = _gelu_fresh(_conv_sp(x, blk.spatial, padding=pad))
+            h = _conv_sp(x, blk.spatial, padding=pad)
         else:
-            h = _gelu_fresh(_lin(x, blk.spatial))
+            h = _lin(x, blk.spatial)
         d2 = blk.t_pad
         if cache is None:
             cache = h.new_zeros((d2,) + h.shape[1:])
-        hh = torch.cat([cache, h], 0)
+        hh = _gelu_cat(cache, h)
         del h
         new = hh[hh.shape[0] - d2:].clone()
         t = _conv_t(hh, blk.temporal)
         del hh
-        out = _residual_cl(x, blk.alpha, _gelu_fresh(t))
+        out = _gelu_residual(x, blk.alpha, t)
         return _pointwise_cl(blk.mlp, out), new
 
     def step(self, x):
@@ -489,10 +556,10 @@ class _SymBlockCL:
         if x.shape[0] == 0:
             return x
         H = x.shape[1]
-        h = _gelu_fresh(_conv_sp(x, blk.spatial, padding=(blk.s_dil, blk.s_dil))[:, :H])  # rows r - d and r
+        h = _conv_sp(x, blk.spatial, padding=(blk.s_dil, blk.s_dil))[:, :H]  # rows r - d and r
         if self.hbuf is None:
             self.hbuf, self.xbuf = h.new_zeros((d,) + h.shape[1:]), x[:0]
-        hh = torch.cat([self.hbuf, h], 0)
+        hh = _gelu_cat(self.hbuf, h)
         del h
         xx = torch.cat([self.xbuf, x], 0)
         n = hh.shape[0] - 2 * d
@@ -502,7 +569,7 @@ class _SymBlockCL:
         t = _conv_t(hh, blk.temporal)  # valid: frames p .. p + n - 1
         self.hbuf, self.xbuf = hh[n:].clone(), xx[n:].clone()
         del hh
-        out = _residual_cl(xx[:n], blk.alpha, _gelu_fresh(t))
+        out = _gelu_residual(xx[:n], blk.alpha, t)
         return _pointwise_cl(blk.mlp, out)
 
 
@@ -566,7 +633,7 @@ def _half_plane_cl(br, x, ctx: torch.Tensor | None = None):
         H = x.shape[1]
         hs = _conv_sp(x, blk.spatial, padding=(d, d))[:, :H]  # rows r - d and r
         t = _conv_t(_gelu_fresh(hs), blk.temporal, padding=blk.t_dil)
-        out = _residual_cl(x, blk.alpha, _gelu_fresh(t))
+        out = _gelu_residual(x, blk.alpha, t)
         return _pointwise_cl(blk.mlp, out)
 
     for i, blk in enumerate(br.full):
