@@ -525,3 +525,57 @@ def test_fused_residual_keeps_the_reference_promotion():
             torch.testing.assert_close(stream._apply_mod_cl(h.float(), gb), h.float() * (1 + gb[0]) + gb[1])
     finally:
         stream.set_fused(False)
+
+
+def test_compiled_steps_reuse_fall_back_and_pass_oom(monkeypatch):
+    """_run_compiled: one compiled form per step, reused; a step that fails to compile (at creation or at
+    its first call) runs eagerly from then on; a CUDA out-of-memory error is passed on, keeping the
+    compiled form (the engine's retry with smaller chunks uses it again)."""
+    from slap2_f0 import stream
+
+    made = []
+
+    def fake_compile(fn, **kw):
+        made.append(fn)
+
+        def compiled(*a):
+            compiled.calls += 1
+            if compiled.oom:
+                raise torch.cuda.OutOfMemoryError("CUDA out of memory (test)")
+            return fn(*a) + 1  # marks the compiled path
+
+        compiled.calls, compiled.oom = 0, False
+        return compiled
+
+    def eager(x):
+        return x * 2
+
+    monkeypatch.setattr(stream, "_COMPILED", {})
+    monkeypatch.setattr(torch, "compile", fake_compile)
+    x = torch.ones(3)
+    assert torch.equal(stream._run_compiled("step", eager, x), x * 2 + 1)
+    assert torch.equal(stream._run_compiled("step", eager, x), x * 2 + 1)
+    assert len(made) == 1 and stream._COMPILED["step"].calls == 2  # compiled once, reused
+    stream._COMPILED["step"].oom = True
+    with pytest.raises(torch.cuda.OutOfMemoryError):
+        stream._run_compiled("step", eager, x)
+    assert stream._COMPILED["step"] is not eager  # kept for the retry
+    stream._COMPILED["step"].oom = False
+    assert torch.equal(stream._run_compiled("step", eager, x), x * 2 + 1)
+
+    def failing_call(fn, **kw):
+        def compiled(*a):
+            raise RuntimeError("inductor failed (test)")
+        return compiled
+
+    monkeypatch.setattr(torch, "compile", failing_call)
+    assert torch.equal(stream._run_compiled("call", eager, x), x * 2)  # eager result, once
+    assert stream._COMPILED["call"] is eager
+    assert torch.equal(stream._run_compiled("call", eager, x), x * 2)
+
+    def failing_creation(fn, **kw):
+        raise RuntimeError("no backend (test)")
+
+    monkeypatch.setattr(torch, "compile", failing_creation)
+    assert torch.equal(stream._run_compiled("create", eager, x), x * 2)
+    assert stream._COMPILED["create"] is eager
