@@ -193,10 +193,12 @@ class InjectConfig:
         for where, k in [("", vars(self))] + [(f"design {n}: ", d) for n, d in self.designs.items()]:
             tau = float(k.get("tau_s", self.tau_s))
             rise = float(k.get("rise_s", self.rise_s))
-            if not (tau > 0 and 0 <= rise < tau):
-                raise ValueError(f"{where}tau_s must be positive and rise_s in [0, tau_s), not {tau} and {rise}")
-            if float(k.get("min_interval_s", self.min_interval_s)) < 0 or float(k.get("edge_s", self.edge_s)) < 0:
-                raise ValueError(f"{where}min_interval_s and edge_s must be >= 0")
+            if not (math.isfinite(tau) and math.isfinite(rise) and tau > 0 and 0 <= rise < tau):
+                raise ValueError(f"{where}tau_s must be finite and positive and rise_s in [0, tau_s), not {tau} and "
+                                 f"{rise}")
+            gaps = (float(k.get("min_interval_s", self.min_interval_s)), float(k.get("edge_s", self.edge_s)))
+            if not all(math.isfinite(v) and v >= 0 for v in gaps):
+                raise ValueError(f"{where}min_interval_s and edge_s must be finite and >= 0, not {gaps}")
 
     @property
     def radius(self) -> float:

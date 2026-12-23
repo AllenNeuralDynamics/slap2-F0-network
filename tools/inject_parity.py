@@ -20,9 +20,10 @@ the injected maps, a truth file whose copy positions are the original's), and co
 
 Kinetics: the loader copy has the stored copy's own events, decay and rise (the truth file's ``tau_s`` and
 ``rise_s``: an iGluSnFR4s copy such as ``inj847983_4s`` gives 0.153 s) and each source's own frame-peak share (the
-truth file's ``frame_peak``); ``--tau_s``/``--rise_s`` are used only for a truth file without them. ``make`` and
-``compare`` report each copy's decay and rise and its sources' frame-peak shares: the median is the ``keep`` the
-loader's own draws need (``train --gfpinj_keep``; 0.59 was measured at 24 ms).
+truth file's ``frame_peak``); ``--tau_s``/``--rise_s`` stand in only for a value the truth file lacks, and the loader
+copy's truth file and ``loader.json`` record what it was rendered with. ``make`` and ``compare`` report the stored
+and the loader copy's decay and rise and, where the injection tool measured them, the sources' frame-peak shares:
+the median is the ``keep`` the loader's own draws need (``train --gfpinj_keep``; 0.59 was measured at 24 ms).
 
 "Within noise": a paired interval that holds 0, or a difference smaller than the one between two loader copies
 of the same events with other photons (``make --seed``, ``--suffix``), which is what photon noise alone gives.
@@ -186,40 +187,78 @@ def make_copy(root: Path, copy: str, stem: str, suffix: str, cfg: gi.InjectConfi
 
 
 def truth_kinetics(truth_file: Path) -> dict:
-    """A stored copy's kinetics: the truth file's decay and rise (s; None where it has none) and its sources'
-    frame-peak shares over both paths (the share of an event's peak that SILo's 200 Hz frames keep, as the injection
-    tool calibrated it; their median is the ``keep`` of the loader's own draws)."""
+    """A copy's kinetics as its truth file records them: the decay and rise (s; None where it has none; a loader
+    copy's file also says where a value it did not have came from, ``loader_kinetics_from``) and, where the
+    injection tool measured them, its sources' frame-peak shares over both paths (the share of an event's peak that
+    SILo's 200 Hz frames keep; their median is the ``keep`` of the loader's own draws). The tool fills
+    ``frame_peak`` with ones when sizes are tissue amplitudes or there are no events: no shares then."""
     with h5py.File(truth_file, "r") as f:
         settings = json.loads(f.attrs["settings"]) if "settings" in f.attrs else {}
         peaks = [np.asarray(f[g]["frame_peak"][:], np.float64) for g in f
                  if g.startswith("path") and "frame_peak" in f[g]]
     peak = np.concatenate(peaks) if peaks else np.zeros(0)
     peak = peak[np.isfinite(peak) & (peak > 0)]
+    measured = (settings.get("size_reference", "frames") == "frames"
+                and float(settings.get("rate_hz", 1.0) or 0.0) > 0)
     out = {"tau_s": float(settings["tau_s"]) if "tau_s" in settings else None,
-           "rise_s": float(settings["rise_s"]) if "rise_s" in settings else None, "sources": int(peak.size)}
-    if peak.size:
+           "rise_s": float(settings["rise_s"]) if "rise_s" in settings else None,
+           "keep_measured": bool(measured and peak.size), "sources": int(peak.size)}
+    if settings.get("loader_kinetics_from"):
+        out["from"] = settings["loader_kinetics_from"]
+    if measured and peak.size:
         q = np.quantile(peak, (0.25, 0.5, 0.75))
         out.update(keep_median=float(q[1]), keep_iqr=[float(q[0]), float(q[2])])
     return out
 
 
-def describe_kinetics(k: dict, cfg: gi.InjectConfig | None = None) -> str:
-    """A line for a copy's kinetics (``truth_kinetics``)."""
-    tau = k["tau_s"] if k["tau_s"] is not None else (cfg.tau_s if cfg is not None else None)
-    rise = k["rise_s"] if k["rise_s"] is not None else (cfg.rise_s if cfg is not None else None)
-    src = "" if k["tau_s"] is not None else " (not in the truth file: --tau_s)"
-    keep = (f", frame-peak share (keep) median {k['keep_median']:.3f} [IQR {k['keep_iqr'][0]:.3f}-"
-            f"{k['keep_iqr'][1]:.3f}] over {k['sources']} sources") if "keep_median" in k else ""
+def effective_kinetics(k: dict | None, tau_s: float, rise_s: float) -> dict:
+    """The decay and rise a loader copy is rendered with: the truth file's (``truth_kinetics``), each value it
+    lacks from the fallback (``--tau_s``, ``--rise_s``), and where each came from."""
+    k = k or {}
+    out = {}
+    for key, fallback, flag in (("tau_s", tau_s, "--tau_s"), ("rise_s", rise_s, "--rise_s")):
+        have = k.get(key) is not None
+        out[key] = float(k[key]) if have else float(fallback)
+        out[key[:-2] + "_from"] = "truth file" if have else flag
+    return out
+
+
+def describe_kinetics(k: dict | None, effective: dict | None = None) -> str:
+    """A line for a copy's kinetics (``truth_kinetics``; ``effective``: the values a loader copy was rendered with,
+    ``effective_kinetics``, in place of those the file lacks)."""
+    k = k or {}
+    eff = effective or {}
     fmt = lambda v: "?" if v is None else f"{1000 * v:g} ms"  # noqa: E731
-    return f"decay {fmt(tau)}{src}, rise {fmt(rise)}{keep}"
+    parts = []
+    for key, name in (("tau_s", "decay"), ("rise_s", "rise")):
+        v, note = k.get(key), ""
+        if v is None and key in eff:
+            v, note = eff[key], f" ({eff[key[:-2] + '_from']}: not in the truth file)"
+        elif v is not None and k.get("from", {}).get(key):
+            note = f" ({k['from'][key]})"
+        parts.append(f"{name} {fmt(v)}{note}")
+    if "keep_median" in k:
+        parts.append(f"frame-peak share (keep) median {k['keep_median']:.3f} [IQR {k['keep_iqr'][0]:.3f}-"
+                     f"{k['keep_iqr'][1]:.3f}] over {k['sources']} sources")
+    elif k.get("sources"):
+        parts.append("frame peaks not measured (tissue sizes or no events): no keep")
+    return ", ".join(parts)
 
 
-def write_truth(root: Path, copy: str, suffix: str, done: list) -> None:
+def write_truth(root: Path, copy: str, suffix: str, done: list, effective: dict | None = None) -> None:
     """The stored copy's truth file for the loader copy: the copy's positions are the original's (the same
-    registration), its alignment files the loader copy's."""
+    registration), its alignment files the loader copy's; a decay or rise the stored file lacks is recorded as
+    the loader copy was rendered with it (``effective``: ``effective_kinetics``), with where it came from
+    (settings ``loader_kinetics_from``)."""
     src, dest = root / copy / "injection_truth.h5", root / f"{copy}{suffix}" / "injection_truth.h5"
     shutil.copy2(src, part(dest))
     with h5py.File(dest.with_suffix(".part"), "r+") as f:
+        if effective:
+            settings = json.loads(f.attrs["settings"]) if "settings" in f.attrs else {}
+            added = {k: effective[k] for k in ("tau_s", "rise_s") if k not in settings}
+            if added:
+                settings.update(added, loader_kinetics_from={k: effective[k[:-2] + "_from"] for k in added})
+                f.attrs["settings"] = json.dumps(settings)
         for stem in done:
             m = gi.STEM.match(stem)
             d = f[f"path{m['path']}/trials_detail/T{m['trial']}"]
@@ -304,16 +343,17 @@ def check_suffix(root: Path, copies, suffix: str) -> None:
 def cmd_make(a) -> None:
     root = Path(a.root)
     check_suffix(root, a.copies, a.suffix)
-    cfg = gi.InjectConfig(photons=a.photons, maps=a.maps, tau_s=getattr(a, "tau_s", 0.024),
-                          rise_s=getattr(a, "rise_s", 0.0))
     rep = {}
     for copy in a.copies:
         done = []
-        kin = None
-        if (root / copy / "injection_truth.h5").exists():
-            kin = truth_kinetics(root / copy / "injection_truth.h5")
-            rep[f"{copy}/kinetics"] = kin
-            print(f"{copy}: {describe_kinetics(kin, cfg)}", flush=True)
+        truth = root / copy / "injection_truth.h5"
+        kin = truth_kinetics(truth) if truth.exists() else None
+        # each value from the truth file, else the fallback; the pair the copy is rendered with is the one checked
+        eff = effective_kinetics(kin, getattr(a, "tau_s", 0.024), getattr(a, "rise_s", 0.0))
+        cfg = gi.InjectConfig(photons=a.photons, maps=a.maps, tau_s=eff["tau_s"], rise_s=eff["rise_s"])
+        if kin is not None:
+            rep[f"{copy}/kinetics"] = {"stored": kin, "loader": eff}
+            print(f"{copy}: {describe_kinetics(kin, eff)}", flush=True)
         for stem in stems(a.trials):
             if not (root / copy / "motion_correction" / f"{stem}_ALIGNMENTDATA.h5").exists():
                 print(f"{copy} {stem}: no stored registration, skipped", flush=True)
@@ -326,11 +366,11 @@ def cmd_make(a) -> None:
         if done:  # every trial-path made so far (an earlier run's too): the truth file is written anew
             moco = root / f"{copy}{a.suffix}" / "motion_correction"
             made = sorted(f.name[: -len(gi.MOVIE_SUFFIX)] for f in moco.glob("*" + gi.MOVIE_SUFFIX))
-            write_truth(root, copy, a.suffix, made)
+            write_truth(root, copy, a.suffix, made, eff)
             rec = root / f"{copy}{a.suffix}" / "loader.json"
             part(rec).write_text(json.dumps(
-                {"copy": copy, "seed": a.seed, "svd": a.svd, "inject": gi.config_record(cfg), "kinetics": kin,
-                 "stems": made}, indent=1,
+                {"copy": copy, "seed": a.seed, "svd": a.svd, "inject": gi.config_record(cfg),
+                 "stored_kinetics": kin, "effective_kinetics": eff, "stems": made}, indent=1,
                 default=str))
             rec.with_suffix(".part").replace(rec)
     print(json.dumps(rep, indent=1))
@@ -516,7 +556,10 @@ def cmd_compare(a) -> dict:
         lo = inv.run(models, root, lc, "orig", a.trials, keep_sums=True, log=quiet)
         res[copy] = {}
         truth = root / copy / "injection_truth.h5"
-        kin = truth_kinetics(truth) if truth.exists() else None
+        rec = root / lc / "loader.json"
+        kin = {"stored": truth_kinetics(truth) if truth.exists() else None,
+               "loader": truth_kinetics(root / lc / "injection_truth.h5"),
+               "loader_effective": json.loads(rec.read_text()).get("effective_kinetics") if rec.exists() else None}
         for name, _ in models:
             if name not in st["models"] or name not in lo["models"]:
                 continue
@@ -537,8 +580,11 @@ def report_compare(res: dict, log=print) -> None:
         for name, r in models.items():
             p = r["paired"]
             log(f"\n{copy} ({name}, {p.get('n', 0)} source-trials): stored / loader")
-            if r.get("kinetics"):
-                log(f"  {describe_kinetics(r['kinetics'])}")
+            kin = r.get("kinetics") or {}
+            if kin.get("stored") is not None:
+                log(f"  stored copy: {describe_kinetics(kin['stored'])}")
+            if kin.get("loader") is not None:
+                log(f"  loader copy: {describe_kinetics(kin['loader'], kin.get('loader_effective'))}")
             for k in ("injected %",):
                 if k in p:
                     ci = p[k]["ratio_ci"]

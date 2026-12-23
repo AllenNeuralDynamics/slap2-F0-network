@@ -26,11 +26,14 @@ def test_inject_config_defaults_are_4f_and_kinetics_validated(tmp_path):
     cfg = gi.InjectConfig()
     assert (cfg.tau_s, cfg.rise_s, cfg.min_interval_s, cfg.edge_s, cfg.keep) == (0.024, 0.0, 0.1, 0.25, 0.59)
     assert {"tau_s", "rise_s", "min_interval_s", "edge_s"} <= gi.DESIGN_KEYS
-    for bad in (dict(tau_s=0.0), dict(tau_s=0.05, rise_s=0.05), dict(min_interval_s=-1.0), dict(edge_s=-0.1)):
+    for bad in (dict(tau_s=0.0), dict(tau_s=0.05, rise_s=0.05), dict(min_interval_s=-1.0), dict(edge_s=-0.1),
+                dict(tau_s=float("inf")), dict(rise_s=float("nan")), dict(min_interval_s=float("nan")),
+                dict(edge_s=float("inf"))):
         with pytest.raises(ValueError):
             gi.InjectConfig(**bad)
-    with pytest.raises(ValueError, match="design x"):
-        gi.InjectConfig(designs={"x": {"rate_hz": 1.0, "sizes": (1.0,), "tau_s": -1.0}})
+    for bad in ({"tau_s": -1.0}, {"tau_s": float("inf")}, {"edge_s": float("nan")}, {"min_interval_s": float("nan")}):
+        with pytest.raises(ValueError, match="design x"):
+            gi.InjectConfig(designs={"x": {"rate_hz": 1.0, "sizes": (1.0,), **bad}})
     spec = tmp_path / "designs.json"  # a design file may carry the kinetics
     spec.write_text(json.dumps({"base4s": {"rate_hz": 1.0, "sizes": [1.0], "tau_s": 0.153, "min_interval_s": 0.6,
                                            "edge_s": 0.6}}))
@@ -183,6 +186,17 @@ def test_averaging_keeps_the_indicator(tmp_path):
     from slap2_f0.train import averaged_checkpoint
 
     assert averaged_checkpoint(f"{tmp_path / 's1.pt'};{tmp_path / 's2.pt'}")["indicator"] == rec
+    # a 4f checkpoint (here one without a record) among them: refused unless its weight is zero
+    torch.save({"model": model.state_dict(), "config": asdict(model.cfg), "window": asdict(wcfg), "step": 3},
+               tmp_path / "old.pt")
+    with pytest.raises(SystemExit, match="different indicators"):
+        main(["average", str(tmp_path / "bad.pt"), str(tmp_path / "s1.pt"), str(tmp_path / "old.pt")])
+    with pytest.raises(SystemExit, match="different indicators"):
+        averaged_checkpoint(f"{tmp_path / 's1.pt'};{tmp_path / 'old.pt'}")
+    got = averaged_checkpoint(f"{tmp_path / 'old.pt'}=0;{tmp_path / 's1.pt'}=1")  # the first one has weight 0
+    assert got["indicator"] == rec
+    main(["average", str(tmp_path / "old2.pt"), str(tmp_path / "old.pt"), str(tmp_path / "old.pt")])
+    assert torch.load(tmp_path / "old2.pt", weights_only=False)["indicator"] == indicator_record(gap=model.cfg.gap)
 
 
 @pytest.mark.parametrize("with_record", [True, False])
@@ -253,11 +267,21 @@ def test_injection_invariance_smoothing_and_peak_classes():
     sys.path.insert(0, str(tools))
     import injection_invariance as inv
 
-    assert inv.SMOOTH == 8 and inv.course_integral(0.153) == 0.153
-    tp = 0.024 * 0.002 / 0.022 * np.log(12)  # the double exponential's peak time
-    t = np.linspace(0, 2, 2_000_001)
-    k = (np.exp(-t / 0.024) - np.exp(-t / 0.002)) / (np.exp(-tp / 0.024) - np.exp(-tp / 0.002))
-    assert abs(inv.course_integral(0.024, 0.002) - k.sum() * (t[1] - t[0])) < 1e-5
+    assert inv.SMOOTH == 8
+    # unit-peak truth events at the frames: one source with an event at 1 s, one without any
+    u = inv.unit_courses([np.array([1.0]), np.zeros(0)], [0, 1], 400, 80.0, 0.153)
+    assert u.shape == (400, 2) and not u[:, 1].any() and u[:80, 0].sum() == 0 and u[80, 0] == 1.0
+    np.testing.assert_allclose(u[80 + 12, 0], np.exp(-12 / 80 / 0.153))
+    # averaged over the frames the movies are: an event in discarded frames contributes nothing there
+    T = 400
+    mo = np.full((T, 2), 100.0)
+    mc = mo + 5 * u
+    keep = np.ones(T, bool)
+    sums = inv.trial_sums(mo, mc, mo, mo, keep, unit=u)
+    np.testing.assert_allclose(sums["inj"][0] / sums["unit"][0], 5.0)  # the peak, whatever the frames
+    keep[60:] = False  # the event's frames left out: the window holds no event contribution
+    sums = inv.trial_sums(mo, mc, mo, mo, keep, unit=u)
+    assert sums["unit"][0] == 0 and sums["unit"][1] == 0
     n = 30
     g = np.random.default_rng(0)
     rel = np.repeat([0.004, 0.02], n // 2)  # mean activity 0.4% and 2% of the original
@@ -267,7 +291,7 @@ def test_injection_invariance_smoothing_and_peak_classes():
     ctl = {k: v[:3] for k, v in src.items()}
     mean = inv.scores(src, ctl, False)
     assert "leak, injected 0-0.5%" in mean and "leak, injected 2-4%" in mean and not any("peak" in k for k in mean)
-    peak = inv.scores(src, ctl, False, "peak")  # 0.4% at 1 Hz x 153 ms: peak 2.6%; 2% at 2 Hz x 24 ms: 41.7%
+    peak = inv.scores(src, ctl, False, "peak")  # 0.4% / (1 Hz x 153 ms): peak 2.6%; 2% / (2 Hz x 24 ms): 41.7%
     assert peak["sources, peak 0-5%"] == n // 2 and peak["sources, peak 40-80%"] == n // 2
     assert inv.scores(src, ctl, False, "peak", (0.0, 10.0, np.inf))["sources, peak > 10%"] == n // 2
     x = g.standard_normal((40, 2))
@@ -329,3 +353,87 @@ def test_recipe_kinetics_reach_the_injection(stubbed, monkeypatch):  # noqa: F81
     assert json.loads(fp["kinetics"]) == KINETICS_4S
     assert json.loads((out / "gfp_footprints" / "injection_truth.h5").read_text())["kinetics"] is None
     assert json.loads((out / "gfp_sync_4s" / "recipe.json").read_text())["recipe"]["tau_s"] == 0.153
+
+
+def test_parity_tool_kinetics(tmp_path):
+    """inject_parity: frame-peak shares reported only where the injection tool measured them; the effective decay
+    and rise resolved per copy (truth file first, then the fallback) and recorded in the loader copy's truth file."""
+    tools = Path(__file__).resolve().parents[2] / "tools"
+    sys.path.insert(0, str(tools))
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("inject_parity", tools / "inject_parity.py")
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+
+    def truth(path, settings, peaks):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with h5py.File(path, "w") as f:
+            f.attrs["settings"] = json.dumps(settings)
+            f.create_group("path1")["frame_peak"] = np.asarray(peaks)
+
+    truth(tmp_path / "a" / "injection_truth.h5", {"tau_s": 0.153, "size_reference": "frames", "rate_hz": 1.0},
+          [0.8, 0.9, 1.0])
+    k = tool.truth_kinetics(tmp_path / "a" / "injection_truth.h5")
+    assert k["tau_s"] == 0.153 and k["rise_s"] is None and k["keep_median"] == 0.9 and k["keep_measured"]
+    for settings in ({"size_reference": "tissue"}, {"rate_hz": 0.0}):  # ones filled in: not measured shares
+        truth(tmp_path / "b" / "injection_truth.h5", settings, [1.0, 1.0])
+        k0 = tool.truth_kinetics(tmp_path / "b" / "injection_truth.h5")
+        assert "keep_median" not in k0 and not k0["keep_measured"]
+        assert "no keep" in tool.describe_kinetics(k0)
+    # the effective pair: decay from the file, rise from the fallback, checked as a pair (0.05 < 0.153)
+    eff = tool.effective_kinetics(k, 0.024, 0.05)
+    assert eff == {"tau_s": 0.153, "tau_from": "truth file", "rise_s": 0.05, "rise_from": "--rise_s"}
+    gi.InjectConfig(tau_s=eff["tau_s"], rise_s=eff["rise_s"])
+    with pytest.raises(ValueError):
+        gi.InjectConfig(tau_s=0.024, rise_s=0.05)  # the unused default with that rise would be refused
+    # a legacy file without kinetics: the loader copy's truth file records the fallback and where it came from
+    truth(tmp_path / "old" / "injection_truth.h5", {"size_reference": "frames"}, [0.6])
+    eff = tool.effective_kinetics(tool.truth_kinetics(tmp_path / "old" / "injection_truth.h5"), 0.153, 0.0)
+    (tmp_path / "old_loader").mkdir()  # make_copy has made the loader copy's folder by then
+    tool.write_truth(tmp_path, "old", "_loader", [], eff)
+    lk = tool.truth_kinetics(tmp_path / "old_loader" / "injection_truth.h5")
+    assert lk["tau_s"] == 0.153 and lk["from"] == {"tau_s": "--tau_s", "rise_s": "--rise_s"}
+    assert "decay 153 ms (--tau_s)" in tool.describe_kinetics(lk)
+    stored = tool.truth_kinetics(tmp_path / "old" / "injection_truth.h5")
+    assert "decay ?" in tool.describe_kinetics(stored) and "decay 153 ms (--tau_s: not in the truth file)" in \
+        tool.describe_kinetics(stored, eff)
+
+
+def test_detection_tools_scale_with_tau():
+    tools = Path(__file__).resolve().parents[2] / "tools" / "detection"
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("realdata_eff", tools / "realdata_eff.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert mod.frame_spans() == {"post": 20, "pre": 10, "lead": 5, "lags": 25}  # unchanged at 24 ms
+    assert mod.frame_spans(0.153) == {"post": 128, "pre": 64, "lead": 5, "lags": 159}
+    assert mod.frame_spans(0.012) == mod.frame_spans()
+
+
+def test_peak_classes_end_to_end(tmp_path):
+    """injection_invariance --size_by peak on a synthetic copy: windows whose truth events lie only in left-out
+    frames (here the first 2 s) get no peak and are not classed; a truth file without onsets is refused."""
+    from test_injection_invariance import load_tool, make
+
+    tool = load_tool()
+    inj_dir, root, _ = make(tmp_path, (0.0, 0.0))
+    truth = inj_dir / "copy" / "injection_truth.h5"
+    with h5py.File(truth, "r+") as f:
+        ev = f["path1"].create_group("events")
+        ev["trial"], ev["source"] = np.ones(6), np.arange(6)
+        ev["onset_s"] = np.array([3.0, 3.0, 3.0, 3.0, 3.0, 0.5])  # source 5: within the left-out first 2 s
+    out = tool.run([("m", root)], inj_dir, "copy", "orig", dmds=(1,), log=lambda *a: None, size_by="peak",
+                   keep_sums=True)
+    pooled = out["models"]["m"]["pooled"]
+    sums = out["models"]["m"]["sums"]["src"]
+    assert np.isnan(sums["peak_per_mean"][5]) and np.isfinite(sums["peak_per_mean"][:5]).all()
+    assert sum(v for k, v in pooled.items() if k.startswith("sources, peak")) <= 5
+    assert any(k.startswith("leak, peak") for k in pooled) and not any(k.startswith("leak, injected ") for k in pooled)
+    with h5py.File(truth, "r+") as f:
+        del f["path1/events/onset_s"]
+    with pytest.raises(ValueError, match="event onsets"):
+        tool.run([("m", root)], inj_dir, "copy", "orig", dmds=(1,), log=lambda *a: None, size_by="peak")
+    plain = tool.run([("m", root)], inj_dir, "copy", "orig", dmds=(1,), log=lambda *a: None)  # mean: no onsets needed
+    assert "peak_per_mean" not in str(plain)

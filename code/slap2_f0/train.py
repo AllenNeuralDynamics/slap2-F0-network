@@ -101,7 +101,7 @@ from .regmaps import find_statistics
 from .simulate import SimConfig, excess_summary
 from .stats import load_stats
 from .gfpinject import GFPInjectDataset, InjectConfig, find_fields, held_out, pair_keys, parse_holdout, read_designs
-from .checkpoints import indicator_of, indicator_record
+from .checkpoints import agreed_indicator, indicator_of, indicator_record
 from .virtual import EventConfig
 from .virtualdata import VirtualWindowDataset, attach_event_stats, find_templates
 
@@ -236,13 +236,12 @@ def averaged_checkpoint(spec: str) -> dict:
     for (p, _), ck in zip(parts, cks):
         if ck["config"] != cks[0]["config"]:
             raise SystemExit(f"avg: {p} has another model configuration than {parts[0][0]}")
+    indicator = agreed_indicator(cks, [w for _, w in parts], [p for p, _ in parts])
     state = average_states([ck["model"] for ck in cks], [w for _, w in parts])
     tot = sum(w for _, w in parts)
     print("averaged: " + ", ".join(f"{w / tot:.3g} x {p}" for p, w in parts), flush=True)
-    out = {"model": state, "config": cks[0]["config"], "window": cks[0]["window"], "step": None}
-    if "indicator" in cks[0]:
-        out["indicator"] = cks[0]["indicator"]
-    return out
+    return {"model": state, "config": cks[0]["config"], "window": cks[0]["window"], "step": None,
+            "indicator": indicator}
 
 
 def quality_files(files: list[Path], args) -> list[Path]:

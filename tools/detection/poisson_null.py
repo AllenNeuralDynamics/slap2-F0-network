@@ -58,6 +58,9 @@ def sfilt(img):
 
 # filter weights (time x space) for the white-noise SD and the cumulants
 L = max(40, int(np.ceil(20 * TAU)))  # the filter's length: 40 frames at 24 ms
+# the anticausal filter starts from zero at the last frame: frames within 5 tau of the end hold less than the
+# stationary variance k2 assumes, so they are left out of the tail estimates (10 frames at 24 ms)
+DROP = max(10, int(np.ceil(5 * TAU)))
 ht = (1 - gam) * gam ** np.arange(L)
 d = np.zeros((1, 41, 41), np.float32); d[0, 20, 20] = 1
 ds = sfilt(d)[0]
@@ -80,14 +83,14 @@ for model in ("plain", "silo"):
     g1 = k3 / k2 ** 1.5
     zc = u / np.sqrt(k2)
     zcf = zc - g1 / 6 * (zc ** 2 - 1) + g1 ** 2 / 36 * (5 * zc ** 3 - 2 * zc) * 0  # first-order Cornish-Fisher
-    uu = u[: T - 10]
+    uu = u[: T - DROP]
     print(f"\n== {model} noise model ==")
     print("bin (photons/px/frame) | var(u) | P(u>t)/Gauss for t=3,4,5,6 | P(u<-t)/Gauss | skew-corrected P(>t)/Gauss")
     for i in range(len(bins) - 1):
         cols = colbin == i
         x = uu[:, 10:-10][:, :, cols].ravel()
         k2m = k2[10:-10][:, cols].mean()
-        xc = (zcf[: T - 10, 10:-10][:, :, cols]).ravel()
+        xc = (zcf[: T - DROP, 10:-10][:, :, cols]).ravel()
         xn = x / np.sqrt(k2m)
         hi = [np.mean(xn > t) / norm.sf(t) for t in TH]
         lo = [np.mean(xn < -t) / norm.sf(t) for t in TH]

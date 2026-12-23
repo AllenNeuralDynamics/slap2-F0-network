@@ -21,8 +21,9 @@ no injected signal whatever the two widths.
                thirds by their injected activity, and in fixed classes of it (SIZE_BINS, % of the original,
                with the number of sources in each), which compare across recordings; with --size_by peak the
                classes are of the source's mean event peak instead (PEAK_BINS, % of the original: the injected
-               activity over the source's event rate times the time course's integral, the truth file's tau_s),
-               which compare across indicators (a 153 ms event adds about 6 times the mean activity of a 24 ms
+               activity over the mean, on the same frames, of the source's truth events with unit peaks and the
+               truth file's tau_s and rise_s; windows that no event reaches are left out), which compare across
+               indicators (a 153 ms event adds about 6 times the mean activity of a 24 ms
                event of the same peak)
   following    within-source slope of the baseline's change on the injected activity, 8-frame means (--smooth_frames;
                about 3 tau of iGluSnFR4f, so a slower indicator may want more): the share
@@ -124,28 +125,40 @@ def read_truth(copy_dir: Path, dmd: int, epoch: str = "E1") -> dict:
         ev = g["events"] if "events" in g else None
         ev_trial = np.asarray(ev["trial"][:]) if ev is not None else np.zeros(0)
         ev_source = np.asarray(ev["source"][:], np.int64) if ev is not None else np.zeros(0, np.int64)
-        pos, stems, counts = {}, {}, {}
+        if ev is not None and "onset_s" in ev:  # seconds from the trial's first line
+            ev_onset = np.asarray(ev["onset_s"][:], np.float64)
+        else:
+            ev_onset = None
+        ev_line = np.asarray(ev["onset_line"][:], np.float64) if ev is not None and "onset_line" in ev else None
+        pos, stems, onsets = {}, {}, {}
         for n in trials:
             d = g[f"trials_detail/T{n}"]
             pos[n] = (np.asarray(d["positions_rc"][:], float), np.asarray(d["positions_copy_rc"][:], float),
                       np.asarray(d["copy_shift_rc"][:], float))
-            counts[n] = np.bincount(ev_source[ev_trial == n], minlength=len(pos[n][0]))
+            sel = ev_trial == n
+            t = ev_onset[sel] if ev_onset is not None else None
+            if t is None and ev_line is not None and "first_line" in d.attrs and "line_period_s" in d.attrs:
+                t = (ev_line[sel] - float(d.attrs["first_line"])) * float(d.attrs["line_period_s"])
+            onsets[n] = None if t is None else [t[ev_source[sel] == j] for j in range(len(pos[n][0]))]
             fallback = f"{epoch}T{n}DMD{dmd}"
             stems[n] = (stem_of(d.attrs.get("alignment")) or fallback,
                         stem_of(d.attrs.get("copy_alignment")) or fallback)
     return {"trials": trials, "positions": pos, "stems": stems, "sigma": sigma, "radius": radius,
-            "channel": int(settings.get("channel", 0) or 0), "events": counts,
-            "tau_s": float(settings.get("tau_s", 0.024)), "rise_s": float(settings.get("rise_s", 0.0)),
-            "edge_s": float(settings.get("edge_s", 0.25))}
+            "channel": int(settings.get("channel", 0) or 0), "onsets": onsets,
+            "tau_s": float(settings.get("tau_s", 0.024)), "rise_s": float(settings.get("rise_s", 0.0))}
 
 
-def course_integral(tau_s: float, rise_s: float = 0.0) -> float:
-    """The integral (s) of the injection tool's time course with peak 1: tau for an instant rise, else (tau - rise)
-    over the double exponential's peak."""
-    if rise_s <= 0:
-        return float(tau_s)
-    tp = tau_s * rise_s / (tau_s - rise_s) * np.log(tau_s / rise_s)
-    return float((tau_s - rise_s) / (np.exp(-tp / tau_s) - np.exp(-tp / rise_s)))
+def unit_courses(onsets: list, sources, T: int, hz: float, tau_s: float, rise_s: float = 0.0) -> np.ndarray:
+    """(frames, windows): for each window's source, its truth events with peak 1 (the injection tool's time
+    course) at the trial's frames (frame k at k / hz s after the trial's first line, to within a frame)."""
+    from slap2_f0.gfpinject import time_course
+
+    t = np.arange(T) / float(hz)
+    out = np.zeros((T, len(sources)))
+    for i, j in enumerate(sources):
+        for t0 in onsets[int(j)]:
+            out[:, i] += time_course(t - t0, tau_s, rise_s)
+    return out
 
 
 def original_of(copy_dir: Path) -> str | None:
@@ -343,11 +356,13 @@ def window_sets(pos_o: np.ndarray, pos_c: np.ndarray, sigma: float, shape_o: tup
     return out
 
 
-def trial_sums(mo, mc, bo, bc, keep, vo=None, vc=None, n_smooth: int = SMOOTH) -> dict:
+def trial_sums(mo, mc, bo, bc, keep, vo=None, vc=None, n_smooth: int = SMOOTH, unit=None) -> dict:
     """Per-window sums of one trial and path from the window averages (frames, windows) of the original's and
     the copy's movie (mo, mc), baseline (bo, bc) and, optionally, predicted variance (vo, vc); keep: the frames
     kept. Windows observed whole in fewer than MIN_FRAMES of the kept frames are left out (``used``).
-    ``n_smooth``: the frames of the running means of the following and the event frames."""
+    ``n_smooth``: the frames of the running means of the following and the event frames. ``unit`` (frames,
+    windows): the sources' truth events with unit peaks (``unit_courses``), averaged over the same frames as the
+    movies (``unit``)."""
     J = keep[:, None] & np.isfinite(mo) & np.isfinite(mc) & np.isfinite(bo) & np.isfinite(bc)
     if vo is not None:
         J &= np.isfinite(vo) & np.isfinite(vc)
@@ -356,6 +371,8 @@ def trial_sums(mo, mc, bo, bc, keep, vo=None, vc=None, n_smooth: int = SMOOTH) -
     mean = lambda a: np.where(J, a, 0.0).sum(0) / np.maximum(n, 1)  # noqa: E731
     x, y = mc - mo, bc - bo
     out = {"used": used, "n": n, "inj": mean(x), "mo": mean(mo), "db": mean(y), "bo": mean(bo), "bc": mean(bc)}
+    if unit is not None:
+        out["unit"] = mean(unit)
     xs, ys = smooth(x, J, n_smooth), smooth(y, J, n_smooth)
     g = np.isfinite(xs) & np.isfinite(ys)
     ng = np.maximum(g.sum(0), 1)
@@ -455,8 +472,9 @@ def run(models: list, inj: Path, copy: str, orig: str | None = None, trials=None
     model's pooled per-window sums (``sums``: "src" and "ctl", with ``id`` "<stem>:<source>" per window), to
     pair the windows of two copies of the same sources (``tools/inject_parity.py``). ``smooth_frames``: the
     running means of the following (default 8 frames). ``size_by``, ``size_bins``: the classes of the leak by size
-    (``scores``); with ``peak`` the sums also hold each window's ``peak_per_mean``, from the truth file's event
-    counts, decay and rise."""
+    (``scores``); with ``peak`` the sums also hold each window's ``peak_per_mean``: 1 over the mean, on the frames
+    its movies are averaged over, of its source's truth events with unit peaks (the truth file's onsets, decay and
+    rise), NaN where no event reaches those frames."""
     if size_by not in ("mean", "peak"):
         raise ValueError(f"size_by must be mean or peak, not {size_by!r}")
     if orig is None:
@@ -505,6 +523,12 @@ def run(models: list, inj: Path, copy: str, orig: str | None = None, trials=None
             keep[T - e:] = False
             win = {kind: (series(mo[:T], *ws["orig"][kind]), series(mc[:T], *ws["copy"][kind]))
                    for kind in ("src", "ctl")}
+            units = None
+            if size_by == "peak":
+                if tr["onsets"][n] is None:
+                    raise ValueError(f"{stem}: --size_by peak needs the truth file's event onsets (onset_s, or "
+                                     "onset_line with the trial's first_line and line_period_s)")
+                units = unit_courses(tr["onsets"][n], ws["source"]["src"], T, hz, tr["tau_s"], tr["rise_s"])
             for name, _ in models:
                 fo, fc = files[name, orig], files[name, copy]
                 bo = pages_at(fo, "baseline", ws["orig"]["idx"], chunk=256)[:T]
@@ -515,19 +539,16 @@ def run(models: list, inj: Path, copy: str, orig: str | None = None, trials=None
                 part = {}
                 for kind in ("src", "ctl"):
                     a, b = win[kind]
+                    unit = units if kind == "src" else None
                     part[kind] = trial_sums(
                         a, b, series(bo, *ws["orig"][kind]), series(bc, *ws["copy"][kind]), keep,
                         None if vo is None else series(vo, *ws["orig"][kind]),
-                        None if vc is None else series(vc, *ws["copy"][kind]), n_smooth=smooth_frames)
-                    if size_by == "peak" and kind == "src":
-                        # the mean activity of events at rate r is r x peak x the time course's integral; onsets
-                        # fall between edge_s of the trial's ends
-                        span = max(T / hz - 2 * tr["edge_s"], 1e-9)
-                        rate = tr["events"][n][ws["source"]["src"]] / span
-                        with np.errstate(divide="ignore"):
-                            ppm = 1.0 / (rate * course_integral(tr["tau_s"], tr["rise_s"]))
-                        part[kind]["peak_per_mean"] = np.where(np.isfinite(part[kind]["inj"]) & (rate > 0), ppm,
-                                                               np.nan)
+                        None if vc is None else series(vc, *ws["copy"][kind]), n_smooth=smooth_frames, unit=unit)
+                    if unit is not None:  # mean activity = peak x the unit-peak events' mean on the same frames
+                        u = part[kind].pop("unit")
+                        with np.errstate(divide="ignore", invalid="ignore"):
+                            part[kind]["peak_per_mean"] = np.where(np.isfinite(part[kind]["inj"]) & (u > 1e-12),
+                                                                   1.0 / u, np.nan)
                     if keep_sums:
                         part[kind]["id"] = np.array([f"{stem}:{j}" for j in ws["source"][kind]], dtype=object)
                     res[name][kind].append(part[kind])

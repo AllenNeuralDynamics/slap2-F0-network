@@ -77,6 +77,21 @@ def baseline_attrs(ck: dict) -> dict:
             "f0_frame_hz": rec["frame_hz"]}
 
 
+def agreed_indicator(cks: list, weights: list, names: list | None = None) -> dict:
+    """The indicator record (``indicator_of``) that the checkpoints with a nonzero weight share, for a weighted
+    average of them (``average``, ``avg:``); a checkpoint without a record counts as iGluSnFR4f. Stops when they
+    differ. With every weight zero, the first checkpoint's (the average itself refuses such weights)."""
+    names = names or [f"checkpoint {i + 1}" for i in range(len(cks))]
+    used = [(n, indicator_of(ck)) for n, ck, w in zip(names, cks, weights) if float(w) != 0]
+    if not used:
+        return indicator_of(cks[0]) if cks else indicator_record()
+    for n, rec in used[1:]:
+        if rec != used[0][1]:
+            raise SystemExit(f"{n} was trained for {rec}, {used[0][0]} for {used[0][1]}: checkpoints of different "
+                             "indicators (or blind windows) cannot be averaged")
+    return used[0][1]
+
+
 def describe_indicator(ck: dict) -> str:
     """One line naming the checkpoint's indicator, tau and blind window, for logs."""
     rec = indicator_of(ck)

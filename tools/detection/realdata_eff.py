@@ -42,6 +42,14 @@ SIG = 1.33
 ALPHAS = [0.0, 0.25, 0.5, 0.75, 1.0]
 
 
+def frame_spans(tau_s: float = 0.024) -> dict:
+    """The temporal analysis' lengths in frames, scaled with the decay (never below 24 ms's): the frames after an
+    onset that are extracted and must hold no other onset (20), the quiet frames before it (10), the frames of the
+    extracted kernel before the onset (5) and the noise autocorrelation's lags (25)."""
+    s = max(1.0, float(tau_s) / 0.024)
+    return {"post": int(round(20 * s)), "pre": int(round(10 * s)), "lead": 5, "lags": int(round(25 * s))}
+
+
 def nan_movmean(x, win):
     v = np.isfinite(x)
     s = uniform_filter1d(np.where(v, x, 0).astype(np.float64), win, axis=0, mode="nearest")
@@ -61,8 +69,10 @@ def kernels():
     return g, dog
 
 
-def main(files):
+def main(files, tau_s: float = 0.024):
     g, dog = kernels()
+    sp = frame_spans(tau_s)
+    post, pre, lead = sp["post"], sp["pre"], sp["lead"]
     yy, xx = np.mgrid[-R_PATCH:R_PATCH + 1, -R_PATCH:R_PATCH + 1]
     disk = (yy ** 2 + xx ** 2) <= R_WHITE ** 2
     rows = []
@@ -171,14 +181,16 @@ def main(files):
                 da = np.diff(a, prepend=a[0])
                 thr = np.percentile(da[ok], 99)
                 on = np.where((da > thr) & te)[0]
-                on = [t for t in on if 10 <= t < T - 20 and np.all(da[t - 10:t] < thr / 2) and np.all(da[t + 1:t + 20] < thr)]
+                on = [t for t in on if pre <= t < T - post and np.all(da[t - pre:t] < thr / 2)
+                      and np.all(da[t + 1:t + post] < thr)]
                 if len(on) >= 3:
-                    seg = np.array([proj[t - 5:t + 20] for t in on if np.all(np.isfinite(proj[t - 5:t + 20]))])
+                    seg = np.array([proj[t - lead:t + post] for t in on
+                                    if np.all(np.isfinite(proj[t - lead:t + post]))])
                     if len(seg) >= 3:
-                        ktr.append(seg.mean(0) / seg.mean(0)[5:12].max())
+                        ktr.append(seg.mean(0) / seg.mean(0)[lead:lead + 7].max())
                 pn = projn[te]
                 pn = pn - pn.mean()
-                ac = np.array([np.mean(pn[:len(pn) - L] * pn[L:]) for L in range(25)])
+                ac = np.array([np.mean(pn[:len(pn) - L] * pn[L:]) for L in range(sp["lags"])])
                 ctr.append(ac / ac[0])
     return rows, np.array(ktr), np.array(ctr)
 
@@ -204,7 +216,7 @@ def report(rows, ktr, ctr, tau_s: float = 0.024):
     if len(ktr):
         k = np.median(ktr, 0)
         ac = np.median(ctr, 0)
-        print("\nevent kernel (frames -5..19, median over sources):", np.round(k, 2))
+        print(f"\nevent kernel (frames -5..{len(k) - 6}, median over sources):", np.round(k, 2))
         print("projected-noise autocorrelation lags 0..8:", np.round(ac[:9], 3))
         kk = k[5:]                         # onset at index 0
         L = len(kk)
@@ -249,5 +261,5 @@ if __name__ == "__main__":
     _p.add_argument("files", nargs="+", help="exported trial files")
     _p.add_argument("--tau_s", type=float, default=0.024, help="decay of SiLo's exponential filter, s")
     _a = _p.parse_args()
-    rows, ktr, ctr = main(_a.files)
+    rows, ktr, ctr = main(_a.files, _a.tau_s)
     report(rows, ktr, ctr, _a.tau_s)
