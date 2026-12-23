@@ -18,11 +18,18 @@ the injected maps, a truth file whose copy positions are the original's), and co
              stored) of the injected activity (ratio), the leak (overall and by size class) and the noise ratios
              (differences), with 95% bootstrap intervals over sources (the same sources and events in both copies)
 
+Kinetics: the loader copy has the stored copy's own events, decay and rise (the truth file's ``tau_s`` and
+``rise_s``: an iGluSnFR4s copy such as ``inj847983_4s`` gives 0.153 s) and each source's own frame-peak share (the
+truth file's ``frame_peak``); ``--tau_s``/``--rise_s`` are used only for a truth file without them. ``make`` and
+``compare`` report each copy's decay and rise and its sources' frame-peak shares: the median is the ``keep`` the
+loader's own draws need (``train --gfpinj_keep``; 0.59 was measured at 24 ms).
+
 "Within noise": a paired interval that holds 0, or a difference smaller than the one between two loader copies
 of the same events with other photons (``make --seed``, ``--suffix``), which is what photon noise alone gives.
 
 usage:
   python tools/inject_parity.py make ROOT [--copies base,...] [--trials 4,5] [--suffix _loader] [--seed 0]
+                                         [--tau_s 0.024] [--rise_s 0]
   python tools/inject_parity.py maps ROOT [--copies ...] [--suffix _loader] [--out FILE.json]
   python tools/inject_parity.py compare ROOT NAME=BASELINE_ROOT [--copies ...] [--suffix _loader] [--out FILE.json]
 
@@ -178,6 +185,35 @@ def make_copy(root: Path, copy: str, stem: str, suffix: str, cfg: gi.InjectConfi
             "sources": len(inj)}
 
 
+def truth_kinetics(truth_file: Path) -> dict:
+    """A stored copy's kinetics: the truth file's decay and rise (s; None where it has none) and its sources'
+    frame-peak shares over both paths (the share of an event's peak that SILo's 200 Hz frames keep, as the injection
+    tool calibrated it; their median is the ``keep`` of the loader's own draws)."""
+    with h5py.File(truth_file, "r") as f:
+        settings = json.loads(f.attrs["settings"]) if "settings" in f.attrs else {}
+        peaks = [np.asarray(f[g]["frame_peak"][:], np.float64) for g in f
+                 if g.startswith("path") and "frame_peak" in f[g]]
+    peak = np.concatenate(peaks) if peaks else np.zeros(0)
+    peak = peak[np.isfinite(peak) & (peak > 0)]
+    out = {"tau_s": float(settings["tau_s"]) if "tau_s" in settings else None,
+           "rise_s": float(settings["rise_s"]) if "rise_s" in settings else None, "sources": int(peak.size)}
+    if peak.size:
+        q = np.quantile(peak, (0.25, 0.5, 0.75))
+        out.update(keep_median=float(q[1]), keep_iqr=[float(q[0]), float(q[2])])
+    return out
+
+
+def describe_kinetics(k: dict, cfg: gi.InjectConfig | None = None) -> str:
+    """A line for a copy's kinetics (``truth_kinetics``)."""
+    tau = k["tau_s"] if k["tau_s"] is not None else (cfg.tau_s if cfg is not None else None)
+    rise = k["rise_s"] if k["rise_s"] is not None else (cfg.rise_s if cfg is not None else None)
+    src = "" if k["tau_s"] is not None else " (not in the truth file: --tau_s)"
+    keep = (f", frame-peak share (keep) median {k['keep_median']:.3f} [IQR {k['keep_iqr'][0]:.3f}-"
+            f"{k['keep_iqr'][1]:.3f}] over {k['sources']} sources") if "keep_median" in k else ""
+    fmt = lambda v: "?" if v is None else f"{1000 * v:g} ms"  # noqa: E731
+    return f"decay {fmt(tau)}{src}, rise {fmt(rise)}{keep}"
+
+
 def write_truth(root: Path, copy: str, suffix: str, done: list) -> None:
     """The stored copy's truth file for the loader copy: the copy's positions are the original's (the same
     registration), its alignment files the loader copy's."""
@@ -268,10 +304,16 @@ def check_suffix(root: Path, copies, suffix: str) -> None:
 def cmd_make(a) -> None:
     root = Path(a.root)
     check_suffix(root, a.copies, a.suffix)
-    cfg = gi.InjectConfig(photons=a.photons, maps=a.maps)
+    cfg = gi.InjectConfig(photons=a.photons, maps=a.maps, tau_s=getattr(a, "tau_s", 0.024),
+                          rise_s=getattr(a, "rise_s", 0.0))
     rep = {}
     for copy in a.copies:
         done = []
+        kin = None
+        if (root / copy / "injection_truth.h5").exists():
+            kin = truth_kinetics(root / copy / "injection_truth.h5")
+            rep[f"{copy}/kinetics"] = kin
+            print(f"{copy}: {describe_kinetics(kin, cfg)}", flush=True)
         for stem in stems(a.trials):
             if not (root / copy / "motion_correction" / f"{stem}_ALIGNMENTDATA.h5").exists():
                 print(f"{copy} {stem}: no stored registration, skipped", flush=True)
@@ -287,7 +329,8 @@ def cmd_make(a) -> None:
             write_truth(root, copy, a.suffix, made)
             rec = root / f"{copy}{a.suffix}" / "loader.json"
             part(rec).write_text(json.dumps(
-                {"copy": copy, "seed": a.seed, "svd": a.svd, "inject": gi.config_record(cfg), "stems": made}, indent=1,
+                {"copy": copy, "seed": a.seed, "svd": a.svd, "inject": gi.config_record(cfg), "kinetics": kin,
+                 "stems": made}, indent=1,
                 default=str))
             rec.with_suffix(".part").replace(rec)
     print(json.dumps(rep, indent=1))
@@ -472,6 +515,8 @@ def cmd_compare(a) -> dict:
         st = inv.run(models, root, copy, "orig", a.trials, keep_sums=True, log=quiet)
         lo = inv.run(models, root, lc, "orig", a.trials, keep_sums=True, log=quiet)
         res[copy] = {}
+        truth = root / copy / "injection_truth.h5"
+        kin = truth_kinetics(truth) if truth.exists() else None
         for name, _ in models:
             if name not in st["models"] or name not in lo["models"]:
                 continue
@@ -479,7 +524,8 @@ def cmd_compare(a) -> dict:
             res[copy][name] = {"stored": {k: ps.get(k) for k in SCORES}, "loader": {k: pl.get(k) for k in SCORES},
                                "stored_interval": st["models"][name]["interval"],
                                "loader_interval": lo["models"][name]["interval"],
-                               "paired": paired_leak(st["models"][name]["sums"], lo["models"][name]["sums"])}
+                               "paired": paired_leak(st["models"][name]["sums"], lo["models"][name]["sums"]),
+                               "kinetics": kin}
     report_compare(res)
     if a.out:
         Path(a.out).write_text(json.dumps({"compare": res}, indent=1, default=float))
@@ -491,6 +537,8 @@ def report_compare(res: dict, log=print) -> None:
         for name, r in models.items():
             p = r["paired"]
             log(f"\n{copy} ({name}, {p.get('n', 0)} source-trials): stored / loader")
+            if r.get("kinetics"):
+                log(f"  {describe_kinetics(r['kinetics'])}")
             for k in ("injected %",):
                 if k in p:
                     ci = p[k]["ratio_ci"]
@@ -528,6 +576,10 @@ def main(argv=None):
             q.add_argument("--seed", type=int, default=0, help="the photons' seed")
             q.add_argument("--photons", choices=["tool", "model"], default="tool")
             q.add_argument("--maps", choices=["recompute", "cumulant"], default="recompute")
+            q.add_argument("--tau_s", type=float, default=0.024,
+                           help="the events' decay (s) for a truth file without its own tau_s (a 4s copy's file gives "
+                                "0.153)")
+            q.add_argument("--rise_s", type=float, default=0.0, help="the events' rise (s), likewise")
             q.add_argument("--svd", choices=["full", "fixed"], default="full",
                            help="the shared-mode maps: estimated again on the whole injected movie (full, the loader's "
                                 "default) or the original's modes kept (fixed, the loader's --gfpinj_svd fixed)")

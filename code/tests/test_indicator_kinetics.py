@@ -1,0 +1,331 @@
+"""Indicator kinetics and metadata (the iGluSnFR4s plan, step 1): opt-in kinetics for the loader's injected events
+and the virtual trials, the checkpoint's indicator record and the attributes the baseline files carry, the log of a
+changed blind window, and the 4s stored-copy recipes. Every default stays iGluSnFR4f's."""
+import json
+import sys
+from dataclasses import asdict
+from pathlib import Path
+
+import h5py
+import numpy as np
+import pytest
+import torch
+
+from slap2_f0 import gfpinject as gi
+from slap2_f0.checkpoints import baseline_attrs, describe_indicator, indicator_of, indicator_record
+from slap2_f0.rawsim import FrameEngine, read_layout
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # code/, for gfp_copies.py and qc_inject.py
+from test_qc_inject import stubbed  # noqa: E402,F401  (the fixture of the stubbed qc_inject runs)
+
+
+# ------------------------------------------------------------------ loader injection
+
+
+def test_inject_config_defaults_are_4f_and_kinetics_validated(tmp_path):
+    cfg = gi.InjectConfig()
+    assert (cfg.tau_s, cfg.rise_s, cfg.min_interval_s, cfg.edge_s, cfg.keep) == (0.024, 0.0, 0.1, 0.25, 0.59)
+    assert {"tau_s", "rise_s", "min_interval_s", "edge_s"} <= gi.DESIGN_KEYS
+    for bad in (dict(tau_s=0.0), dict(tau_s=0.05, rise_s=0.05), dict(min_interval_s=-1.0), dict(edge_s=-0.1)):
+        with pytest.raises(ValueError):
+            gi.InjectConfig(**bad)
+    with pytest.raises(ValueError, match="design x"):
+        gi.InjectConfig(designs={"x": {"rate_hz": 1.0, "sizes": (1.0,), "tau_s": -1.0}})
+    spec = tmp_path / "designs.json"  # a design file may carry the kinetics
+    spec.write_text(json.dumps({"base4s": {"rate_hz": 1.0, "sizes": [1.0], "tau_s": 0.153, "min_interval_s": 0.6,
+                                           "edge_s": 0.6}}))
+    gi.InjectConfig(designs=gi.read_designs(str(spec)))
+
+
+def test_slow_events_render_longer_and_keep_their_dead_time_and_edges(tmp_path):
+    """tau 153 ms: an event's tail is rendered as far as 6 decades (not cut at 4f's extent), and onsets keep
+    min_interval_s apart and edge_s from the trial's ends, from the config or from a design."""
+    from test_gfpinject import SESSION, write_field
+
+    fl, _ = write_field(tmp_path / SESSION / "orig")
+    layout = read_layout(fl.layout)
+    eng = FrameEngine(layout, (0, 20, 0, 24))
+    period = 1e-3
+    first = eng.cycle0 * eng.p + 1
+    onset = first + 100.5
+    one = gi.Injection(positions=np.array([[8.0, 8.0]]), scale=np.ones(1), source=np.zeros(1, np.int64),
+                       onset_line=np.array([onset]), size=np.ones(1))
+    fast = gi.traces(one, eng, period, gi.InjectConfig())[0]
+    slow = gi.traces(one, eng, period, gi.InjectConfig(tau_s=0.153))[0]
+    k0 = int(np.ceil(onset)) - first
+    for ms in (10, 100, 400):
+        t = (k0 + ms - (onset - first)) * period
+        assert abs(slow[k0 + ms] - np.exp(-t / 0.153)) < 1e-9
+        assert abs(fast[k0 + ms] - np.exp(-t / 0.024)) < 1e-6  # 0 past its 6 decades
+    assert slow.size - k0 > 2200  # room for the whole tail
+    # rendered out to 6 decades: 0.153 x 13.8 s = 2113 lines (4f: 331)
+    assert 2100 <= (slow[k0:] > 0).sum() <= 2115 and 320 <= (fast[k0:] > 0).sum() <= 333
+    assert slow[:k0].sum() == 0  # nothing before the onset
+    # a truth file's tau still wins over the config's
+    truthy = gi.Injection(**{**one.__dict__, "tau_s": 0.024})
+    np.testing.assert_allclose(gi.traces(truthy, eng, period, gi.InjectConfig(tau_s=0.153))[0], fast)
+    # dead time and edges: the config's, and a design's own
+    cfg = gi.InjectConfig(tau_s=0.153, min_interval_s=0.6, edge_s=0.6)
+    for design, c in (({"rate_hz": 3.0, "sizes": (1.0,)}, cfg),
+                      ({"rate_hz": 3.0, "sizes": (1.0,), "min_interval_s": 0.6, "edge_s": 0.6}, gi.InjectConfig())):
+        src, on, _ = gi.draw_events(30, 1, 200_000, 1e-4, design, c, np.random.default_rng(3))
+        assert src.size > 100
+        assert on.min() >= 1 + 0.6 / 1e-4 - 1e-6 and on.max() <= 200_000 - 0.6 / 1e-4 + 1e-6
+        for j in range(30):
+            assert (np.diff(on[src == j]) >= 0.6 / 1e-4 - 1e-6).all()
+    src0, on0, _ = gi.draw_events(30, 1, 200_000, 1e-4, {"rate_hz": 3.0, "sizes": (1.0,)}, gi.InjectConfig(),
+                                  np.random.default_rng(3))
+    assert min(np.diff(on0[src0 == j]).min() for j in range(30)) < 0.6 / 1e-4  # 4f: 0.1 s dead time only
+
+
+def test_gfpinj_flags_reach_the_config_and_the_checkpoint_records_the_indicator(tmp_path, capsys):
+    """train --gfpinj_tau_s/... set the loader's kinetics (config.json kinds.gfpinj.inject); --indicator and
+    --indicator_tau_s are saved with every checkpoint and in config.json; --init logs a changed gap and
+    indicator and loads the weights unchanged."""
+    from slap2_f0.cli import main
+    from test_gfpinject import MODEL, SESSION, write_field
+
+    root = tmp_path / "reg" / SESSION / "motion_correction"
+    write_field(root, stem="E1T4DMD1", seed=0)
+    write_field(root, stem="E1T5DMD1", seed=1)
+    out = tmp_path / "out"
+    main(["train", str(tmp_path / "reg"), "--out", str(out), "--shares", "gfpinj=1", "--gfpinj_root",
+          str(tmp_path / "reg"), "--gfpinj_holdout", "5", "--gfpinj_designs", "base", "--gfpinj_tau_s", "0.153",
+          "--gfpinj_min_interval_s", "0.6", "--gfpinj_edge_s", "0.6", "--indicator", "iGluSnFR4s",
+          "--indicator_tau_s", "0.153"] + MODEL)
+    capsys.readouterr()
+    cfg = json.loads((out / "config.json").read_text())
+    inj = cfg["kinds"]["gfpinj"]["inject"]
+    assert (inj["tau_s"], inj["rise_s"], inj["min_interval_s"], inj["edge_s"]) == (0.153, 0.0, 0.6, 0.6)
+    assert cfg["indicator"] == {"name": "iGluSnFR4s", "tau_s": 0.153, "frame_hz": 80.0, "gap": 2}
+    ck = torch.load(out / "best.pt", map_location="cpu", weights_only=True)
+    assert ck["indicator"] == cfg["indicator"] and indicator_of(ck)["gap"] == ck["config"]["gap"] == 2
+    # warm start into a model with another gap, for 4f: both logged, weights copied as they are
+    out2 = tmp_path / "out2"
+    model = [a if a != "2" or MODEL[i - 1] != "--gap" else "3" for i, a in enumerate(MODEL)]
+    main(["train", str(tmp_path / "reg"), "--out", str(out2), "--shares", "gfpinj=1", "--gfpinj_root",
+          str(tmp_path / "reg"), "--gfpinj_holdout", "5", "--init", str(out / "best.pt")] + model)
+    log = capsys.readouterr().out
+    assert "the checkpoint's blind window is +-2 frames, the new model's +-3" in log and "gap 2 -> 3" in log
+    assert "the checkpoint was trained for iGluSnFR4s (tau 153 ms), this run is for iGluSnFR4f (tau 24 ms)" in log
+    cfg2 = json.loads((out2 / "config.json").read_text())
+    assert cfg2["indicator"] == {"name": "iGluSnFR4f", "tau_s": 0.024, "frame_hz": 80.0, "gap": 3}
+    inj2 = cfg2["kinds"]["gfpinj"]["inject"]  # the defaults: iGluSnFR4f's
+    assert (inj2["tau_s"], inj2["rise_s"], inj2["min_interval_s"], inj2["edge_s"]) == (0.024, 0.0, 0.1, 0.25)
+    assert cfg2["virtual_kinetics"] == {"tau_s": None, "rise_s": None}
+
+
+# ------------------------------------------------------------------ virtual trials
+
+
+def test_virtual_tau_override(monkeypatch):
+    """EventConfig.decay_s None keeps the recording's decay; a value replaces it in every source's course and
+    in the lead of events before the first line."""
+    import slap2_f0.virtual as v
+    from test_virtual import moving_layout, simple_model, stats_record
+
+    layout = moving_layout(n_frames=200)
+    layout["attrs"]["n_cycles"] = 2600
+    layout["attrs"]["total_lines"] = (2 + 2600) * 7
+    model = simple_model()
+    eng = FrameEngine(layout, (3, 17, 3, 21), upstream=model.reach)
+    r0, r1, c0, c1 = eng.tissue_area()
+    tissue = np.full((r1 - r0, c1 - c0), 0.02)
+    tissue[:, : (c1 - c0) // 2] = 0.4  # the left half is labeled
+    stats = v.EventStats.from_record(stats_record(), labeled_pixels=41 / 0.05)
+    assert v.EventConfig().decay_s is None and stats.decay_s == 0.024
+    seen = []
+    real = v.event_course
+
+    def spy(n_lines, line_period_s, onsets, sizes, rise_s=0.002, decay_s=0.024):
+        seen.append((rise_s, decay_s))
+        return real(n_lines, line_period_s, onsets, sizes, rise_s, decay_s)
+
+    monkeypatch.setattr(v, "event_course", spy)
+    base = dict(density_factor=(1.0, 1.0), rate_factor=(1.0, 1.0), size_factor=(1.0, 1.0))
+    act = v.draw_sources(eng, tissue, (r0, c0), stats, v.EventConfig(**base), 1e-3, np.random.default_rng(2))
+    assert seen and set(seen) == {(0.002, 0.024)} and act["events"][:, 1].min() >= -0.24
+    seen.clear()
+    act = v.draw_sources(eng, tissue, (r0, c0), stats, v.EventConfig(**base, decay_s=0.153, rise_s=0.0), 1e-3,
+                         np.random.default_rng(2))
+    assert seen and set(seen) == {(0.0, 0.153)}
+    assert act["events"][:, 1].min() < -0.24 and act["events"][:, 1].min() >= -1.53
+
+
+# ------------------------------------------------------------------ checkpoint metadata
+
+
+def test_indicator_record_round_trip_and_old_checkpoints(tmp_path):
+    rec = indicator_record("iGluSnFR4s", 0.153, 46)
+    assert rec == {"name": "iGluSnFR4s", "tau_s": 0.153, "frame_hz": 80.0, "gap": 46}
+    torch.save({"model": {}, "config": {"gap": 46}, "window": {}, "step": 1, "indicator": rec}, tmp_path / "a.pt")
+    ck = torch.load(tmp_path / "a.pt", weights_only=True)  # plain values: loads with weights_only
+    assert indicator_of(ck) == rec
+    assert baseline_attrs(ck) == {"f0_indicator": "iGluSnFR4s", "f0_tau_s": 0.153, "f0_gap": 46, "f0_frame_hz": 80.0}
+    assert "iGluSnFR4s, tau 153 ms, blind window +-46 frames at 80 Hz" in describe_indicator(ck)
+    old = {"model": {}, "config": {"gap": 8}, "window": {}, "step": 1}  # every checkpoint before the record
+    assert indicator_of(old) == {"name": "iGluSnFR4f", "tau_s": 0.024, "frame_hz": 80.0, "gap": 8}
+    assert "no indicator record" in describe_indicator(old)
+    assert indicator_of({"config": {"gap": 5}, "indicator": {"name": "x", "gap": 9}})["gap"] == 5  # the model's
+
+
+def test_averaging_keeps_the_indicator(tmp_path):
+    from slap2_f0.cli import main
+    from test_predict import _model
+
+    model, wcfg = _model(box=False)
+    rec = indicator_record("iGluSnFR4s", 0.153, model.cfg.gap)
+    for k in (1, 2):
+        torch.save({"model": model.state_dict(), "config": asdict(model.cfg), "window": asdict(wcfg), "step": k,
+                    "indicator": rec}, tmp_path / f"s{k}.pt")
+    main(["average", str(tmp_path / "avg.pt"), str(tmp_path / "s1.pt"), str(tmp_path / "s2.pt")])
+    assert torch.load(tmp_path / "avg.pt", weights_only=False)["indicator"] == rec
+    from slap2_f0.train import averaged_checkpoint
+
+    assert averaged_checkpoint(f"{tmp_path / 's1.pt'};{tmp_path / 's2.pt'}")["indicator"] == rec
+
+
+@pytest.mark.parametrize("with_record", [True, False])
+def test_baseline_files_carry_the_indicator(tmp_path, capsys, with_record):
+    """predict-registered (tile engine and --fast) writes f0_indicator, f0_tau_s, f0_gap, f0_frame_hz on the
+    baseline file's root, and prints them; a checkpoint without the record gives iGluSnFR4f's; predict writes
+    them on its baseline datasets."""
+    from slap2_f0.cli import main
+    from test_predict import _model, _trial
+    from test_registered import _write_registered
+    from test_registered_speed import _alignment
+
+    rng = np.random.default_rng(4)
+    T, R, C = 120, 24, 26
+    moco = tmp_path / "motion_correction"
+    moco.mkdir()
+    act = rng.poisson(5.0 + 5 * rng.random((R, C)), (T, R, C)).astype(np.float32)
+    _write_registered(moco, "E1T1DMD1", act, np.full((T, R, C), 100, np.float32), "h5")
+    _alignment(moco / "E1T1DMD1_ALIGNMENTDATA.h5", T, R, C, seed=0)
+    model, wcfg = _model(box=True)
+    ck = {"model": model.state_dict(), "config": asdict(model.cfg), "window": asdict(wcfg), "step": 7}
+    want = {"f0_indicator": "iGluSnFR4f", "f0_tau_s": 0.024, "f0_gap": int(model.cfg.gap), "f0_frame_hz": 80.0}
+    if with_record:
+        ck["indicator"] = indicator_record("iGluSnFR4s", 0.153, model.cfg.gap)
+        want.update(f0_indicator="iGluSnFR4s", f0_tau_s=0.153)
+    torch.save(ck, tmp_path / "ck.pt")
+    common = ["predict-registered", str(moco), "--ckpt", str(tmp_path / "ck.pt"), "--device", "cpu"]
+    main(common + ["--out", str(tmp_path / "a"), "--out_frames", "64"])
+    main(common + ["--out", str(tmp_path / "b"), "--fast", "--stream_frames", "50"])
+    log = capsys.readouterr().out
+    assert f"indicator {want['f0_indicator']}, tau {1000 * want['f0_tau_s']:g} ms, blind window +-{want['f0_gap']}" \
+        in log
+    for d in ("a", "b"):
+        with h5py.File(tmp_path / d / "E1T1DMD1_BASELINE-80Hz.h5", "r") as f:
+            got = {k: f.attrs[k] for k in want}
+        assert got["f0_indicator"] == want["f0_indicator"] and int(got["f0_gap"]) == want["f0_gap"]
+        assert float(got["f0_tau_s"]) == want["f0_tau_s"] and float(got["f0_frame_hz"]) == 80.0
+    data = tmp_path / "data" / "sessA" / "Path1"
+    data.mkdir(parents=True)
+    _trial(data / "trial_000.h5", 10, sources=True)
+    main(["predict", str(tmp_path / "data"), "--ckpt", f"net={tmp_path / 'ck.pt'}", "--out", str(tmp_path / "p"),
+          "--out_frames", "32", "--no_silo", "--no_movie"])
+    with h5py.File(tmp_path / "p" / "sessA" / "Path1" / "trial_000.h5", "r") as f:
+        a = f["baseline/net"].attrs
+        assert a["f0_indicator"] == want["f0_indicator"] and int(a["f0_gap"]) == want["f0_gap"]
+        assert float(a["f0_tau_s"]) == want["f0_tau_s"]
+
+
+def test_load_compatible_logs_a_changed_gap(capsys):
+    from slap2_f0.model import ModelConfig, SlabBlindSpotNet
+    from slap2_f0.train import load_compatible
+
+    kw = dict(width=4, temporal_dilations=[1, 2], spatial_dilations=[1, 1], full_res_blocks=1, window_reach=8)
+    a, b = SlabBlindSpotNet(ModelConfig(gap=2, **kw)), SlabBlindSpotNet(ModelConfig(gap=4, **kw))
+    msg = load_compatible(b, a.state_dict(), a.cfg)
+    assert "blind window is +-2 frames, the new model's +-4" in capsys.readouterr().out and "gap 2 -> 4" in msg
+    for k, w in a.state_dict().items():
+        assert torch.equal(b.state_dict()[k], w)
+    msg = load_compatible(a, a.state_dict(), asdict(a.cfg))
+    assert "blind window" not in capsys.readouterr().out and "gap" not in msg
+
+
+# ------------------------------------------------------------------ evaluation tools
+
+
+def test_injection_invariance_smoothing_and_peak_classes():
+    tools = Path(__file__).resolve().parents[2] / "tools"
+    sys.path.insert(0, str(tools))
+    import injection_invariance as inv
+
+    assert inv.SMOOTH == 8 and inv.course_integral(0.153) == 0.153
+    tp = 0.024 * 0.002 / 0.022 * np.log(12)  # the double exponential's peak time
+    t = np.linspace(0, 2, 2_000_001)
+    k = (np.exp(-t / 0.024) - np.exp(-t / 0.002)) / (np.exp(-tp / 0.024) - np.exp(-tp / 0.002))
+    assert abs(inv.course_integral(0.024, 0.002) - k.sum() * (t[1] - t[0])) < 1e-5
+    n = 30
+    g = np.random.default_rng(0)
+    rel = np.repeat([0.004, 0.02], n // 2)  # mean activity 0.4% and 2% of the original
+    src = {"inj": rel * 100, "mo": np.full(n, 100.0), "db": 0.1 * rel * 100, "sxy": g.random(n), "sxx": np.ones(n),
+           "bo": np.full(n, 100.0), "bc": np.full(n, 100.0),
+           "peak_per_mean": np.repeat([1 / (1.0 * 0.153), 1 / (2.0 * 0.024)], n // 2)}
+    ctl = {k: v[:3] for k, v in src.items()}
+    mean = inv.scores(src, ctl, False)
+    assert "leak, injected 0-0.5%" in mean and "leak, injected 2-4%" in mean and not any("peak" in k for k in mean)
+    peak = inv.scores(src, ctl, False, "peak")  # 0.4% at 1 Hz x 153 ms: peak 2.6%; 2% at 2 Hz x 24 ms: 41.7%
+    assert peak["sources, peak 0-5%"] == n // 2 and peak["sources, peak 40-80%"] == n // 2
+    assert inv.scores(src, ctl, False, "peak", (0.0, 10.0, np.inf))["sources, peak > 10%"] == n // 2
+    x = g.standard_normal((40, 2))
+    ok = np.ones_like(x, bool)
+    assert not np.allclose(inv.smooth(x, ok, 8), inv.smooth(x, ok, 30), equal_nan=True)
+
+
+# ------------------------------------------------------------------ stored copies and QC recipes
+
+
+def test_4s_copies_and_recipes():
+    import gfp_copies as gc
+    import qc_inject as qi
+
+    assert gc.KINETICS_4S == {"tau_s": 0.153, "rise_s": 0.0, "min_interval_s": 0.6, "edge_s": 0.6}
+    # the 4f copies' options are unchanged; the kinetics become the injection tool's options
+    assert gc.inject_args(gc.COPIES["base"], 7) == ["--seed", "7", "--rate-hz", "1.0", "--n-sources", "60",
+                                                    "--min-separation-px", "6.0", "--sizes", "0.25", "0.5", "1.0",
+                                                    "2.0", "4.0", "8.0"]
+    a = gc.inject_args(gc.COPIES_4S["inj847983_4s"], 7)
+    assert a[a.index("--seed") + 1] == "20261223" and a[a.index("--tau-s") + 1] == "0.153"
+    assert a[a.index("--min-interval-s") + 1] == "0.6" and a[a.index("--edge-s") + 1] == "0.6"
+    assert a[a.index("--rise-s") + 1] == "0.0"
+    assert set(gc.SPECS) == {"4s"} and list(gc.SPECS["4s"][0]) == ["inj847983_4s"]
+    for name, (orig, copy) in {"g890_4s_base": ("g890_orig", "base"), "g890_4s_small_busy": ("g890_orig", "small_busy"),
+                               "g895_4s_base": ("g895_orig", "base"),
+                               "g895_4s_small_busy": ("g895_orig", "small_busy")}.items():
+        r = qi.RECIPES[name]
+        four_f = qi.RECIPES[name.replace("_4s", "")]
+        assert r["original"] == four_f["original"] == orig
+        assert r["cli"][2:] == four_f["cli"][2:] == gc.inject_args(gc.COPIES[copy], 0)[2:]  # all but the seed
+        assert r["cli"][1] != four_f["cli"][1]
+        assert qi.kinetics_of(r) == gc.KINETICS_4S and qi.kinetics_of(four_f) == {}
+    assert qi.kinetics_args(qi.RECIPES["g890_4s_base"]) == ["--tau-s", "0.153", "--rise-s", "0.0",
+                                                            "--min-interval-s", "0.6", "--edge-s", "0.6"]
+    seeds = [int(r["cli"][1]) for r in qi.RECIPES.values() if r.get("cli") and r["cli"][0] == "--seed"]
+    assert len(seeds) == len(set(seeds))
+
+
+def test_recipe_kinetics_reach_the_injection(stubbed, monkeypatch):  # noqa: F811 (the fixture)
+    """A recipe's kinetics go to the injection tool as options after its own, and to the vendored scripts as
+    QC_INJ_KINETICS; recipes without them pass neither."""
+    import qc_inject as qi
+    from gfp_copies import KINETICS_4S
+
+    data, out = stubbed
+    monkeypatch.setitem(qi.RECIPES, "gfp_sync_4s", dict(qi.RECIPES["gfp_sync"], **KINETICS_4S))
+    monkeypatch.setitem(qi.RECIPES, "gfp_fp_4s", dict(qi.RECIPES["gfp_footprints"], **KINETICS_4S))
+    script = qi.SCRIPTS / "inject_fp_847983.py"  # records the variable it is given
+    script.write_text(script.read_text().replace(
+        'copy(sys.argv[1], {})', 'copy(sys.argv[1], {"kinetics": os.environ.get("QC_INJ_KINETICS")})'))
+    monkeypatch.setenv("QC_INJ_KINETICS", '{"tau_s": 9}')  # an outside value is never passed on
+    assert qi.main([str(data), str(out), "--recipes", "gfp_sync,gfp_sync_4s,gfp_footprints,gfp_fp_4s",
+                    "--device", "cpu"]) == 0
+    args = json.loads((out / "gfp_sync_4s" / "injection_truth.h5").read_text())["args"]
+    assert args[args.index("--tau-s") + 1] == "0.153" and args[args.index("--edge-s") + 1] == "0.6"
+    assert "--tau-s" not in json.loads((out / "gfp_sync" / "injection_truth.h5").read_text())["args"]
+    fp = json.loads((out / "gfp_fp_4s" / "injection_truth.h5").read_text())
+    assert json.loads(fp["kinetics"]) == KINETICS_4S
+    assert json.loads((out / "gfp_footprints" / "injection_truth.h5").read_text())["kinetics"] is None
+    assert json.loads((out / "gfp_sync_4s" / "recipe.json").read_text())["recipe"]["tau_s"] == 0.153

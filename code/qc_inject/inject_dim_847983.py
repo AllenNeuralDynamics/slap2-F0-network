@@ -1,4 +1,4 @@
-"""Vendored for the stage capsule's qc_inject mode (code/qc_inject.py) from D:/GIAnT_testdata/siloref/detect/scripts/inject_dim_847983.py: unchanged but for the local paths, now QC_ORIG_TABLE (the original's registered trial table).
+"""Vendored for the stage capsule's qc_inject mode (code/qc_inject.py) from D:/GIAnT_testdata/siloref/detect/scripts/inject_dim_847983.py: unchanged but for the local paths, now QC_ORIG_TABLE (the original's registered trial table). The events' kinetics come from QC_INJ_KINETICS (JSON of tau_s, rise_s, min_interval_s, edge_s) where a recipe sets them (iGluSnFR4s sets); unset, the injection tool's defaults as before.
 
 Inject the dim-source GFP copy (GIAnT-Python#51).
 
@@ -60,7 +60,8 @@ inj._inject_path = inject_path_tracked
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 settings = inj.InjectionSettings(rate_hz=1.0, seed=int(D["meta"]["seed"]),
-                                 device=os.environ.get("INJ_DEVICE", "auto"))
+                                 device=os.environ.get("INJ_DEVICE", "auto"),
+                                 **json.loads(os.environ.get("QC_INJ_KINETICS") or "{}"))
 t0 = time.time()
 summary = inj.inject_session(
     os.environ["QC_ORIG_TABLE"],

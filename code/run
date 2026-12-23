@@ -125,6 +125,8 @@
 #         [--gfp_max_trials 0]
 #   copies: names from the list in code/gfp_copies.py (base, sparse, busy,
 #   small, large, dense, dense_busy, small_busy, sync), or of gfp_spec.
+#   gfp_spec 4s: the iGluSnFR4s parity copy inj847983_4s (847983 attached;
+#   with --gfp_max_trials 3 --keep_movie_trials 1,2,3).
 #   Every trial is injected (the loader holds trials out by --gfp_holdout).
 #   keep_movie_trials: trials whose registered movies and alignment files
 #   stay in the results, for tools/injection_invariance.py. Results in
@@ -146,7 +148,9 @@
 #         gfp_footprints,gfp_sync  [--giant_python_ref fc1d72e]
 #   (847983 attached), or --qc_recipes inj5,inj5b (780125), i885 (885233).
 #   S9 held-out GFP fields: g890_base,g890_small_busy,g890_full (890919_2026-12-16 attached),
-#   g895_base,g895_small_busy,g895_full (895958_2026-12-15).
+#   g895_base,g895_small_busy,g895_full (895958_2026-12-15). Their
+#   iGluSnFR4s versions (tau 153 ms): g890_4s_base,g890_4s_small_busy,
+#   g895_4s_base,g895_4s_small_busy.
 #   Results in results/qc_inject: one folder per set and per original used
 #   (see code/qc_inject.py), one data asset per run. giant_python_ref
 #   defaults here to GIAnT-Python dev fc1d72e (#113: compensation default).

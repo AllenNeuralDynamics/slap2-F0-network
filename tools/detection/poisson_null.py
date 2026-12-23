@@ -17,16 +17,24 @@ value, the mirror P(stat < -t) (what a sign-flip null sees), and the same
 after a Cornish-Fisher skew correction computed from convolutions of b.
 Then SiLo's activity image (squares of spatio-temporal local maxima, averaged)
 and its local-median-subtracted value per brightness bin.
+
+usage: python poisson_null.py [--tau_s 0.024]   (the temporal filter's decay, s; iGluSnFR4s 0.153)
 """
+
+import argparse
 
 import numpy as np
 from scipy.ndimage import gaussian_filter, maximum_filter, median_filter
 from scipy.signal import fftconvolve
 from scipy.stats import norm
 
+_p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+_p.add_argument("--tau_s", type=float, default=0.024, help="decay time constant of SiLo's temporal filter, s")
+TAU_S = _p.parse_args().tau_s
+
 rng = np.random.default_rng(0)
 H, W, T = 96, 400, 2000
-SIG, TAU = 1.33, 0.024 * 80
+SIG, TAU = 1.33, TAU_S * 80
 gam = np.exp(-1 / TAU)
 logb = np.linspace(np.log(0.003), np.log(300), W)
 b = np.exp(logb)[None, :].repeat(H, 0).astype(np.float32)
@@ -49,7 +57,7 @@ def sfilt(img):
 
 
 # filter weights (time x space) for the white-noise SD and the cumulants
-L = 40
+L = max(40, int(np.ceil(20 * TAU)))  # the filter's length: 40 frames at 24 ms
 ht = (1 - gam) * gam ** np.arange(L)
 d = np.zeros((1, 41, 41), np.float32); d[0, 20, 20] = 1
 ds = sfilt(d)[0]

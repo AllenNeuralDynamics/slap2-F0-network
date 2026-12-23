@@ -19,8 +19,13 @@ no injected signal whatever the two widths.
   leak         sum over sources of the baseline's change / sum of the injected activity: the share of the
                injected mean activity that appears in the baseline (0 = none); also over the sources in
                thirds by their injected activity, and in fixed classes of it (SIZE_BINS, % of the original,
-               with the number of sources in each), which compare across recordings
-  following    within-source slope of the baseline's change on the injected activity, 8-frame means: the share
+               with the number of sources in each), which compare across recordings; with --size_by peak the
+               classes are of the source's mean event peak instead (PEAK_BINS, % of the original: the injected
+               activity over the source's event rate times the time course's integral, the truth file's tau_s),
+               which compare across indicators (a 153 ms event adds about 6 times the mean activity of a 24 ms
+               event of the same peak)
+  following    within-source slope of the baseline's change on the injected activity, 8-frame means (--smooth_frames;
+               about 3 tau of iGluSnFR4f, so a slower indicator may want more): the share
                of an event's time course that the baseline follows
   noise        the predicted variance of the copy over the original's, in the frames with events and in the
                quiet frames (files with an `sd` dataset: predict-registered --sd). 1 = the noise estimate does
@@ -59,6 +64,7 @@ in most kept frames.
 
 usage: python tools/injection_invariance.py NAME=BASELINE_ROOT [...] --inj DIR --copy COPY [--orig ORIG]
            [--trials 4,5] [--epoch E1] [--channel C] [--sigma PX] [--truth] [--cache DIR] [--out FILE.json]
+           [--smooth_frames 8] [--size_by mean|peak] [--size_bins 0,0.5,1,...]
 
 DIR holds the folders COPY and ORIG, each with motion_correction/<stem>_ALIGNMENTDATA.h5 and
 <stem>_REGISTERED_DOWNSAMPLED-80Hz.h5 (stem = <epoch>T<trial>DMD<path>); COPY also holds injection_truth.h5.
@@ -88,6 +94,9 @@ one the two registrations' motion shows above which the original is taken to be 
 one the file's positions are on (for that one the two agree to 0.001 px)."""
 SIZE_BINS = (0.0, 0.5, 1.0, 2.0, 4.0, 8.0, np.inf)
 """Edges of the classes of a source's injected activity (% of the original) for the leak by size."""
+PEAK_BINS = (0.0, 5.0, 10.0, 20.0, 40.0, 80.0, 160.0, np.inf)
+"""Edges of the classes of a source's mean event peak (% of the original in its window) for the leak by size with
+``size_by`` peak (--size_bins sets others)."""
 MIN_BIN = 3
 """Sources that a class needs to be reported."""
 MOTION_FRAMES = 20
@@ -112,16 +121,31 @@ def read_truth(copy_dir: Path, dmd: int, epoch: str = "E1") -> dict:
         settings = json.loads(f.attrs["settings"]) if "settings" in f.attrs else {}
         sigma = float(settings.get("sigma_px", 1.33))
         radius = float(settings.get("radius_sigmas", 4.0)) * sigma
-        pos, stems = {}, {}
+        ev = g["events"] if "events" in g else None
+        ev_trial = np.asarray(ev["trial"][:]) if ev is not None else np.zeros(0)
+        ev_source = np.asarray(ev["source"][:], np.int64) if ev is not None else np.zeros(0, np.int64)
+        pos, stems, counts = {}, {}, {}
         for n in trials:
             d = g[f"trials_detail/T{n}"]
             pos[n] = (np.asarray(d["positions_rc"][:], float), np.asarray(d["positions_copy_rc"][:], float),
                       np.asarray(d["copy_shift_rc"][:], float))
+            counts[n] = np.bincount(ev_source[ev_trial == n], minlength=len(pos[n][0]))
             fallback = f"{epoch}T{n}DMD{dmd}"
             stems[n] = (stem_of(d.attrs.get("alignment")) or fallback,
                         stem_of(d.attrs.get("copy_alignment")) or fallback)
     return {"trials": trials, "positions": pos, "stems": stems, "sigma": sigma, "radius": radius,
-            "channel": int(settings.get("channel", 0) or 0)}
+            "channel": int(settings.get("channel", 0) or 0), "events": counts,
+            "tau_s": float(settings.get("tau_s", 0.024)), "rise_s": float(settings.get("rise_s", 0.0)),
+            "edge_s": float(settings.get("edge_s", 0.25))}
+
+
+def course_integral(tau_s: float, rise_s: float = 0.0) -> float:
+    """The integral (s) of the injection tool's time course with peak 1: tau for an instant rise, else (tau - rise)
+    over the double exponential's peak."""
+    if rise_s <= 0:
+        return float(tau_s)
+    tp = tau_s * rise_s / (tau_s - rise_s) * np.log(tau_s / rise_s)
+    return float((tau_s - rise_s) / (np.exp(-tp / tau_s) - np.exp(-tp / rise_s)))
 
 
 def original_of(copy_dir: Path) -> str | None:
@@ -319,10 +343,11 @@ def window_sets(pos_o: np.ndarray, pos_c: np.ndarray, sigma: float, shape_o: tup
     return out
 
 
-def trial_sums(mo, mc, bo, bc, keep, vo=None, vc=None) -> dict:
+def trial_sums(mo, mc, bo, bc, keep, vo=None, vc=None, n_smooth: int = SMOOTH) -> dict:
     """Per-window sums of one trial and path from the window averages (frames, windows) of the original's and
     the copy's movie (mo, mc), baseline (bo, bc) and, optionally, predicted variance (vo, vc); keep: the frames
-    kept. Windows observed whole in fewer than MIN_FRAMES of the kept frames are left out (``used``)."""
+    kept. Windows observed whole in fewer than MIN_FRAMES of the kept frames are left out (``used``).
+    ``n_smooth``: the frames of the running means of the following and the event frames."""
     J = keep[:, None] & np.isfinite(mo) & np.isfinite(mc) & np.isfinite(bo) & np.isfinite(bc)
     if vo is not None:
         J &= np.isfinite(vo) & np.isfinite(vc)
@@ -331,7 +356,7 @@ def trial_sums(mo, mc, bo, bc, keep, vo=None, vc=None) -> dict:
     mean = lambda a: np.where(J, a, 0.0).sum(0) / np.maximum(n, 1)  # noqa: E731
     x, y = mc - mo, bc - bo
     out = {"used": used, "n": n, "inj": mean(x), "mo": mean(mo), "db": mean(y), "bo": mean(bo), "bc": mean(bc)}
-    xs, ys = smooth(x, J), smooth(y, J)
+    xs, ys = smooth(x, J, n_smooth), smooth(y, J, n_smooth)
     g = np.isfinite(xs) & np.isfinite(ys)
     ng = np.maximum(g.sum(0), 1)
     xm, ym = np.where(g, xs, 0.0).sum(0) / ng, np.where(g, ys, 0.0).sum(0) / ng
@@ -354,8 +379,11 @@ def ratio(num, den) -> float:
     return float(np.nansum(num) / d) if d != 0 else float("nan")
 
 
-def scores(src: dict, ctl: dict, truth: bool) -> dict:
-    """The scores from the pooled per-window sums of the sources and the controls (dicts of arrays)."""
+def scores(src: dict, ctl: dict, truth: bool, size_by: str = "mean", bins=None) -> dict:
+    """The scores from the pooled per-window sums of the sources and the controls (dicts of arrays). The leak by
+    size in classes (``bins``, default SIZE_BINS or PEAK_BINS) of the injected activity (``size_by`` mean) or of
+    the mean event peak (``peak``: needs the sums' ``peak_per_mean``, the peak over the mean activity of a
+    source's events), both in % of the original."""
     out = {"sources": int(np.isfinite(src["inj"]).sum()), "controls": int(np.isfinite(ctl["inj"]).sum()),
            "injected %": 100 * ratio(src["inj"], src["mo"]),
            "leak": ratio(src["db"], src["inj"]),
@@ -369,10 +397,18 @@ def scores(src: dict, ctl: dict, truth: bool) -> dict:
         for name, part in zip(("leak, least active third", "leak, middle third", "leak, most active third"),
                               np.array_split(order, 3)):
             out[name] = ratio(src["db"][part], src["inj"][part])
-    for lo, hi in zip(SIZE_BINS[:-1], SIZE_BINS[1:]):
-        part = np.flatnonzero(ok & (100 * np.where(ok, rel, 0.0) >= lo) & (100 * np.where(ok, rel, 0.0) < hi))
+    if size_by == "peak":
+        size, what = rel * src["peak_per_mean"], "peak"
+        ok_s = ok & np.isfinite(size)
+        bins = PEAK_BINS if bins is None else bins
+    else:
+        size, what, ok_s = rel, "injected", ok
+        bins = SIZE_BINS if bins is None else bins
+    for lo, hi in zip(bins[:-1], bins[1:]):
+        v = 100 * np.where(ok_s, size, 0.0)
+        part = np.flatnonzero(ok_s & (v >= lo) & (v < hi))
         if len(part) >= MIN_BIN:
-            label = f"injected {lo:g}-{hi:g}%" if np.isfinite(hi) else f"injected > {lo:g}%"
+            label = f"{what} {lo:g}-{hi:g}%" if np.isfinite(hi) else f"{what} > {lo:g}%"
             out[f"leak, {label}"] = ratio(src["db"][part], src["inj"][part])
             out[f"sources, {label}"] = len(part)
     if "vc_ev" in src:
@@ -410,13 +446,19 @@ def pool(parts: list) -> dict:
 
 def run(models: list, inj: Path, copy: str, orig: str | None = None, trials=None, epoch: str = "E1",
         sigma: float | None = None, truth: bool = False, cache: Path | None = None, dmds=(1, 2), log=print,
-        rule: str = "auto", channel: int | None = None, keep_sums: bool = False) -> dict:
+        rule: str = "auto", channel: int | None = None, keep_sums: bool = False, smooth_frames: int = SMOOTH,
+        size_by: str = "mean", size_bins=None) -> dict:
     """The scores of every model (name, baseline root): pooled, and per path and trial. ``orig``: the folder
     of the original (default: the one the copy's recipe.json names, as a qc_inject set's does). ``rule``: the
     frames' discard rule, 'focus', 'recnegerr' or 'auto' (the rule the baseline files record). ``channel``:
     the movie's channel (one-based; default: the one the events were injected into). ``keep_sums``: also each
     model's pooled per-window sums (``sums``: "src" and "ctl", with ``id`` "<stem>:<source>" per window), to
-    pair the windows of two copies of the same sources (``tools/inject_parity.py``)."""
+    pair the windows of two copies of the same sources (``tools/inject_parity.py``). ``smooth_frames``: the
+    running means of the following (default 8 frames). ``size_by``, ``size_bins``: the classes of the leak by size
+    (``scores``); with ``peak`` the sums also hold each window's ``peak_per_mean``, from the truth file's event
+    counts, decay and rise."""
+    if size_by not in ("mean", "peak"):
+        raise ValueError(f"size_by must be mean or peak, not {size_by!r}")
     if orig is None:
         orig = original_of(inj / copy)
         if orig is None:
@@ -476,11 +518,20 @@ def run(models: list, inj: Path, copy: str, orig: str | None = None, trials=None
                     part[kind] = trial_sums(
                         a, b, series(bo, *ws["orig"][kind]), series(bc, *ws["copy"][kind]), keep,
                         None if vo is None else series(vo, *ws["orig"][kind]),
-                        None if vc is None else series(vc, *ws["copy"][kind]))
+                        None if vc is None else series(vc, *ws["copy"][kind]), n_smooth=smooth_frames)
+                    if size_by == "peak" and kind == "src":
+                        # the mean activity of events at rate r is r x peak x the time course's integral; onsets
+                        # fall between edge_s of the trial's ends
+                        span = max(T / hz - 2 * tr["edge_s"], 1e-9)
+                        rate = tr["events"][n][ws["source"]["src"]] / span
+                        with np.errstate(divide="ignore"):
+                            ppm = 1.0 / (rate * course_integral(tr["tau_s"], tr["rise_s"]))
+                        part[kind]["peak_per_mean"] = np.where(np.isfinite(part[kind]["inj"]) & (rate > 0), ppm,
+                                                               np.nan)
                     if keep_sums:
                         part[kind]["id"] = np.array([f"{stem}:{j}" for j in ws["source"][kind]], dtype=object)
                     res[name][kind].append(part[kind])
-                res[name]["parts"][stem] = scores(part["src"], part["ctl"], truth)
+                res[name]["parts"][stem] = scores(part["src"], part["ctl"], truth, size_by, size_bins)
             log(f"{stem}" + (f" (copy {cstem})" if cstem != stem else "")
                 + f": {len(ws['source']['src'])} of {len(pos_o)} sources and {len(ws['source']['ctl'])} controls "
                 f"on both grids, {int(keep.sum())} of {T} frames kept ({use} discards, channel {ch + 1}), the "
@@ -491,7 +542,7 @@ def run(models: list, inj: Path, copy: str, orig: str | None = None, trials=None
         if not res[name]["src"]:
             continue
         src, ctl = pool(res[name]["src"]), pool(res[name]["ctl"])
-        out["models"][name] = {"pooled": scores(src, ctl, truth), "interval": bootstrap(src),
+        out["models"][name] = {"pooled": scores(src, ctl, truth, size_by, size_bins), "interval": bootstrap(src),
                                "trials": res[name]["parts"]}
         if keep_sums:
             out["models"][name]["sums"] = {"src": src, "ctl": ctl}
@@ -544,11 +595,22 @@ def main():
                         "are refused), focus (the loss "
                         "of in-focus structure, SILo's default since December 2026) or recnegerr (recNegErr's "
                         "rule)")
+    p.add_argument("--smooth_frames", type=int, default=SMOOTH,
+                   help=f"frames of the running means of the following and the event frames (default {SMOOTH}, about "
+                        "3 tau of iGluSnFR4f)")
+    p.add_argument("--size_by", choices=["mean", "peak"], default="mean",
+                   help="the leak by size in classes of the injected mean activity (mean, % of the original) or of the "
+                        "sources' mean event peak (peak, % of the original; comparable across indicators)")
+    p.add_argument("--size_bins", default="",
+                   help="comma-separated class edges in % (default SIZE_BINS for mean, PEAK_BINS for peak; 'inf' for "
+                        "an open last class)")
     a = p.parse_args()
     models = [tuple(m.split("=", 1)) for m in a.models]
     trials = [int(t) for t in a.trials.split(",") if t] or None
+    bins = tuple(float(v) for v in a.size_bins.split(",") if v.strip()) or None
     out = run(models, a.inj, a.copy, a.orig, trials, a.epoch, a.sigma or None, a.truth, a.cache,
-              rule=a.motion_discards, channel=a.channel or None)
+              rule=a.motion_discards, channel=a.channel or None, smooth_frames=a.smooth_frames, size_by=a.size_by,
+              size_bins=bins)
     report(out)
     if a.out is not None:
         a.out.parent.mkdir(parents=True, exist_ok=True)

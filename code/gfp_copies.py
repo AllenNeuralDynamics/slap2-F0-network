@@ -88,7 +88,25 @@ from #83): activity in many sources at once, which pooling over the pixels of a 
 the baseline."""
 
 KEYS = {"rate_hz", "sizes", "class_weights", "n_sources", "min_separation_px", "tau_s", "sigma_px", "seed",
-        "sync_share"}
+        "sync_share", "rise_s", "min_interval_s", "edge_s"}
+
+KINETICS_4S = {"tau_s": 0.153, "rise_s": 0.0, "min_interval_s": 0.6, "edge_s": 0.6}
+"""iGluSnFR4s events (the user, 2026-12-23): decay 153 ms, an instant rise, a source's onsets at least 0.6 s apart
+(about 4 tau) and none within 0.6 s of a trial's ends (at least the 4s blind window, +-46 frames = 0.575 s). The
+injection tool's defaults are iGluSnFR4f's (24 ms, 0, 0.1 s, 0.25 s)."""
+
+COPIES_4S = {
+    "inj847983_4s": {**COPIES["base"], **KINETICS_4S, "seed": 20261223},
+}
+"""The iGluSnFR4s copies (``--spec 4s``): ``inj847983_4s``, the parity copy of the loader's 4s injection
+(``tools/inject_parity.py --copies inj847983_4s --trials 1,2,3``), ``base``'s design with 4s kinetics on the
+training field 847983's trials 1-3 (its trials 4-5 stay held out). Run it with the first three trials and their
+movies kept: ``--datasets 847983_2026-02-24_08-47-45 --spec 4s --max_trials 3 --keep_movie_trials 1,2,3``
+(code/run: ``--gfp_spec 4s --gfp_max_trials 3 --keep_movie_trials 1,2,3``)."""
+
+SPECS = {"4s": (COPIES_4S, {"max_trials": 3, "keep_movie_trials": "1,2,3"})}
+"""Built-in copy lists ``--spec`` takes by name, with the run settings they are meant for (a run with others is
+made, with a note)."""
 
 WORK_FACTOR = 3.5
 """Room the work needs at a time, in units of the raw data used: the original's registration (registered movies
@@ -128,7 +146,8 @@ def read_spec(path) -> dict:
 def inject_args(settings: dict, seed: int) -> list:
     """The injection tool's options for a copy's settings."""
     out = ["--seed", str(int(settings.get("seed", seed)))]
-    for key in ("rate_hz", "n_sources", "min_separation_px", "tau_s", "sigma_px", "sync_share"):
+    for key in ("rate_hz", "n_sources", "min_separation_px", "tau_s", "sigma_px", "sync_share", "rise_s",
+                "min_interval_s", "edge_s"):
         if key in settings:
             out += ["--" + key.replace("_", "-"), str(settings[key])]
     for key in ("sizes", "class_weights"):
@@ -419,7 +438,8 @@ def main(argv=None) -> int:
     p.add_argument("--datasets", default="", help="the GFP recordings (folder names under DATA), comma-separated; "
                                                   "they must be named: events are injected into each")
     p.add_argument("--copies", default="all", help="copies to make, comma-separated (default: all of the list)")
-    p.add_argument("--spec", default="", help="JSON file {label: settings} in place of the built-in list")
+    p.add_argument("--spec", default="", help="JSON file {label: settings} in place of the built-in list, or the "
+                                              f"name of a built-in list ({', '.join(SPECS)})")
     p.add_argument("--keep_movie_trials", default="4,5", help="trials whose registered movies are kept")
     p.add_argument("--max_duration_s", type=float, default=0, help="use only the recording's first seconds (the "
                                                                    "last trial is cut short)")
@@ -433,7 +453,15 @@ def main(argv=None) -> int:
                                              "under DATA (local runs)")
     args = p.parse_args(argv)
     try:
-        spec = read_spec(args.spec) if args.spec else {k: dict(v) for k, v in COPIES.items()}
+        if args.spec in SPECS:
+            spec = {k: dict(v) for k, v in SPECS[args.spec][0].items()}
+            meant = SPECS[args.spec][1]
+            if int(args.max_trials) != meant["max_trials"] or args.keep_movie_trials != meant["keep_movie_trials"]:
+                print(f"note: the copies of --spec {args.spec} are meant for --max_trials {meant['max_trials']} "
+                      f"--keep_movie_trials {meant['keep_movie_trials']} (given {args.max_trials}, "
+                      f"{args.keep_movie_trials})", flush=True)
+        else:
+            spec = read_spec(args.spec) if args.spec else {k: dict(v) for k, v in COPIES.items()}
     except (OSError, ValueError) as err:
         print(err, flush=True)
         return 1

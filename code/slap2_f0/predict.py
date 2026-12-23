@@ -43,7 +43,9 @@ Root attributes: ``slap2_f0_predictions`` (format version), session, path,
 trial, source (file relative to ROOT), n_frames, n_rows, n_cols, scale, gain,
 frame_rate, n_sources and ``models`` (names in the order given). Each
 baseline dataset carries the checkpoint path, its training step and its kind
-(``network`` or ``silo``). Several files for the same trial (say, a later
+(``network`` or ``silo``); a network's also the checkpoint's indicator, decay
+time constant, blind window and frame rate (``f0_indicator``, ``f0_tau_s``,
+``f0_gap``, ``f0_frame_hz``; ``checkpoints.baseline_attrs``). Several files for the same trial (say, a later
 run with one more checkpoint and ``--no_movie``) are merged by the viewer.
 """
 
@@ -59,7 +61,7 @@ import h5py
 import numpy as np
 import torch
 
-from .checkpoints import RELEASED, resolve, torch_loads_safely
+from .checkpoints import RELEASED, baseline_attrs, describe_indicator, resolve, torch_loads_safely
 from .data import WindowConfig
 from .io import TrialFile, list_trials
 from .model import SlabBlindSpotNet, config_from_dict, make_inputs, make_stats_from_maps
@@ -575,7 +577,7 @@ def run(args: argparse.Namespace) -> None:
             model.cfg = cfg
         models.append((name, path, model, wcfg, ck, amp_dtype))
         print(f"{name}: {path} (step {ck.get('step')}, box radius {model.cfg.box_radius}, "
-              f"{next(model.parameters()).dtype}, autocast {amp_dtype})", flush=True)
+              f"{next(model.parameters()).dtype}, autocast {amp_dtype}); {describe_indicator(ck)}", flush=True)
     found = {}  # the trials' statistics files, for checkpoints with a statistics encoder
     if any(m[2].cfg.stats_width for m in models):
         roots = [d.strip() for d in (getattr(args, "regstats", "") or "").split(",") if d.strip()]
@@ -623,7 +625,7 @@ def run(args: argparse.Namespace) -> None:
                 mu, var = predict_trial(model, wcfg, tr, st, device, amp_dtype, args.out_frames, args.out_px,
                                         args.batch, rows, cols, maps)
                 _write(f, f"baseline/{name}", mu, checkpoint=str(path), step=int(ck.get("step") or 0), kind="network",
-                       box_radius=int(model.cfg.box_radius))
+                       box_radius=int(model.cfg.box_radius), **baseline_attrs(ck))
                 if args.sd:
                     _write(f, f"sd/{name}", np.sqrt(np.maximum(var, 0)))
                 names = [n for n in names if n != name] + [name]

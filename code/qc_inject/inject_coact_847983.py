@@ -1,4 +1,4 @@
-"""Vendored for the stage capsule's qc_inject mode (code/qc_inject.py) from D:/GIAnT_testdata/siloref/loceval/scripts/coact_inject.py: its GFP branch only, unchanged but for the local path, now QC_ORIG_TABLE (the original's registered trial table).
+"""Vendored for the stage capsule's qc_inject mode (code/qc_inject.py) from D:/GIAnT_testdata/siloref/loceval/scripts/coact_inject.py: its GFP branch only, unchanged but for the local path, now QC_ORIG_TABLE (the original's registered trial table). The events' kinetics come from QC_INJ_KINETICS (JSON of tau_s, rise_s, min_interval_s, edge_s) where a recipe sets them (iGluSnFR4s sets); unset, the injection tool's defaults as before.
 
 Inject a co-active set (loceval, 2026-12-05) designed by coact_design.py.
 
@@ -114,7 +114,8 @@ inj.draw_events = draw_events_coact
 inj._inject_path = inject_path_tracked
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
-settings = inj.InjectionSettings(rate_hz=1.0, seed=int(meta["seed"]), device=os.environ.get("INJ_DEVICE", "auto"))
+settings = inj.InjectionSettings(rate_hz=1.0, seed=int(meta["seed"]), device=os.environ.get("INJ_DEVICE", "auto"),
+                                 **json.loads(os.environ.get("QC_INJ_KINETICS") or "{}"))
 t0 = time.time()
 if meta["recording"] != "847983":
     raise SystemExit(f"only the GFP (847983) design is vendored, not {meta['recording']}")

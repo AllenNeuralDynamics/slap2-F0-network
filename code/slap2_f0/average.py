@@ -74,7 +74,8 @@ def run(args) -> None:
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     torch.save({"model": model, "config": cks[0]["config"], "window": cks[0]["window"], "step": None,
-                "averaged": [{"path": p, "weight": w / tot, "step": ck.get("step")} for (p, w), ck in zip(specs, cks)]},
+                "averaged": [{"path": p, "weight": w / tot, "step": ck.get("step")} for (p, w), ck in zip(specs, cks)],
+                **({"indicator": cks[0]["indicator"]} if "indicator" in cks[0] else {})},
                out)
     print(f"{out}: " + ", ".join(f"{w / tot:.3g} x {p} (step {ck.get('step')})" for (p, w), ck in zip(specs, cks)))
 

@@ -25,10 +25,10 @@ the noise autocorrelation that of the projected noise. Filters: SiLo's
 anticausal exponential (tau 24 ms), the plain matched filter k, and the
 whitened matched filter C^-1 k.
 
-usage: python -I realdata_eff.py <trial.h5> [<trial.h5> ...]
+usage: python -I realdata_eff.py <trial.h5> [<trial.h5> ...] [--tau_s 0.024]
+       (--tau_s: the decay of SiLo's exponential filter, s; iGluSnFR4s 0.153)
 """
 
-import sys
 
 import h5py
 import numpy as np
@@ -183,7 +183,7 @@ def main(files):
     return rows, np.array(ktr), np.array(ctr)
 
 
-def report(rows, ktr, ctr):
+def report(rows, ktr, ctr, tau_s: float = 0.024):
     keys = ["silo", "z_gauss"] + [f"a{a:g}" for a in ALPHAS] + ["anat", "g_white", "anat_white", "g_white_loc", "fp_pois", "fp_var", "fp_white_st", "fp_white"]
     S = np.array([[r[k] for k in keys] for r in rows])
     bpk = np.array([r["bpk"] for r in rows])
@@ -209,7 +209,7 @@ def report(rows, ktr, ctr):
         kk = k[5:]                         # onset at index 0
         L = len(kk)
         C = np.array([[ac[abs(i - j)] if abs(i - j) < len(ac) else 0 for j in range(L)] for i in range(L)])
-        gam = np.exp(-1 / (0.024 * 80))
+        gam = np.exp(-1 / (tau_s * 80))
         h_exp = (1 - gam) * gam ** np.arange(L)
 
         def snr(h, shift_max=4):
@@ -233,9 +233,9 @@ def report(rows, ktr, ctr):
                 elif s_ < 0: hs[s_:] = 0
                 best = max(best, (hs @ kv) ** 2 / (hs @ C @ hs))
             return best
-        print(f"kernel truncated after +6 frames: exp 24 ms d' ratio {np.sqrt(snr_k(h_exp, kt)/optt):.3f}, plain MF {np.sqrt(snr_k(kt, kt)/optt):.3f}")
+        print(f"kernel truncated after +6 frames: exp {1000 * tau_s:g} ms d' ratio {np.sqrt(snr_k(h_exp, kt)/optt):.3f}, plain MF {np.sqrt(snr_k(kt, kt)/optt):.3f}")
         opt = kk @ np.linalg.solve(C, kk)
-        print(f"temporal SNR relative to the whitened matched filter: exp tau 24 ms {snr(h_exp)/opt:.3f}, "
+        print(f"temporal SNR relative to the whitened matched filter: exp tau {1000 * tau_s:g} ms {snr(h_exp)/opt:.3f}, "
               f"plain matched filter {snr(kk)/opt:.3f} (d' ratios {np.sqrt(snr(h_exp)/opt):.3f}, {np.sqrt(snr(kk)/opt):.3f})")
         for tau in (0.012, 0.036, 0.048):
             gg = np.exp(-1 / (tau * 80))
@@ -243,5 +243,11 @@ def report(rows, ktr, ctr):
 
 
 if __name__ == "__main__":
-    rows, ktr, ctr = main(sys.argv[1:])
-    report(rows, ktr, ctr)
+    import argparse
+
+    _p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    _p.add_argument("files", nargs="+", help="exported trial files")
+    _p.add_argument("--tau_s", type=float, default=0.024, help="decay of SiLo's exponential filter, s")
+    _a = _p.parse_args()
+    rows, ktr, ctr = main(_a.files)
+    report(rows, ktr, ctr, _a.tau_s)

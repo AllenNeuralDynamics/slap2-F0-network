@@ -10,15 +10,23 @@ kernel, amplitude a per event (in noise SD units at the peak frame) with
 +-50% jitter. The matched filter is SiLo's anticausal exponential, scaled to
 unit null variance. Reported: AUC of source vs no source, and the source
 score's d' (mean difference over null SD), per event rate and amplitude.
+
+usage: python aggregate_sim.py [--tau_s 0.024]   (the kernel's and the filter's decay, s; iGluSnFR4s 0.153)
 """
+
+import argparse
 
 import numpy as np
 from scipy.stats import rankdata
 
+_p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+_p.add_argument("--tau_s", type=float, default=0.024, help="decay time constant of the events and the filter, s")
+TAU_S = _p.parse_args().tau_s
+
 rng = np.random.default_rng(1)
 T, HZ, N = 2240, 80, 4000
-gam = np.exp(-1 / (0.024 * HZ))
-L = 30
+gam = np.exp(-1 / (TAU_S * HZ))
+L = max(30, int(np.ceil(15 * TAU_S * HZ)))  # the kernel's length: 30 frames at 24 ms (15 tau)
 k = gam ** np.arange(L)                     # event kernel, peak 1 at onset
 h = (1 - gam) * gam ** np.arange(L)
 h = h / np.sqrt((h ** 2).sum())             # unit null variance

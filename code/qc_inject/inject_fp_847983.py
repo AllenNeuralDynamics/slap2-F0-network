@@ -1,4 +1,4 @@
-"""Vendored for the stage capsule's qc_inject mode (code/qc_inject.py) from D:/GIAnT_testdata/siloref/wp6/scripts/inject_fp.py: unchanged but for the local paths, now QC_ORIG_TABLE (the original's registered trial table), and the injection device, now INJ_DEVICE (default auto, as before).
+"""Vendored for the stage capsule's qc_inject mode (code/qc_inject.py) from D:/GIAnT_testdata/siloref/wp6/scripts/inject_fp.py: unchanged but for the local paths, now QC_ORIG_TABLE (the original's registered trial table), and the injection device, now INJ_DEVICE (default auto, as before). The events' kinetics come from QC_INJ_KINETICS (JSON of tau_s, rise_s, min_interval_s, edge_s) where a recipe sets them (iGluSnFR4s sets); unset, the injection tool's defaults as before.
 
 A second GFP injection whose footprints differ from the solver's start.
 
@@ -71,7 +71,8 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     n = 60
     kinds = [TYPES[i % 3] for i in range(n)]
-    settings = inj.InjectionSettings(rate_hz=1.0, seed=847984, device=os.environ.get("INJ_DEVICE", "auto"))
+    settings = inj.InjectionSettings(rate_hz=1.0, seed=847984, device=os.environ.get("INJ_DEVICE", "auto"),
+                                     **json.loads(os.environ.get("QC_INJ_KINETICS") or "{}"))
     t0 = time.time()
     summary = inj.inject_session(
         os.environ["QC_ORIG_TABLE"],

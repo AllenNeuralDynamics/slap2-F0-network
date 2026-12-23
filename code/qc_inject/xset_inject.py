@@ -1,4 +1,4 @@
-"""Vendored for the stage capsule's qc_inject mode (code/qc_inject.py) from D:/GIAnT_testdata/siloref/sdeval/scripts/xset_inject.py: SETS is now QC_SETS (holding <name>_orig with the original's registration and SILo plan, and <name> for the copy), a path whose plan has no sources gives a spread of 0 (it raised), the brightness patch is clipped to the image on every side (it was clipped on two), the original's folder is resolved (QC_SETS may hold a link to it that is gone by the time `injection compare` reopens the alignment paths the truth file records), inj5 (780125 trials 2-6, the local inj5's trials and seed) joins the sets, and the originals are now registered with online compensation (GIAnT-Python's default since #113; the local originals were not) and their trials are the ones qc_inject.py's ORIGINALS names (i885: 885233's first five trials, where the local set had one file per path; wisc: the first five trials of WISC_TEST_REC's 600 s, where the local set had the 40 s held locally, 3 trials; still injected into channel 2 with its local seed).
+"""Vendored for the stage capsule's qc_inject mode (code/qc_inject.py) from D:/GIAnT_testdata/siloref/sdeval/scripts/xset_inject.py: SETS is now QC_SETS (holding <name>_orig with the original's registration and SILo plan, and <name> for the copy), a path whose plan has no sources gives a spread of 0 (it raised), the brightness patch is clipped to the image on every side (it was clipped on two), the original's folder is resolved (QC_SETS may hold a link to it that is gone by the time `injection compare` reopens the alignment paths the truth file records), inj5 (780125 trials 2-6, the local inj5's trials and seed) joins the sets, and the originals are now registered with online compensation (GIAnT-Python's default since #113; the local originals were not) and their trials are the ones qc_inject.py's ORIGINALS names (i885: 885233's first five trials, where the local set had one file per path; wisc: the first five trials of WISC_TEST_REC's 600 s, where the local set had the 40 s held locally, 3 trials; still injected into channel 2 with its local seed). The events' kinetics come from QC_INJ_KINETICS (JSON of tau_s, rise_s, min_interval_s, edge_s) where a recipe sets them (iGluSnFR4s sets); unset, the injection tool's defaults as before.
 
 Inject one of the extra sets (inj5b, i885, wisc) with the event settings of injection/780125_5tr_inj.
 
@@ -247,7 +247,8 @@ def main():
     moco = orig / "motion_correction"
     data_dir = Path(str(table["datadr"]))
     settings = inj.InjectionSettings(rate_hz=1.0, seed=cfg["seed"], channel=cfg["channel"],
-                                     device=os.environ.get("INJ_DEVICE", "cpu"))
+                                     device=os.environ.get("INJ_DEVICE", "cpu"),
+                                     **json.loads(os.environ.get("QC_INJ_KINETICS") or "{}"))
     placement = inj.PlacementSettings(exclude_px=8.0)
     near = cfg.get("near_own_px")
     exclude, ex_info, positions, bands, n_near = {}, {}, {}, {}, {}
