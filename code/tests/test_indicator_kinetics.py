@@ -400,16 +400,19 @@ def test_parity_tool_kinetics(tmp_path):
         tool.describe_kinetics(stored, eff)
 
 
-def test_detection_tools_scale_with_tau():
+def test_realdata_eff_is_4f_only(capsys):
+    """realdata_eff stays main's 4f analysis: --tau_s takes only 0.024."""
     tools = Path(__file__).resolve().parents[2] / "tools" / "detection"
     import importlib.util
 
     spec = importlib.util.spec_from_file_location("realdata_eff", tools / "realdata_eff.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    assert mod.frame_spans() == {"post": 20, "pre": 10, "lead": 5, "lags": 25}  # unchanged at 24 ms
-    assert mod.frame_spans(0.153) == {"post": 128, "pre": 64, "lead": 5, "lags": 159}
-    assert mod.frame_spans(0.012) == mod.frame_spans()
+    assert mod.parse_args(["a.h5", "b.h5"]).files == ["a.h5", "b.h5"]
+    assert mod.parse_args(["a.h5", "--tau_s", "0.024"]).tau_s == 0.024
+    with pytest.raises(SystemExit):
+        mod.parse_args(["a.h5", "--tau_s", "0.153"])
+    assert "4f-only analysis; not generalized to other decays" in capsys.readouterr().err
 
 
 def test_peak_classes_end_to_end(tmp_path):
@@ -431,6 +434,11 @@ def test_peak_classes_end_to_end(tmp_path):
     assert np.isnan(sums["peak_per_mean"][5]) and np.isfinite(sums["peak_per_mean"][:5]).all()
     assert sum(v for k, v in pooled.items() if k.startswith("sources, peak")) <= 5
     assert any(k.startswith("leak, peak") for k in pooled) and not any(k.startswith("leak, injected ") for k in pooled)
+    with h5py.File(truth, "r+") as f:  # with truth sizes, all equal: the size weighting changes nothing
+        f["path1/events"]["size"] = np.full(6, 2.0)
+    sized = tool.run([("m", root)], inj_dir, "copy", "orig", dmds=(1,), log=lambda *a: None, size_by="peak",
+                     keep_sums=True)["models"]["m"]["sums"]["src"]["peak_per_mean"]
+    np.testing.assert_allclose(sized, sums["peak_per_mean"], rtol=1e-12)
     with h5py.File(truth, "r+") as f:
         del f["path1/events/onset_s"]
     with pytest.raises(ValueError, match="event onsets"):
@@ -441,8 +449,8 @@ def test_peak_classes_end_to_end(tmp_path):
 
 def test_review_round_two(tmp_path):
     """Invalid indicator decays, smoothing widths and size bins are refused; the unit-peak courses stop where the
-    renderer does; the noise autocorrelation pairs frames on their own indices within the held-out fold; a loader
-    copy's folder with movies of other or unrecorded kinetics is refused; loader shares are labelled inherited."""
+    renderer does; a loader copy's folder with movies of other or unrecorded kinetics is refused; loader shares
+    are labelled inherited."""
     for bad in (float("nan"), float("inf"), 0.0, -0.1):
         with pytest.raises(ValueError):
             indicator_record("iGluSnFR4s", bad, 46)
@@ -472,18 +480,6 @@ def test_review_round_two(tmp_path):
     u = inv.unit_courses([np.array([0.0])], [0], 80, 80.0, 0.024)[:, 0]
     t = np.arange(80) / 80.0
     assert (u[t > ext] == 0).all() and (u[t <= ext] > 0).all()
-    # autocorrelation on the original indices: a fold of 200-frame blocks, pairs that cross a block not used
-    spec = importlib.util.spec_from_file_location("realdata_eff", tools / "detection" / "realdata_eff.py")
-    rd = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(rd)
-    g = np.random.default_rng(1)
-    x = np.convolve(g.standard_normal(4000), np.ones(3) / 3, "same")  # correlation at lags 1-2 only
-    use = (np.arange(4000) // 200) % 2 == 1
-    x[~use] = 50.0  # the training fold's frames: never paired
-    ac = rd.lagged_autocorrelation(x, use, 25)
-    assert ac[0] == 1 and abs(ac[1] - 2 / 3) < 0.06 and abs(ac[2] - 1 / 3) < 0.06 and np.abs(ac[3:]).max() < 0.08
-    assert rd.lagged_autocorrelation(x, use, 250) is None  # lags past the blocks: too few pairs
-    assert rd.lagged_autocorrelation(x[:150], use[:150] | True, 159) is None  # fewer frames than lags
     # parity tool: loader folders
     spec = importlib.util.spec_from_file_location("inject_parity", tools / "inject_parity.py")
     tool = importlib.util.module_from_spec(spec)
@@ -501,3 +497,36 @@ def test_review_round_two(tmp_path):
     k = {"tau_s": 0.153, "rise_s": 0.0, "keep_median": 0.6, "keep_iqr": [0.5, 0.7], "sources": 3}
     assert "inherited from the stored copy" in tool.describe_kinetics(k, inherited=True)
     assert "(keep) median 0.600" in tool.describe_kinetics(k)
+
+
+def test_peak_reference_weighted_by_event_sizes():
+    """--size_by peak: events of unequal sizes whose tails cover different shares of the kept frames give the
+    arithmetic mean peak (Copilot's example: peaks 10% and 100% with kept areas 9:1 give 55%, not 19%)."""
+    tools = Path(__file__).resolve().parents[2] / "tools"
+    sys.path.insert(0, str(tools))
+    import injection_invariance as inv
+
+    T = 1000
+    J = np.ones((T, 1), bool)
+    ev = np.zeros((2, T))
+    ev[0, :90] = 1.0  # the small event's kept area 9 times the large one's
+    ev[1, :10] = 1.0
+    sizes = np.array([10.0, 100.0])
+    inj = (sizes[:, None] * ev).sum(0).mean()  # the injected mean activity (in % of the original)
+    ref = inv.size_weighted_unit([ev], [sizes], J)[0]
+    assert abs(inj / ref - 55.0) < 1e-9
+    assert abs(inj / ev.sum(0).mean() - 19.0) < 1e-9  # unweighted: what was reported before
+    # an event that reaches none of the kept frames neither counts nor shifts the mean size
+    ev3 = np.vstack([ev, np.zeros(T)])
+    ev3[2, 500:600] = 1.0
+    J2 = J.copy()
+    J2[400:] = False
+    ref2 = inv.size_weighted_unit([ev3], [np.array([10.0, 100.0, 1000.0])], J2)[0]
+    inj2 = (np.array([10.0, 100.0, 1000.0])[:, None] * ev3)[:, :400].sum(0).mean()
+    assert abs(inj2 / ref2 - 55.0) < 1e-9
+    assert inv.size_weighted_unit([np.zeros((0, T))], [np.zeros(0)], J)[0] == 0.0
+    # through trial_sums: the same frames as the movies
+    mo = np.full((T, 1), 100.0)
+    mc = mo + (sizes[:, None] * ev).sum(0)[:, None]
+    sums = inv.trial_sums(mo, mc, mo, mo, np.ones(T, bool), unit=[ev], unit_sizes=[sizes])
+    assert abs(sums["inj"][0] / sums["unit"][0] - 55.0) < 1e-6

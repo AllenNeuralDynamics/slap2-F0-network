@@ -26,9 +26,12 @@ anticausal exponential (tau 24 ms), the plain matched filter k, and the
 whitened matched filter C^-1 k.
 
 usage: python -I realdata_eff.py <trial.h5> [<trial.h5> ...] [--tau_s 0.024]
-       (--tau_s: the decay of SiLo's exponential filter, s; iGluSnFR4s 0.153)
+
+A 4f-only analysis (24 ms): its windows, isolation test and lags are not generalized to other decays, and
+--tau_s refuses any other value.
 """
 
+import sys
 
 import h5py
 import numpy as np
@@ -40,14 +43,6 @@ ISO = 8           # no other source peak within this many px
 BLOCK = 200
 SIG = 1.33
 ALPHAS = [0.0, 0.25, 0.5, 0.75, 1.0]
-
-
-def frame_spans(tau_s: float = 0.024) -> dict:
-    """The temporal analysis' lengths in frames, scaled with the decay (never below 24 ms's): the frames after an
-    onset that are extracted and must hold no other onset (20), the quiet frames before it (10), the frames of the
-    extracted kernel before the onset (5) and the noise autocorrelation's lags (25)."""
-    s = max(1.0, float(tau_s) / 0.024)
-    return {"post": int(round(20 * s)), "pre": int(round(10 * s)), "lead": 5, "lags": int(round(25 * s))}
 
 
 def nan_movmean(x, win):
@@ -69,32 +64,8 @@ def kernels():
     return g, dog
 
 
-MIN_PAIRS = 100
-"""Frame pairs a lag of the noise autocorrelation needs."""
-
-
-def lagged_autocorrelation(x: np.ndarray, use: np.ndarray, lags: int, min_pairs: int = MIN_PAIRS):
-    """The autocorrelation of ``x`` at lags 0..lags-1 on the original frame indices: each lag from the pairs whose
-    two frames are both in ``use`` (held out and valid), about the mean of those frames, over lag 0. None where a
-    lag has fewer than ``min_pairs`` pairs (a fold of short blocks, say)."""
-    x = np.asarray(x, np.float64)
-    use = np.asarray(use, bool) & np.isfinite(x)
-    if use.sum() < max(lags, 2):
-        return None
-    xc = np.where(use, x - x[use].mean(), 0.0)
-    ac = np.empty(lags)
-    for L in range(lags):
-        both = use[:len(x) - L] & use[L:]
-        if both.sum() < min_pairs:
-            return None
-        ac[L] = np.mean(xc[:len(x) - L][both] * xc[L:][both])
-    return ac / ac[0] if ac[0] > 0 else None
-
-
-def main(files, tau_s: float = 0.024):
+def main(files):
     g, dog = kernels()
-    sp = frame_spans(tau_s)
-    post, pre, lead = sp["post"], sp["pre"], sp["lead"]
     yy, xx = np.mgrid[-R_PATCH:R_PATCH + 1, -R_PATCH:R_PATCH + 1]
     disk = (yy ** 2 + xx ** 2) <= R_WHITE ** 2
     rows = []
@@ -197,29 +168,25 @@ def main(files, tau_s: float = 0.024):
                     noi = np.var(nte @ w)
                     row[name] = sig * abs(sig) / noi
                 rows.append(row)
-                # temporal: projected trace with fp_pois weights built on the training fold; only for a held-out
-                # fold with at least as many frames as the lags asked for (its spatial scores are kept either way)
-                if te.sum() < sp["lags"]:
-                    continue
+                # temporal: projected trace with fp_pois weights built on the training fold
                 w = W_["fp_pois"]
                 proj = (xp @ w); projn = (npch @ w)
                 da = np.diff(a, prepend=a[0])
                 thr = np.percentile(da[ok], 99)
                 on = np.where((da > thr) & te)[0]
-                on = [t for t in on if pre <= t < T - post and np.all(da[t - pre:t] < thr / 2)
-                      and np.all(da[t + 1:t + post] < thr)]
+                on = [t for t in on if 10 <= t < T - 20 and np.all(da[t - 10:t] < thr / 2) and np.all(da[t + 1:t + 20] < thr)]
                 if len(on) >= 3:
-                    seg = np.array([proj[t - lead:t + post] for t in on
-                                    if np.all(np.isfinite(proj[t - lead:t + post]))])
+                    seg = np.array([proj[t - 5:t + 20] for t in on if np.all(np.isfinite(proj[t - 5:t + 20]))])
                     if len(seg) >= 3:
-                        ktr.append(seg.mean(0) / seg.mean(0)[lead:lead + 7].max())
-                ac = lagged_autocorrelation(projn, te, sp["lags"])
-                if ac is not None:
-                    ctr.append(ac)
+                        ktr.append(seg.mean(0) / seg.mean(0)[5:12].max())
+                pn = projn[te]
+                pn = pn - pn.mean()
+                ac = np.array([np.mean(pn[:len(pn) - L] * pn[L:]) for L in range(25)])
+                ctr.append(ac / ac[0])
     return rows, np.array(ktr), np.array(ctr)
 
 
-def report(rows, ktr, ctr, tau_s: float = 0.024):
+def report(rows, ktr, ctr):
     keys = ["silo", "z_gauss"] + [f"a{a:g}" for a in ALPHAS] + ["anat", "g_white", "anat_white", "g_white_loc", "fp_pois", "fp_var", "fp_white_st", "fp_white"]
     S = np.array([[r[k] for k in keys] for r in rows])
     bpk = np.array([r["bpk"] for r in rows])
@@ -240,12 +207,12 @@ def report(rows, ktr, ctr, tau_s: float = 0.024):
     if len(ktr):
         k = np.median(ktr, 0)
         ac = np.median(ctr, 0)
-        print(f"\nevent kernel (frames -5..{len(k) - 6}, median over sources):", np.round(k, 2))
+        print("\nevent kernel (frames -5..19, median over sources):", np.round(k, 2))
         print("projected-noise autocorrelation lags 0..8:", np.round(ac[:9], 3))
         kk = k[5:]                         # onset at index 0
         L = len(kk)
         C = np.array([[ac[abs(i - j)] if abs(i - j) < len(ac) else 0 for j in range(L)] for i in range(L)])
-        gam = np.exp(-1 / (tau_s * 80))
+        gam = np.exp(-1 / (0.024 * 80))
         h_exp = (1 - gam) * gam ** np.arange(L)
 
         def snr(h, shift_max=4):
@@ -269,21 +236,33 @@ def report(rows, ktr, ctr, tau_s: float = 0.024):
                 elif s_ < 0: hs[s_:] = 0
                 best = max(best, (hs @ kv) ** 2 / (hs @ C @ hs))
             return best
-        print(f"kernel truncated after +6 frames: exp {1000 * tau_s:g} ms d' ratio {np.sqrt(snr_k(h_exp, kt)/optt):.3f}, plain MF {np.sqrt(snr_k(kt, kt)/optt):.3f}")
+        print(f"kernel truncated after +6 frames: exp 24 ms d' ratio {np.sqrt(snr_k(h_exp, kt)/optt):.3f}, plain MF {np.sqrt(snr_k(kt, kt)/optt):.3f}")
         opt = kk @ np.linalg.solve(C, kk)
-        print(f"temporal SNR relative to the whitened matched filter: exp tau {1000 * tau_s:g} ms {snr(h_exp)/opt:.3f}, "
+        print(f"temporal SNR relative to the whitened matched filter: exp tau 24 ms {snr(h_exp)/opt:.3f}, "
               f"plain matched filter {snr(kk)/opt:.3f} (d' ratios {np.sqrt(snr(h_exp)/opt):.3f}, {np.sqrt(snr(kk)/opt):.3f})")
         for tau in (0.012, 0.036, 0.048):
             gg = np.exp(-1 / (tau * 80))
             print(f"   exp tau {tau*1000:.0f} ms: d' ratio {np.sqrt(snr((1 - gg) * gg ** np.arange(L))/opt):.3f}")
 
 
-if __name__ == "__main__":
+TAU_S = 0.024
+"""The only decay this analysis is built for (iGluSnFR4f)."""
+
+
+def parse_args(argv=None):
+    """The trial files; --tau_s is accepted only at 0.024 (4f-only analysis)."""
     import argparse
 
-    _p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    _p.add_argument("files", nargs="+", help="exported trial files")
-    _p.add_argument("--tau_s", type=float, default=0.024, help="decay of SiLo's exponential filter, s")
-    _a = _p.parse_args()
-    rows, ktr, ctr = main(_a.files, _a.tau_s)
-    report(rows, ktr, ctr, _a.tau_s)
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    p.add_argument("files", nargs="+", help="exported trial files")
+    p.add_argument("--tau_s", type=float, default=TAU_S, help="the indicator's decay, s: 0.024 only")
+    a = p.parse_args(argv)
+    if a.tau_s != TAU_S:
+        p.error(f"--tau_s {a.tau_s}: 4f-only analysis; not generalized to other decays (only {TAU_S})")
+    return a
+
+
+if __name__ == "__main__":
+    args = parse_args(sys.argv[1:])
+    rows, ktr, ctr = main(args.files)
+    report(rows, ktr, ctr)
