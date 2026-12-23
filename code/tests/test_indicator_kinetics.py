@@ -413,6 +413,9 @@ def test_realdata_eff_is_4f_only(capsys):
     with pytest.raises(SystemExit):
         mod.parse_args(["a.h5", "--tau_s", "0.153"])
     assert "4f-only analysis; not generalized to other decays" in capsys.readouterr().err
+    assert mod.positive_definite(np.array([[1.0, 0.5], [0.5, 1.0]]))
+    assert not mod.positive_definite(np.array([[1.0, 1.2], [1.2, 1.0]]))  # a negative eigenvalue
+    assert not mod.positive_definite(np.array([[1.0, np.nan], [np.nan, 1.0]]))
 
 
 def test_peak_classes_end_to_end(tmp_path):
@@ -530,3 +533,67 @@ def test_peak_reference_weighted_by_event_sizes():
     mc = mo + (sizes[:, None] * ev).sum(0)[:, None]
     sums = inv.trial_sums(mo, mc, mo, mo, np.ones(T, bool), unit=[ev], unit_sizes=[sizes])
     assert abs(sums["inj"][0] / sums["unit"][0] - 55.0) < 1e-6
+
+
+def _dense_event_courses(onsets, sources, T, hz, tau_s, rise_s=0.0):
+    """The full-trial computation event_courses replaced (one array of T values per event)."""
+    t = np.arange(T) / float(hz)
+    extent = gi.render_extent_s(tau_s, rise_s)
+    out = []
+    for j in sources:
+        ev = np.zeros((len(onsets[int(j)]), T))
+        for e, t0 in enumerate(onsets[int(j)]):
+            u = t - t0
+            ev[e] = np.where(u <= extent, gi.time_course(u, tau_s, rise_s), 0.0)
+        out.append(ev)
+    return out
+
+
+@pytest.mark.parametrize("tau_s, rise_s", [(0.024, 0.0), (0.153, 0.0), (0.153, 0.01)])
+def test_sparse_event_courses_match_the_dense_computation(tau_s, rise_s):
+    """Each event's slice holds exactly the full-trial array's values there (zeros elsewhere): the unit courses
+    and the size-weighted reference equal the dense computation's, events at the trial's ends included."""
+    tools = Path(__file__).resolve().parents[2] / "tools"
+    sys.path.insert(0, str(tools))
+    import injection_invariance as inv
+
+    g = np.random.default_rng(5)
+    T, hz = 700, 80.0
+    onsets = [np.sort(g.uniform(-1.0, T / hz + 0.5, 12)) for _ in range(4)] + [np.zeros(0)]
+    sizes = [g.choice([0.25, 1.0, 8.0], o.size) for o in onsets]
+    sources = [0, 1, 2, 3, 4]
+    sparse = inv.event_courses(onsets, sources, T, hz, tau_s, rise_s)
+    dense = _dense_event_courses(onsets, sources, T, hz, tau_s, rise_s)
+    for evs, ev in zip(sparse, dense):
+        rebuilt = np.zeros_like(ev)
+        for e, (i0, vals) in enumerate(evs):
+            assert vals.size <= int(np.ceil(gi.render_extent_s(tau_s, rise_s) * hz)) + 4  # a slice, not a trial
+            rebuilt[e, i0:i0 + vals.size] = vals
+        np.testing.assert_array_equal(rebuilt, ev)
+    np.testing.assert_allclose(inv.unit_courses(onsets, sources, T, hz, tau_s, rise_s),
+                               np.stack([ev.sum(0) for ev in dense], 1), rtol=1e-12, atol=1e-15)
+    J = g.random((T, len(sources))) > 0.3
+    J[:160] = False
+    np.testing.assert_allclose(inv.size_weighted_unit(sparse, sizes, J), inv.size_weighted_unit(dense, sizes, J),
+                               rtol=1e-12, atol=1e-15)
+
+
+def test_gfp_copies_refuses_another_lists_out(tmp_path, capsys):
+    """A copy list run into a folder that holds another list's copies would replace their original: refused before
+    anything is made; the same list's copies are fine."""
+    import gfp_copies as gc
+
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    out = tmp_path / "out"
+    (out / "rec" / "base").mkdir(parents=True)
+    (out / "rec" / "base" / "copy.json").write_text("{}")
+    (out / "rec" / "orig").mkdir()
+    (out / "rec" / "orig" / "keep.txt").write_text("4f original")
+    assert gc.foreign_copies(out / "rec", gc.SPECS["4s"][0]) == ["base"]
+    assert gc.foreign_copies(out / "rec", gc.COPIES) == []
+    assert gc.foreign_copies(tmp_path / "none", gc.COPIES) == []
+    rc = gc.main([str(tmp_path), str(out), "--raw", f"rec={raw}", "--spec", "4s", "--max_trials", "3",
+                  "--keep_movie_trials", "1,2,3", "--device", "cpu"])
+    assert rc == 1 and "give a separate OUT" in capsys.readouterr().out
+    assert (out / "rec" / "orig" / "keep.txt").read_text() == "4f original" and not (out / "rec" / "inj847983_4s").exists()

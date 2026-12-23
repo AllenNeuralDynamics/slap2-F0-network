@@ -243,6 +243,13 @@ def test_the_original_must_register_and_the_choices(stubbed, monkeypatch, capsys
     spec.write_text(json.dumps({"slow": {"rate_hz": 0.5, "tau_s": 0.05, "class_weights": [3, 1], "sizes": [1, 2],
                                          "seed": 7},
                                 "fast": {"rate_hz": 2.0}}))
+    # into the folder of the built-in list's copies: refused (it would replace their original), nothing touched
+    before = sorted(p.name for p in (out / "gfp_2026-02-24").iterdir())
+    assert run(data, out, "--spec", str(spec), "--copies", "slow", "--device", "cpu",
+               "--scratch", str(scratch)) == 1
+    assert "give a separate OUT" in capsys.readouterr().out
+    assert sorted(p.name for p in (out / "gfp_2026-02-24").iterdir()) == before
+    out = tmp_path / "own_list"
     assert run(data, out, "--spec", str(spec), "--copies", "slow", "--device", "cpu",
                "--scratch", str(scratch)) == 0
     sess = out / "gfp_2026-02-24"

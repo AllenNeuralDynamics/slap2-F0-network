@@ -153,27 +153,44 @@ def read_truth(copy_dir: Path, dmd: int, epoch: str = "E1") -> dict:
 
 
 def event_courses(onsets: list, sources, T: int, hz: float, tau_s: float, rise_s: float = 0.0) -> list:
-    """For each window's source, ``(events, frames)``: each truth event with peak 1 (the injection tool's time
-    course, cut where the renderer stops: ``gfpinject.render_extent_s``) at the trial's frames (frame k at k / hz s
-    after the trial's first line, to within a frame)."""
+    """For each window's source, its truth events with peak 1 (the injection tool's time course, cut where the
+    renderer stops: ``gfpinject.render_extent_s``) at the trial's frames (frame k at k / hz s after the trial's
+    first line, to within a frame): a list of ``(first frame, values)`` per event, the event's frames from its
+    onset to its cutoff only (an event lasts a fraction of a trial: no full-trial array per event). The values
+    are those a full-trial array would hold there; it holds zeros elsewhere."""
     from slap2_f0.gfpinject import render_extent_s, time_course
 
-    t = np.arange(T) / float(hz)
+    hz = float(hz)
+    t = np.arange(T) / hz
     extent = render_extent_s(tau_s, rise_s)
     out = []
     for j in sources:
-        ev = np.zeros((len(onsets[int(j)]), T))
-        for e, t0 in enumerate(onsets[int(j)]):
-            u = t - t0
-            ev[e] = np.where(u <= extent, time_course(u, tau_s, rise_s), 0.0)
-        out.append(ev)
+        evs = []
+        for t0 in onsets[int(j)]:
+            i0 = min(max(int(np.floor(t0 * hz)) - 1, 0), T)  # a frame of margin either side: the values decide
+            i1 = min(max(int(np.ceil((t0 + extent) * hz)) + 2, 0), T)
+            u = t[i0:i1] - t0
+            evs.append((i0, np.where(u <= extent, time_course(u, tau_s, rise_s), 0.0)))
+        out.append(evs)
     return out
+
+
+def _slices(ev) -> list:
+    """A window's events as ``(first frame, values)`` pairs (``event_courses``); a dense ``(events, frames)``
+    array is taken as events from frame 0."""
+    if isinstance(ev, np.ndarray):
+        return [(0, row) for row in np.atleast_2d(ev)] if ev.size else []
+    return list(ev)
 
 
 def unit_courses(onsets: list, sources, T: int, hz: float, tau_s: float, rise_s: float = 0.0) -> np.ndarray:
     """(frames, windows): the sum of each window's ``event_courses`` (every event weighted alike)."""
     courses = event_courses(onsets, sources, T, hz, tau_s, rise_s)
-    return np.stack([c.sum(0) for c in courses], 1) if courses else np.zeros((T, 0))
+    out = np.zeros((T, len(courses)))
+    for i, evs in enumerate(courses):
+        for i0, vals in evs:
+            out[i0:i0 + vals.size, i] += vals
+    return out
 
 
 def size_weighted_unit(courses: list, sizes: list, J: np.ndarray) -> np.ndarray:
@@ -182,10 +199,11 @@ def size_weighted_unit(courses: list, sizes: list, J: np.ndarray) -> np.ndarray:
     injected mean over this is then the events' mean peak, however their tails fall on the kept frames."""
     out = np.zeros(len(courses))
     for i, (ev, sz) in enumerate(zip(courses, sizes)):
+        evs = _slices(ev)
         n = int(J[:, i].sum())
-        if not ev.size or n == 0:
+        if not evs or n == 0:
             continue
-        m = ev[:, J[:, i]].sum(1) / n
+        m = np.array([vals[J[i0:i0 + vals.size, i]].sum() / n for i0, vals in evs])
         reach = m > 0
         if reach.any():
             out[i] = float((np.asarray(sz, np.float64)[reach] / np.mean(np.asarray(sz, np.float64)[reach])

@@ -216,6 +216,14 @@ def good_copies(folder: Path) -> list:
     return out
 
 
+def foreign_copies(folder: Path, labels) -> list:
+    """The copies in a recording's results folder (``<copy>/copy.json``) that are not of this run's copy list
+    ``labels`` (the whole list, not only the copies made): another list's copies, made with its own original
+    (``--spec 4s``: three trials), which this run would leave beside an original of other trials."""
+    labels = set(labels)
+    return sorted(p.parent.name for p in Path(folder).glob("*/copy.json") if p.parent.name not in labels)
+
+
 def _link(src: Path, to: Path) -> None:
     """``to`` as a link to the file ``src``: symbolic, else hard (no right to make symbolic links, as on
     Windows), else a copy."""
@@ -490,6 +498,14 @@ def main(argv=None) -> int:
         sessions = list(_sessions(args.data, args.datasets))
     if not sessions:
         print(f"no SLAP2 recordings ({args.raw or args.datasets}) under {args.data}", flush=True)
+        return 1
+    # each recording's folder holds one copy list's original: a run of another list (the 4s copies' three trials,
+    # say) would replace it under the copies already there. Checked for every recording before anything is made
+    clash = {name: foreign_copies(args.out / name, seeds) for name, _ in sessions}
+    clash = {k: v for k, v in clash.items() if v}
+    if clash:
+        print("; ".join(f"{args.out / k} holds copies of another copy list ({', '.join(v)}), whose original this run "
+                        "would replace" for k, v in clash.items()) + ": give a separate OUT", flush=True)
         return 1
     env_info = {"giant_python_ref": os.environ.get("GIANT_PYTHON_REF", ""),  # exported by code/run
                 "giant_python_commit": os.environ.get("GIANT_PYTHON_COMMIT", ""),
