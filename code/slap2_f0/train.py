@@ -1199,6 +1199,10 @@ def gfpinj_set(fields, cfg, seed, n, flip, args, inject, map_names, out, equal, 
 
 
 def train(args) -> None:
+    try:  # the indicator record every checkpoint is saved with: refused before any work
+        indicator_record(getattr(args, "indicator", "iGluSnFR4f"), getattr(args, "indicator_tau_s", 0.024), args.gap)
+    except ValueError as e:
+        raise SystemExit(f"--indicator/--indicator_tau_s: {e}") from e
     if not (math.isfinite(args.ema) and 0 <= args.ema < 1):
         raise SystemExit(f"--ema must be a decay in [0, 1) (0: off), not {args.ema}")
     if not (math.isfinite(args.l2sp) and args.l2sp >= 0):

@@ -437,3 +437,67 @@ def test_peak_classes_end_to_end(tmp_path):
         tool.run([("m", root)], inj_dir, "copy", "orig", dmds=(1,), log=lambda *a: None, size_by="peak")
     plain = tool.run([("m", root)], inj_dir, "copy", "orig", dmds=(1,), log=lambda *a: None)  # mean: no onsets needed
     assert "peak_per_mean" not in str(plain)
+
+
+def test_review_round_two(tmp_path):
+    """Invalid indicator decays, smoothing widths and size bins are refused; the unit-peak courses stop where the
+    renderer does; the noise autocorrelation pairs frames on their own indices within the held-out fold; a loader
+    copy's folder with movies of other or unrecorded kinetics is refused; loader shares are labelled inherited."""
+    for bad in (float("nan"), float("inf"), 0.0, -0.1):
+        with pytest.raises(ValueError):
+            indicator_record("iGluSnFR4s", bad, 46)
+    with pytest.raises(ValueError):
+        indicator_record("", 0.153, 46)
+    from slap2_f0.cli import main
+
+    with pytest.raises(SystemExit, match="--indicator_tau_s"):  # before any work
+        main(["train", str(tmp_path / "nowhere"), "--out", str(tmp_path / "o"), "--indicator_tau_s", "nan"])
+    assert not (tmp_path / "o").exists()
+    tools = Path(__file__).resolve().parents[2] / "tools"
+    sys.path.insert(0, str(tools))
+    import importlib.util
+
+    import injection_invariance as inv
+
+    assert inv.check_bins([0, 10, np.inf]) == (0.0, 10.0, np.inf)
+    for bad in ([0], [0, 10, 5, 20], [0, 0, 1], [0, np.inf, 5], [0, np.nan]):
+        with pytest.raises(ValueError):
+            inv.check_bins(bad)
+    for bad in (0, -3, 2.5):
+        with pytest.raises(ValueError, match="smooth_frames"):
+            inv.run([], tmp_path, "copy", "orig", smooth_frames=bad)
+    with pytest.raises(ValueError, match="size bins"):
+        inv.run([], tmp_path, "copy", "orig", size_by="peak", size_bins=(0, 10, 5))
+    ext = gi.render_extent_s(0.024)
+    u = inv.unit_courses([np.array([0.0])], [0], 80, 80.0, 0.024)[:, 0]
+    t = np.arange(80) / 80.0
+    assert (u[t > ext] == 0).all() and (u[t <= ext] > 0).all()
+    # autocorrelation on the original indices: a fold of 200-frame blocks, pairs that cross a block not used
+    spec = importlib.util.spec_from_file_location("realdata_eff", tools / "detection" / "realdata_eff.py")
+    rd = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rd)
+    g = np.random.default_rng(1)
+    x = np.convolve(g.standard_normal(4000), np.ones(3) / 3, "same")  # correlation at lags 1-2 only
+    use = (np.arange(4000) // 200) % 2 == 1
+    x[~use] = 50.0  # the training fold's frames: never paired
+    ac = rd.lagged_autocorrelation(x, use, 25)
+    assert ac[0] == 1 and abs(ac[1] - 2 / 3) < 0.06 and abs(ac[2] - 1 / 3) < 0.06 and np.abs(ac[3:]).max() < 0.08
+    assert rd.lagged_autocorrelation(x, use, 250) is None  # lags past the blocks: too few pairs
+    assert rd.lagged_autocorrelation(x[:150], use[:150] | True, 159) is None  # fewer frames than lags
+    # parity tool: loader folders
+    spec = importlib.util.spec_from_file_location("inject_parity", tools / "inject_parity.py")
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    eff = {"tau_s": 0.153, "tau_from": "--tau_s", "rise_s": 0.0, "rise_from": "--rise_s"}
+    folder = tmp_path / "base_loader"
+    assert tool.stale_kinetics(folder, eff) == ""
+    (folder / "motion_correction").mkdir(parents=True)
+    (folder / "motion_correction" / f"E1T1DMD1{gi.MOVIE_SUFFIX}").write_bytes(b"x")
+    assert "not recorded" in tool.stale_kinetics(folder, eff)
+    (folder / "loader.json").write_text(json.dumps({"effective_kinetics": dict(eff, tau_s=0.024)}))
+    assert "decay 0.024" in tool.stale_kinetics(folder, eff)
+    (folder / "loader.json").write_text(json.dumps({"effective_kinetics": eff}))
+    assert tool.stale_kinetics(folder, eff) == ""
+    k = {"tau_s": 0.153, "rise_s": 0.0, "keep_median": 0.6, "keep_iqr": [0.5, 0.7], "sources": 3}
+    assert "inherited from the stored copy" in tool.describe_kinetics(k, inherited=True)
+    assert "(keep) median 0.600" in tool.describe_kinetics(k)

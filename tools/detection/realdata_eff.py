@@ -69,6 +69,28 @@ def kernels():
     return g, dog
 
 
+MIN_PAIRS = 100
+"""Frame pairs a lag of the noise autocorrelation needs."""
+
+
+def lagged_autocorrelation(x: np.ndarray, use: np.ndarray, lags: int, min_pairs: int = MIN_PAIRS):
+    """The autocorrelation of ``x`` at lags 0..lags-1 on the original frame indices: each lag from the pairs whose
+    two frames are both in ``use`` (held out and valid), about the mean of those frames, over lag 0. None where a
+    lag has fewer than ``min_pairs`` pairs (a fold of short blocks, say)."""
+    x = np.asarray(x, np.float64)
+    use = np.asarray(use, bool) & np.isfinite(x)
+    if use.sum() < max(lags, 2):
+        return None
+    xc = np.where(use, x - x[use].mean(), 0.0)
+    ac = np.empty(lags)
+    for L in range(lags):
+        both = use[:len(x) - L] & use[L:]
+        if both.sum() < min_pairs:
+            return None
+        ac[L] = np.mean(xc[:len(x) - L][both] * xc[L:][both])
+    return ac / ac[0] if ac[0] > 0 else None
+
+
 def main(files, tau_s: float = 0.024):
     g, dog = kernels()
     sp = frame_spans(tau_s)
@@ -175,7 +197,10 @@ def main(files, tau_s: float = 0.024):
                     noi = np.var(nte @ w)
                     row[name] = sig * abs(sig) / noi
                 rows.append(row)
-                # temporal: projected trace with fp_pois weights built on the training fold
+                # temporal: projected trace with fp_pois weights built on the training fold; only for a held-out
+                # fold with at least as many frames as the lags asked for (its spatial scores are kept either way)
+                if te.sum() < sp["lags"]:
+                    continue
                 w = W_["fp_pois"]
                 proj = (xp @ w); projn = (npch @ w)
                 da = np.diff(a, prepend=a[0])
@@ -188,10 +213,9 @@ def main(files, tau_s: float = 0.024):
                                     if np.all(np.isfinite(proj[t - lead:t + post]))])
                     if len(seg) >= 3:
                         ktr.append(seg.mean(0) / seg.mean(0)[lead:lead + 7].max())
-                pn = projn[te]
-                pn = pn - pn.mean()
-                ac = np.array([np.mean(pn[:len(pn) - L] * pn[L:]) for L in range(sp["lags"])])
-                ctr.append(ac / ac[0])
+                ac = lagged_autocorrelation(projn, te, sp["lags"])
+                if ac is not None:
+                    ctr.append(ac)
     return rows, np.array(ktr), np.array(ctr)
 
 

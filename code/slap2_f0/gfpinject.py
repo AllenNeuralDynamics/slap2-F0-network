@@ -387,6 +387,12 @@ def time_course(t_s: np.ndarray, tau_s: float, rise_s: float = 0.0) -> np.ndarra
     return out
 
 
+def render_extent_s(tau_s: float, rise_s: float = 0.0) -> float:
+    """How long after its onset an event is rendered (s): to 6 decades of the decay past the peak."""
+    return (tau_s * 6 * math.log(10)
+            + (0 if rise_s <= 0 else tau_s * rise_s / (tau_s - rise_s) * math.log(tau_s / rise_s)))
+
+
 def traces(inj: Injection, engine: FrameEngine, line_period_s: float, cfg: InjectConfig) -> np.ndarray:
     """Each source's amplitude (size units x its scale) at every line of the engine's cycles, ``(sources,
     cycles x P)``: course index k is the recording's line ``cycle0 x P + 1 + k``."""
@@ -395,8 +401,7 @@ def traces(inj: Injection, engine: FrameEngine, line_period_s: float, cfg: Injec
     out = np.zeros((len(inj), n_lines))
     tau = cfg.tau_s if inj.tau_s is None else inj.tau_s  # a truth file's kinetics where it has them
     rise = cfg.rise_s if inj.rise_s is None else inj.rise_s
-    extent = (tau * 6 * math.log(10)
-              + (0 if rise <= 0 else tau * rise / (tau - rise) * math.log(tau / rise))) / line_period_s
+    extent = render_extent_s(tau, rise) / line_period_s
     for j, t0, a in zip(inj.source, inj.onset_line, inj.size):
         l0 = max(first, math.ceil(t0))
         l1 = min(first + n_lines - 1, math.floor(t0 + extent))

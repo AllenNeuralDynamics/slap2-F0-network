@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import math
 import os
 import re
 import shutil
@@ -55,8 +56,14 @@ DEFAULT_GAP = 8
 def indicator_record(name: str = INDICATOR, tau_s: float = INDICATOR_TAU_S, gap: int = DEFAULT_GAP,
                      frame_hz: float = FRAME_HZ) -> dict:
     """The ``indicator`` entry a checkpoint is saved with: the indicator it was trained for, its decay time
-    constant (s), the frame rate and the blind window's gap (frames on each side)."""
-    return {"name": str(name), "tau_s": float(tau_s), "frame_hz": float(frame_hz), "gap": int(gap)}
+    constant (s), the frame rate and the blind window's gap (frames on each side). A decay or frame rate that is
+    not finite and positive, a negative gap or an empty name is refused (ValueError)."""
+    tau_s, frame_hz, gap = float(tau_s), float(frame_hz), int(gap)
+    if not (math.isfinite(tau_s) and tau_s > 0 and math.isfinite(frame_hz) and frame_hz > 0 and gap >= 0
+            and str(name).strip()):
+        raise ValueError(f"indicator {name!r}: tau_s and frame_hz must be finite and positive and the gap >= 0, not "
+                         f"{tau_s}, {frame_hz}, {gap}")
+    return {"name": str(name), "tau_s": tau_s, "frame_hz": frame_hz, "gap": gap}
 
 
 def indicator_of(ck: dict) -> dict:

@@ -223,9 +223,10 @@ def effective_kinetics(k: dict | None, tau_s: float, rise_s: float) -> dict:
     return out
 
 
-def describe_kinetics(k: dict | None, effective: dict | None = None) -> str:
+def describe_kinetics(k: dict | None, effective: dict | None = None, inherited: bool = False) -> str:
     """A line for a copy's kinetics (``truth_kinetics``; ``effective``: the values a loader copy was rendered with,
-    ``effective_kinetics``, in place of those the file lacks)."""
+    ``effective_kinetics``, in place of those the file lacks). ``inherited``: a loader copy, whose frame-peak shares
+    are the stored copy's, used to scale its events, not a keep measured at its decay."""
     k = k or {}
     eff = effective or {}
     fmt = lambda v: "?" if v is None else f"{1000 * v:g} ms"  # noqa: E731
@@ -237,7 +238,10 @@ def describe_kinetics(k: dict | None, effective: dict | None = None) -> str:
         elif v is not None and k.get("from", {}).get(key):
             note = f" ({k['from'][key]})"
         parts.append(f"{name} {fmt(v)}{note}")
-    if "keep_median" in k:
+    if "keep_median" in k and inherited:
+        parts.append(f"frame-peak shares inherited from the stored copy (scaling inputs, not a keep measured at "
+                     f"this decay): median {k['keep_median']:.3f} over {k['sources']} sources")
+    elif "keep_median" in k:
         parts.append(f"frame-peak share (keep) median {k['keep_median']:.3f} [IQR {k['keep_iqr'][0]:.3f}-"
                      f"{k['keep_iqr'][1]:.3f}] over {k['sources']} sources")
     elif k.get("sources"):
@@ -340,17 +344,39 @@ def check_suffix(root: Path, copies, suffix: str) -> None:
             raise SystemExit(problem)
 
 
+def stale_kinetics(folder: Path, eff: dict) -> str:
+    """Why a loader copy's folder cannot take more trial-paths rendered with ``eff`` (``effective_kinetics``): it
+    holds movies whose kinetics differ or were not recorded (``loader.json``); "" if it can."""
+    moco = Path(folder) / "motion_correction"
+    if not moco.is_dir() or not any(moco.glob("*" + gi.MOVIE_SUFFIX)):
+        return ""
+    rec = Path(folder) / "loader.json"
+    old = json.loads(rec.read_text()).get("effective_kinetics") if rec.is_file() else None
+    if old is None:
+        return f"{folder} holds loader movies whose kinetics were not recorded"
+    if (float(old["tau_s"]), float(old["rise_s"])) != (float(eff["tau_s"]), float(eff["rise_s"])):
+        return (f"{folder} holds loader movies rendered with decay {old['tau_s']} s and rise {old['rise_s']} s, not "
+                f"{eff['tau_s']} and {eff['rise_s']}")
+    return ""
+
+
 def cmd_make(a) -> None:
     root = Path(a.root)
     check_suffix(root, a.copies, a.suffix)
-    rep = {}
-    for copy in a.copies:
-        done = []
+    rep, plan = {}, {}
+    for copy in a.copies:  # every copy checked before anything is rendered
         truth = root / copy / "injection_truth.h5"
         kin = truth_kinetics(truth) if truth.exists() else None
         # each value from the truth file, else the fallback; the pair the copy is rendered with is the one checked
         eff = effective_kinetics(kin, getattr(a, "tau_s", 0.024), getattr(a, "rise_s", 0.0))
         cfg = gi.InjectConfig(photons=a.photons, maps=a.maps, tau_s=eff["tau_s"], rise_s=eff["rise_s"])
+        why = stale_kinetics(root / f"{copy}{a.suffix}", eff)
+        if why:  # its truth file and loader.json would describe every movie with this run's kinetics
+            raise SystemExit(f"{why}: give a fresh --suffix")
+        plan[copy] = (kin, eff, cfg)
+    for copy in a.copies:
+        done = []
+        kin, eff, cfg = plan[copy]
         if kin is not None:
             rep[f"{copy}/kinetics"] = {"stored": kin, "loader": eff}
             print(f"{copy}: {describe_kinetics(kin, eff)}", flush=True)
@@ -584,7 +610,7 @@ def report_compare(res: dict, log=print) -> None:
             if kin.get("stored") is not None:
                 log(f"  stored copy: {describe_kinetics(kin['stored'])}")
             if kin.get("loader") is not None:
-                log(f"  loader copy: {describe_kinetics(kin['loader'], kin.get('loader_effective'))}")
+                log(f"  loader copy: {describe_kinetics(kin['loader'], kin.get('loader_effective'), inherited=True)}")
             for k in ("injected %",):
                 if k in p:
                     ci = p[k]["ratio_ci"]

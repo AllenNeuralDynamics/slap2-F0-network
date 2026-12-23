@@ -150,15 +150,28 @@ def read_truth(copy_dir: Path, dmd: int, epoch: str = "E1") -> dict:
 
 def unit_courses(onsets: list, sources, T: int, hz: float, tau_s: float, rise_s: float = 0.0) -> np.ndarray:
     """(frames, windows): for each window's source, its truth events with peak 1 (the injection tool's time
-    course) at the trial's frames (frame k at k / hz s after the trial's first line, to within a frame)."""
-    from slap2_f0.gfpinject import time_course
+    course, cut where the renderer stops: ``gfpinject.render_extent_s``) at the trial's frames (frame k at k / hz s
+    after the trial's first line, to within a frame)."""
+    from slap2_f0.gfpinject import render_extent_s, time_course
 
     t = np.arange(T) / float(hz)
+    extent = render_extent_s(tau_s, rise_s)
     out = np.zeros((T, len(sources)))
     for i, j in enumerate(sources):
         for t0 in onsets[int(j)]:
-            out[:, i] += time_course(t - t0, tau_s, rise_s)
+            u = t - t0
+            out[:, i] += np.where(u <= extent, time_course(u, tau_s, rise_s), 0.0)
     return out
+
+
+def check_bins(bins) -> tuple:
+    """Class edges for the leak by size: at least two, strictly increasing, finite but for an open last edge
+    (inf); ValueError otherwise."""
+    b = tuple(float(v) for v in bins)
+    if len(b) < 2 or not all(np.isfinite(v) for v in b[:-1]) or np.isnan(b[-1]) or b[-1] == -np.inf \
+            or any(hi <= lo for lo, hi in zip(b[:-1], b[1:])):
+        raise ValueError(f"size bins must be at least two strictly increasing edges (the last may be inf), not {b}")
+    return b
 
 
 def original_of(copy_dir: Path) -> str | None:
@@ -477,6 +490,10 @@ def run(models: list, inj: Path, copy: str, orig: str | None = None, trials=None
     rise), NaN where no event reaches those frames."""
     if size_by not in ("mean", "peak"):
         raise ValueError(f"size_by must be mean or peak, not {size_by!r}")
+    if int(smooth_frames) != smooth_frames or smooth_frames < 1:
+        raise ValueError(f"smooth_frames must be a positive number of frames, not {smooth_frames}")
+    if size_bins is not None:
+        size_bins = check_bins(size_bins)
     if orig is None:
         orig = original_of(inj / copy)
         if orig is None:
@@ -628,7 +645,12 @@ def main():
     a = p.parse_args()
     models = [tuple(m.split("=", 1)) for m in a.models]
     trials = [int(t) for t in a.trials.split(",") if t] or None
-    bins = tuple(float(v) for v in a.size_bins.split(",") if v.strip()) or None
+    if a.smooth_frames < 1:
+        p.error(f"--smooth_frames must be a positive number of frames, not {a.smooth_frames}")
+    try:
+        bins = check_bins(float(v) for v in a.size_bins.split(",") if v.strip()) if a.size_bins.strip() else None
+    except ValueError as e:
+        p.error(f"--size_bins: {e}")
     out = run(models, a.inj, a.copy, a.orig, trials, a.epoch, a.sigma or None, a.truth, a.cache,
               rule=a.motion_discards, channel=a.channel or None, smooth_frames=a.smooth_frames, size_by=a.size_by,
               size_bins=bins)
