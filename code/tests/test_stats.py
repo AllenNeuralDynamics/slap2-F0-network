@@ -158,6 +158,8 @@ def test_overlay_out_adds_the_optional_maps(tmp_path, monkeypatch):
 def test_overlay_keeps_export_assets_apart(tmp_path):
     """Trials of two export assets (<asset>/f0_export/Path1/trial_001.h5) have overlay sidecars of their own; an
     export without that folder keeps its place."""
+    import slap2_f0.stats as S
+
     root = tmp_path / "ov"
     a, b = (S.overlay_path(tmp_path / s / "f0_export" / "Path1" / "trial_001.h5", root) for s in ("f0v4_x", "f0v4_y"))
     name = S.sidecar_path("trial_001.h5").name
