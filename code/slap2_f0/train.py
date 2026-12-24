@@ -85,7 +85,7 @@ import shutil
 import time
 import uuid
 from collections import defaultdict
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, wait
 from dataclasses import asdict, replace
 from multiprocessing import get_context
 from pathlib import Path
@@ -1221,10 +1221,10 @@ def _fill_one(job) -> float:
     return time.time() - t0
 
 
-def fill_cache(fields, rule: str, cache: Path, found, map_names, workers: int) -> None:
+def fill_cache(fields, rule: str, cache: Path, found, map_names, workers: int, minutes: float = 0.0) -> None:
     """``--fill_cache``: the summaries of all GFP ``fields`` and the session maps of every session and path (the
     fields' and the sensor trials' of ``found``) made before training, ``workers`` at a time, rather than by the
-    first window that needs each."""
+    first window that needs each. ``minutes`` > 0: none is started after so long; the windows make the rest."""
     t0 = time.time()
     session = tuple(k for k in map_names if k.startswith("sess_"))
     jobs, seen = [], set()
@@ -1237,11 +1237,16 @@ def fill_cache(fields, rule: str, cache: Path, found, map_names, workers: int) -
                 jobs.append(("session", file, session, channel))
     jobs += [("field", f, 0.33, rule, cache) for f in fields]
     with ProcessPoolExecutor(max_workers=max(int(workers), 1), mp_context=get_context("spawn")) as pool:
-        took = list(pool.map(_fill_one, jobs))
+        runs = [pool.submit(_fill_one, job) for job in jobs]
+        wait(runs, timeout=60 * minutes if minutes > 0 else None)
+        left = sum(r.cancel() for r in runs)  # those not started when the time is over (0 without a limit)
+        took = [None if r.cancelled() else r.result() for r in runs]
     n = len(jobs) - len(fields)
-    print(f"shared cache {cache}: {n} sessions' maps ({sum(took[:n]):.0f} s of work) and {len(fields)} GFP fields "
-          f"({sum(took[n:]):.0f} s) in {time.time() - t0:.0f} s; {sum(t > 5 for t in took)} took more than 5 s",
-          flush=True)
+    parts = [[t for t in part if t is not None] for part in (took[:n], took[n:])]
+    print(f"shared cache {cache}: {len(parts[0])} of {n} sessions' maps ({sum(parts[0]):.0f} s of work) and "
+          f"{len(parts[1])} of {len(fields)} GFP fields ({sum(parts[1]):.0f} s) in {time.time() - t0:.0f} s; "
+          f"{sum(t > 5 for t in parts[0] + parts[1])} took more than 5 s"
+          + (f"; {left} left to the windows that need them" if left else ""), flush=True)
 
 
 def gfpinj_set(fields, cfg, seed, n, flip, args, inject, map_names, out, equal, per_trial=None):
@@ -1407,7 +1412,7 @@ def train(args) -> None:
         print(f"shared cache {shared}: started from {d}", flush=True)
     if getattr(args, "fill_cache", 0):
         fill_cache(inj_train + inj_val, getattr(args, "gfpinj_discards", "focus"), shared, found, mcfg.needed_maps(),
-                   args.fill_cache)
+                   args.fill_cache, float(getattr(args, "fill_minutes", 0.0)))
 
     model = SlabBlindSpotNet(mcfg).to(device)
     if args.init:
@@ -2266,6 +2271,8 @@ def add_arguments(p) -> None:
     p.add_argument("--fill_cache", type=int, default=0, metavar="N",
                    help="make the whole shared cache before training, N processes at a time (0: each entry when a "
                         "window first needs it)")
+    p.add_argument("--fill_minutes", type=float, default=0.0,
+                   help="--fill_cache: start no entry after this many minutes (0: no limit)")
     p.add_argument("--val_per_trial", type=int, default=0,
                    help="--shares: validation windows cut from one rendered trial of the gfpinj and virtual sets "
                         "(0: one batch; more: fewer renders, and other windows than with 0)")

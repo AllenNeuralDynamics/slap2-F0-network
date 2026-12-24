@@ -136,7 +136,7 @@ def test_training_with_the_shared_and_the_validation_cache(tmp_path, capsys):
             "--val_every", "2", "--val_per_trial", "4", "--device", "cpu"] + MODEL
     main(["train", str(data), "--out", str(tmp_path / "a"), "--fill_cache", "2"] + args)
     log = capsys.readouterr().out
-    assert "and 2 GFP fields" in log and "sessions' maps" in log and "validation took" in log
+    assert "and 2 of 2 GFP fields" in log and "sessions' maps" in log and "validation took" in log
     made = {p.name for p in (tmp_path / "a" / "gfpinj_cache").rglob("*")}
     assert sum(n.endswith(".npz") for n in made) == 2 and "session.json" in made and "slow_rel.npy" in made
     assert not any(n.endswith(".tmp") for n in made)
@@ -150,3 +150,14 @@ def test_training_with_the_shared_and_the_validation_cache(tmp_path, capsys):
         for k in ra:
             if k != "elapsed_s":
                 assert float(ra[k]) == pytest.approx(float(rb[k]), rel=1e-5, abs=1e-6, nan_ok=True), k
+
+
+def test_fill_cache_stops_at_its_time(tmp_path, capsys):
+    """No entry is started after --fill_minutes; what is left is counted and training goes on without it."""
+    from slap2_f0.train import fill_cache
+    from test_gfpinject import SESSION, write_field
+
+    fl, _ = write_field(tmp_path / SESSION / "orig")
+    fill_cache([fl] * 6, "recnegerr", tmp_path / "cache", None, (), 1, minutes=1e-6)
+    log = capsys.readouterr().out
+    assert "left to the windows that need them" in log and "of 6 GFP fields" in log
