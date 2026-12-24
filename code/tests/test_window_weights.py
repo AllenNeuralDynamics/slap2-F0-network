@@ -153,3 +153,51 @@ def test_check_activity_masks(tmp_path):
     assert "1 written before GIAnT-Python#77" in note and "0.024 s" in note
     with pytest.raises(SystemExit, match="no mask/activity"):
         check_activity_masks([a, b, c])
+
+
+def test_mask_widen_tau_is_the_wider_mask(tmp_path):
+    """mask_widen_tau raises the mask's forward widening: the export's mask at 2 decay constants, widened to 3 when
+    read, is the mask made at 3, in any window (events before it reach in) and in the loader's weights."""
+    import pytest
+
+    from slap2_f0.io import TrialFile
+    from slap2_f0.train import check_activity_masks
+
+    fn = _trial(tmp_path / "trial_001.h5")
+    with h5py.File(fn) as f:
+        hz = float(np.ravel(f.attrs["alignHz"])[0])
+    tau = 4 / hz  # 4 frames
+    on = np.zeros((T, R, C), bool)
+    on[[10, 13, 40], 2:5, 2:5] = True
+    on[60:66, 3:9, 3:9] = True
+
+    def made(widen):  # the exporter's rule: from each event frame forward, plus 6 shared frames on both sides
+        out = np.zeros_like(on)
+        for t, r, c in np.argwhere(on):
+            out[max(0, t - 6):t + round(widen * tau * hz) + 7, r, c] = True
+        return out
+
+    with h5py.File(fn, "a") as f:
+        f["mask/activity"] = made(2).astype(np.uint8)
+    with TrialFile(fn) as tr, pytest.raises(ValueError, match="how it was widened"):  # an older mask
+        tr.read(0, T, 0, R, 0, C, activity_mask=True, mask_widen_tau=3)
+    with pytest.raises(SystemExit, match="mask_widen_tau"):
+        check_activity_masks([fn], 3)
+    with h5py.File(fn, "a") as f:
+        f.attrs["activityMaskTauSeconds"], f.attrs["activityMaskWidenTau"] = tau, 2.0
+    assert "widened to 3" in check_activity_masks([fn], 3)
+    with TrialFile(fn) as tr:
+        assert np.array_equal(tr.read(0, T, 0, R, 0, C, activity_mask=True).activity_mask, made(2))
+        for t0, nt in ((0, T), (19, 12), (31, 5), (56, 2), (-5, 40), (T - 10, 30)):
+            got = tr.read(t0, nt, 0, R, 0, C, activity_mask=True, mask_widen_tau=3).activity_mask
+            want = np.zeros((nt, R, C), bool)
+            a, b = max(t0, 0), min(t0 + nt, T)
+            want[a - t0:b - t0] = made(3)[a:b]
+            assert np.array_equal(got, want), (t0, nt)
+        with pytest.raises(ValueError, match="more than the 1"):
+            tr.read(0, T, 0, R, 0, C, activity_mask=True, mask_widen_tau=1)
+    stats = load_stats([fn])
+    w2, w3 = (_window([fn], stats, activity_mask=True, mask_widen_tau=x)["weight"].numpy() for x in (0.0, 3.0))
+    wp = _window([fn], stats)["weight"].numpy()
+    assert (w3 <= w2).all() and ((w2 > 0) & (w3 == 0)).any()
+    assert np.array_equal(w3[w3 > 0], wp[w3 > 0])  # the other weights stay

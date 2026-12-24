@@ -146,6 +146,9 @@ class WindowConfig:
     real_edge_s: float = 2.0
     # real windows: target = the movie, no loss in the export's mask/activity (instead of movie - activity)
     activity_mask: bool = False
+    # with activity_mask: the mask's forward widening after each event frame, in decay constants of the indicator
+    # (0: as exported, 2; it can only be raised). iGluSnFR4s needs 3: see docs/plan.md, "Mask widening"
+    mask_widen_tau: float = 0.0
     # with activity_mask: also zero real-window loss on footprint_support (sub-threshold events escape mask/activity)
     mask_support: bool = False
     # read 3-D per-frame varfac (nt, nr, nc) instead of trial-mean 2-D varfac (nr, nc)
@@ -324,7 +327,8 @@ class WindowDataset(Dataset):
                     weight *= np.where(ev, np.float32(c.sim_event_weight), np.float32(1.0))
             else:
                 masked = c.activity_mask and not exact
-                p = tr.read(t0, nt, r0, ns, c0, ns, activity_mask=masked, frame_varfac=c.frame_varfac)
+                p = tr.read(t0, nt, r0, ns, c0, ns, activity_mask=masked, frame_varfac=c.frame_varfac,
+                            mask_widen_tau=c.mask_widen_tau)
                 movie, mean_image, varfac = p.movie, p.mean_image, p.varfac
                 subpixel = p.subpixel if p.subpixel is not None else np.zeros((nt, 2), np.float32)
                 labeled, support = p.labeled, p.support

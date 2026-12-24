@@ -3713,3 +3713,21 @@ S9 plan 3c: check before building a samples-per-frame map. Nothing is built: the
 - **s8_ft on 847983's held-out original trials 4-5** (GFP: the movie is the truth; s8_ft with `/sd`, focal-shift discards, 2 s ends left out; 50 and 52 million samples): DMD1 (35.5 Hz) z_var 1.000, z_mean -0.001, bias -0.16% of the movie; DMD2 (164 Hz) z_var 0.988, z_mean -0.002, bias -0.19%. A 4.6x difference of raster rate leaves the noise calibration and the bias where they are.
 - **Still to do** with the intake's s8_ft baselines of the four new sessions: bias and z_var by path against the raster rate (41.9/33.8, 29.2/30.9, 45.3/32.8, 48.8/42.1 Hz), as above. A samples-per-frame map only if z_var or the bias moves with the rate there.
 
+## Mask widening: 2 decay constants for iGluSnFR4f, 3 for iGluSnFR4s (2026-12-24)
+
+The export's activity mask runs from each frame whose fitted activity exceeds 3 source-noise SDs (sigma) to 2 decay constants later, plus 6 shared 80 Hz frames (75 ms) on both sides. The 75 ms do not scale with the indicator: the mask ends 5.1 decay constants after the last event frame at 24 ms (iGluSnFR4f) and 2.5 at 153 ms (iGluSnFR4s).
+
+- **Simulation** (the exporter's own `temporal_mask`, 30 events/min, mean size 15 sigma, one source): leftover activity in the first unmasked frame, its mean over the unmasked frames, and the share masked.
+
+| indicator, widening | first frame (sigma) | mean (sigma) | masked |
+|---|---|---|---|
+| iGluSnFR4f, 2 | 0.016 | 0.0013 | 11% |
+| iGluSnFR4f, 3 | 0.007 | 0.0012 | 12% |
+| iGluSnFR4s, 2 | 0.236 | 0.0185 | 29% |
+| iGluSnFR4s, 3 | 0.086 | 0.0073 | 34% |
+| iGluSnFR4s, 4 | 0.032 | 0.0034 | 39% |
+
+  Sigma is 0.18-0.50 of F0 at the median source (three recordings, by path). At 0.25, iGluSnFR4s leaves 6% of F0 in the first frame at 2 constants, 2% at 3 and 0.8% at 4.
+- **Real iGluSnFR4f** (10 trial-paths of 5 f0v4 sessions, movie against each pixel's quiet level, footprint pixels): about 1% dF/F remains just outside the mask, equally before and after the events (after minus before -0.001 +- 0.002 in the first two frames), so it is small neighbouring events and not decay. A third constant would not remove it.
+- **Rule.** iGluSnFR4f stays at 2; iGluSnFR4s takes 3. `--mask_widen_tau 3` (`train`, `evaluate`) widens the export's mask forward when it is read, which gives the mask made at 3; no re-export. Masks can only be widened, and only those that record how they were made. With `--mask_support` the footprints carry no loss at all, so the widening acts on the 1 px margin around them.
+- **To check:** the before-and-after comparison on the real iGluSnFR4s exports, whose decay may not be one exponential of 153 ms.
