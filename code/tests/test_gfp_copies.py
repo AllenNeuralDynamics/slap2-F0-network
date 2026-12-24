@@ -508,3 +508,69 @@ def test_a_path_the_copies_left_in_place_need(stubbed, monkeypatch, capsys):
     assert gc.staged_misses(sess / "orig" / "motion_correction", need, {4, 5}) == []
     assert gc.staged_misses(sess / "orig" / "motion_correction", need, {4}) == ["T5DMD1 movie and alignment",
                                                                               "T5DMD2 movie and alignment"]
+
+
+def test_a_failed_original_leaves_the_published_one(stubbed, monkeypatch, capsys):
+    """The original is staged and replaces the published one only once it and this run's copies are made: a failed
+    registration, layout export or room check, or an exception, leaves the published original, its log, the copies
+    and the shared files as they were; the failed attempt's log is kept beside them."""
+    data, out, scratch = stubbed
+    assert run(data, out, "--copies", "base,busy", "--device", "cpu", "--scratch", str(scratch)) == 0
+    sess = out / "gfp_2026-02-24"
+
+    def snapshot():
+        return {str(p.relative_to(sess)): (p.stat().st_mtime_ns, p.read_bytes())
+                for p in sess.rglob("*") if p.is_file() and not p.name.startswith("orig_failed_")}
+
+    before = snapshot()
+    log = (sess / "orig" / "orig.log").read_text()
+    failures = [("STUB_FAIL_REGISTER", "orig", "not registered"), ("STUB_LAYOUT", "crash", "layouts were not written")]
+    for i, (var, value, said) in enumerate(failures):
+        monkeypatch.setenv(var, value)
+        assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 1
+        monkeypatch.delenv(var)
+        rep = json.loads((out / "summary.json").read_text())["sessions"][0]
+        assert said in rep["orig"]["error"] and rep["copies"] == []
+        assert snapshot() == before and (sess / "orig" / "orig.log").read_text() == log
+        failed = sorted(sess.glob("orig_failed_*.log"))
+        assert failed and Path(rep["orig"]["log"]) in failed
+        assert not (sess / "orig.staging").exists() and not (sess / "orig.replaced").exists()
+        assert not scratch.exists() or not list(scratch.iterdir())
+        for f in failed:
+            f.unlink()  # (the next attempt may share its second)
+    # not enough room on the disks: stopped after the trial table, nothing published touched
+    with monkeypatch.context() as m:
+        m.setattr(gc, "room", lambda *a, **k: {"error": "not enough room: test"})
+        assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 1
+    assert "not enough room: test" in capsys.readouterr().out
+    assert snapshot() == before and list(sess.glob("orig_failed_*.log"))
+    for f in sess.glob("orig_failed_*.log"):
+        f.unlink()
+
+    # an exception while this run's copies are made: the published original stays, the work is removed
+    def boom(*a, **k):
+        raise RuntimeError("boom")
+
+    with monkeypatch.context() as m:
+        m.setattr(gc, "run_copy", boom)
+        with pytest.raises(RuntimeError, match="boom"):
+            run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch))
+    assert snapshot() == before and not list(sess.glob("orig_failed_*.log"))
+    assert not scratch.exists() or not list(scratch.iterdir())
+    # an error while the new original is moved in: the old one is put back
+    real = gc._rename
+
+    def refuse_second(src, dst, tries=50):
+        if Path(src).name.endswith(".staging"):
+            raise PermissionError("denied")
+        real(src, dst, tries)
+
+    with monkeypatch.context() as m:
+        m.setattr(gc, "_rename", refuse_second)
+        with pytest.raises(PermissionError):
+            run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch))
+    assert (sess / "orig" / "orig.log").read_text() == log and (sess / "orig" / "trial_table.h5").exists()
+    assert not (sess / "orig.replaced").exists()
+    # and a run that succeeds replaces the original, the staging folders gone
+    assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 0
+    assert not (sess / "orig.staging").exists() and not (sess / "orig.replaced").exists()

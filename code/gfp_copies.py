@@ -505,9 +505,60 @@ def run_copy(label: str, settings: dict, seed: int, orig: Path, work: Path, dest
     return rep
 
 
+def published_original(folder: Path) -> bool:
+    """Whether ``folder`` holds a published original (its trial table or registration), not only a failed
+    attempt's log."""
+    return (Path(folder) / "trial_table.h5").exists() or (Path(folder) / "motion_correction").exists()
+
+
+def replace_original(work_orig: Path, dest: Path, keep: set) -> dict:
+    """Publish the staged original ``work_orig`` as ``dest``: written beside it first (``orig.staging``), then the
+    old one moved aside, the new one moved in and the old one removed, so an error at any step leaves the old one
+    (or, after the move, the complete new one) in place. Returns the counts of ``publish_moco``."""
+    dest = Path(dest)
+    staging, old = dest.with_name(dest.name + ".staging"), dest.with_name(dest.name + ".replaced")
+    for d in (staging, old):
+        if d.exists():
+            shutil.rmtree(d)
+    staging.mkdir(parents=True)
+    shutil.copy2(work_orig / "trial_table.h5", staging / "trial_table.h5")
+    files = publish_moco(work_orig / "motion_correction", staging / "motion_correction", keep)
+    if (work_orig / "orig.log").is_file():
+        shutil.copy2(work_orig / "orig.log", staging / "orig.log")
+    if dest.exists():
+        _rename(dest, old)
+    try:
+        _rename(staging, dest)
+    except OSError:
+        if old.exists() and not dest.exists():
+            _rename(old, dest)
+        raise
+    shutil.rmtree(old, ignore_errors=True)
+    return files
+
+
+def _rename(src: Path, dst: Path, tries: int = 50) -> None:
+    """Rename a folder, retrying for up to 5 s while Windows refuses it (a scanner holding a file just written)."""
+    for k in range(tries):
+        try:
+            Path(src).rename(dst)
+            return
+        except PermissionError:
+            if k == tries - 1:
+                raise
+            time.sleep(0.1)
+
+
 def run_session(name: str, raw: Path, out: Path, scratch: Path, copies: dict, seeds: dict, args,
                 env_info: dict) -> dict:
-    """The original and every copy of one recording (``seeds``: each copy's seed); the session's report."""
+    """The original and every copy of one recording (``seeds``: each copy's seed); the session's report.
+
+    The original is staged in the work folder and replaces the published one (``replace_original``) only after it
+    was made without an error, every copy left in place finds what it needs in it (``staged_misses``) and the
+    copies of this run were made from it. On any error before that (the registration, the layouts, the room on
+    the disks, an exception) the published original, its log and the shared files stay as they were; the failed
+    attempt's log is kept beside them (``orig_failed_<time>.log``). Where no original was published yet, the log
+    goes to ``orig/orig.log`` and the folder's record (``stage_asset.json``) is written, as before."""
     t0 = time.time()
     keep = {int(t) for t in args.keep_movie_trials.split(",") if t}
     work = scratch / name
@@ -515,46 +566,49 @@ def run_session(name: str, raw: Path, out: Path, scratch: Path, copies: dict, se
         shutil.rmtree(work)
     rep = {"session": name, "copies": []}
     dest = out / name / "orig"
-    if args.max_trials:
-        raw = first_trials(raw, work / "raw.first", args.max_trials)  # no copy can have this name
-    # the original is staged in the work folder; the copies left in place (not rebuilt, not failed) must find
-    # every trial-path they need in it before the old one is replaced
-    rep["orig"] = run_original(name, raw, work / "orig", args.device, args.max_duration_s, len(copies), out)
-    if "error" not in rep["orig"]:
-        misses = {}
-        for info in sorted((out / name).glob("*/copy.json")):
-            need = None if info.parent.name in copies else copy_needs(info.parent)
-            miss = staged_misses(work / "orig" / "motion_correction", need, keep) if need else []
-            if miss:
-                misses[info.parent.name] = miss
-        if misses:  # the folder is left as it was: the staged original goes with the work folder
-            shutil.rmtree(work, ignore_errors=True)
-            rep["orig"]["error"] = ("the new original would not support the copies left in place ("
-                                    + "; ".join(f"{k}: {', '.join(v[:4])}" + (" ..." if len(v) > 4 else "")
-                                                for k, v in misses.items()) + "): give a separate OUT")
-            rep["refused"] = True
-            rep["seconds"] = round(time.time() - t0, 1)
+    fresh = False  # a failed original where none was published: its log and the folder's record are written
+    try:
+        if args.max_trials:
+            raw = first_trials(raw, work / "raw.first", args.max_trials)  # no copy can have this name
+        rep["orig"] = run_original(name, raw, work / "orig", args.device, args.max_duration_s, len(copies), out)
+        if "error" not in rep["orig"]:  # the copies left in place (not rebuilt, not failed) must be supported
+            misses = {}
+            for info in sorted((out / name).glob("*/copy.json")):
+                need = None if info.parent.name in copies else copy_needs(info.parent)
+                miss = staged_misses(work / "orig" / "motion_correction", need, keep) if need else []
+                if miss:
+                    misses[info.parent.name] = miss
+            if misses:
+                rep["orig"]["error"] = ("the new original would not support the copies left in place ("
+                                        + "; ".join(f"{k}: {', '.join(v[:4])}" + (" ..." if len(v) > 4 else "")
+                                                    for k, v in misses.items()) + "): give a separate OUT")
+                rep["refused"] = True
+        if rep["orig"].get("error"):  # the published original and the folder stay as they were
             print(f"{name}: {rep['orig']['error']}", flush=True)
-            return rep
-    if dest.exists():  # this run makes the original anew
-        shutil.rmtree(dest)
-    dest.mkdir(parents=True)
-    if rep["orig"].get("error"):
-        print(f"{name}: {rep['orig']['error']}", flush=True)
-    if "error" not in rep["orig"]:
-        for label, settings in copies.items():
+            log = work / "orig" / "orig.log"
+            if log.is_file() and not rep.get("refused"):
+                if published_original(dest):
+                    saved = out / name / f"orig_failed_{time.strftime('%Y%m%dT%H%M%S')}.log"
+                else:  # nothing published to keep: the attempt's log is all there is to go by
+                    dest.mkdir(parents=True, exist_ok=True)
+                    saved = dest / "orig.log"
+                shutil.copy2(log, saved)
+                rep["orig"]["log"] = str(saved)
+            rep["seconds"] = round(time.time() - t0, 1)
+            if published_original(dest) or rep.get("refused"):
+                return rep  # the shared files too stay as they were
+            fresh = True
+        for label, settings in ({} if fresh else copies).items():
             one = run_copy(label, settings, seeds[label], work / "orig", work / label, out / name / label, args.device,
                            keep, env_info.get("giant_python_commit", ""))
             rep["copies"].append(one)
             why = f" ({one['error']})" if one.get("error") else ""
             left = f", {len(one['skipped'])} trial(s) skipped" if one.get("skipped") else ""
             print(f"{name} {label}: {one['trial_files']} trial files{left}, {one['seconds']:.0f} s{why}", flush=True)
-        # the original's files last: the copies read its registration where it was made
-        shutil.copy2(work / "orig" / "trial_table.h5", dest / "trial_table.h5")
-        rep["orig"]["files"] = publish_moco(work / "orig" / "motion_correction", dest / "motion_correction", keep)
-    if (work / "orig" / "orig.log").is_file():  # in every case: after a failure it is all there is to go by
-        shutil.copy2(work / "orig" / "orig.log", dest / "orig.log")
-    shutil.rmtree(work, ignore_errors=True)
+        if not fresh:  # the original's files last: the copies read its registration where it was made
+            rep["orig"]["files"] = replace_original(work / "orig", dest, keep)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
     rep["seconds"] = round(time.time() - t0, 1)
     record = {"kind": "gfp_copies", "format": STAGE_FORMAT, "session": name,
               "layout": "orig/motion_correction (statistics, layouts; movies and alignment files of the kept "
