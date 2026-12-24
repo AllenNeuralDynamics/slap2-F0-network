@@ -334,13 +334,21 @@ def without_noise_stats(files: list[Path], stats: dict) -> list[Path]:
     return [f for f in files if bad(stats[str(f)])]
 
 
-def check_activity_masks(files: list[Path]) -> str:
+def add_mask_widen_argument(p) -> None:
+    p.add_argument("--mask_widen_tau", type=float, default=0.0,
+                   help="with --activity_mask: widen the export's mask forward to this many decay constants of the "
+                        "indicator after each event frame (0: as exported, 2 constants; the mask's 6 shared frames "
+                        "come on top). iGluSnFR4f: leave at 0; iGluSnFR4s: 3")
+
+
+def check_activity_masks(files: list[Path], widen_tau: float = 0.0) -> str:
     """Refuse training files without ``mask/activity`` (``--activity_mask``); return a note on masks written
     before GIAnT-Python#77 (no ``activityMaskTauSeconds``: widened by channel 2's tau2, 0.15 s, not the
-    activity channel's decay), which are used as they are."""
+    activity channel's decay), which are used as they are. ``widen_tau`` (``--mask_widen_tau``) needs masks that say
+    how they were widened, by no more than it."""
     import h5py
 
-    missing, old, taus = [], 0, set()
+    missing, old, taus, narrow = [], 0, set(), []
     for f in files:
         with h5py.File(f, "r") as h:
             if "mask/activity" not in h:
@@ -349,14 +357,22 @@ def check_activity_masks(files: list[Path]) -> str:
                 taus.add(round(float(np.asarray(h.attrs["activityMaskTauSeconds"]).ravel()[0]), 4))
             else:
                 old += 1
+            if widen_tau and not ("activityMaskTauSeconds" in h.attrs and "activityMaskWidenTau" in h.attrs
+                                  and float(np.ravel(h.attrs["activityMaskWidenTau"])[0]) <= widen_tau):
+                narrow.append(str(f))
     if missing:
         raise SystemExit(f"--activity_mask: {len(missing)} training file(s) have no mask/activity (export with "
                          f"giant export-f0 --activity-mask), e.g. {missing[0]}")
+    if narrow:
+        raise SystemExit(f"--mask_widen_tau {widen_tau:g}: {len(narrow)} file(s) whose mask does not say how it was "
+                         f"widened, or is wider, e.g. {narrow[0]}")
     note = f"activity masks: {len(files)} training files"
     if old:
         note += f"; {old} written before GIAnT-Python#77 (widened by tau2 = 0.15 s), used as they are"
     if taus:
         note += "; decay constants " + ", ".join(f"{t:g} s" for t in sorted(taus))
+    if widen_tau:
+        note += f"; widened to {widen_tau:g} decay constants"
     return note
 
 
@@ -1286,6 +1302,7 @@ def train(args) -> None:
     wcfg_train = replace(wcfg, event_mask=args.event_mask, event_margin=args.event_margin,
                          sim_event_weight=args.sim_event_weight, edge_frac=args.edge_frac,
                          activity_mask=act_mask,
+                         mask_widen_tau=getattr(args, "mask_widen_tau", 0.0) if act_mask else 0.0,
                          mask_support=getattr(args, "mask_support", False) and act_mask)
     device = torch.device(args.device if args.device != "auto" else ("cuda" if torch.cuda.is_available() else "cpu"))
     amp_dtype = None
@@ -1322,7 +1339,7 @@ def train(args) -> None:
     # on the trials that are kept: one left out above (no statistics file, no noise statistics) needs no mask.
     # Validation keeps movie - activity, so its scores compare across runs
     if wcfg_train.activity_mask:
-        print(check_activity_masks(train_files), flush=True)
+        print(check_activity_masks(train_files, wcfg_train.mask_widen_tau), flush=True)
 
     model = SlabBlindSpotNet(mcfg).to(device)
     if args.init:
@@ -1685,7 +1702,8 @@ def evaluate_checkpoints(args) -> None:
     # GFP recordings with injected events have none and need none (their target is exact, data.WindowDataset)
     if getattr(args, "activity_mask", False) and any(_base_kind(k) == "real" for k in args.kinds.split(",")):
         exact = gfp_original_trials(files)
-        print(check_activity_masks([f for f in files if str(f) not in exact]).replace("training files", "files")
+        print(check_activity_masks([f for f in files if str(f) not in exact],
+                                   getattr(args, "mask_widen_tau", 0.0)).replace("training files", "files")
               + (f"; {len(exact)} files of GFP recordings with injected events need none" if exact else ""),
               flush=True)
     excess_report(groups, stats, out / "excess.csv")
@@ -1719,7 +1737,7 @@ def evaluate_checkpoints(args) -> None:
         if args.real_edge_s is not None:
             wcfg = replace(wcfg, real_edge_s=args.real_edge_s)
         if getattr(args, "activity_mask", False):  # real windows on their quiet samples
-            wcfg = replace(wcfg, activity_mask=True)
+            wcfg = replace(wcfg, activity_mask=True, mask_widen_tau=getattr(args, "mask_widen_tau", 0.0))
         wu = getattr(args, "w_unfitted", 1.0)
         if wu >= 0:  # the same pixels for every checkpoint, whatever it trained with
             wcfg = replace(wcfg, w_unfitted=wu)
@@ -1876,6 +1894,7 @@ def add_eval_arguments(p) -> None:
                    help="score the real windows on their quiet samples: the movie as target, no weight in the "
                         "export's mask/activity (z_mean, z_var and bias_net are then the calibration where no "
                         "source is active)")
+    add_mask_widen_argument(p)
     add_quality_arguments(p)
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--device", default="auto")
@@ -2035,6 +2054,7 @@ def add_arguments(p) -> None:
                    help="real training windows: the target is the movie, with no loss in the export's mask/activity "
                         "(GIAnT-Python giant export-f0 --activity-mask: samples a source may be active in), instead of "
                         "movie - activity; validation is unchanged")
+    add_mask_widen_argument(p)
     p.add_argument("--mask_support", action="store_true",
                    help="with --activity_mask: also zero real-window loss on footprint_support so unmasked "
                         "sub-threshold events at fitted sources do not bias the baseline; GFP and virtual keep all")
