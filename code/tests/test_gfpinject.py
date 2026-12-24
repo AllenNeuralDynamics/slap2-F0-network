@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 import torch
 
-from slap2_f0 import gfpinject as gi
+from slap2_f0 import gfpinject as gi, trialmaps
 from slap2_f0.data import WindowConfig
 from slap2_f0.rawsim import FrameEngine, PhotonModel, read_layout
 from slap2_f0.trialmaps import (ALL_MAPS, COUNT_MAPS, GEOMETRY, MAPS, SVD_MAPS, _regression_weights, gain_curves,
@@ -627,6 +627,35 @@ def test_fields_without_valid_pixels(tmp_path):
     assert not np.asarray(summ["valid"]).any() and np.isnan(summ["gain"])
     with pytest.raises(ValueError, match="no GFP field with valid pixels"):
         ds[0]
+
+
+def test_field_blocks_change_nothing(tmp_path, monkeypatch):
+    """The whole field formed and read a block of frames at a time gives what the whole movie at once gives: the
+    window's events, recording and shared-mode maps, whatever the block's length."""
+    fl, movie = write_field(tmp_path / SESSION / "orig")
+    layout, curves = read_layout(fl.layout), gi.gain_curves_of(fl.stats)
+    box, inj, cfg = (-2, 14, 9, 27), injection(size=8.0), gi.InjectConfig()  # a window that reaches off the grid
+    R, C = movie.shape[1:]
+    whole = gi.render_events(fl, layout, (0, R, 0, C), inj, cfg, np.random.default_rng(5))
+    bins = gi._bins8(np.where(np.isfinite(movie), movie + np.nan_to_num(whole["frames"]), np.nan))
+    seen = {}
+
+    def spy(b, *a, _real=trialmaps.shared_modes_from_bins, **k):
+        seen["bins"] = b.copy()
+        return _real(b, *a, **k)
+
+    monkeypatch.setattr(trialmaps, "shared_modes_from_bins", spy)
+    first = None
+    for block in (8, 24, 4096):
+        monkeypatch.setattr(gi, "FIELD_BLOCK", block)
+        ev, raw, maps = gi.render_field(fl, layout, box, inj, cfg, np.random.default_rng(5), None, (R, C), 1, curves)
+        np.testing.assert_array_equal(raw, gi._crop_frames(movie, box))
+        for k in ("frames", "mean_frames"):
+            np.testing.assert_array_equal(ev[k], gi._crop_frames(whole[k], box), err_msg=k)
+        np.testing.assert_allclose(seen["bins"], bins, rtol=1e-5)  # float32 sums against the float64 definition
+        first = first or maps
+        for k in SVD_MAPS:
+            np.testing.assert_allclose(maps[k], first[k], rtol=1e-6, atol=1e-9, err_msg=k)
 
 
 def test_shared_modes_of_the_whole_injected_field(tmp_path):
