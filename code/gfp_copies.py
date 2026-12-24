@@ -541,6 +541,9 @@ def run_session(name: str, raw: Path, out: Path, scratch: Path, copies: dict, se
                 ok = True
         else:
             rep["error"] = "nothing published: " + (rep["orig"].get("error") or f"copies failed: {', '.join(failed)}")
+    except BaseException as e:  # for the report kept with the logs
+        rep["error"] = f"nothing published: {type(e).__name__}: {e}"
+        raise
     finally:
         if not ok:  # nothing was published: the attempt's logs are kept, the build removed
             try:

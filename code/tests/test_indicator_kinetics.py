@@ -746,6 +746,33 @@ def test_crowded_sources_get_no_peak():
     assert bright.tolist() == [True, False, False, False, True]
 
 
+def test_neighbours_count_on_the_windows_own_frames():
+    """A neighbour whose events fall in frames missing only from its own window: they count in the target's window,
+    and where the neighbour's activity was not measured at all the target gets no peak."""
+    from test_injection_invariance import load_tool
+
+    inv = load_tool()
+    T = 100
+    courses = [[(10, np.ones(10))], [(20, np.ones(10)), (60, np.ones(10))]]  # target; neighbour: two events
+    J = np.ones((T, 2), bool)
+    J[60:70, 1] = False  # the second is missing from the neighbour's own window
+    inj = np.array([0.1, 10.0 / 90])  # peaks of 1, each on its own frames
+    on = inv.on_frames_of(inj, courses, None, J)
+    np.testing.assert_allclose(on, [[0.1, 0.2], [10 / 90, 10 / 90]])
+    sized = inv.on_frames_of(inj, courses, [np.array([2.0]), np.array([1.0, 5.0])], J)
+    np.testing.assert_allclose(sized[0], [0.1, 0.6])  # the missing event five times the measured one
+    pos, clear = np.array([[20.0, 20.0], [20.0, 24.5]]), inv.clearance(4 * 1.33, 1.33)
+    # 4.5 px: 5.7% of the neighbour's; on its own frames alone too much, on none of the target's nothing
+    assert inv.crowded(pos, np.arange(2), inj, 1.33, 1.33, clear, on).tolist() == [True, True]
+    J[20:30], J[60:70] = False, False  # neither event on the target's frames
+    J[20:30, 1] = True
+    on = inv.on_frames_of(inj, courses, None, J)
+    assert on[0, 1] == 0 and not inv.crowded(pos, np.arange(2), inj, 1.33, 1.33, clear, on)[0]
+    J[60:70, 0], J[20:30, 1] = True, False  # active on the target's frames, never measured on its own
+    on = inv.on_frames_of(inj, courses, None, J)
+    assert np.isnan(on[0, 1]) and inv.crowded(pos, np.arange(2), inj, 1.33, 1.33, clear, on)[0]
+
+
 def test_registered_sessions_leave_out_unpublished_builds(tmp_path):
     """predict_registered's session search: a build under OUT/_staging or OUT/_work is no session."""
     import predict_registered as pr

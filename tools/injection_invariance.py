@@ -352,21 +352,37 @@ NEIGHBOUR_SHARE = 0.05
 """A source whose neighbours add more than this share of its own window's injected activity gets no event peak."""
 
 
+def on_frames_of(inj: np.ndarray, courses: list, sizes, J: np.ndarray) -> np.ndarray:
+    """(windows, windows): the mean injected activity of window j's source on the frames ``J`` (frames, windows) of
+    window i: its measured mean ``inj`` on its own frames times the ratio of its truth events' mean (``courses``:
+    ``event_courses``, weighted by ``sizes`` where given) on the two sets of frames. 0 where its events do not reach
+    window i's frames; NaN where they do but it was not measured, or not on frames its events reach."""
+    C = np.zeros(J.shape)
+    for j, evs in enumerate(courses):
+        for k, (i0, vals) in enumerate(_slices(evs)):
+            C[i0:i0 + vals.size, j] += vals * (1.0 if sizes is None else float(sizes[j][k]))
+    m = (J.T.astype(np.float64) @ C) / np.maximum(J.sum(0), 1)[:, None]
+    own = np.diag(m)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return np.where(m <= 1e-12, 0.0, np.where(own > 1e-12, m * inj / own, np.nan))
+
+
 def crowded(pos_rc: np.ndarray, srcs: np.ndarray, inj: np.ndarray, footprint: float, sigma: float,
-            clear: float) -> np.ndarray:
+            clear: float, on: np.ndarray | None = None) -> np.ndarray:
     """Per window (of the sources ``srcs`` of all ``pos_rc``) whether other sources add more than NEIGHBOUR_SHARE to
-    its injected activity ``inj``. A Gaussian window of width ``sigma`` d px from a source with a footprint of width
-    ``footprint`` sees ``exp(-d^2 / (2 (sigma^2 + footprint^2)))`` of what the source's own window sees. A source
-    within ``clear`` (``clearance``) without a measured activity of its own counts as too much."""
+    its injected activity ``inj``. ``on`` (``on_frames_of``): the sources' activity on each window's frames (default:
+    ``inj``, the frames being the same). A Gaussian window of width ``sigma`` d px from a source with a footprint of
+    width ``footprint`` sees ``exp(-d^2 / (2 (sigma^2 + footprint^2)))`` of what the source's own window sees. A
+    source within ``clear`` (``clearance``) whose activity on the window's frames is not known counts as too much."""
     d2 = ((pos_rc[srcs][:, None] - pos_rc[None]) ** 2).sum(-1)
     share = np.exp(-d2 / (2 * (sigma ** 2 + footprint ** 2)))
     share[np.arange(len(srcs)), srcs] = 0.0
-    seen = np.full(len(pos_rc), np.nan)
-    seen[srcs] = inj
+    seen = np.full(share.shape, np.nan)
+    seen[:, srcs] = inj if on is None else on
     known = np.isfinite(seen)
     near = d2 < clear ** 2
     near[np.arange(len(srcs)), srcs] = False
-    added = share[:, known] @ np.maximum(seen[known], 0.0)
+    added = (share * np.where(known, np.maximum(seen, 0.0), 0.0)).sum(1)
     return (near & ~known).any(1) | (added > NEIGHBOUR_SHARE * np.maximum(np.nan_to_num(inj), 0.0))
 
 
@@ -511,7 +527,7 @@ def trial_sums(mo, mc, bo, bc, keep, vo=None, vc=None, n_smooth: int = SMOOTH, u
     windows): the sources' truth events with unit peaks (``unit_courses``), averaged over the same frames as the
     movies (``unit``); with ``unit_sizes`` (per window, the events' truth sizes) ``unit`` is per window the
     events' courses (``event_courses``), weighted by size over the mean size of those reaching the frames
-    (``size_weighted_unit``)."""
+    (``size_weighted_unit``). With ``unit`` the result also has ``frames``: the frames each window's sums are over."""
     J = keep[:, None] & np.isfinite(mo) & np.isfinite(mc) & np.isfinite(bo) & np.isfinite(bc)
     if vo is not None:
         J &= np.isfinite(vo) & np.isfinite(vc)
@@ -522,6 +538,7 @@ def trial_sums(mo, mc, bo, bc, keep, vo=None, vc=None, n_smooth: int = SMOOTH, u
     out = {"used": used, "n": n, "inj": mean(x), "mo": mean(mo), "db": mean(y), "bo": mean(bo), "bc": mean(bc)}
     if unit is not None:
         out["unit"] = mean(unit) if unit_sizes is None else size_weighted_unit(unit, unit_sizes, J)
+        out["frames"] = J
     xs, ys = smooth(x, J, n_smooth), smooth(y, J, n_smooth)
     g = np.isfinite(xs) & np.isfinite(ys)
     ng = np.maximum(g.sum(0), 1)
@@ -537,7 +554,7 @@ def trial_sums(mo, mc, bo, bc, keep, vo=None, vc=None, n_smooth: int = SMOOTH, u
             out[f"vo_{name}"] = np.where(sel, vo, 0.0).sum(0)
             out[f"mo_{name}"] = np.where(sel, mo, 0.0).sum(0)
             out[f"mc_{name}"] = np.where(sel, mc, 0.0).sum(0)
-    return {k: (v if k == "used" else np.where(used, v, np.nan)) for k, v in out.items()}
+    return {k: (v if k in ("used", "frames") else np.where(used, v, np.nan)) for k, v in out.items()}
 
 
 def ratio(num, den) -> float:
@@ -685,8 +702,9 @@ def run(models: list, inj: Path, copy: str, orig: str | None = None, trials=None
                 srcs = ws["source"]["src"]
                 frame_t, kern, clocks[stem] = frame_clock(inj / copy, cstem, T, hz, tr["timing"].get(n))
                 kin = (tr["tau_s"], tr["rise_s"], frame_t, kern)
+                courses = event_courses(tr["onsets"][n], srcs, T, hz, *kin)
                 if tr["sizes"][n] is not None:  # each event weighted by its size (over the contributing mean)
-                    units = event_courses(tr["onsets"][n], srcs, T, hz, *kin)
+                    units = courses
                     unit_sizes = [tr["sizes"][n][int(j)] for j in srcs]
                 else:
                     units, unit_sizes = unit_courses(tr["onsets"][n], srcs, T, hz, *kin), None
@@ -707,12 +725,13 @@ def run(models: list, inj: Path, copy: str, orig: str | None = None, trials=None
                         None if vc is None else series(vc, *ws["copy"][kind]), n_smooth=smooth_frames, unit=unit,
                         unit_sizes=unit_sizes if kind == "src" else None)
                     if unit is not None:  # mean activity = peak x the unit-peak events' mean on the same frames
-                        u = part[kind].pop("unit")
+                        u, J = part[kind].pop("unit"), part[kind].pop("frames")
                         with np.errstate(divide="ignore", invalid="ignore"):
                             part[kind]["peak_per_mean"] = np.where(np.isfinite(part[kind]["inj"]) & (u > 1e-12),
                                                                    1.0 / u, np.nan)
                         part[kind]["crowded"] = crowded(pos_o, ws["source"][kind], part[kind]["inj"], tr["sigma"],
-                                                        s, clearance(tr["radius"], s))
+                                                        s, clearance(tr["radius"], s),
+                                                        on_frames_of(part[kind]["inj"], courses, unit_sizes, J))
                         part[kind]["peak_per_mean"][part[kind]["crowded"]] = np.nan
                     if keep_sums:
                         part[kind]["id"] = np.array([f"{stem}:{j}" for j in ws["source"][kind]], dtype=object)

@@ -467,6 +467,23 @@ def test_the_first_trials_only(stubbed):
     assert Path(table["datadr"]) == dyn and len(table["files"]) == 17
 
 
+def test_an_exception_is_in_the_failure_report(stubbed, monkeypatch):
+    """A build stopped by an exception (here the publishing rename) leaves its reason in _failed's report."""
+    data, out, scratch = stubbed
+
+    def refuse(src, dst):
+        raise PermissionError("in use")
+
+    monkeypatch.setattr(gc, "_rename", refuse)
+    try:
+        assert run(data, out, "--copies", "base", "--scratch", str(scratch), "--device", "cpu") == 1
+    except PermissionError:
+        pass
+    (logs,) = (out / "_failed").iterdir()
+    assert json.loads((logs / "report.json").read_text())["error"] == "nothing published: PermissionError: in use"
+    assert not (out / "gfp_2026-02-24").exists() and not (out / "_staging").exists()
+
+
 def test_a_recording_without_room_is_stopped_before_its_registration(stubbed, monkeypatch, capsys, tmp_path):
     """The work needs WORK_FACTOR times the raw data used and every copy COPY_FACTOR more; a recording that does
     not fit is stopped after its trial table, with the numbers."""
