@@ -155,7 +155,7 @@ def test_overlay_out_adds_the_optional_maps(tmp_path, monkeypatch):
     assert side.read_bytes() == before
 
 
-def test_overlay_keeps_export_assets_apart(tmp_path):
+def test_overlay_keeps_export_assets_apart(tmp_path, monkeypatch):
     """Trials of two export assets (<asset>/f0_export/Path1/trial_001.h5) have overlay sidecars of their own; an
     export without that folder keeps its place."""
     import slap2_f0.stats as S
@@ -165,3 +165,6 @@ def test_overlay_keeps_export_assets_apart(tmp_path):
     name = S.sidecar_path("trial_001.h5").name
     assert a == root / "f0v4_x" / "Path1" / name and b == root / "f0v4_y" / "Path1" / name
     assert S.overlay_path(tmp_path / "x" / "Path1" / "trial_001.h5", root) == root / "x" / "Path1" / name
+    (tmp_path / "f0v4_x").mkdir()
+    monkeypatch.chdir(tmp_path / "f0v4_x")
+    assert S.overlay_path("f0_export/Path1/trial_001.h5", root) == a  # relative and absolute paths agree

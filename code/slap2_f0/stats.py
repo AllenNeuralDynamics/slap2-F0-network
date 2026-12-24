@@ -340,9 +340,9 @@ def overlay_path(fn: str | Path, root: str | Path) -> Path:
     for sidecars that cannot be written next to read-only trials). An export asset
     holds its trials in <asset>/f0_export/<path>: its session is the asset's folder,
     since "f0_export" is every session's and their sidecars would replace each other."""
-    fn = Path(fn)
+    fn = Path(fn).absolute()  # a relative path may start below the asset folder
     session = fn.parent.parent
-    if session.name == "f0_export" and session.parent.name:
+    if session.name == "f0_export":
         session = session.parent
     return Path(root) / session.name / fn.parent.name / sidecar_path(fn).name
 
