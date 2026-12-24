@@ -752,7 +752,7 @@ def test_xset_own_sources_keep_full_precision_activities(monkeypatch, tmp_path):
 def test_held_out_sets_use_the_847983_copies_settings():
     """The S9 plan's held-out GFP sets: gfp_copies' base and small_busy settings (so held-out scores compare with the
     847983 copies), each set its own seed, on the two held-out sessions only, without a SILo plan; the short sets
-    take the first 20 trials, the full ones every trial."""
+    take the first 20 trials, the full ones every trial (890919: its first 54, which fit the results disk)."""
     import gfp_copies
 
     sets = {k: v for k, v in qi.RECIPES.items()  # the 4f sets (their 4s versions: test_indicator_kinetics.py)
@@ -768,7 +768,9 @@ def test_held_out_sets_use_the_847983_copies_settings():
         orig = qi.ORIGINALS[recipe["original"]]
         assert orig["session"] == (qi.G890 if name.startswith("g890") else qi.G895)
         assert orig["plan"] is False and orig["channel"] == 1
-        assert orig["first"] == (qi.ALL_TRIALS if name.endswith("_full") else qi.HELD_OUT_TRIALS)
+        full = qi.G890_LONG_TRIALS if name.startswith("g890") else qi.ALL_TRIALS
+        assert orig["first"] == (full if name.endswith("_full") else qi.HELD_OUT_TRIALS)
+    assert qi.HELD_OUT_TRIALS < qi.G890_LONG_TRIALS < 66  # 890919_2026-12-16 holds 66 trials
     assert len(set(seeds)) == len(seeds)
     small = qi.RECIPES["g890_small_busy"]["cli"]
     assert small[small.index("--rate-hz") + 1] == "3.0" and small[small.index("--sizes") + 1:][:3] == ["0.25", "0.5", "1.0"]
