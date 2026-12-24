@@ -189,7 +189,7 @@ checkout_ref() {
     local commit
     commit=$(git -C "$1" rev-parse --verify -q "$2^{commit}") \
         || commit=$(git -C "$1" rev-parse --verify -q "origin/$2^{commit}") || return 1
-    git -C "$1" checkout -q --detach "$commit"
+    within_limit git -C "$1" checkout -q --detach "$commit"
 }
 
 mode=export
@@ -291,8 +291,12 @@ if [[ -n "$f0_ref" && -z "${F0_BOOTSTRAPPED:-}" ]]; then
     rm -rf "$src" && mkdir -p "$(dirname "$src")"
     within_limit git clone -q "$F0_REPO" "$src"
     status=$?
+    if [[ "$status" -eq 0 ]]; then
+        checkout_ref "$src" "$f0_ref"
+        status=$?
+    fi
     [[ "$status" -eq 124 ]] && exit 124
-    if [[ "$status" -ne 0 ]] || ! checkout_ref "$src" "$f0_ref"; then
+    if [[ "$status" -ne 0 ]]; then
         echo "Could not check out slap2-F0-network $f0_ref"
         exit 1
     fi
@@ -371,11 +375,16 @@ if [[ "$mode" == "selfcheck" ]]; then
     } | tee "$RESULTS/logs/selfcheck.txt"
     exit 0
 elif [[ "$mode" == "train" ]]; then
-    cpus=$(nproc 2>/dev/null || echo 0)
+    # nproc would take these settings for the number of CPUs
+    cpus=$(env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc 2>/dev/null || echo 0)
     memory_gb=0
     if (( min_memory_gb > 0 )); then  # the smaller of the machine's memory and the container's limits, in GiB
-        memory_gb=$(PYTHONPATH="$CODE" python3 -c 'from slap2_f0.predict import host_memory_gb
+        memory_gb=$(PYTHONPATH="$CODE" within_limit python3 -c 'from slap2_f0.predict import host_memory_gb
 print(int(host_memory_gb()[0] or 0))' | tail -n 1)
+        if [[ $? -eq 124 ]]; then  # pipefail: python3's or the limit's
+            echo "$memory_gb" | tee "$RESULTS/logs/train.log"
+            exit 124
+        fi
         [[ "$memory_gb" =~ ^[0-9]+$ ]] || memory_gb=0
     fi
     if (( cpus < min_cpus || memory_gb < min_memory_gb )); then

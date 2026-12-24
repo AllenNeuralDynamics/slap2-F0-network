@@ -13,7 +13,7 @@ RUN = Path(__file__).resolve().parents[1] / "run"
 
 STUB = """#!/usr/bin/env bash
 # stands in for python3: answers the question for the memory (-c), else notes its arguments and sleeps
-if [[ "$1" == "-c" ]]; then echo "${STUB_MEMORY-64}"; exit; fi
+if [[ "$1" == "-c" ]]; then sleep "${STUB_PROBE_SLEEP:-0}"; echo "${STUB_MEMORY-64}"; exit; fi
 echo "stub $*"
 echo "$*" >> "$CAPSULE_ROOT/calls.txt"
 exec sleep "${STUB_SLEEP:-0}"
@@ -73,6 +73,22 @@ def test_memory_is_the_packages_figure(tmp_path, memory, code):
     """slap2_f0.predict.host_memory_gb: with the container's limits (cgroup v2 and v1, nested); unknown: no start."""
     res, _, calls, _ = _train(tmp_path, "--min_memory_gb", "100", STUB_MEMORY=memory)
     assert res.returncode == code and len(calls) == (2 if code == 0 else 0), res.stdout + res.stderr
+
+
+def test_a_stuck_memory_check_ends_at_the_limit(tmp_path):
+    res, secs, calls, root = _train(tmp_path, "--min_memory_gb", "1", "--stop_after_min", "1", STUB_PROBE_SLEEP="60",
+                                    F0_RUN_START=str(int(time.time()) - 50))
+    assert res.returncode == 124 and not calls and secs < 45, res.stdout + res.stderr
+    assert "Time limit" in (root / "results/logs/train.log").read_text()
+    assert not (root / "results/logs/too_small.txt").exists()
+
+
+@pytest.mark.parametrize("name", ["OMP_NUM_THREADS", "OMP_THREAD_LIMIT"])
+def test_cpus_are_counted_without_the_thread_settings(tmp_path, name):
+    if (os.cpu_count() or 1) < 2:
+        pytest.skip("one CPU")
+    res, _, calls, _ = _train(tmp_path, "--min_cpus", "2", **{name: "1"})
+    assert res.returncode == 0 and len(calls) == 2, res.stdout + res.stderr
 
 
 def test_time_before_a_handover_counts(tmp_path):
