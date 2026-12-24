@@ -83,8 +83,11 @@ import math
 import os
 import shutil
 import time
+import uuid
 from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, replace
+from multiprocessing import get_context
 from pathlib import Path
 
 import numpy as np
@@ -92,6 +95,7 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
+from . import diskcache
 from .data import GFP_INJECTED, WindowConfig, WindowDataset, loss_region
 from .io import TrialFile, _scalar, filter_trials, list_trials
 from .losses import gaussian_nll, student_t_nll
@@ -99,9 +103,11 @@ from .mixdata import MixedWindows, parse_shares
 from .model import (ModelConfig, SlabBlindSpotNet, blind_window_stats, config_from_dict, make_inputs,
                     make_stats_from_maps)
 from .regmaps import find_statistics
+from .sessionmaps import siblings
 from .simulate import SimConfig, excess_summary
 from .stats import load_stats
-from .gfpinject import GFPInjectDataset, InjectConfig, find_fields, held_out, pair_keys, parse_holdout, read_designs
+from .trialmaps import read_maps
+from .gfpinject import GFPInjectDataset, InjectConfig, field_summary, find_fields, held_out, pair_keys, parse_holdout, read_designs
 from .checkpoints import agreed_indicator, indicator_of, indicator_record
 from .virtual import EventConfig
 from .virtualdata import VirtualWindowDataset, attach_event_stats, find_templates
@@ -1197,6 +1203,47 @@ def gfpinj_fields(args) -> tuple:
     return train, val, cfg
 
 
+def shared_cache(args, out) -> Path:
+    """The folder of what the loaders' workers compute once and share (``--gfpinj_cache``): the GFP fields'
+    summaries and, through ``$SLAP2_F0_CACHE``, the sessions' maps and the focal-shift statistics."""
+    return Path(getattr(args, "gfpinj_cache", "") or Path(out) / "gfpinj_cache")
+
+
+def _fill_one(job) -> float:
+    """One entry of the shared cache made if it is not there yet (``fill_cache``): the seconds it took."""
+    kind, what, *rest = job
+    t0 = time.time()
+    torch.set_num_threads(1)
+    if kind == "field":
+        field_summary(what, *rest)
+    else:
+        read_maps(what, *rest)
+    return time.time() - t0
+
+
+def fill_cache(fields, rule: str, cache: Path, found, map_names, workers: int) -> None:
+    """``--fill_cache``: the summaries of all GFP ``fields`` and the session maps of every session and path (the
+    fields' and the sensor trials' of ``found``) made before training, ``workers`` at a time, rather than by the
+    first window that needs each."""
+    t0 = time.time()
+    session = tuple(k for k in map_names if k.startswith("sess_"))
+    jobs, seen = [], set()
+    if session:
+        for file, channel in [(f.stats, f.channel) for f in fields] + [(r["file"], r["channel"])
+                                                                       for r in (found or {}).values()]:
+            key = (tuple(str(p) for p in siblings(file)), int(channel))
+            if key not in seen:
+                seen.add(key)
+                jobs.append(("session", file, session, channel))
+    jobs += [("field", f, 0.33, rule, cache) for f in fields]
+    with ProcessPoolExecutor(max_workers=max(int(workers), 1), mp_context=get_context("spawn")) as pool:
+        took = list(pool.map(_fill_one, jobs))
+    n = len(jobs) - len(fields)
+    print(f"shared cache {cache}: {n} sessions' maps ({sum(took[:n]):.0f} s of work) and {len(fields)} GFP fields "
+          f"({sum(took[n:]):.0f} s) in {time.time() - t0:.0f} s; {sum(t > 5 for t in took)} took more than 5 s",
+          flush=True)
+
+
 def gfpinj_set(fields, cfg, seed, n, flip, args, inject, map_names, out, equal, per_trial=None):
     """The ``gfpinj`` windows of these fields (``gfpinject.GFPInjectDataset``); with ``equal`` every session an
     equal share."""
@@ -1206,7 +1253,7 @@ def gfpinj_set(fields, cfg, seed, n, flip, args, inject, map_names, out, equal, 
         for i, f in enumerate(fields):
             groups[f.session].append(i)
         groups = dict(groups)
-    cache = getattr(args, "gfpinj_cache", "") or str(Path(out) / "gfpinj_cache")
+    cache = str(shared_cache(args, out))
     return GFPInjectDataset(fields, cfg, inject, length=n, seed=seed,
                             per_trial=per_trial or getattr(args, "gfpinj_per_trial", 4), flip=flip,
                             map_names=map_names, pairs=getattr(args, "gfpinj_pairs", False), groups=groups,
@@ -1353,6 +1400,15 @@ def train(args) -> None:
     if wcfg_train.activity_mask:
         print(check_activity_masks(train_files, wcfg_train.mask_widen_tau), flush=True)
 
+    shared = shared_cache(args, out)
+    os.environ[diskcache.ENV] = str(shared.resolve())  # the loaders' workers inherit it
+    for d in _folders(getattr(args, "cache_from", "")):  # an earlier run's: entries made from other files are not used
+        shutil.copytree(d, shared, dirs_exist_ok=True)
+        print(f"shared cache {shared}: started from {d}", flush=True)
+    if getattr(args, "fill_cache", 0):
+        fill_cache(inj_train + inj_val, getattr(args, "gfpinj_discards", "focus"), shared, found, mcfg.needed_maps(),
+                   args.fill_cache)
+
     model = SlabBlindSpotNet(mcfg).to(device)
     if args.init:
         ck = torch.load(args.init, map_location=device, weights_only=False)
@@ -1479,19 +1535,35 @@ def train(args) -> None:
         evals["tr"] = {"all": mk(train_files, args.val_windows, 30_000 + args.seed, sim, frac)}  # did it learn at all?
         default_on = "real" if args.data == "mix" else args.data
     else:
-        evals["tr"] = {"all": mixed(30_000 + args.seed, args.val_windows, wcfg, "none")}
+        # rendered validation trials: windows per trial, and the windows kept for the next validations
+        val_per = max(int(getattr(args, "val_per_trial", 0)), args.batch, 1)
+        if val_per % args.batch:
+            raise SystemExit(f"--val_per_trial {val_per} must be a multiple of --batch {args.batch}")
+        val_kept = Path(args.val_cache) / uuid.uuid4().hex[:12] if getattr(args, "val_cache", "") else None
+
+        def keep_items(name, ds):
+            return ds if val_kept is None else diskcache.KeptItems(ds, val_kept / name)
+
+        def rendered(name, ds):
+            """The loader of a validation set of rendered trials: a trial's windows go to one worker."""
+            if val_per > args.batch:
+                ds = MixedWindows({name: ds}, {name: 1.0}, len(ds), batch=args.batch, lanes=max(args.workers, 1))
+            return DataLoader(keep_items(name, ds), batch_size=args.batch, persistent_workers=False, **kw)
+
+        tr = mixed(30_000 + args.seed, args.val_windows, wcfg, "none")
+        evals["tr"] = {"all": DataLoader(keep_items("tr", tr.dataset), batch_size=args.batch,
+                                         persistent_workers=False, **kw)}
         if kd is not None and kd["gfp_val"]:  # the held-out trials of the GFP recordings: exact targets
             evals["gfp"] = {"all": mk(kd["gfp_val"], args.val_windows, 80_000 + args.seed, None)}
         if inj_val:  # held-out trials of the GFP fields, events injected by the loader: exact targets
             vds = gfpinj_set(inj_val, wcfg, 90_000 + args.seed, args.val_windows, "none", args, inj_cfg, map_names,
-                             out, False, per_trial=max(args.batch, 1))
-            evals["gfpinj"] = {"all": DataLoader(vds, batch_size=args.batch, persistent_workers=False, **kw)}
-        if "virtual" in shares:  # virtual trials of the validation sessions; every batch is one rendered trial
-            vsets = {g: virtual_set(fl, wcfg, 60_000 + args.seed, args.val_windows, max(args.batch, 1), "none",
+                             out, False, per_trial=val_per)
+            evals["gfpinj"] = {"all": rendered("gfpinj", vds)}
+        if "virtual" in shares:  # virtual trials of the validation sessions; a batch's windows are of one trial
+            vsets = {g: virtual_set(fl, wcfg, 60_000 + args.seed, args.val_windows, val_per, "none",
                                     events_cfg=EventConfig(**kin_kw))
                      for g, fl in vgroups.items()} if val_files else {}
-            vsets = {g: DataLoader(ds, batch_size=args.batch, persistent_workers=False, **kw)
-                     for g, ds in vsets.items() if ds is not None}
+            vsets = {g: rendered(f"virtual_{g}", ds) for g, ds in vsets.items() if ds is not None}
             if vsets:
                 evals["virtual"] = vsets
         # the first validation set of a trained kind; without any, the training windows
@@ -1557,8 +1629,11 @@ def train(args) -> None:
         nonlocal fields, best
         row = {"step": step, "train_loss": ema if ema is not None else float("nan")}
         per_group = {}  # set -> group -> that group's selection value
+        took = {}
         for name, loaders in evals.items():
+            t_set = time.time()
             res = {g: evaluate(net_val, ld, region, device, amp_dtype, args) for g, ld in loaders.items()}
+            took[name] = time.time() - t_set
             for k in dict.fromkeys(k for r in res.values() for k in r):  # mean over groups, the old column names
                 vals = [r[k] for r in res.values() if k in r and math.isfinite(r[k])]
                 row[f"{name}_{k}"] = float(np.mean(vals)) if vals else math.nan
@@ -1579,6 +1654,8 @@ def train(args) -> None:
                 ("_loss", "_z_mean", "_z_var", "_r8", "_mix", "mse8_net", "mse8_mean_image", "mse8_window", "mse8_silo",
                  "mse8_oracle", "mse8_oracle_blind", "_bias_net", f"_{args.select}"))]
         print(f"validation at step {step}: " + " ".join(f"{k} {row[k]:.4g}" for k in show), flush=True)
+        print(f"validation took {sum(took.values()):.0f} s: " + ", ".join(f"{k} {v:.0f}" for k, v in took.items()),
+              flush=True)
         if row[sel_key] < best:  # step 0 counts: never keep a model worse than the start
             best = row[sel_key]
             save("best.pt", step)
@@ -1654,6 +1731,8 @@ def train(args) -> None:
             waits.idle()
     finally:
         prof.finish(step)  # a window left open (training ended early or raised)
+        if shares is not None and val_kept is not None:
+            shutil.rmtree(val_kept, ignore_errors=True)
     print(f"done after {step} steps, {time.time() - t0:.0f} s; best {sel_key} {best:.5g}")
 
 
@@ -2179,7 +2258,21 @@ def add_arguments(p) -> None:
                         "trial boundaries as before. The exported kinds are recordings of a file per trial, whose "
                         "ends are real boundaries")
     p.add_argument("--gfpinj_cache", default="",
-                   help="gfpinj kind: folder for the fields' whole-trial summaries (default OUT/gfpinj_cache)")
+                   help="folder for what the loaders' workers compute once and share: the GFP fields' whole-trial "
+                        "summaries, the sessions' maps, the focal-shift statistics (default OUT/gfpinj_cache)")
+    p.add_argument("--cache_from", default="",
+                   help="folders of earlier runs' --gfpinj_cache, comma-separated, copied into this one's first (an "
+                        "entry counts only for the same files: path, size and time)")
+    p.add_argument("--fill_cache", type=int, default=0, metavar="N",
+                   help="make the whole shared cache before training, N processes at a time (0: each entry when a "
+                        "window first needs it)")
+    p.add_argument("--val_per_trial", type=int, default=0,
+                   help="--shares: validation windows cut from one rendered trial of the gfpinj and virtual sets "
+                        "(0: one batch; more: fewer renders, and other windows than with 0)")
+    p.add_argument("--val_cache", default="",
+                   help="--shares: folder that keeps the rendered validation windows (gfpinj, virtual, tr) after the "
+                        "first validation, about 0.2 GB per window of 718 x 102 x 102 (removed when training ends; "
+                        "nothing is added below 20 GB of free disk)")
     p.add_argument("--session_shares", choices=["equal", "trials"], default="equal",
                    help="with --shares: every session has the same share of its kind's windows (equal), or sessions "
                         "count by their trials, as without --shares (trials)")

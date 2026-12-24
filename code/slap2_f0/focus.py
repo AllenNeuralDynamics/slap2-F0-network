@@ -42,6 +42,9 @@ from pathlib import Path
 import h5py
 import numpy as np
 
+from .diskcache import cache_dir, publish
+from .io import read_pages_direct
+
 SCALE_PX = 8.0
 """Gaussian SD (pixels) below which image structure counts as fine."""
 
@@ -67,7 +70,7 @@ RULES = ("focus", "recnegerr")
 """The motion-discard rules: SILo's default (focus) and MATLAB's (recNegErr)."""
 
 _BLOCK_FRAMES = 64
-_KEEP_BYTES = 256 * 2**20  # a chunk this small is read once, not twice
+_KEEP_BYTES = 2**30  # a chunk whose pixels with data fit in this is read once, not twice
 
 
 @dataclass(frozen=True)
@@ -123,18 +126,29 @@ class _ChunkFit:
         self.wt, self.wh = w * tv, w * fine
         self.c_tt, self.c_th, self.c_hh = self.wt * tv, self.wt * fine, self.wh * fine
 
-    def fit(self, frames: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def fit(self, frames: np.ndarray, at: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
         """Fit (frames, pixels) to g T + a H: g and -a / g per frame (NaN
-        where the fit is undetermined)."""
+        where the fit is undetermined). ``at``: where the template's pixels
+        are in ``frames``, if it does not hold every pixel."""
+        at = self.idx if at is None else at
         k = frames.shape[0]
         if self.idx.size == 0:
             return np.full(k, np.nan), np.full(k, np.nan)
-        f = frames[:, self.idx].astype(np.float64)
-        ok = np.isfinite(f)
-        f0 = np.where(ok, f, 0.0)
-        okf = ok.astype(np.float64)
-        a11, a12, a22 = okf @ self.c_tt, okf @ self.c_th, okf @ self.c_hh
-        b1, b2 = f0 @ self.wt, f0 @ self.wh
+        a11, a12, a22, b1, b2 = np.zeros((5, k))
+        s_tt, s_th, s_hh = self.c_tt.sum(), self.c_th.sum(), self.c_hh.sum()
+        for i, frame in enumerate(frames):  # frame by frame, and the sums less the missing pixels': a tenth of the time
+            f = frame[at].astype(np.float64)
+            miss = np.flatnonzero(~np.isfinite(f))
+            f[miss] = 0.0
+            if 2 * miss.size > f.size:  # few pixels left: summed themselves, exact where none is left
+                ok = np.ones(f.size, bool)
+                ok[miss] = False
+                a11[i], a12[i], a22[i] = self.c_tt[ok].sum(), self.c_th[ok].sum(), self.c_hh[ok].sum()
+            else:
+                a11[i] = s_tt - self.c_tt[miss].sum()
+                a12[i] = s_th - self.c_th[miss].sum()
+                a22[i] = s_hh - self.c_hh[miss].sum()
+            b1[i], b2[i] = f @ self.wt, f @ self.wh
         with np.errstate(divide="ignore", invalid="ignore"):
             det = a11 * a22 - a12**2
             g = (a22 * b1 - a12 * b2) / det
@@ -177,7 +191,9 @@ class _Movie:
         if self._arr is not None:
             x = self._arr[a:b]
         elif self._h5 is not None:
-            x = self._ds[a * self.nc: b * self.nc]
+            x = read_pages_direct(self._ds, range(a * self.nc, b * self.nc))
+            if x is None:
+                x = self._ds[a * self.nc: b * self.nc]
         else:
             x = self._tif.asarray(key=range(a * self.nc, b * self.nc))
         return np.asarray(x, np.float32).reshape(b - a, self.nc, -1)
@@ -205,23 +221,31 @@ def focus_statistics(movie, num_channels: int, align_hz: float) -> tuple[np.ndar
         n_pix = int(np.prod(mv.shape))
         gain = np.full((n, nc), np.nan)
         loss = np.full((n, nc), np.nan)
-        keep = (n_pix * nc * 4) * math.ceil(align_hz * CHUNK_S) <= _KEEP_BYTES
         for a, b in chunk_bounds(n, align_hz):
-            held = []
+            held, seen = [], None
             total = np.zeros((nc, n_pix))
             count = np.zeros((nc, n_pix))
             for s, e in _blocks(a, b):
                 x = mv.read(s, e)
-                ok = np.isfinite(x)
-                total += np.where(ok, x, 0.0).sum(0)
-                count += ok.sum(0)
+                block = np.zeros((nc, n_pix), np.float32)  # the block's float32 sums, frame by frame
+                for frame in x:
+                    ok = np.isfinite(frame)
+                    block += np.where(ok, frame, np.float32(0))
+                    count += ok
+                total += block
+                if seen is None:  # the pixels with data in the first block: nearly always the template's
+                    seen = [np.flatnonzero(np.isfinite(x[:, c]).any(0)) for c in range(nc)]
+                    keep = sum(p.size for p in seen) * 4 * (b - a) <= _KEEP_BYTES
                 if keep:
-                    held.append(x)
+                    held.append([x[:, c][:, seen[c]] for c in range(nc)])
             fits = [_ChunkFit(total[c].reshape(mv.shape), count[c].reshape(mv.shape), b - a) for c in range(nc)]
+            if seen is None or not all(np.isin(f.idx, p, assume_unique=True).all() for f, p in zip(fits, seen)):
+                keep = False  # a template pixel without data in the whole first block: read again
             for i, (s, e) in enumerate(_blocks(a, b)):
-                x = held[i] if keep else mv.read(s, e)
+                x = None if keep else mv.read(s, e)
                 for c in range(nc):
-                    gain[s:e, c], loss[s:e, c] = fits[c].fit(x[:, c])
+                    gain[s:e, c], loss[s:e, c] = (fits[c].fit(held[i][c], np.searchsorted(seen[c], fits[c].idx))
+                                                  if keep else fits[c].fit(x[:, c]))
         return gain, loss
     finally:
         mv.close()
@@ -299,6 +323,24 @@ _CACHE: OrderedDict = OrderedDict()
 _CACHE_SIZE = 16
 
 
+def _kept_file(movie: Path, key: tuple) -> Path | None:
+    """Where the loss computed from ``movie`` is kept for other processes (``diskcache``); None without a cache."""
+    d = cache_dir()
+    if d is None:
+        return None
+    name = hashlib.sha1(f"focus{FOCUS_VERSION}|{key}".encode()).hexdigest()[:20]
+    return d / f"{Path(movie).name.split('_REGISTERED')[0]}_focus_{name}.npy"
+
+
+def _read_kept(path: Path | None) -> np.ndarray | None:
+    if path is None or not path.exists():
+        return None
+    try:
+        return np.load(path)
+    except (OSError, ValueError, EOFError):  # unreadable: computed again
+        return None
+
+
 def trial_path_loss(moco_dir: str | Path, stem: str) -> tuple[np.ndarray, float, str] | None:
     """A trial-path's (frames, channels) loss of fine structure, its frame
     rate and where the loss came from ('alignment', 'sidecar' or 'movie'):
@@ -324,9 +366,14 @@ def trial_path_loss(moco_dir: str | Path, stem: str) -> tuple[np.ndarray, float,
     if key in _CACHE:
         _CACHE.move_to_end(key)
         return _CACHE[key], hz, "movie"
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)
-        loss = focus_statistics(movie, nc, hz)[1]
+    kept = _kept_file(movie, key)
+    loss = _read_kept(kept)
+    if loss is None:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            loss = focus_statistics(movie, nc, hz)[1]
+        if kept is not None:
+            publish(kept, lambda f: np.save(f, loss))
     _CACHE[key] = loss
     while len(_CACHE) > _CACHE_SIZE:
         _CACHE.popitem(last=False)

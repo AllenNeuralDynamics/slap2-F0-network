@@ -49,7 +49,7 @@ import numpy as np
 import torch
 
 from .checkpoints import baseline_attrs, describe_indicator
-from .io import _discard_masked_varfac, subpixel_blur
+from .io import _discard_masked_varfac, read_pages_direct, subpixel_blur
 from .predict import host_memory_gb, load_checkpoint, movie_gain, predict_trial, prepare, tile_frames, valid_index
 from .trialmaps import read_maps
 
@@ -195,35 +195,6 @@ def movie_stats(movie: np.ndarray, valid: np.ndarray, discard: np.ndarray, block
     st = {"mean_movie": mean, "var_movie": var, "gain": 1.0}
     st["gain"] = movie_gain(st, valid)
     return st
-
-
-def read_pages_direct(data, pages) -> np.ndarray | None:
-    """Pages of an HDF5 dataset stored one chunk per page, gzip-compressed or
-    not and no other filter (GIAnT-Python's registered movies), read chunk by
-    chunk with ``read_direct_chunk`` and decompressed here: the same bytes as
-    ``data[pages]``, several times faster than h5py's strided selection
-    (``data[c::2]``, the activity channel of an interleaved movie). None when
-    the dataset is stored otherwise (the caller then reads it through h5py)."""
-    import zlib
-    shape = tuple(data.shape)
-    if data.chunks != (1,) + shape[1:]:
-        return None
-    plist = data.id.get_create_plist()
-    filters = [plist.get_filter(i)[0] for i in range(plist.get_nfilters())]
-    if filters not in ([], [h5py.h5z.FILTER_DEFLATE]):
-        return None
-    out = np.empty((len(pages),) + shape[1:], data.dtype)
-    zero = (0,) * (len(shape) - 1)
-    try:
-        for k, i in enumerate(pages):
-            mask, raw = data.id.read_direct_chunk((int(i),) + zero)
-            if mask:  # a filter was skipped for this chunk
-                return None
-            buf = zlib.decompress(raw) if filters else raw
-            out[k] = np.frombuffer(buf, data.dtype).reshape(shape[1:])
-    except (KeyError, RuntimeError, ValueError, OSError, zlib.error):  # e.g. a chunk never written
-        return None
-    return out
 
 
 def _read_channel(path: Path, n_ch: int, channel: int, fast: bool = False) -> np.ndarray:

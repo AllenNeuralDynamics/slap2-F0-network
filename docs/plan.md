@@ -3731,3 +3731,20 @@ The export's activity mask runs from each frame whose fitted activity exceeds 3 
 - **Real iGluSnFR4f** (10 trial-paths of 5 f0v4 sessions, movie against each pixel's quiet level, footprint pixels): about 1% dF/F remains just outside the mask, equally before and after the events (after minus before -0.001 +- 0.002 in the first two frames), so it is small neighbouring events and not decay. A third constant would not remove it.
 - **Rule.** iGluSnFR4f stays at 2; iGluSnFR4s takes 3. `--mask_widen_tau 3` (`train`, `evaluate`) widens the export's mask forward when it is read; no re-export. The result holds the mask made at 3 and is at most 2 frames longer, since the exporter widens at 200 Hz before it rounds to 80 Hz frames. Masks can only be widened, and only those that record how they were made. With `--mask_support` the footprints carry no loss at all, so the widening acts on the 1 px margin around them.
 - **To check:** the before-and-after comparison on the real iGluSnFR4s exports, whose decay may not be one exponential of 153 ms.
+
+## Faster rendered windows and shared loader caches (2026-12-24)
+
+The fifth S9 probe (arm C's settings, L40S machine with 16 vCPU) spent its time on the loaders: 26 minutes per validation of 8 windows per set, and 225 of the first step's 241 s waiting for data. Timed on the workstation with 847983 (2242 frames x 804 x 382 px, 2 channels), one thread:
+
+| part | before | after |
+|---|---|---|
+| an injected window that needs a new render (`gfpinj`, `--gfpinj_svd full`) | 90 s | 29-32 s |
+| the focal-shift statistic of one trial-path | about 60 s | 13-16 s |
+| a field's first visit (its summary) | about 100 s | about 70 s, and less for the trial's other path, which reads the statistic back |
+
+- **Render.** Events cover a small part of a field, but their frames were formed over all of it (37-41 s). `FrameEngine.reached` finds the registered pixels that any nonzero raw sum reaches, and `add_registered` forms the frames there alone. Slots without events are skipped in `pixel_sums`, and the 8-frame sums run frame by frame. Two windows of 847983 are bit-identical to the ones before (51 fields each).
+- **Field summary.** Pages are read directly, a chunk is read once instead of twice where its pixels with data fit in 1 GB, and the fit's sums are the template's less the missing pixels'. The summary of E1T1DMD1 is bit-identical. The statistic now equals GIAnT-Python's to rounding (tested to 1e-9), not to the bit; the discards are equal.
+- **Shared cache** (`diskcache`, `--gfpinj_cache`). Each worker aligned and pooled a session's trials for itself, and the validation loaders start new workers for every set. The sessions' maps and the focal-shift statistics are now files that all workers read. `--fill_cache N` makes all of them, and the fields' summaries, before training; `--cache_from` starts from an earlier run's.
+- **Validation.** `--val_per_trial N` cuts N windows from a rendered trial (before: one batch, so with `--batch 1` a whole-field render per window). It changes which windows are scored, so runs to be compared need the same value. `--val_cache DIR` keeps the rendered windows after the first validation. The log gives the seconds per set.
+- **Threads.** `code/run` sets `OPENBLAS_NUM_THREADS=1` for training: with 16 threads a render was no faster on the workstation, and every loader worker would start its own.
+- **Not measured yet:** the effect on Code Ocean, where the files are read from the data mounts.

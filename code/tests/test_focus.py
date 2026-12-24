@@ -150,7 +150,8 @@ def test_predict_registered_records_the_rule(tmp_path):
 
 
 def test_the_port_gives_giant_pythons_values(tmp_path):
-    """The statistic, its saved copies and the discards equal GIAnT-Python's."""
+    """The statistic and its saved copies equal GIAnT-Python's to rounding (the sums run in another order), the
+    discards exactly."""
     pytest.importorskip("giant_python.extraction.raster.discards")
     from giant_python.extraction.raster import discards as g_discards
     from giant_python.registration import focus as g_focus
@@ -160,7 +161,7 @@ def test_the_port_gives_giant_pythons_values(tmp_path):
     ours = focus.focus_statistics(movie, 2, 80.0)
     theirs = g_focus.focus_statistics(movie, 2, 80.0)
     for a, b in zip(ours, theirs):
-        assert np.array_equal(a, b, equal_nan=True)
+        np.testing.assert_allclose(a, b, rtol=1e-9, atol=1e-12)
     for stem in ("E1T1DMD1", "E1T1DMD2"):
         mine, _ = focus.trial_focus_discards(moco, stem, T, focus.FocusRule(0.05, 3.0), 0.5)
         rule = g_discards.FocusRule(0.05, 3.0)

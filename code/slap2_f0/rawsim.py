@@ -570,9 +570,10 @@ class FrameEngine:
             raise ValueError(f"samples are {samples.shape}, expected {(self.slots.size, self.n_cycles)} "
                              f"or {(self.photon_slots.size, self.n_cycles)}")
         out = np.zeros((self._pixel_flat.size, self.lines.size), dtype=np.float32)
+        some = samples[: self.slots.size].any(1)  # a slot of zeros (no event near it) adds nothing
         for a, (s0, s1) in enumerate(zip(self._runs[:-1], self._runs[1:])):
             for frames, weight, dest in self._land[a]:
-                at = dest >= 0
+                at = (dest >= 0) & some[s0:s1]
                 if not at.any():
                     continue
                 x = samples[s0:s1] if at.all() else samples[s0:s1][at]  # a view where it can be
@@ -588,12 +589,20 @@ class FrameEngine:
                     np.add.at(out, (dest[at][:, None], frames[None, :]), acc)
         return out
 
-    def _images(self, values: np.ndarray, frames: np.ndarray) -> np.ndarray:
+    def _images(self, values: np.ndarray, frames: np.ndarray, part: Optional[tuple] = None) -> np.ndarray:
         """Per-pixel values ``(pixels, frames)`` of some frames as raw images
-        ``(frames, rows, cols)``, NaN where the raster has no pixel."""
-        img = np.full((frames.size, self.raw_shape[0] * self.raw_shape[1]), np.nan, dtype=np.float32)
-        img[:, self._pixel_flat] = values[:, frames].T
-        return img.reshape(frames.size, *self.raw_shape)
+        ``(frames, rows, cols)``, NaN where the raster has no pixel; ``part``
+        ``(r0, r1, c0, c1)``: of these rows and columns of the raw window."""
+        if part is None:
+            img = np.full((frames.size, self.raw_shape[0] * self.raw_shape[1]), np.nan, dtype=np.float32)
+            img[:, self._pixel_flat] = values[:, frames].T
+            return img.reshape(frames.size, *self.raw_shape)
+        r0, r1, c0, c1 = part
+        r, c = np.divmod(self._pixel_flat, self.raw_shape[1])
+        at = np.flatnonzero((r >= r0) & (r < r1) & (c >= c0) & (c < c1))
+        img = np.full((frames.size, (r1 - r0) * (c1 - c0)), np.nan, dtype=np.float32)
+        img[:, (r[at] - r0) * (c1 - c0) + c[at] - c0] = values[np.ix_(at, frames)].T
+        return img.reshape(frames.size, r1 - r0, c1 - c0)
 
     def register(
         self,
@@ -621,12 +630,13 @@ class FrameEngine:
             frames_all = grp_frames[in_rng]
             a = r0 - self.margin + lo_r - self.raw_r0
             b = c0 - self.margin + lo_c - self.raw_c0
-            top, bottom = slice(a, a + h), slice(a + step_r, a + step_r + h)
-            left, right = slice(b, b + w), slice(b + step_c, b + step_c + w)
+            part = (a, a + step_r + h, b, b + step_c + w)  # the raw rows and columns these frames read
+            top, bottom = slice(0, h), slice(step_r, step_r + h)
+            left, right = slice(0, w), slice(step_c, step_c + w)
             for k0 in range(0, frames_all.size, frame_chunk):
                 frames = frames_all[k0:k0 + frame_chunk]
-                num = self._images(sums, frames)
-                den = self._images(self.freshness, frames)
+                num = self._images(sums, frames, part)
+                den = self._images(self.freshness, frames, part)
                 fr = self._frac[frames, 0][:, None, None]
                 fc = self._frac[frames, 1][:, None, None]
                 total = np.zeros((frames.size, h, w), dtype=np.float32)
@@ -639,6 +649,63 @@ class FrameEngine:
                     out[frames - f0] = total / weight
         out[~np.isfinite(out)] = np.nan
         return out
+
+    def reached(self, sums: np.ndarray) -> list:
+        """Where on ``self.box`` the registered frames of ``sums`` can differ from zero, for ``add_registered``:
+        per group of frames that read the same raw rows and columns, the box's flat pixel indices of which any of
+        the four raw pixels has a nonzero sum in some frame, and those raw pixels ``(4, pixels)`` (their rows of
+        ``sums``; -1: the raster has no pixel there)."""
+        r0, r1, c0, c1 = self.box
+        h, w = r1 - r0, c1 - c0
+        H, W = self.raw_shape
+        hot = np.zeros(H * W, dtype=bool)
+        hot[self._pixel_flat[(sums != 0).any(1)]] = True  # NaN (a stale pixel's) counts as reached
+        rows, cols = np.divmod(np.flatnonzero(hot), W)
+        out = []
+        for (lo_r, lo_c, step_r, step_c), _ in self._group:
+            a, b = r0 - self.margin + lo_r - self.raw_r0, c0 - self.margin + lo_c - self.raw_c0
+            px = np.zeros((h, w), dtype=bool)
+            for dr in {0, step_r}:
+                for dc in {0, step_c}:  # the registered pixels that read the raw pixel as this corner
+                    i, j = rows - a - dr, cols - b - dc
+                    on = (i >= 0) & (i < h) & (j >= 0) & (j < w)
+                    px[i[on], j[on]] = True
+            px = np.flatnonzero(px)
+            i, j = np.divmod(px, w)
+            i, j = i + a, j + b
+            out.append((px, np.stack([self._lookup[(i + dr) * W + j + dc]
+                                      for dr, dc in ((0, 0), (0, step_c), (step_r, 0), (step_r, step_c))])))
+        return out
+
+    def add_registered(self, out: np.ndarray, sums: np.ndarray, reached: list, frame_range: Tuple[int, int],
+                       chunk: int = 4096) -> None:
+        """Add the registered frames ``frame_range`` of ``sums`` to ``out`` ``(those frames, rows, cols)`` of
+        ``self.box``, in place: ``out += nan_to_num(register(sums, frame_range=...))``, the same numbers, formed at
+        the pixels ``reached(sums)`` alone (elsewhere they are 0 or NaN)."""
+        f0, f1 = (int(v) for v in frame_range)
+        flat = out.reshape(out.shape[0], -1)
+        if not np.shares_memory(flat, out):
+            raise ValueError("out must be contiguous")
+        for (_, frames), (px, raw) in zip(self._group, reached):
+            frames = frames[(frames >= f0) & (frames < f1)]
+            if not frames.size or not px.size:
+                continue
+            fr, fc = self._frac[frames, 0][:, None], self._frac[frames, 1][:, None]
+            coefs = ((1 - fc) * (1 - fr), fc * (1 - fr), (1 - fc) * fr, fc * fr)
+            for k in range(0, px.size, chunk):
+                part = raw[:, k:k + chunk]
+                total = np.zeros((frames.size, part.shape[1]), dtype=np.float32)
+                weight = np.zeros_like(total)
+                for at, coef in zip(part, coefs):
+                    ij = np.ix_(np.maximum(at, 0), frames)
+                    num, den = sums[ij].T, self.freshness[ij].T
+                    num = np.where((at < 0)[None] | (den <= 0), np.nan, num)  # no pixel, or without samples: no value
+                    total += coef * num
+                    weight += coef * den
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    v = total / weight
+                v[~np.isfinite(v)] = 0
+                flat[np.ix_(frames - f0, px[k:k + chunk])] += v
 
     def register_varfac(
         self, sub_box: Optional[Tuple[int, int, int, int]] = None, frame_chunk: int = 256

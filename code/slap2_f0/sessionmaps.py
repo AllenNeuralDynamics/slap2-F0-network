@@ -27,12 +27,16 @@ trial's shift moves off that grid are kept. Grids of other shapes are cropped or
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from collections import OrderedDict
 from pathlib import Path
 from typing import Optional, Sequence
 
 import numpy as np
+
+from .diskcache import cache_dir, publish
 
 PREFIX = "sess_"
 STATS = re.compile(r"^(?P<epoch>.+?)T(?P<trial>\d+)DMD(?P<path>\d+)_REGSTATS-(?P<hz>\d+)Hz\.h5$")
@@ -42,6 +46,8 @@ MAX_SHIFT = 4.0
 """Largest shift between two trials' grids that ``shift_of`` looks for (px)."""
 HIGHPASS = 4.0
 """Sigma (px) of the blur taken off the mean images before they are aligned."""
+KEPT_VERSION = 1
+"""Of the pooled maps kept on disk: raise it when pooling or alignment changes."""
 _CACHE: "OrderedDict[tuple, dict]" = OrderedDict()
 CACHE_SIZE = 16
 """Sessions and paths whose pooled maps a process keeps."""
@@ -216,6 +222,10 @@ def _session(files: Sequence, channel: int) -> dict:
     if key in _CACHE:
         _CACHE.move_to_end(key)
         return _CACHE[key]
+    kept = _kept_dir(key)
+    e = _read_session(kept)
+    if e is not None:
+        return _keep(key, e)
     ref, shifts, read = None, {}, {}
     for f in files:
         maps = _read(f, ("mean", "n_valid"), channel)
@@ -227,19 +237,62 @@ def _session(files: Sequence, channel: int) -> dict:
         shifts[str(f)] = s
         read[str(f)] = maps
     e = {"files": [str(f) for f in files], "channel": int(channel), "shifts": shifts, "shape": ref.shape,
-         "pad": PAD, "trials": len(files), "maps": {}, "den": {}}
+         "pad": PAD, "trials": len(files), "maps": {}, "den": {}, "kept": kept}
     _pool(e, ("mean",), read)
+    if kept is not None:  # last, with the pooled mean beside it: a session is on disk when this file is
+        publish(kept / "session.json", lambda f: f.write(json.dumps(
+            {"files": e["files"], "channel": e["channel"], "shape": [int(v) for v in ref.shape],
+             "shifts": {k: [float(x) for x in v] for k, v in shifts.items()}}).encode()))
+    return _keep(key, e)
+
+
+def _keep(key: tuple, e: dict) -> dict:
     _CACHE[key] = e
     while len(_CACHE) > CACHE_SIZE:
         _CACHE.popitem(last=False)
     return e
 
 
+def _kept_dir(key: tuple) -> Optional[Path]:
+    """The folder that keeps this session's grids and pooled maps for other processes and later epochs
+    (``diskcache``; the files' paths and times are in ``key``); None without a cache."""
+    d = cache_dir()
+    if d is None:
+        return None
+    return d / ("session_" + hashlib.sha1(f"v{KEPT_VERSION}|{key}|{MAX_SHIFT}|{HIGHPASS}".encode()).hexdigest()[:20])
+
+
+def _read_session(kept: Optional[Path]) -> Optional[dict]:
+    if kept is None or not (kept / "session.json").exists():
+        return None
+    try:
+        d = json.loads((kept / "session.json").read_text())
+        return {"files": d["files"], "channel": d["channel"], "shape": tuple(d["shape"]), "pad": PAD,
+                "shifts": {k: np.array(v) for k, v in d["shifts"].items()}, "trials": len(d["files"]),
+                "maps": {}, "den": {}, "kept": kept}
+    except (OSError, ValueError, KeyError):  # unreadable: made again
+        return None
+
+
+def _read_map(e: dict, name: str) -> bool:
+    """The pooled map ``name`` of session ``e`` read from disk into it, where it is kept there."""
+    f = None if e.get("kept") is None else e["kept"] / f"{name}.npy"
+    if f is None or not f.exists():
+        return False
+    try:
+        both = np.load(f)
+    except (OSError, ValueError, EOFError):
+        return False
+    e["maps"][name], e["den"][name] = both
+    return True
+
+
 def _pool(e: dict, names: Sequence[str], read: Optional[dict] = None) -> None:
     """Pools the maps ``names`` of session ``e`` (``_session``) into it (``POOL`` in the module docstring):
     ``maps[k]`` on the canvas and ``den[k]``, the sum of the trials' moved weights (for the normalised maps and
     the shared-mode weights the frames pooled at each canvas pixel: a trial whose map has no value there adds
-    none)."""
+    none). Maps kept on disk are read, new ones are kept there."""
+    names = [k for k in names if not _read_map(e, k)]
     if not names:
         return
     want = tuple(dict.fromkeys(tuple(names) + ("n_valid",)))
@@ -271,6 +324,9 @@ def _pool(e: dict, names: Sequence[str], read: Optional[dict] = None) -> None:
             else:
                 e["maps"][k] = np.where(den[k] > SUPPORT, num[k] / den[k], np.nan)
             e["den"][k] = den[k]
+            if e.get("kept") is not None:
+                both = np.stack([e["maps"][k], den[k]])
+                publish(e["kept"] / f"{k}.npy", lambda f, a=both: np.save(f, a))
 
 
 def pooled(files: Sequence, names: Sequence[str], channel: int = 0) -> dict:

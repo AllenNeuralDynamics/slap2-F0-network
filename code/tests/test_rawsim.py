@@ -862,3 +862,30 @@ def test_background_bursts_of_several_samples():
     # a run of one slot: only the first part of a background event is recorded
     alone = model.draw(np.zeros((1, 400_000)), np.array([-1]), rng)
     assert set(np.unique(alone)) <= {0.0, 20.0, 40.0, 60.0} and abs(alone.mean() / (nu * 20) - 1) < 0.03
+
+
+@pytest.mark.parametrize("box", [None, (3, 12, 4, 17)])
+@pytest.mark.parametrize("compensated", [False, True])
+def test_frames_formed_where_the_events_are(box, compensated):
+    """``add_registered`` gives, at the pixels ``reached`` finds alone, exactly what adding the whole registered
+    frames gives, for any range of frames; slots of zeros do not change the sums."""
+    lay = make_layout(seed=5)
+    if compensated:
+        lay = compensate(lay)
+    eng = FrameEngine(lay, box)
+    rng = np.random.default_rng(3)
+    samples = np.zeros((eng.slots.size, eng.n_cycles), np.float32)
+    some = rng.choice(eng.slots.size, 3, replace=False)
+    samples[some] = rng.gamma(1.0, 30.0, (3, eng.n_cycles)) * (rng.random((3, eng.n_cycles)) < 0.3)
+    sums = eng.pixel_sums(samples)
+    reached = eng.reached(sums)
+    assert 0 < max(px.size for px, _ in reached) < eng.shape[1] * eng.shape[2]
+    n = eng.shape[0]
+    base = rng.normal(100, 5, eng.shape).astype(np.float32)
+    base[rng.random(eng.shape) < 0.1] = np.nan
+    want = base + np.nan_to_num(eng.register(sums), posinf=0, neginf=0)
+    got = base.copy()
+    for f0, f1 in ((0, 7), (7, 8), (8, n)):
+        eng.add_registered(got[f0:f1], sums, reached, (f0, f1), chunk=11)
+    np.testing.assert_array_equal(got, want)
+    assert (got != base)[np.isfinite(base)].any()

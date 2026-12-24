@@ -67,6 +67,36 @@ def subpixel_blur(motion_r: np.ndarray, motion_c: np.ndarray,
     return out
 
 
+def read_pages_direct(data, pages) -> np.ndarray | None:
+    """Pages of an HDF5 dataset stored one chunk per page, gzip-compressed or
+    not and no other filter (GIAnT-Python's registered movies), read chunk by
+    chunk with ``read_direct_chunk`` and decompressed here: the same bytes as
+    ``data[pages]``, several times faster than h5py's strided selection
+    (``data[c::2]``, the activity channel of an interleaved movie). None when
+    the dataset is stored otherwise (the caller then reads it through h5py)."""
+    import zlib
+    shape = tuple(data.shape)
+    if data.chunks != (1,) + shape[1:]:
+        return None
+    plist = data.id.get_create_plist()
+    filters = [plist.get_filter(i)[0] for i in range(plist.get_nfilters())]
+    if filters not in ([], [h5py.h5z.FILTER_DEFLATE]):
+        return None
+    out = np.empty((len(pages),) + shape[1:], data.dtype)
+    zero = (0,) * (len(shape) - 1)
+    size = int(np.prod(shape[1:])) * data.dtype.itemsize + 1
+    try:
+        for k, i in enumerate(pages):
+            mask, raw = data.id.read_direct_chunk((int(i),) + zero)
+            if mask:  # a filter was skipped for this chunk
+                return None
+            buf = zlib.decompress(raw, bufsize=size) if filters else raw
+            out[k] = np.frombuffer(buf, data.dtype).reshape(shape[1:])
+    except (KeyError, RuntimeError, ValueError, OSError, zlib.error):  # e.g. a chunk never written
+        return None
+    return out
+
+
 def _discard_masked_varfac(ds, discard: np.ndarray, n_max: int | None = None,
                            chunk: int = 256) -> np.ndarray:
     """Mean of a 3-D ``varfac`` dataset ``(frame, ...)`` over ``~discard``
@@ -82,10 +112,12 @@ def _discard_masked_varfac(ds, discard: np.ndarray, n_max: int | None = None,
         keep = ~disc[t0:t1] if use_keep else np.ones(t1 - t0, bool)
         if not keep.any():
             continue
-        blk = np.asarray(ds[t0:t1], np.float64)[keep]
-        fin = np.isfinite(blk)
-        tot += np.where(fin, blk, 0.0).sum(0)
-        cnt += fin.sum(0)
+        blk = read_pages_direct(ds, range(t0, t1)) if isinstance(ds, h5py.Dataset) else None
+        blk = np.asarray(ds[t0:t1]) if blk is None else blk
+        for frame in blk[keep]:
+            fin = np.isfinite(frame)
+            tot += np.where(fin, frame, 0)
+            cnt += fin
     with np.errstate(invalid="ignore", divide="ignore"):
         return np.where(cnt > 0, tot / cnt, np.nan).astype(np.float32)
 
