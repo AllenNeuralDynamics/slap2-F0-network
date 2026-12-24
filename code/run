@@ -47,6 +47,11 @@
 #   e.g. simulation pretraining followed by fine-tuning on real residuals.
 #   If eval_args is given (e.g. "--windows 192"), the best checkpoints are
 #   then scored on every session (results/eval, see eval below).
+#   Limits (a computation deleted while it runs loses its logs and results):
+#   --stop_after_min N ends the run N minutes after its start, with exit code
+#   124 and everything written so far kept; --min_cpus N and
+#   --min_memory_gb N end it before training on a smaller machine (exit code
+#   3). All default to 0: no limit.
 #
 # predict: full-trial baselines of saved checkpoints and SiLo for `slap2-f0 view`
 #   ./run --mode predict --predict_args "--ckpt v6=/root/capsule/data/<run>/train/best.pt
@@ -220,6 +225,9 @@ keep_movie_trials=4,5  # gfp_copies: trials whose registered movies are kept
 gfp_seed=20261130  # gfp_copies: the first copy's seed
 gfp_max_trials=0  # gfp_copies: use only the recording's first trials (0: all)
 qc_recipes=""  # qc_inject: the sets to make (names in code/qc_inject.py)
+stop_after_min=0  # train: end the run after this many minutes, keeping its results (0: no limit)
+min_cpus=0  # train: do not start on a machine with fewer CPUs
+min_memory_gb=0  # train: do not start on a machine with less memory
 f0_ref=""  # any mode: run slap2-F0-network's code at this commit, branch or tag in place of the capsule's
 args=("$@")
 
@@ -230,7 +238,7 @@ while [[ $# -gt 0 ]]; do
         *) shift; continue ;;
     esac
     case $name in
-        mode|giant_ref|max_duration_s|datasets|n_workers|export_workers|channels|keep_giant_outputs|compensate_online|save_tif|peak_method|wmf_peakth|stats|disk_gb|train_args|finetune_args|eval_args|predict_args|giant_python_ref|ckpt|keep_registered|ckpt_label|trial_paths|out_frames|asset_ids|activity_channel|f0_args|layout_jobs|layout_threads|copies|gfp_spec|keep_movie_trials|gfp_seed|gfp_max_trials|qc_recipes|f0_ref|motion_discards) printf -v "$name" '%s' "$value" ;;
+        mode|giant_ref|max_duration_s|datasets|n_workers|export_workers|channels|keep_giant_outputs|compensate_online|save_tif|peak_method|wmf_peakth|stats|disk_gb|train_args|finetune_args|eval_args|predict_args|giant_python_ref|ckpt|keep_registered|ckpt_label|trial_paths|out_frames|asset_ids|activity_channel|f0_args|layout_jobs|layout_threads|copies|gfp_spec|keep_movie_trials|gfp_seed|gfp_max_trials|qc_recipes|stop_after_min|min_cpus|min_memory_gb|f0_ref|motion_discards) printf -v "$name" '%s' "$value" ;;
         *) echo "Ignoring unknown parameter --$name" ;;
     esac
 done
@@ -323,9 +331,50 @@ if [[ "$mode" == "selfcheck" ]]; then
     } | tee "$RESULTS/logs/selfcheck.txt"
     exit 0
 elif [[ "$mode" == "train" ]]; then
+    for v in stop_after_min min_cpus min_memory_gb; do
+        if ! [[ "${!v}" =~ ^[0-9]+$ ]]; then
+            echo "--$v must be a whole number, not '${!v}'"
+            exit 2
+        fi
+        printf -v "$v" '%d' "$((10#${!v}))"
+    done
+    cpus=$(nproc 2>/dev/null || echo 0)
+    # the smaller of the machine's memory and the container's limit, in GB (10^9 bytes)
+    memory_gb=$(awk '/^MemTotal/ {print int($2 * 1024 / 1e9)}' /proc/meminfo 2>/dev/null || echo 0)
+    limit=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max)
+    if [[ "$limit" =~ ^[0-9]{1,18}$ ]] && (( limit / 1000000000 < memory_gb )); then
+        memory_gb=$((limit / 1000000000))
+    fi
+    if (( cpus < min_cpus || ${memory_gb:-0} < min_memory_gb )); then
+        echo "Machine too small: $cpus CPUs and ${memory_gb:-0} GB of memory; asked for at least $min_cpus CPUs" \
+            "and $min_memory_gb GB (choose a larger machine in the capsule's environment)" | tee "$RESULTS/logs/too_small.txt"
+        exit 3
+    fi
+    # Runs a command within what is left of --stop_after_min. SIGINT ends Python with a traceback that shows
+    # what it was doing; a process that ignores it is killed a minute later.
+    within_limit() {
+        if (( stop_after_min == 0 )); then
+            "$@"
+            return
+        fi
+        local left=$((stop_after_min * 60 - SECONDS))
+        if (( left <= 0 )); then
+            echo "Time limit (--stop_after_min $stop_after_min) reached"
+            return 124
+        fi
+        timeout --signal=INT --kill-after=60 "$left" "$@"
+        local code=$?
+        # 124: ended by the limit; 137: killed after it
+        if (( code == 124 || (code == 137 && SECONDS >= stop_after_min * 60) )); then
+            echo "Time limit (--stop_after_min $stop_after_min) reached"
+            return 124
+        fi
+        return "$code"
+    }
+    export PYTHONPATH="$CODE" PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
     nvidia-smi 2>&1 | tee "$RESULTS/logs/nvidia-smi.txt" || true
     # shellcheck disable=SC2086  # train_args is a list of arguments
-    PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True PYTHONPATH="$CODE" python3 -u -m slap2_f0.cli train "$DATA" --out "$RESULTS/train" \
+    within_limit python3 -u -m slap2_f0.cli train "$DATA" --out "$RESULTS/train" \
         --pairing_cache "$RESULTS/train/pairing.json" $train_args \
         2>&1 | tee "$RESULTS/logs/train.log"
     status="${PIPESTATUS[0]}"
@@ -333,7 +382,7 @@ elif [[ "$mode" == "train" ]]; then
     ckpts="pretrained=$RESULTS/train/best.pt"
     if [[ -n "$finetune_args" ]]; then
         # shellcheck disable=SC2086
-        PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True PYTHONPATH="$CODE" python3 -u -m slap2_f0.cli train "$DATA" --out "$RESULTS/finetune" \
+        within_limit python3 -u -m slap2_f0.cli train "$DATA" --out "$RESULTS/finetune" \
             --init "$RESULTS/train/best.pt" --stats_cache "$RESULTS/train/stats" \
             --pairing_cache "$RESULTS/train/pairing.json" $finetune_args \
             2>&1 | tee "$RESULTS/logs/finetune.log"
@@ -343,7 +392,7 @@ elif [[ "$mode" == "train" ]]; then
     fi
     if [[ -n "$eval_args" ]]; then  # then score the best checkpoints on every session
         # shellcheck disable=SC2086
-        PYTHONPATH="$CODE" python3 -u -m slap2_f0.cli evaluate "$DATA" --out "$RESULTS/eval" --ckpt $ckpts \
+        within_limit python3 -u -m slap2_f0.cli evaluate "$DATA" --out "$RESULTS/eval" --ckpt $ckpts \
             --stats_cache "$RESULTS/train/stats" $eval_args 2>&1 | tee "$RESULTS/logs/eval.log"
         status="${PIPESTATUS[0]}"
     fi
