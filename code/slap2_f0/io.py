@@ -103,6 +103,9 @@ def read_mean_image(f: h5py.File, channel: int = 0) -> np.ndarray:
     return ds[channel]
 
 
+SILO_HZ = 200.0  # SILo's frame rate, in which the exporter widens the activity mask
+
+
 class TrialFile:
     """Lazy access to one exported trial."""
 
@@ -150,7 +153,10 @@ class TrialFile:
     def mask_extra_frames(self, widen_tau: float) -> int:
         """Frames to add after every masked frame of ``mask/activity`` so that its forward widening is ``widen_tau``
         decay constants instead of the export's (attributes activityMaskWidenTau, activityMaskTauSeconds); 0 for
-        ``widen_tau`` 0 (the mask as exported). A mask cannot be narrowed: ValueError."""
+        ``widen_tau`` 0 (the mask as exported). A mask cannot be narrowed: ValueError. The exporter widens in SILo's
+        200 Hz frames and then takes the nearest 80 Hz frames, so the same widening spans one frame more or less
+        depending on when the event ends: this is the upper bound, a mask that holds the one made at ``widen_tau``
+        (at most 2 frames longer after an event)."""
         if not widen_tau:
             return 0
         made = self.attrs.get("activityMaskWidenTau")
@@ -160,7 +166,10 @@ class TrialFile:
         if widen_tau < float(made):
             raise ValueError(f"{self.path}: its activity mask is widened by {float(made):g} decay constants, more "
                              f"than the {widen_tau:g} asked for")
-        return int(round((widen_tau - float(made)) * self.activity_mask_tau_s * float(self.attrs.get("alignHz", 80.0))))
+        # whole frames that cover the added time at any event phase, plus one SILo frame for its own rounding
+        hz = float(self.attrs.get("alignHz", 80.0))
+        extra_s = (widen_tau - float(made)) * self.activity_mask_tau_s
+        return int(np.ceil((extra_s + 1 / SILO_HZ) * hz - 1e-6)) if extra_s > 0 else 0
 
     def read(self, t0: int, nt: int, r0: int, nr: int, c0: int, nc: int, activity_mask: bool = False,
              frame_varfac: bool = False, mask_widen_tau: float = 0.0) -> Patch:

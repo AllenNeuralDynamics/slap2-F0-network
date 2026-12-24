@@ -155,49 +155,64 @@ def test_check_activity_masks(tmp_path):
         check_activity_masks([a, b, c])
 
 
-def test_mask_widen_tau_is_the_wider_mask(tmp_path):
-    """mask_widen_tau raises the mask's forward widening: the export's mask at 2 decay constants, widened to 3 when
-    read, is the mask made at 3, in any window (events before it reach in) and in the loader's weights."""
+def _exported_mask(ends, widen, tau_s, n):
+    """The exporter's temporal rule (GIAnT-Python f0_mask.temporal_mask): 200 Hz event frames, widened forward by
+    round(widen * tau) 200 Hz frames, moved to the nearest 80 Hz frame, then 6 shared frames on both sides."""
+    out = np.zeros(n, bool)
+    for e in ends:
+        i = np.arange(e, e + int(round(widen * tau_s * 200)) + 1)
+        f = np.clip(np.floor(i * 80 / 200 + 0.5).astype(int), 0, n - 1)
+        out[max(0, f[0] - 6):f[-1] + 7] = True
+    return out
+
+
+def test_mask_widen_tau_covers_the_wider_mask(tmp_path):
+    """mask_widen_tau raises the mask's forward widening: the export's mask at 2 decay constants, widened when read,
+    holds the mask the exporter would make at 3 whatever the event's phase between 200 and 80 Hz frames, and is at
+    most 2 frames longer; in any window (events before it reach in) and in the loader's weights."""
     import pytest
 
     from slap2_f0.io import TrialFile
     from slap2_f0.train import check_activity_masks
 
     fn = _trial(tmp_path / "trial_001.h5")
-    with h5py.File(fn) as f:
-        hz = float(np.ravel(f.attrs["alignHz"])[0])
-    tau = 4 / hz  # 4 frames
-    on = np.zeros((T, R, C), bool)
-    on[[10, 13, 40], 2:5, 2:5] = True
-    on[60:66, 3:9, 3:9] = True
-
-    def made(widen):  # the exporter's rule: from each event frame forward, plus 6 shared frames on both sides
-        out = np.zeros_like(on)
-        for t, r, c in np.argwhere(on):
-            out[max(0, t - 6):t + round(widen * tau * hz) + 7, r, c] = True
-        return out
-
     with h5py.File(fn, "a") as f:
-        f["mask/activity"] = made(2).astype(np.uint8)
+        f["mask/activity"] = np.zeros((T, R, C), np.uint8)
+        f.attrs["alignHz"] = 80.0
     with TrialFile(fn) as tr, pytest.raises(ValueError, match="how it was widened"):  # an older mask
         tr.read(0, T, 0, R, 0, C, activity_mask=True, mask_widen_tau=3)
     with pytest.raises(SystemExit, match="mask_widen_tau"):
         check_activity_masks([fn], 3)
-    with h5py.File(fn, "a") as f:
-        f.attrs["activityMaskTauSeconds"], f.attrs["activityMaskWidenTau"] = tau, 2.0
+    longer = set()
+    for tau in (0.024, 0.153):
+        for phase in range(5):  # 5 frames at 200 Hz are 2 at 80 Hz
+            ends = [30 + phase, 38 + phase, 110 + phase]
+            m2, m3 = (np.zeros((T, R, C), bool) for _ in range(2))
+            m2[:, 2:9, 2:9], m3[:, 2:9, 2:9] = (_exported_mask(ends, w, tau, T)[:, None, None] for w in (2, 3))
+            with h5py.File(fn, "a") as f:
+                f["mask/activity"][...] = m2
+                f.attrs["activityMaskTauSeconds"], f.attrs["activityMaskWidenTau"] = tau, 2.0
+            with TrialFile(fn) as tr:
+                assert np.array_equal(tr.read(0, T, 0, R, 0, C, activity_mask=True).activity_mask, m2)
+                full = tr.read(0, T, 0, R, 0, C, activity_mask=True, mask_widen_tau=3).activity_mask
+                assert (full >= m3).all(), (tau, phase)
+                extra = np.flatnonzero(full[:, 5, 5] & ~m3[:, 5, 5])
+                assert all(m3[max(0, t - 2):t, 5, 5].any() for t in extra)  # at most 2 frames after it
+                longer.add(len(extra))
+                assert not full[:, 0, 0].any()  # in time only
+                for t0, nt in ((19, 12), (31, 5), (56, 2), (-5, 40), (T - 10, 30)):
+                    got = tr.read(t0, nt, 0, R, 0, C, activity_mask=True, mask_widen_tau=3).activity_mask
+                    want = np.zeros((nt, R, C), bool)
+                    a, b = max(t0, 0), min(t0 + nt, T)
+                    want[a - t0:b - t0] = full[a:b]
+                    assert np.array_equal(got, want), (t0, nt)
+    assert min(longer) == 0  # the bound is reached
     assert "widened to 3" in check_activity_masks([fn], 3)
-    with TrialFile(fn) as tr:
-        assert np.array_equal(tr.read(0, T, 0, R, 0, C, activity_mask=True).activity_mask, made(2))
-        for t0, nt in ((0, T), (19, 12), (31, 5), (56, 2), (-5, 40), (T - 10, 30)):
-            got = tr.read(t0, nt, 0, R, 0, C, activity_mask=True, mask_widen_tau=3).activity_mask
-            want = np.zeros((nt, R, C), bool)
-            a, b = max(t0, 0), min(t0 + nt, T)
-            want[a - t0:b - t0] = made(3)[a:b]
-            assert np.array_equal(got, want), (t0, nt)
-        with pytest.raises(ValueError, match="more than the 1"):
-            tr.read(0, T, 0, R, 0, C, activity_mask=True, mask_widen_tau=1)
+    with TrialFile(fn) as tr, pytest.raises(ValueError, match="more than the 1"):
+        tr.read(0, T, 0, R, 0, C, activity_mask=True, mask_widen_tau=1)
     stats = load_stats([fn])
-    w2, w3 = (_window([fn], stats, activity_mask=True, mask_widen_tau=x)["weight"].numpy() for x in (0.0, 3.0))
-    wp = _window([fn], stats)["weight"].numpy()
+    kw = dict(real_edge_s=0.0)
+    w2, w3 = (_window([fn], stats, activity_mask=True, mask_widen_tau=x, **kw)["weight"].numpy() for x in (0.0, 3.0))
+    wp = _window([fn], stats, **kw)["weight"].numpy()
     assert (w3 <= w2).all() and ((w2 > 0) & (w3 == 0)).any()
     assert np.array_equal(w3[w3 > 0], wp[w3 > 0])  # the other weights stay
