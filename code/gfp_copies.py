@@ -34,14 +34,16 @@ done in ``--scratch`` (default ``OUT/_work``) and only these files are moved to 
 folders (``datadr``, ``savedr``) are those of the run, not of the asset. It needs room: the original's
 registration, one copy's raw data and its registration at a time in the work folder, and every copy's trial files
 in OUT (``WORK_FACTOR``, ``COPY_FACTOR`` times the raw data used); a recording that would not fit on their disks
-is stopped after its trial table, before any registration. A folder ``OUT/<session>/<copy>`` (or ``orig``) of an
-earlier run is replaced by the copy made now, all or nothing per recording: the new original and every copy of
-the run are made beside the published ones (``<name>.staging``) and published together, in one step, only if all
-were made and the copies an earlier run left there (not made again) find the original's files they are compared
-with (full stems; 80 Hz statistics, and movies and alignment files of their kept trials) in the new original;
-otherwise nothing published is touched, the attempt's logs are kept in ``failed_<time>/`` and the run reports the
-failure ("give a separate OUT" where the copies left in place are not supported). A folder holding what an
-interrupted publication left (``*.staging``, ``*.replaced``) stops the run for recovery by hand.
+is stopped after its trial table, before any registration.
+
+Each recording's folder is built whole, never in part: the original and every copy of the run in
+``OUT/_staging/<session>`` (on OUT's disk, outside the recording's folder, which training and the data asset read),
+moved into place in one step only if all of them were made. An existing ``OUT/<session>`` is refused unless
+``--replace`` is given, and then only if the run makes every copy it holds again (none is lost); the old folder is
+moved to ``OUT/_replaced/<session>`` while the new one moves in, put back if that fails, and deleted last. On any
+failure the published folder is not touched and the attempt's logs are kept in ``OUT/_failed/<session>_<time>``.
+What an interrupted run left (``_staging/<session>``, ``_replaced/<session>``) stops the next run for recovery by
+hand.
 
 For training: ``slap2-f0 train ... --shares gfp=<share>,... --gfp_root OUT/<session> --gfp_holdout 4,5 --regstats
 OUT/<session>`` (the copies' statistics files are paired with their trial files by name and mean image).
@@ -233,148 +235,6 @@ def good_copies(folder: Path) -> list:
     return out
 
 
-STEM_TRIAL = re.compile(r"T(\d+)DMD(\d+)")
-"""The trial and path of a registration file's stem (``E1T<trial>DMD<path>_...``)."""
-
-
-def copy_needs(folder: Path) -> dict | None:
-    """What a finished copy needs of the original beside it: the trials it was injected into (its statistics,
-    alignment and movie files in ``motion_correction``) and those whose registered movies it kept (the trials
-    ``tools/injection_invariance.py`` compares with the original's movies). None for a copy that failed (it needs
-    nothing) or without its report."""
-    info = Path(folder) / "copy.json"
-    if not info.is_file() or json.loads(info.read_text()).get("error"):
-        return None
-    return moco_needs(Path(folder) / "motion_correction")
-
-
-def moco_needs(moco: Path) -> dict:
-    """The trial-paths (trial, path) of a copy's registration files: every one (``paths``; its trials,
-    ``trials``) and those with a registered movie (``movie_paths``, ``movies``)."""
-    paths, movie_paths = set(), set()
-    for f in Path(moco).glob("*"):
-        m = STEM_TRIAL.search(f.name.split("_", 1)[0])
-        if m:
-            tp = (int(m.group(1)), int(m.group(2)))
-            paths.add(tp)
-            if "_REGISTERED_DOWNSAMPLED-" in f.name and not f.name.endswith(".partial"):
-                movie_paths.add(tp)
-    return {"trials": {t for t, _ in paths}, "movies": {t for t, _ in movie_paths}, "paths": paths,
-            "movie_paths": movie_paths}
-
-
-def needed_stems(folder: Path) -> dict:
-    """The original's stems a finished copy is compared against: for each of its trial-paths the stem of the
-    original's registration that the truth file records for it (``trials_detail/T<n>`` ``alignment``, matched to
-    the copy's own stem by ``copy_alignment``), else the copy's own stem (``tools/injection_invariance.py`` falls
-    back to the same stem for both). ``stems``: every trial-path's; ``movie_stems``: those whose movie the copy
-    kept."""
-    folder = Path(folder)
-    own, movies = set(), set()
-    for f in (folder / "motion_correction").glob("*"):
-        stem = f.name.split("_", 1)[0]
-        if STEM_TRIAL.search(stem) and not f.name.endswith(".partial"):
-            own.add(stem)
-            if "_REGISTERED_DOWNSAMPLED-" in f.name:
-                movies.add(stem)
-    to_orig = {}
-    try:
-        import h5py
-
-        with h5py.File(folder / "injection_truth.h5", "r") as f:
-            for g in f:
-                if not g.startswith("path") or "trials_detail" not in f[g]:
-                    continue
-                for d in f[g]["trials_detail"].values():
-                    o, c = (_stem_of(d.attrs.get(k)) for k in ("alignment", "copy_alignment"))
-                    if o and c:
-                        to_orig[c] = o
-    except (ImportError, OSError, KeyError, ValueError):
-        pass  # no readable truth file: the copy's own stems
-    return {"stems": {to_orig.get(x, x) for x in own}, "movie_stems": {to_orig.get(x, x) for x in movies}}
-
-
-def _stem_of(path) -> str:
-    """``<stem>_ALIGNMENTDATA.h5`` (a path from any machine) -> ``<stem>``; "" if it is not one."""
-    name = str(path or "").replace("\\", "/").rsplit("/", 1)[-1]
-    return name[: -len("_ALIGNMENTDATA.h5")] if name.endswith("_ALIGNMENTDATA.h5") else ""
-
-
-def staged_misses(moco: Path, need: dict) -> list:
-    """The files a copy left in place (``needed_stems``) would miss in a staged original's ``motion_correction``
-    (as it will be published: statistics of every trial, movies and alignment of the kept ones): the 80 Hz
-    statistics file of each of its stems, and the 80 Hz registered movie and the alignment file of each stem
-    whose movie it kept. Returns the missing file names, empty if nothing is missing."""
-    moco = Path(moco)
-    miss = [f"{x}_REGSTATS-80Hz.h5" for x in sorted(need["stems"]) if not (moco / f"{x}_REGSTATS-80Hz.h5").exists()]
-    for x in sorted(need["movie_stems"]):
-        if not any((moco / f"{x}_REGISTERED_DOWNSAMPLED-80Hz{ext}").exists() for ext in (".h5", ".tif")):
-            miss.append(f"{x}_REGISTERED_DOWNSAMPLED-80Hz.h5")
-        if not (moco / f"{x}_ALIGNMENTDATA.h5").exists():
-            miss.append(f"{x}_ALIGNMENTDATA.h5")
-    return miss
-
-
-def original_trials(raw: Path, max_trials: int, max_duration_s: float):
-    """The trials the original of this run will have: every trial (None) when the whole recording is used, the
-    lowest ``max_trials`` trial numbers of ``raw`` (``first_trials``), or "unknown" when ``max_duration_s`` cuts the
-    recording (the trial table decides where). A first check only: the trial-paths are checked on the staged
-    original (``staged_misses``)."""
-    if max_duration_s:
-        return "unknown"
-    if not max_trials:
-        return None
-    numbers = sorted({int(m.group(1)) for f in Path(raw).rglob("*") for m in [TRIAL_FILE.search(f.name)] if m})
-    return set(numbers[:max_trials]) if numbers else None  # no file per trial: first_trials keeps everything
-
-
-RAW_TRIAL_PATH = re.compile(r"DMD(\d+)-TRIAL(\d+)\.dat$")
-"""A trial's raw file of one path (``<name>_DMD<path>-TRIAL<number>.dat``)."""
-
-
-def raw_trial_paths(raw: Path) -> set:
-    """The (trial, path) pairs of a raw folder's per-trial files (empty for a recording in chunks)."""
-    return {(int(m.group(2)), int(m.group(1))) for f in Path(raw).rglob("*") for m in [RAW_TRIAL_PATH.search(f.name)]
-            if m}
-
-
-def unsupported_copies(folder: Path, rebuilt, raw: Path, max_trials: int, max_duration_s: float, keep) -> list:
-    """The copies a run would leave in a recording's results folder (those not rebuilt: ``rebuilt`` are the labels
-    it makes anew) that the new original could not be shown to support: its trials (``original_trials``) must hold
-    every trial a copy was injected into, and its kept movies (``keep``) every trial whose movie the copy kept, or
-    the copy loses the original's files it is compared with. Returns ``[(label, why)]``. Checked before anything
-    is made; ``run_session`` checks every trial-path again on the staged original before it replaces the old."""
-    trials = original_trials(raw, max_trials, max_duration_s)
-    pairs = raw_trial_paths(raw)
-    if trials not in (None, "unknown"):
-        pairs = {tp for tp in pairs if tp[0] in trials}
-    keep = set(keep)
-    out = []
-    for info in sorted(Path(folder).glob("*/copy.json")):
-        label = info.parent.name
-        need = None if label in set(rebuilt) else copy_needs(info.parent)
-        if not need:
-            continue
-        if trials == "unknown":
-            out.append((label, "the run cuts the recording (--max_duration_s), so its trials are not known before"))
-            continue
-        lost = sorted(need["trials"] - trials) if trials is not None else []
-        lost_paths = sorted(f"T{t}DMD{q}" for t, q in need.get("paths", set()) - pairs if t not in lost) \
-            if pairs else []
-        if trials is not None:
-            movies = keep & trials
-        else:
-            movies = keep
-        gone = sorted(need["movies"] - movies)
-        if lost or gone or lost_paths:
-            out.append((label, ", ".join(x for x in (f"trials {lost} not in the new original" if lost else "",
-                                                     f"trial-paths {lost_paths} not in the raw data" if lost_paths
-                                                     else "",
-                                                     f"the original's movies of trials {gone} not kept" if gone
-                                                     else "") if x)))
-    return out
-
-
 def _link(src: Path, to: Path) -> None:
     """``to`` as a link to the file ``src``: symbolic, else hard (no right to make symbolic links, as on
     Windows), else a copy."""
@@ -546,60 +406,34 @@ def run_copy(label: str, settings: dict, seed: int, orig: Path, work: Path, dest
     return rep
 
 
-PENDING = (".staging", ".replaced")
-"""Suffixes of a publication in progress: a target's new version (``<target>.staging``) and its previous one
-(``<target>.replaced``)."""
+STAGING, BACKUP, FAILED = "_staging", "_replaced", "_failed"
+"""Folders of OUT beside the recordings' (on the same disk, outside every recording's folder, which is what training
+and the data assets read): ``_staging/<recording>`` a recording being built, ``_replaced/<recording>`` the previous
+version while the new one moves in, ``_failed/<recording>_<time>`` a failed attempt's logs."""
 
 
-def leftovers(folder: Path) -> list:
-    """What an interrupted publication left in a recording's results folder (``PENDING``): never removed by a run,
-    which stops for recovery instead (a ``.replaced`` folder may be the only complete version)."""
-    return sorted(p.name for p in Path(folder).glob("*") if p.is_dir() and p.name.endswith(PENDING))
+def copies_in(folder: Path) -> list:
+    """The copies a recording's results folder holds: its subfolders with a copy report (``copy.json``)."""
+    return sorted(p.parent.name for p in Path(folder).glob("*/copy.json"))
 
 
-def recovery_message(folder: Path, names: list) -> str:
-    return (f"{folder} holds {', '.join(names)} from an interrupted publication: nothing was changed. Recover by "
-            "hand: a <name>.replaced folder is the previously published <name> (move it back if <name> is missing "
-            "or incomplete), a <name>.staging folder an unpublished new one (delete it); then run again")
-
-
-def stage_original(work_orig: Path, staging: Path, keep: set) -> dict:
-    """The original as it will be published, in ``staging`` beside its place: trial table, statistics and
-    layouts, the kept trials' movies and alignment files, its log. Returns the counts of ``publish_moco``."""
-    staging.mkdir(parents=True)
-    shutil.copy2(work_orig / "trial_table.h5", staging / "trial_table.h5")
-    files = publish_moco(work_orig / "motion_correction", staging / "motion_correction", keep)
-    if (work_orig / "orig.log").is_file():
-        shutil.copy2(work_orig / "orig.log", staging / "orig.log")
-    return files
-
-
-def publish(folder: Path, targets: list) -> None:
-    """Move each target's staged version (``<target>.staging``) into its place in one step: every published target
-    first moved aside (``<target>.replaced``), the staged one moved in; on any error each moved target is put back
-    as it was (the new one back to ``.staging``, the old one back in place) and the error raised; the previous
-    versions are removed only after every target is in place."""
-    folder = Path(folder)
-    moved = []
-    try:
-        for t in targets:
-            dest, new, old = folder / t, folder / f"{t}.staging", folder / f"{t}.replaced"
-            had = dest.exists()
-            moved.append((t, had))
-            if had:
-                _rename(dest, old)
-            _rename(new, dest)
-    except BaseException:
-        for t, had in reversed(moved):
-            dest, new, old = folder / t, folder / f"{t}.staging", folder / f"{t}.replaced"
-            if dest.exists() and not new.exists() and (not had or old.exists()):
-                _rename(dest, new)
-            if had and old.exists() and not dest.exists():
-                _rename(old, dest)
-        raise
-    for t, had in moved:
-        if had:
-            shutil.rmtree(folder / f"{t}.replaced", ignore_errors=True)
+def check_target(out: Path, name: str, labels, replace: bool) -> str:
+    """Why a run cannot build recording ``name`` into ``out`` (empty if it can): what an interrupted run left
+    (``_staging``, ``_replaced``: recovered by hand, never removed by a run), a published folder without
+    ``replace``, or one holding copies this run does not make again (they would be lost)."""
+    dest, stg, bak = out / name, out / STAGING / name, out / BACKUP / name
+    if stg.exists() or bak.exists():
+        return (f"{', '.join(str(p) for p in (stg, bak) if p.exists())} left by an interrupted run: nothing was "
+                f"changed. Recover by hand: {bak} is the previous complete {name} (move it back to {dest} if that is "
+                f"missing; else delete it), {stg} an unfinished build (delete it); then run again")
+    if dest.exists() and not replace:
+        return (f"{dest} exists: give --replace to build it anew (every copy it holds must be made again), or "
+                "another OUT")
+    lost = sorted(set(copies_in(dest)) - set(labels)) if dest.exists() else []
+    if lost:
+        return (f"{dest} holds copies this run does not make ({', '.join(lost)}): they would be lost; make them too "
+                "(--copies) or give a separate OUT")
+    return ""
 
 
 def _rename(src: Path, dst: Path, tries: int = 50) -> None:
@@ -614,107 +448,107 @@ def _rename(src: Path, dst: Path, tries: int = 50) -> None:
             time.sleep(0.1)
 
 
-def keep_failure(folder: Path, work_orig: Path, staged_copies: dict) -> Path:
-    """A failed attempt's logs, apart from everything published: ``failed_<time>/`` in the recording's results
-    folder with the original's log (``orig.log``) and each copy's report and log (``<copy>/copy.json``,
-    ``copy.log``)."""
-    stamp = time.strftime("%Y%m%dT%H%M%S")
-    dest, k = Path(folder) / f"failed_{stamp}", 1
+def publish(stg: Path, dest: Path, bak: Path) -> None:
+    """Move the built recording ``stg`` into place: the published one moved aside to ``bak`` first, put back if
+    the move in fails; the previous version deleted last."""
+    if dest.exists():
+        bak.parent.mkdir(parents=True, exist_ok=True)
+        _rename(dest, bak)
+    try:
+        _rename(stg, dest)
+    except BaseException:
+        if bak.exists() and not dest.exists():
+            _rename(bak, dest)
+        raise
+    shutil.rmtree(bak, ignore_errors=True)
+
+
+def keep_logs(out: Path, name: str, work_orig: Path, stg: Path) -> Path:
+    """A failed attempt's logs, apart from the published folder: ``_failed/<recording>_<time>/`` with the
+    original's log (``orig.log``) and each copy's report and log (``<copy>/copy.json``, ``copy.log``)."""
+    dest = out / FAILED / f"{name}_{time.strftime('%Y%m%dT%H%M%S')}"
+    k = 1
     while dest.exists():
         k += 1
-        dest = Path(folder) / f"failed_{stamp}_{k}"
+        dest = out / FAILED / f"{name}_{time.strftime('%Y%m%dT%H%M%S')}_{k}"
     dest.mkdir(parents=True)
     if (work_orig / "orig.log").is_file():
         shutil.copy2(work_orig / "orig.log", dest / "orig.log")
-    for label, staged in staged_copies.items():
-        for small in ("copy.json", "copy.log"):
-            if (staged / small).is_file():
-                (dest / label).mkdir(exist_ok=True)
-                shutil.copy2(staged / small, dest / label / small)
+    for info in sorted(Path(stg).glob("*/copy.*")):
+        if info.name in ("copy.json", "copy.log"):
+            (dest / info.parent.name).mkdir(exist_ok=True)
+            shutil.copy2(info, dest / info.parent.name / info.name)
     return dest
 
 
 def run_session(name: str, raw: Path, out: Path, scratch: Path, copies: dict, seeds: dict, args,
                 env_info: dict) -> dict:
-    """The original and every copy of one recording (``seeds``: each copy's seed); the session's report.
-
-    All or nothing: the new original and every copy of this run are made beside the published ones (the original
-    in the work folder, then staged as ``orig.staging``; each copy as ``<copy>.staging``). Nothing is published
-    unless the original and every copy were made without an error and every copy left in place (not made again,
-    not failed) finds the files it needs in the staged original (``needed_stems``, ``staged_misses``). Then all
-    are published in one step (``publish``) and the folder's record (``stage_asset.json``) written last. On any
-    failure (an exception included) the published files are not touched: the staged ones are removed and the
-    attempt's logs kept apart (``keep_failure``). A folder with what an interrupted publication left
-    (``leftovers``) is not touched either: the run stops for recovery."""
+    """One recording's complete folder, built anew: the original and every copy (``seeds``: each copy's seed), in
+    ``out/_staging/<name>`` (nothing of a published folder is kept or reused), published by one folder swap
+    (``publish``) only if the original and every copy were made. On any failure, an exception included, the
+    published folder is not touched, the build is removed and its logs kept in ``out/_failed`` (``keep_logs``);
+    an exception is raised again. Returns the recording's report."""
     t0 = time.time()
     keep = {int(t) for t in args.keep_movie_trials.split(",") if t}
-    sess = out / name
+    work, dest, stg, bak = scratch / name, out / name, out / STAGING / name, out / BACKUP / name
     rep = {"session": name, "copies": [], "orig": {}}
-    pending = leftovers(sess)
-    if pending:
-        rep["orig"]["error"] = recovery_message(sess, pending)
-        rep["seconds"] = round(time.time() - t0, 1)
-        print(f"{name}: {rep['orig']['error']}", flush=True)
+    why = check_target(out, name, copies, getattr(args, "replace", False))
+    if why:  # checked by main for every recording before anything is made; again here, for direct callers
+        rep["orig"]["error"] = rep["error"] = why
         return rep
-    work = scratch / name
-    if work.exists():
-        shutil.rmtree(work)
-    staged = {}  # what this run staged in the results folder (removed unless published)
+    for d in (work, stg):
+        shutil.rmtree(d, ignore_errors=True)
+    stg.mkdir(parents=True)
+    ok = False
     try:
         if args.max_trials:
             raw = first_trials(raw, work / "raw.first", args.max_trials)  # no copy can have this name
         rep["orig"] = run_original(name, raw, work / "orig", args.device, args.max_duration_s, len(copies), out)
         if "error" not in rep["orig"]:
             for label, settings in copies.items():
-                staged[label] = sess / f"{label}.staging"
-                one = run_copy(label, settings, seeds[label], work / "orig", work / label, staged[label],
-                               args.device, keep, env_info.get("giant_python_commit", ""))
+                one = run_copy(label, settings, seeds[label], work / "orig", work / label, stg / label, args.device,
+                               keep, env_info.get("giant_python_commit", ""))
                 rep["copies"].append(one)
-                why = f" ({one['error']})" if one.get("error") else ""
+                said = f" ({one['error']})" if one.get("error") else ""
                 left = f", {len(one['skipped'])} trial(s) skipped" if one.get("skipped") else ""
-                print(f"{name} {label}: {one['trial_files']} trial files{left}, {one['seconds']:.0f} s{why}",
+                print(f"{name} {label}: {one['trial_files']} trial files{left}, {one['seconds']:.0f} s{said}",
                       flush=True)
         failed = [c["copy"] for c in rep["copies"] if c.get("error")]
         if "error" not in rep["orig"] and not failed:
-            staged["orig"] = sess / "orig.staging"
-            rep["orig"]["files"] = stage_original(work / "orig", staged["orig"], keep)
-            misses = {}
-            for info in sorted(sess.glob("*/copy.json")):
-                label = info.parent.name
-                if label in copies or label.endswith(PENDING) or label.startswith("failed_"):
-                    continue
-                if json.loads(info.read_text()).get("error"):
-                    continue  # a failed copy needs nothing
-                miss = staged_misses(staged["orig"] / "motion_correction", needed_stems(info.parent))
-                if miss:
-                    misses[label] = miss
-            if misses:
-                rep["orig"]["error"] = ("the new original would not support the copies left in place ("
-                                        + "; ".join(f"{k}: {', '.join(v[:4])}" + (" ..." if len(v) > 4 else "")
-                                                    for k, v in misses.items()) + "): give a separate OUT")
-                rep["refused"] = True
-        if rep["orig"].get("error") or failed:
-            why = rep["orig"].get("error") or f"copies failed: {', '.join(failed)}"
-            rep["error"] = f"nothing published ({why})"
-            rep["failed_dir"] = str(keep_failure(sess, work / "orig", {k: v for k, v in staged.items()
-                                                                     if k != "orig"}))
-            print(f"{name}: {rep['error']}; logs in {rep['failed_dir']}", flush=True)
-            rep["seconds"] = round(time.time() - t0, 1)
-            return rep
-        publish(sess, ["orig"] + list(copies))
-        staged = {}
+            # the original last (the copies read its registration where it was made), then the folder's record
+            orig = stg / "orig"
+            orig.mkdir()
+            shutil.copy2(work / "orig" / "trial_table.h5", orig / "trial_table.h5")
+            rep["orig"]["files"] = publish_moco(work / "orig" / "motion_correction", orig / "motion_correction", keep)
+            if (work / "orig" / "orig.log").is_file():
+                shutil.copy2(work / "orig" / "orig.log", orig / "orig.log")
+            record = {"kind": "gfp_copies", "format": STAGE_FORMAT, "session": name,
+                      "layout": "orig/motion_correction (statistics, layouts; movies and alignment files of the kept "
+                                "trials); <copy>/f0_export/Path<k>/trial_<NNN>.h5 (kind gfp_injected), <copy>/"
+                                "injection_truth.h5, <copy>/motion_correction (statistics; kept trials), "
+                                "<copy>/copy.json",
+                      "copies": good_copies(stg), "kept_movie_trials": sorted(keep), "online_compensation": True,
+                      **env_info}
+            (stg / "stage_asset.json").write_text(json.dumps(record, indent=1))
+            publish(stg, dest, bak)
+            ok = True
+        else:
+            rep["error"] = "nothing published: " + (rep["orig"].get("error") or f"copies failed: {', '.join(failed)}")
     finally:
+        if not ok:  # the published folder is untouched; the attempt's logs are kept, the build removed
+            try:
+                rep["failed_logs"] = str(keep_logs(out, name, work / "orig", stg))
+            except OSError as e:
+                rep["failed_logs"] = f"not kept: {e}"
+            shutil.rmtree(stg, ignore_errors=True)
+            print(f"{name}: {rep.get('error', 'stopped by an exception')}; logs in {rep['failed_logs']}", flush=True)
         shutil.rmtree(work, ignore_errors=True)
-        for d in staged.values():  # this run's unpublished staging only, never a .replaced
-            shutil.rmtree(d, ignore_errors=True)
+        for d in (out / STAGING, out / BACKUP):  # empty helper folders go
+            try:
+                d.rmdir()
+            except OSError:
+                pass
     rep["seconds"] = round(time.time() - t0, 1)
-    record = {"kind": "gfp_copies", "format": STAGE_FORMAT, "session": name,
-              "layout": "orig/motion_correction (statistics, layouts; movies and alignment files of the kept "
-                        "trials); <copy>/f0_export/Path<k>/trial_<NNN>.h5 (kind gfp_injected), <copy>/"
-                        "injection_truth.h5, <copy>/motion_correction (statistics; kept trials), <copy>/copy.json",
-              "copies": good_copies(sess),
-              "kept_movie_trials": sorted(keep), "online_compensation": True, **env_info}
-    (sess / "stage_asset.json").write_text(json.dumps(record, indent=1))  # last: after everything is in place
     return rep
 
 
@@ -729,6 +563,8 @@ def main(argv=None) -> int:
     p.add_argument("--spec", default="", help="JSON file {label: settings} in place of the built-in list, or the "
                                               f"name of a built-in list ({', '.join(SPECS)})")
     p.add_argument("--keep_movie_trials", default="4,5", help="trials whose registered movies are kept")
+    p.add_argument("--replace", action="store_true",
+                   help="build a recording's existing folder anew (every copy it holds must be among the copies made)")
     p.add_argument("--max_duration_s", type=float, default=0, help="use only the recording's first seconds (the "
                                                                    "last trial is cut short)")
     p.add_argument("--max_trials", type=int, default=0,
@@ -782,19 +618,11 @@ def main(argv=None) -> int:
     # a run makes each recording's original anew under the copies it leaves in place: those must still find the
     # trials and movies they need in it (a 3-trial run, --spec 4s or base alone with --max_trials 3, would take
     # trials 4-5 from the other copies). Checked for every recording before anything is made or deleted
-    pending = {name: leftovers(args.out / name) for name, _ in sessions}
-    pending = {k: v for k, v in pending.items() if v}
-    if pending:  # an interrupted publication: recovered by hand, never by a run
-        print("; ".join(recovery_message(args.out / k, v) for k, v in pending.items()), flush=True)
-        return 1
-    keep = {int(t) for t in args.keep_movie_trials.split(",") if t}
-    clash = {name: unsupported_copies(args.out / name, spec, raw, args.max_trials, args.max_duration_s, keep)
-             for name, raw in sessions}
-    clash = {k: v for k, v in clash.items() if v}
-    if clash:
-        print("; ".join(f"{args.out / k}: the new original would not support the copies left in place ("
-                        + "; ".join(f"{label}: {why}" for label, why in v) + ")" for k, v in clash.items())
-              + ": give a separate OUT", flush=True)
+    # each recording's folder is built whole: refused before anything is made where it exists (without --replace,
+    # or holding copies this run would not make again) or an interrupted run left its build or backup
+    why = [w for w in (check_target(args.out, name, spec, args.replace) for name, _ in sessions) if w]
+    if why:
+        print("; ".join(why), flush=True)
         return 1
     env_info = {"giant_python_ref": os.environ.get("GIANT_PYTHON_REF", ""),  # exported by code/run
                 "giant_python_commit": os.environ.get("GIANT_PYTHON_COMMIT", ""),

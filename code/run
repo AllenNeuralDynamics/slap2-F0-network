@@ -127,6 +127,8 @@
 #   small, large, dense, dense_busy, small_busy, sync), or of gfp_spec.
 #   gfp_spec 4s: the iGluSnFR4s parity copy inj847983_4s (847983 attached;
 #   with --gfp_max_trials 3 --keep_movie_trials 1,2,3).
+#   Each recording's folder is built whole and published in one step (see
+#   code/gfp_copies.py); a results folder starts empty on Code Ocean.
 #   Every trial is injected (the loader holds trials out by --gfp_holdout).
 #   keep_movie_trials: trials whose registered movies and alignment files
 #   stay in the results, for tools/injection_invariance.py. Results in

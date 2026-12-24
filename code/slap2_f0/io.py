@@ -203,19 +203,20 @@ def _scalar(v):
     return a.item() if a.size == 1 else a.tolist()
 
 
-UNPUBLISHED_SUFFIXES = (".staging", ".replaced")
-"""Folders of a publication in progress (``gfp_copies``): a new version not yet published, the previous one."""
+UNPUBLISHED = ("_staging", "_replaced", "_failed")
+"""Folders of ``gfp_copies``' results (OUT) that hold no published recording: one being built, the previous one
+while the new one moves in, a failed attempt's logs."""
 
 
 def unpublished(path: str | Path, root: str | Path) -> bool:
-    """Whether ``path`` lies, below ``root``, in a folder that is not published data: a publication in progress
-    (``<name>.staging``, ``<name>.replaced``) or a failed attempt's logs (``failed_<time>``). Training, statistics
-    and layout discovery never read such folders."""
+    """Whether ``path`` lies, below ``root``, in one of the ``UNPUBLISHED`` folders (a scan of a whole results
+    folder, OUT, would reach them; a recording's own folder holds none). Training, statistics and layout discovery
+    never read them."""
     try:
         parts = Path(path).relative_to(root).parts[:-1]
     except ValueError:
         parts = Path(path).parts[:-1]
-    return any(p.endswith(UNPUBLISHED_SUFFIXES) or p.startswith("failed_") for p in parts)
+    return any(p in UNPUBLISHED for p in parts)
 
 
 def list_trials(root: str | Path) -> list[Path]:
