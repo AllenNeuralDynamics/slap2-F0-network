@@ -598,7 +598,8 @@ def test_gfp_copies_refuses_an_out_whose_copies_it_would_lose(tmp_path, capsys):
     assert gc.main(args + ["--replace"]) == 1
     said = capsys.readouterr().out
     assert "would be lost" in said and "(base)" in said and "separate OUT" in said
-    assert (out / "rec" / "orig" / "keep.txt").read_text() == "4f original" and not (out / "rec" / "inj847983_4s").exists()
+    assert (out / "rec" / "orig" / "keep.txt").read_text() == "4f original"
+    assert not (out / "rec" / "inj847983_4s").exists()
     assert sorted(p.name for p in out.iterdir()) == ["rec"]
 
 
@@ -688,3 +689,59 @@ def test_review_round_nine(tmp_path, capsys):
     assert list(got["onsets"]) == [4]
     assert [list(x) for x in got["onsets"][4]] == [[2.0], [], [1.0, 4.0]]  # by source, in file order
     assert [list(x) for x in got["sizes"][4]] == [[1.0], [], [0.5, 4.0]]
+
+
+def test_peak_reference_at_the_registered_frames(tmp_path):
+    """--size_by peak samples the reference events where the copy's frames were formed: at DSframes, each frame
+    the registration's kernel-weighted mean (exp(-|dt| / dtk) out to 3 dtk) of the course, in the truth onsets'
+    time base; an event just after a frame line still shows in that frame, one just before it nearly at full
+    height. Without DSframes, frames at k / hz, said so."""
+    import h5py
+
+    tools = Path(__file__).resolve().parents[2] / "tools"
+    sys.path.insert(0, str(tools))
+    import injection_invariance as inv
+
+    period, hz, first = 1e-4, 80.0, 1001.0
+    dtk = int(np.ceil((1 / period) / hz))  # 125 lines
+    ds = first + 50 + np.arange(40) * dtk  # frame lines, one-based
+    copy = tmp_path / "copy"
+    (copy / "motion_correction").mkdir(parents=True)
+    with h5py.File(copy / "motion_correction" / "E1T1DMD1_ALIGNMENTDATA.h5", "w") as f:
+        f["DSframes"] = ds[None]
+    frame_t, kern, note = inv.frame_clock(copy, "E1T1DMD1", 40, hz, (first, period))
+    assert "DSframes" in note and kern == {"dt_s": dtk * period, "reach_s": 3 * dtk * period}
+    np.testing.assert_allclose(frame_t, (ds - first) * period)
+    k, got_at = 10, {}
+    for t0, label in ((frame_t[k] + 0.2 * dtk * period, "after"), (frame_t[k] - 0.2 * dtk * period, "before")):
+        (i0, vals), = inv.event_courses([np.array([t0])], [0], 40, hz, 0.153, 0.0, frame_t, kern)[0]
+        # brute force: the kernel over every line within 3 dtk of the frame line
+        lines = np.arange(-3 * dtk, 3 * dtk + 1)
+        u = frame_t[k] + lines * period - t0
+        c = np.where(u >= 0, np.exp(-np.clip(u, 0, None) / 0.153), 0.0)
+        w = np.exp(-np.abs(lines) / dtk)
+        want = (c * w).sum() / w.sum()
+        got = vals[k - i0]
+        assert abs(got - want) < 0.01, (label, got, want)
+        got_at[label] = got
+    # point sampling at the frame line would give 0 (after) and 0.97 (before): the kernel gives 0.38 and 0.55
+    assert 0.3 < got_at["after"] < got_at["before"] < 0.7
+    t_old, kern_old, note_old = inv.frame_clock(tmp_path / "none", "E1T1DMD1", 40, hz, (first, period))
+    assert kern_old is None and "no DSframes" in note_old and np.allclose(t_old, np.arange(40) / hz)
+    old = inv.unit_courses([np.array([0.1])], [0], 40, hz, 0.153)  # the k / hz sampling, as before
+    np.testing.assert_allclose(inv.unit_courses([np.array([0.1])], [0], 40, hz, 0.153, 0.0, t_old, None), old,
+                               atol=1e-12)
+
+
+def test_virtual_rise_against_the_templates_decay(tmp_path):
+    """--virtual_rise_s without --virtual_tau_s is checked against the template recordings' decay before any
+    window is drawn and before config.json is written."""
+    from slap2_f0.cli import main
+    import test_mixdata as tm
+
+    data, reg, lays, gfp = tm.make_data(tmp_path)
+    out = tmp_path / "out"
+    with pytest.raises(SystemExit, match="--virtual_rise_s 0.03 is not shorter than the decay"):
+        main(["train", str(data), "--out", str(out), "--shares", "virtual=1", "--regstats", str(reg), "--layouts",
+              str(lays), "--val_sessions", tm.SESSIONS[3], "--steps", "1", "--virtual_rise_s", "0.03"] + tm.MODEL)
+    assert not (out / "config.json").exists()

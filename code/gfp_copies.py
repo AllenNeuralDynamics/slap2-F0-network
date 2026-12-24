@@ -30,7 +30,8 @@ training) are kept for the original and every copy, so that ``tools/injection_in
 raw data are deleted as each copy is finished. Every trial is injected in every copy (the loader holds trials out),
 so a copy's trials are the original's. ``--max_trials`` uses only the recording's first trials (the lowest trial
 numbers it has, whole and under their own numbers: the work folder gets links to their raw files). The work is
-done in ``--scratch`` (default ``OUT/_work``) and only these files are moved to OUT, so the trial tables' own
+done in a folder of the run's own under ``--scratch`` (default ``OUT/_work``; not OUT itself or a recording's
+folder) and only these files are moved to OUT, so the trial tables' own
 folders (``datadr``, ``savedr``) are those of the run, not of the asset. It needs room: the original's
 registration, one copy's raw data and its registration at a time in the work folder, and every copy's trial files
 in OUT (``WORK_FACTOR``, ``COPY_FACTOR`` times the raw data used); a recording that would not fit on their disks
@@ -43,7 +44,9 @@ moved into place in one step only if all of them were made. An existing ``OUT/<s
 ``tools/inject_parity.py``, stops it: nothing is lost); the old folder is moved to
 ``OUT/_replaced/<session>`` while the new one moves in, put back if that fails, and deleted last. On any failure the
 published folder is not touched and the attempt's logs are kept in ``OUT/_failed/<session>_<time>``. What an
-interrupted run left (``_staging/<session>``, ``_replaced/<session>``) stops the next run for recovery by hand.
+interrupted run left (``_staging/<session>``, ``_replaced/<session>``) stops the next run for recovery by hand; a run
+claims a recording by making ``_staging/<session>``, so two runs never build it at once. Names starting with ``_``
+are OUT's own and cannot name a recording or a copy.
 
 For training: ``slap2-f0 train ... --shares gfp=<share>,... --gfp_root OUT/<session> --gfp_holdout 4,5 --regstats
 OUT/<session>`` (the copies' statistics files are paired with their trial files by name and mean image).
@@ -58,6 +61,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -157,8 +161,8 @@ def read_spec(path) -> dict:
     for label, s in spec.items():
         if not isinstance(s, dict) or set(s) - KEYS:
             raise ValueError(f"{path}: copy {label!r} has settings other than {sorted(KEYS)}")
-        if label == "orig" or not label.replace("_", "").isalnum():
-            raise ValueError(f"{path}: {label!r} cannot name a copy (letters, digits and _; not 'orig')")
+        if label == "orig" or label.startswith("_") or not label.replace("_", "").isalnum():
+            raise ValueError(f"{path}: {label!r} cannot name a copy (letters, digits and _, not first; not 'orig')")
     return spec
 
 
@@ -406,10 +410,13 @@ def run_copy(label: str, settings: dict, seed: int, orig: Path, work: Path, dest
     return rep
 
 
-STAGING, BACKUP, FAILED = "_staging", "_replaced", "_failed"
+STAGING, BACKUP, FAILED, WORK = "_staging", "_replaced", "_failed", "_work"
 """Folders of OUT beside the recordings' (on the same disk, outside every recording's folder, which is what training
-and the data assets read): ``_staging/<recording>`` a recording being built, ``_replaced/<recording>`` the previous
-version while the new one moves in, ``_failed/<recording>_<time>`` a failed attempt's logs."""
+and the data assets read): ``_staging/<recording>`` a recording being built (made by the run that builds it: its
+claim), ``_replaced/<recording>`` the previous version while the new one moves in, ``_failed/<recording>_<time>`` a
+failed attempt's logs, ``_work`` the default scratch (each run works in a folder of its own there). Recordings and
+copies cannot be named with a leading ``_``; ``slap2_f0.io.UNPUBLISHED`` lists these names, so that discovery never
+reads them."""
 
 
 def not_remade(folder: Path, labels) -> list:
@@ -420,12 +427,13 @@ def not_remade(folder: Path, labels) -> list:
     return sorted(p.name for p in Path(folder).iterdir() if p.name not in made)
 
 
-def check_target(out: Path, name: str, labels, replace: bool) -> str:
+def check_target(out: Path, name: str, labels, replace: bool, claimed: bool = False) -> str:
     """Why a run cannot build recording ``name`` into ``out`` (empty if it can): what an interrupted run left
     (``_staging``, ``_replaced``: recovered by hand, never removed by a run), a published folder without
-    ``replace``, or one holding anything this run does not make again (``not_remade``: it would be lost)."""
+    ``replace``, or one holding anything this run does not make again (``not_remade``: it would be lost).
+    ``claimed``: the run holds ``_staging/<name>`` itself (checked again after its claim)."""
     dest, stg, bak = out / name, out / STAGING / name, out / BACKUP / name
-    if stg.exists() or bak.exists():
+    if (stg.exists() and not claimed) or bak.exists():
         return (f"{', '.join(str(p) for p in (stg, bak) if p.exists())} left by an interrupted run: nothing was "
                 f"changed. Recover by hand: {bak} is the previous complete {name} (move it back to {dest} if that is "
                 f"missing; else delete it), {stg} an unfinished build (delete it); then run again")
@@ -493,15 +501,26 @@ def run_session(name: str, raw: Path, out: Path, scratch: Path, copies: dict, se
     an exception is raised again. Returns the recording's report."""
     t0 = time.time()
     keep = {int(t) for t in args.keep_movie_trials.split(",") if t}
-    work, dest, stg, bak = scratch / name, out / name, out / STAGING / name, out / BACKUP / name
+    replace = getattr(args, "replace", False)
+    dest, stg, bak = out / name, out / STAGING / name, out / BACKUP / name
     rep = {"session": name, "copies": [], "orig": {}}
-    why = check_target(out, name, copies, getattr(args, "replace", False))
-    if why:  # checked by main for every recording before anything is made; again here, for direct callers
+    why = check_target(out, name, copies, replace)
+    if not why:
+        try:  # the claim: one run builds a recording at a time (made atomically, never by two runs)
+            stg.parent.mkdir(parents=True, exist_ok=True)
+            stg.mkdir()
+        except FileExistsError:
+            why = f"{stg} exists: another run is building {name}"
+        else:
+            why = check_target(out, name, copies, replace, claimed=True)  # again, now that the build is ours
+            if why:
+                stg.rmdir()
+    if why:
         rep["orig"]["error"] = rep["error"] = why
+        print(f"{name}: {why}", flush=True)
         return rep
-    for d in (work, stg):
-        shutil.rmtree(d, ignore_errors=True)
-    stg.mkdir(parents=True)
+    scratch.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix=f"{name}_", dir=scratch))  # this run's own: never another's or a recording
     ok = False
     try:
         if args.max_trials:
@@ -533,8 +552,11 @@ def run_session(name: str, raw: Path, out: Path, scratch: Path, copies: dict, se
                       "copies": good_copies(stg), "kept_movie_trials": sorted(keep), "online_compensation": True,
                       **env_info}
             (stg / "stage_asset.json").write_text(json.dumps(record, indent=1))
-            publish(stg, dest, bak)
-            ok = True
+            if dest.exists() and not replace:  # published by another run since the check: never replaced unasked
+                rep["error"] = f"nothing published: {dest} appeared during the build (no --replace)"
+            else:
+                publish(stg, dest, bak)
+                ok = True
         else:
             rep["error"] = "nothing published: " + (rep["orig"].get("error") or f"copies failed: {', '.join(failed)}")
     finally:
@@ -619,6 +641,16 @@ def main(argv=None) -> int:
     if not sessions:
         print(f"no SLAP2 recordings ({args.raw or args.datasets}) under {args.data}", flush=True)
         return 1
+    reserved = [name for name, _ in sessions if name.startswith("_")]
+    if reserved:  # OUT's own folders (STAGING, ...) start with _
+        print(f"recording names cannot start with _ ({', '.join(reserved)})", flush=True)
+        return 1
+    scratch = (args.scratch or args.out / WORK).resolve()
+    out_r = args.out.resolve()
+    if scratch == out_r or (out_r in scratch.parents and not scratch.relative_to(out_r).parts[0].startswith("_")):
+        # a work folder in OUT itself or in a recording's folder would be read, published or deleted with it
+        print(f"--scratch {scratch} is OUT or lies in a recording's folder of OUT: give another", flush=True)
+        return 1
     # each recording's folder is built whole: refused before anything is made where it exists (without --replace,
     # or holding anything this run would not make again) or an interrupted run left its build or backup
     why = [w for w in (check_target(args.out, name, spec, args.replace) for name, _ in sessions) if w]
@@ -628,13 +660,14 @@ def main(argv=None) -> int:
     env_info = {"giant_python_ref": os.environ.get("GIANT_PYTHON_REF", ""),  # exported by code/run
                 "giant_python_commit": os.environ.get("GIANT_PYTHON_COMMIT", ""),
                 "slap2_f0_network_commit": _git_commit(Path(__file__).resolve().parent)}
-    scratch = args.scratch or args.out / "_work"
     args.out.mkdir(parents=True, exist_ok=True)
     print(f"{len(sessions)} recording(s), copies {', '.join(spec)}, device {args.device}; GIAnT-Python "
           f"{env_info['giant_python_ref']} -> {env_info['giant_python_commit']}", flush=True)
     reports = [run_session(name, raw, args.out, scratch, spec, seeds, args, env_info) for name, raw in sessions]
-    if scratch == args.out / "_work":
-        shutil.rmtree(scratch, ignore_errors=True)
+    try:  # the default scratch goes when no run works there any more (each removed its own folder)
+        (args.out / WORK).rmdir()
+    except OSError:
+        pass
     (args.out / "summary.json").write_text(json.dumps({"sessions": reports, **env_info}, indent=1))
     bad = [r["session"] for r in reports if r.get("error") or r["orig"].get("error") or not r["copies"]
            or any(c.get("error") for c in r["copies"])]

@@ -544,3 +544,64 @@ def _snapshot(folder):
     """Every file's time and contents."""
     return {str(p.relative_to(folder)): (p.stat().st_mtime_ns, p.read_bytes()) for p in Path(folder).rglob("*")
             if p.is_file()}
+
+
+def test_names_scratch_and_concurrent_builds(stubbed, monkeypatch, capsys, tmp_path):
+    """Reserved names (a leading _) are refused for copies and recordings; a scratch that is OUT or lies in a
+    recording's folder is refused (a replace would delete it with the folder); each run works in a folder of its
+    own and removes only that; a build is claimed by making OUT/_staging/<recording>, and a recording published by
+    another run during the build is not replaced without --replace."""
+    data, out, scratch = stubbed
+    spec = tmp_path / "spec.json"
+    spec.write_text(json.dumps({"_hidden": {"rate_hz": 1.0}}))
+    with pytest.raises(ValueError, match="cannot name a copy"):
+        gc.read_spec(spec)
+    raw = data / "gfp_2026-02-24" / "slap2" / "dynamic_data"
+    assert gc.main([str(data), str(out), "--raw", f"_rec={raw}", "--copies", "base", "--device", "cpu"]) == 1
+    assert "cannot start with _" in capsys.readouterr().out
+    assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 0
+    sess = out / "gfp_2026-02-24"
+    before = _snapshot(sess)
+    for bad in (out, sess, sess / "work"):
+        assert run(data, out, "--copies", "base", "--replace", "--device", "cpu", "--scratch", str(bad)) == 1
+        assert "--scratch" in capsys.readouterr().out
+    assert _snapshot(sess) == before
+    import slap2_f0.io as sio
+
+    assert {gc.STAGING, gc.BACKUP, gc.FAILED, gc.WORK} <= set(sio.UNPUBLISHED)  # the default scratch is skipped too
+    # another run's work under the same scratch (its own folder) is left alone
+    (scratch / "gfp_2026-02-24").mkdir(parents=True)
+    (scratch / "gfp_2026-02-24" / "theirs.txt").write_text("another run")
+    assert run(data, out, "--copies", "base", "--replace", "--device", "cpu", "--scratch", str(scratch)) == 0
+    assert (scratch / "gfp_2026-02-24" / "theirs.txt").read_text() == "another run"
+    assert sorted(p.name for p in scratch.iterdir()) == ["gfp_2026-02-24"]
+    # the claim: another run holds OUT/_staging/<recording> (made after this run's first check)
+    stg = out / "_staging" / "gfp_2026-02-24"
+    stg.mkdir(parents=True)
+    (stg / "theirs.txt").write_text("another build")
+    real = gc.check_target
+    def unclaimed_ok(out_, name, labels, replace, claimed=False):  # this run's first check passed before the claim
+        return real(out_, name, labels, replace, claimed) if claimed else ""
+
+    monkeypatch.setattr(gc, "check_target", unclaimed_ok)
+    args = types.SimpleNamespace(keep_movie_trials="4,5", replace=True, max_trials=0, device="cpu", max_duration_s=0)
+    rep = gc.run_session("gfp_2026-02-24", raw, out, scratch, {"base": gc.COPIES["base"]}, {"base": 1}, args, {})
+    assert "another run is building" in rep["error"] and (stg / "theirs.txt").read_text() == "another build"
+    monkeypatch.setattr(gc, "check_target", real)
+    (stg / "theirs.txt").unlink()
+    stg.rmdir()
+    # published by another run while this one built (no --replace): not replaced
+    shutil_rmtree = __import__("shutil").rmtree
+    shutil_rmtree(sess)
+    real_copy = gc.run_copy
+
+    def copy_and_race(*a, **k):
+        one = real_copy(*a, **k)
+        sess.mkdir(exist_ok=True)
+        (sess / "theirs.txt").write_text("published meanwhile")
+        return one
+
+    monkeypatch.setattr(gc, "run_copy", copy_and_race)
+    assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 1
+    assert "appeared during the build" in _session_report(out)["error"]
+    assert sorted(p.name for p in sess.iterdir()) == ["theirs.txt"] and not stg.exists()

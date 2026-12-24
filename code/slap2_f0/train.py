@@ -1307,6 +1307,13 @@ def train(args) -> None:
     found, kd = None, None
     if shares is not None or getattr(args, "regstats", ""):
         kd = kind_data(args, shares or {}, train_files, val_files, gfp_files, gfp_orig, stats, cache)
+        vr, vt = getattr(args, "virtual_rise_s", None), getattr(args, "virtual_tau_s", None)
+        if vr is not None and vt is None:  # the rise against each template recording's own decay
+            slow = sorted({v[2].decay_s for v in kd["templates"].values() if v[2] is not None and vr >= v[2].decay_s})
+            if slow:
+                raise SystemExit(f"--virtual_rise_s {vr} is not shorter than the decay of recordings whose templates "
+                                 f"the virtual kind draws ({', '.join(f'{d:g}' for d in slow)} s): give a shorter "
+                                 "rise or --virtual_tau_s")
         train_files, val_files, found = kd["train_files"], kd["val_files"], kd["found"]
         files = train_files + val_files
         secs = seconds_by_session(train_files)

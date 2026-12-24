@@ -141,13 +141,15 @@ def read_truth(copy_dir: Path, dmd: int, epoch: str = "E1", events: bool = False
             ev_line = np.asarray(ev["onset_line"][:], np.float64) if "onset_line" in ev else None
             ev_size = np.asarray(ev["size"][:], np.float64) if "size" in ev else None
         wanted = set(all_trials if trials is None else trials)
-        pos, stems, onsets, sizes = {}, {}, {}, {}
+        pos, stems, onsets, sizes, timing = {}, {}, {}, {}, {}
         for n in all_trials:
             d = g[f"trials_detail/T{n}"]
             pos[n] = (np.asarray(d["positions_rc"][:], float), np.asarray(d["positions_copy_rc"][:], float),
                       np.asarray(d["copy_shift_rc"][:], float))
             if events and n in wanted:
                 onsets[n] = sizes[n] = None
+                if "first_line" in d.attrs and "line_period_s" in d.attrs:
+                    timing[n] = (float(d.attrs["first_line"]), float(d.attrs["line_period_s"]))
                 if ev is not None:
                     sel = np.flatnonzero(ev_trial == n)
                     t = ev_onset[sel] if ev_onset is not None else None
@@ -161,29 +163,73 @@ def read_truth(copy_dir: Path, dmd: int, epoch: str = "E1", events: bool = False
             stems[n] = (stem_of(d.attrs.get("alignment")) or fallback,
                         stem_of(d.attrs.get("copy_alignment")) or fallback)
     return {"trials": all_trials, "positions": pos, "stems": stems, "sigma": sigma, "radius": radius,
-            "channel": int(settings.get("channel", 0) or 0), "onsets": onsets, "sizes": sizes,
+            "channel": int(settings.get("channel", 0) or 0), "onsets": onsets, "sizes": sizes, "timing": timing,
             "tau_s": float(settings.get("tau_s", 0.024)), "rise_s": float(settings.get("rise_s", 0.0))}
 
 
-def event_courses(onsets: list, sources, T: int, hz: float, tau_s: float, rise_s: float = 0.0) -> list:
+def frame_clock(copy_dir: Path, stem: str, T: int, hz: float, timing) -> tuple:
+    """When the copy's registered frames were formed, in the truth onsets' time base (s from the trial's first
+    line), and how: GIAnT-Python forms the frame at line ``L = DSframes[k]`` (alignment file) from the samples within
+    ``max(3 dtk, P)`` lines of it, weighted by ``exp(-|L - l| / dtk)`` with ``dtk = ceil(line rate / alignHz)``
+    (``registration.frames.FrameFormer``); P, the lines per cycle, is not in the files (3 dtk is used). Returns
+    ``(frame times, kernel or None, note)``; without DSframes or the truth file's ``first_line`` and
+    ``line_period_s`` the frames are taken at k / hz with no kernel, and the note says so."""
+    t = np.arange(T) / float(hz)
+    try:
+        with h5py.File(Path(copy_dir) / "motion_correction" / f"{stem}_ALIGNMENTDATA.h5", "r") as f:
+            ds = np.asarray(f["DSframes"], np.float64).ravel() if "DSframes" in f else None
+    except OSError:
+        ds = None
+    if ds is None or timing is None or ds.size < T:
+        why = "no DSframes in the copy's alignment file" if ds is None or ds.size < T else \
+            "no first_line and line_period_s in the truth file"
+        return t, None, f"frames at k / alignHz, no kernel ({why})"
+    first, period = timing
+    dtk = int(np.ceil((1.0 / period) / float(hz)))
+    kernel = {"dt_s": dtk * period, "reach_s": 3 * dtk * period}
+    return (ds[:T] - first) * period, kernel, f"DSframes with the registration's kernel (dtk {dtk} lines)"
+
+
+def event_courses(onsets: list, sources, T: int, hz: float, tau_s: float, rise_s: float = 0.0, frame_t=None,
+                  kernel=None) -> list:
     """For each window's source, its truth events with peak 1 (the injection tool's time course, cut where the
-    renderer stops: ``gfpinject.render_extent_s``) at the trial's frames (frame k at k / hz s after the trial's
-    first line, to within a frame): a list of ``(first frame, values)`` per event, the event's frames from its
-    onset to its cutoff only (an event lasts a fraction of a trial: no full-trial array per event). The values
-    are those a full-trial array would hold there; it holds zeros elsewhere."""
+    renderer stops: ``gfpinject.render_extent_s``) at the trial's frames: a list of ``(first frame, values)`` per
+    event, the frames it reaches only (an event lasts a fraction of a trial: no full-trial array per event); a
+    full-trial array would hold zeros elsewhere. The frames are at k / hz s after the trial's first line, or at
+    ``frame_t`` (``frame_clock``), each the registration's ``kernel``-weighted mean of the course around it."""
     from slap2_f0.gfpinject import render_extent_s, time_course
 
     hz = float(hz)
-    t = np.arange(T) / hz
     extent = render_extent_s(tau_s, rise_s)
+
+    def course(u):
+        return np.where(u <= extent, time_course(u, tau_s, rise_s), 0.0)
+
     out = []
+    if frame_t is None:
+        t = np.arange(T) / hz
+        for j in sources:
+            evs = []
+            for t0 in onsets[int(j)]:
+                i0 = min(max(int(np.floor(t0 * hz)) - 1, 0), T)  # a frame of margin either side: the values decide
+                i1 = min(max(int(np.ceil((t0 + extent) * hz)) + 2, 0), T)
+                evs.append((i0, course(t[i0:i1] - t0)))
+            out.append(evs)
+        return out
+    frame_t = np.asarray(frame_t, np.float64)[:T]
+    reach = kernel["reach_s"] if kernel else 0.0
+    if kernel:  # the kernel on a grid of an eighth of its time constant, out to its reach
+        step = kernel["dt_s"] / 8
+        g = np.arange(-int(reach // step), int(reach // step) + 1) * step
+        w = np.exp(-np.abs(g) / kernel["dt_s"])
     for j in sources:
         evs = []
         for t0 in onsets[int(j)]:
-            i0 = min(max(int(np.floor(t0 * hz)) - 1, 0), T)  # a frame of margin either side: the values decide
-            i1 = min(max(int(np.ceil((t0 + extent) * hz)) + 2, 0), T)
-            u = t[i0:i1] - t0
-            evs.append((i0, np.where(u <= extent, time_course(u, tau_s, rise_s), 0.0)))
+            i0 = int(np.searchsorted(frame_t, t0 - reach, "left"))
+            i1 = int(np.searchsorted(frame_t, t0 + extent + reach, "right"))
+            u = frame_t[i0:i1] - t0
+            vals = (course(u[:, None] + g[None, :]) * w).sum(1) / w.sum() if kernel else course(u)
+            evs.append((i0, vals))
         out.append(evs)
     return out
 
@@ -196,9 +242,10 @@ def _slices(ev) -> list:
     return list(ev)
 
 
-def unit_courses(onsets: list, sources, T: int, hz: float, tau_s: float, rise_s: float = 0.0) -> np.ndarray:
+def unit_courses(onsets: list, sources, T: int, hz: float, tau_s: float, rise_s: float = 0.0, frame_t=None,
+                 kernel=None) -> np.ndarray:
     """(frames, windows): the sum of each window's ``event_courses`` (every event weighted alike)."""
-    courses = event_courses(onsets, sources, T, hz, tau_s, rise_s)
+    courses = event_courses(onsets, sources, T, hz, tau_s, rise_s, frame_t, kernel)
     out = np.zeros((T, len(courses)))
     for i, evs in enumerate(courses):
         for i0, vals in evs:
@@ -561,7 +608,7 @@ def run(models: list, inj: Path, copy: str, orig: str | None = None, trials=None
         if orig is None:
             raise ValueError(f"no original given, and {inj / copy} has no recipe.json that names one")
     res = {name: {"parts": {}, "src": [], "ctl": []} for name, _ in models}
-    shifts, placed, rules, chans = {}, {}, {}, {}
+    shifts, placed, rules, chans, clocks = {}, {}, {}, {}, {}
     for dmd in dmds:
         tr = read_truth(inj / copy, dmd, epoch, events=size_by == "peak", trials=trials)
         s = sigma or tr["sigma"]
@@ -608,11 +655,13 @@ def run(models: list, inj: Path, copy: str, orig: str | None = None, trials=None
                     raise ValueError(f"{stem}: --size_by peak needs the truth file's event onsets (onset_s, or "
                                      "onset_line with the trial's first_line and line_period_s)")
                 srcs = ws["source"]["src"]
+                frame_t, kern, clocks[stem] = frame_clock(inj / copy, cstem, T, hz, tr["timing"].get(n))
+                kin = (tr["tau_s"], tr["rise_s"], frame_t, kern)
                 if tr["sizes"][n] is not None:  # each event weighted by its size (over the contributing mean)
-                    units = event_courses(tr["onsets"][n], srcs, T, hz, tr["tau_s"], tr["rise_s"])
+                    units = event_courses(tr["onsets"][n], srcs, T, hz, *kin)
                     unit_sizes = [tr["sizes"][n][int(j)] for j in srcs]
                 else:
-                    units, unit_sizes = unit_courses(tr["onsets"][n], srcs, T, hz, tr["tau_s"], tr["rise_s"]), None
+                    units, unit_sizes = unit_courses(tr["onsets"][n], srcs, T, hz, *kin), None
             for name, _ in models:
                 fo, fc = files[name, orig], files[name, copy]
                 bo = pages_at(fo, "baseline", ws["orig"]["idx"], chunk=256)[:T]
@@ -641,9 +690,12 @@ def run(models: list, inj: Path, copy: str, orig: str | None = None, trials=None
             log(f"{stem}" + (f" (copy {cstem})" if cstem != stem else "")
                 + f": {len(ws['source']['src'])} of {len(pos_o)} sources and {len(ws['source']['ctl'])} controls "
                 f"on both grids, {int(keep.sum())} of {T} frames kept ({use} discards, channel {ch + 1}), the "
-                f"copy's grid shifted by ({cs[0]:+.2f}, {cs[1]:+.2f}) px{note}")
+                f"copy's grid shifted by ({cs[0]:+.2f}, {cs[1]:+.2f}) px{note}"
+                + (f"; peak reference: {clocks[stem]}" if stem in clocks else ""))
     out = {"copy": copy, "orig": orig, "copy_shift_rc": shifts, "positions": placed, "discards": rules,
            "channel": chans, "models": {}}
+    if size_by == "peak":  # how the reference events were sampled at the copy's frames, per trial-path
+        out["peak_reference"] = clocks
     for name, _ in models:
         if not res[name]["src"]:
             continue
