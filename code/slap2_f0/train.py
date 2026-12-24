@@ -80,6 +80,7 @@ import csv
 import itertools
 import json
 import math
+import os
 import shutil
 import time
 from collections import defaultdict
@@ -1214,6 +1215,17 @@ def gfpinj_set(fields, cfg, seed, n, flip, args, inject, map_names, out, equal, 
                             through_cuts=getattr(args, "through_cuts", False))
 
 
+def _save_whole(obj, path: Path) -> None:
+    """``torch.save`` that leaves the file already at ``path`` in place until the new one is complete, so a run
+    stopped while it saves (code/run --stop_after_min) keeps its last checkpoint."""
+    tmp = path.with_suffix(".tmp")  # not .pt: a glob of checkpoints must not find it
+    try:
+        torch.save(obj, tmp)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def train(args) -> None:
     vt, vr = getattr(args, "virtual_tau_s", None), getattr(args, "virtual_rise_s", None)
     for flag, v in (("--virtual_tau_s", vt), ("--virtual_rise_s", vr)):
@@ -1532,14 +1544,14 @@ def train(args) -> None:
         return {"model": avg_model.state_dict(), "model_raw": model.state_dict()}
 
     def save(name, step):
-        torch.save({**weights(), "optimizer": opt.state_dict(), "config": asdict(mcfg),
-                    "window": asdict(wcfg), "step": step, "indicator": indicator}, out / name)
+        _save_whole({**weights(), "optimizer": opt.state_dict(), "config": asdict(mcfg),
+                     "window": asdict(wcfg), "step": step, "indicator": indicator}, out / name)
 
     def keep(step):  # --keep_every: the model at this step, for later selection studies (no optimizer state)
         if args.keep_every:
             (out / "steps").mkdir(exist_ok=True)
-            torch.save({**weights(), "config": asdict(mcfg), "window": asdict(wcfg), "step": step,
-                        "indicator": indicator}, out / "steps" / f"step_{step:06d}.pt")
+            _save_whole({**weights(), "config": asdict(mcfg), "window": asdict(wcfg), "step": step,
+                         "indicator": indicator}, out / "steps" / f"step_{step:06d}.pt")
 
     def validate(step):
         nonlocal fields, best
