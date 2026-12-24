@@ -24,10 +24,11 @@ STUB = textwrap.dedent('''
     def moco_files(folder, trials, paths=(1, 2)):
         moco = Path(folder, "motion_correction")
         moco.mkdir(exist_ok=True)
+        epoch = os.environ.get("STUB_EPOCH", "E1")  # the registration's epoch in its stems
         for t in trials:
             for k in paths:
                 for tail in ("_ALIGNMENTDATA.h5", "_REGISTERED_DOWNSAMPLED-80Hz.h5", "_REGSTATS-80Hz.h5"):
-                    (moco / f"E1T{t}DMD{k}{tail}").write_bytes(b"x")
+                    (moco / f"{epoch}T{t}DMD{k}{tail}").write_bytes(b"x")
         (moco / "E1T1DMD1_REGISTERED_DOWNSAMPLED-80Hz.h5.partial").write_bytes(b"x")  # an interrupted write
 
     if tool == "giant" and cmd == "trial-table":
@@ -173,41 +174,72 @@ def test_copies_of_a_recording(stubbed):
     assert record["kept_movie_trials"] == [4, 5] and record["giant_python_ref"] == "a673714"
 
 
+def _session_report(out):
+    return json.loads((out / "summary.json").read_text())["sessions"][0]
+
+
 def test_a_failed_copy(stubbed, monkeypatch, capsys):
+    """All or nothing: a copy that fails leaves nothing of the run published (not the original, not the copies that
+    were made); the attempt's reports and logs are kept apart. A copy made again replaces the earlier one."""
     data, out, scratch = stubbed
     monkeypatch.setenv("STUB_FAIL_COPY", "small")
     rc = run(data, out, "--copies", "small,busy", "--device", "cpu", "--scratch", str(scratch),
              "--keep_movie_trials", "2")
-    assert rc == 1  # one copy failed; the other is made
+    assert rc == 1
     sess = out / "gfp_2026-02-24"
-    small = json.loads((sess / "small" / "copy.json").read_text())
+    rep = _session_report(out)
+    by = {c["copy"]: c for c in rep["copies"]}
+    small, busy = by["small"], by["busy"]
     assert small["error"].startswith("inject failed (exit 3)") and small["trial_files"] == 0
-    assert "placement failed" in (sess / "small" / "copy.log").read_text()
-    busy = json.loads((sess / "busy" / "copy.json").read_text())
     assert "error" not in busy and busy["trial_files"] == 10 and busy["seed"] == 20261130 + 2
+    assert "nothing published" in rep["error"] and "small" in rep["error"]
+    failed = Path(rep["failed_dir"])
+    assert failed.parent == sess and _names(sess) == [failed.name]  # nothing published, nothing staged left
+    assert "placement failed" in (failed / "small" / "copy.log").read_text()
+    assert json.loads((failed / "busy" / "copy.json").read_text())["trial_files"] == 10
+    assert "small: 0 trial files" in capsys.readouterr().out and not list(scratch.iterdir())
+    # without the failing copy: published
+    monkeypatch.delenv("STUB_FAIL_COPY")
+    assert run(data, out, "--copies", "busy", "--device", "cpu", "--scratch", str(scratch),
+               "--keep_movie_trials", "2") == 0
+    busy = json.loads((sess / "busy" / "copy.json").read_text())
+    assert "error" not in busy and busy["trial_files"] == 10
     given = json.loads((sess / "busy" / "injection_truth.h5").read_text())["args"]
     assert "--trials" not in given and "--rate-hz 3.0" in " ".join(given)
     assert [f for f in _names(sess / "busy" / "motion_correction") if "_REGISTERED_" in f] == [
         "E1T2DMD1_REGISTERED_DOWNSAMPLED-80Hz.h5", "E1T2DMD2_REGISTERED_DOWNSAMPLED-80Hz.h5"]
     assert json.loads((sess / "stage_asset.json").read_text())["copies"] == ["busy"]
-    assert "small: 0 trial files" in capsys.readouterr().out
-    # a copy whose registration fails: reported, its raw data deleted all the same
-    monkeypatch.delenv("STUB_FAIL_COPY")
+    # a copy whose registration fails: nothing published, the published files untouched
+    before = _snapshot(sess)
     monkeypatch.setenv("STUB_FAIL_REGISTER", "large")
-    # (with busy's kept movie trial: the original made anew must still hold it)
     assert run(data, out, "--copies", "large", "--device", "cpu", "--scratch", str(scratch),
                "--keep_movie_trials", "2") == 1
-    large = json.loads((sess / "large" / "copy.json").read_text())
+    large = _session_report(out)["copies"][0]
     assert large["error"].startswith("register failed (exit 4)") and not list(scratch.iterdir())
+    assert not (sess / "large").exists() and _snapshot(sess) == before
     # a copy made again replaces the earlier one: nothing of it is left or counted
     (sess / "busy" / "f0_export" / "Path1" / "trial_099.h5").write_text("stale")
     monkeypatch.delenv("STUB_FAIL_REGISTER")
     assert run(data, out, "--copies", "busy", "--device", "cpu", "--scratch", str(scratch)) == 0
     again = json.loads((sess / "busy" / "copy.json").read_text())
     assert again["trial_files"] == 10 and not (sess / "busy" / "f0_export" / "Path1" / "trial_099.h5").exists()
-    assert (sess / "large" / "copy.json").is_file()  # other copies stay
     assert run(data, out, "--copies", "sparse", "--device", "cpu", "--scratch", str(scratch)) == 0
     assert json.loads((sess / "stage_asset.json").read_text())["copies"] == ["busy", "sparse"]  # the good ones
+
+
+def test_a_copy_that_fails_again_keeps_the_published_one(stubbed, monkeypatch):
+    """A copy made again that fails does not take the published copy, the original or the record with it."""
+    data, out, scratch = stubbed
+    assert run(data, out, "--copies", "base,busy", "--device", "cpu", "--scratch", str(scratch)) == 0
+    sess = out / "gfp_2026-02-24"
+    before = _snapshot(sess)
+    monkeypatch.setenv("STUB_FAIL_COPY", "base")
+    assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 1
+    rep = _session_report(out)
+    assert rep["copies"][0]["error"].startswith("inject failed") and "nothing published" in rep["error"]
+    assert _snapshot(sess) == before  # base, orig and stage_asset.json as they were
+    assert "placement failed" in (Path(rep["failed_dir"]) / "base" / "copy.log").read_text()
+    assert not list(sess.glob("*.staging")) and not list(sess.glob("*.replaced"))
 
 
 def test_the_original_must_register_and_the_choices(stubbed, monkeypatch, capsys, tmp_path):
@@ -216,9 +248,9 @@ def test_the_original_must_register_and_the_choices(stubbed, monkeypatch, capsys
     assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 1
     rep = json.loads((out / "summary.json").read_text())["sessions"][0]
     assert "not registered" in rep["orig"]["error"] and rep["copies"] == []
-    # what the failed step printed stays in the results, though the work folder is gone
-    assert _names(out / "gfp_2026-02-24" / "orig") == ["orig.log"] and not list(scratch.iterdir())
-    assert "register" in (out / "gfp_2026-02-24" / "orig" / "orig.log").read_text()
+    # what the failed step printed stays in the results, apart (nothing published), though the work folder is gone
+    assert not (out / "gfp_2026-02-24" / "orig").exists() and not list(scratch.iterdir())
+    assert "register" in (Path(rep["failed_dir"]) / "orig.log").read_text()
     monkeypatch.delenv("STUB_FAIL_REGISTER")
     # layouts: a crash or an exit without the command's report fails the original; reported trial-paths do not
     for how in ("crash", "silent"):
@@ -282,7 +314,7 @@ def test_a_skipped_trial_does_not_fail_the_copy(stubbed, monkeypatch, capsys):
     for crash, code in (("killed", 137), ("quiet", 1)):
         monkeypatch.setenv("STUB_CRASH", crash)
         assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 1
-        info = json.loads((out / "gfp_2026-02-24" / "base" / "copy.json").read_text())
+        info = _session_report(out)["copies"][0]
         assert info["error"].startswith(f"export failed (exit {code})") and info["trial_files"] == 1
     # a skipped trial and then an uncaught error on a later one: exit 1 as well, but not every trial-path is
     # accounted for
@@ -290,7 +322,7 @@ def test_a_skipped_trial_does_not_fail_the_copy(stubbed, monkeypatch, capsys):
     monkeypatch.setenv("STUB_SKIP_TRIAL", "2")
     monkeypatch.setenv("STUB_DIES_AT_TRIAL", "4")
     assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 1
-    info = json.loads((out / "gfp_2026-02-24" / "base" / "copy.json").read_text())
+    info = _session_report(out)["copies"][0]
     assert info["error"].startswith("export failed (exit 1)") and info["trial_files"] == 4 and len(info["skipped"]) == 2
     assert gc.export_trials("$ x export-f0-injected a b\n[export-f0-injected] c path 1 trial 3 (original 3): 10 "
                             "frames\n$ y export-f0-injected a b\n[export-f0-injected] c path 2 trial 1 (original "
@@ -315,14 +347,16 @@ def test_an_injection_that_cannot_calibrate_a_source_is_tried_with_other_sources
     # three seeds without luck: the copy fails, with what the tool said in its log
     monkeypatch.setenv("STUB_UNCALIBRATED_SEEDS", "20261130,20262130,20263130")
     assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 1
-    base = json.loads((sess / "base" / "copy.json").read_text())
+    rep = _session_report(out)
+    base = rep["copies"][0]
     assert base["error"].startswith("inject failed (exit 1)") and len(base["seeds_tried"]) == 3
-    assert "cannot be calibrated" in (sess / "base" / "copy.log").read_text() and not list(scratch.iterdir())
+    assert "cannot be calibrated" in (Path(rep["failed_dir"]) / "base" / "copy.log").read_text()
+    assert not list(scratch.iterdir())
     # another failure of the injection is not retried
     monkeypatch.delenv("STUB_UNCALIBRATED_SEEDS")
     monkeypatch.setenv("STUB_FAIL_COPY", "base")
     assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 1
-    base = json.loads((sess / "base" / "copy.json").read_text())
+    base = _session_report(out)["copies"][0]
     assert base["seeds_tried"] == [20261130] and base["error"].startswith("inject failed (exit 3)")
 
 
@@ -379,8 +413,9 @@ def test_a_recording_without_room_is_stopped_before_its_registration(stubbed, mo
     assert "not enough room" in orig["error"] and "50.0 GB" in orig["error"] and "48.0 GB free" in orig["error"]
     assert [s["step"] for s in orig["steps"]] == ["trial_table"] and orig["registered"] == 0
     assert "not enough room" in capsys.readouterr().out
-    assert _names(out / "gfp_2026-02-24") == ["orig", "stage_asset.json"]
-    assert _names(out / "gfp_2026-02-24" / "orig") == ["orig.log"]
+    names = _names(out / "gfp_2026-02-24")  # nothing published: the attempt's log apart
+    assert len(names) == 1 and names[0].startswith("failed_")
+    assert _names(out / "gfp_2026-02-24" / names[0]) == ["orig.log"]
     # one copy fits (42.5 GB)
     assert run(data, out, "--copies", "base", "--scratch", str(scratch), "--device", "cpu") == 0
     orig = json.loads((out / "summary.json").read_text())["sessions"][0]["orig"]
@@ -430,7 +465,15 @@ def test_seeds_do_not_depend_on_what_is_made():
 
 
 def _tree(folder):
-    return sorted(str(p.relative_to(folder)) for p in Path(folder).rglob("*"))
+    """The published tree (failed attempts' logs, kept apart, left out)."""
+    return sorted(str(p.relative_to(folder)) for p in Path(folder).rglob("*")
+                  if not p.relative_to(folder).parts[0].startswith("failed_"))
+
+
+def _snapshot(folder):
+    """Every published file's time and contents (failed attempts' logs left out)."""
+    return {str(p.relative_to(folder)): (p.stat().st_mtime_ns, p.read_bytes()) for p in Path(folder).rglob("*")
+            if p.is_file() and not p.relative_to(folder).parts[0].startswith("failed_")}
 
 
 def test_copies_left_in_place_keep_what_they_need(stubbed, capsys):
@@ -486,7 +529,7 @@ def test_a_path_the_copies_left_in_place_need(stubbed, monkeypatch, capsys):
     monkeypatch.setenv("STUB_PATHS", "1")
     assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 1
     said = capsys.readouterr().out
-    assert "give a separate OUT" in said and "busy: T1DMD2 statistics" in said
+    assert "give a separate OUT" in said and "busy: E1T1DMD2_REGSTATS-80Hz.h5" in said
     assert _tree(sess) == before and all(p.stat().st_mtime_ns == t for p, t in stamp.items())
     assert not list(scratch.iterdir()) if scratch.exists() else True  # the staged original is gone
     rep = json.loads((out / "summary.json").read_text())["sessions"][0]
@@ -504,73 +547,110 @@ def test_a_path_the_copies_left_in_place_need(stubbed, monkeypatch, capsys):
     for t in range(1, 6):
         (dyn / f"rec_DMD2-TRIAL{t:06d}.dat").write_bytes(b"")
     assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 0
-    need = gc.copy_needs(sess / "busy")
-    assert gc.staged_misses(sess / "orig" / "motion_correction", need, {4, 5}) == []
-    assert gc.staged_misses(sess / "orig" / "motion_correction", need, {4}) == ["T5DMD1 movie and alignment",
-                                                                              "T5DMD2 movie and alignment"]
+    need = gc.needed_stems(sess / "busy")
+    assert need["movie_stems"] == {f"E1T{t}DMD{k}" for t in (4, 5) for k in (1, 2)}
+    assert gc.staged_misses(sess / "orig" / "motion_correction", need) == []
+    import shutil
+
+    shutil.copytree(sess / "orig" / "motion_correction", scratch / "moco")
+    (scratch / "moco" / "E1T5DMD1_REGISTERED_DOWNSAMPLED-80Hz.h5").unlink()
+    (scratch / "moco" / "E1T3DMD2_REGSTATS-80Hz.h5").unlink()
+    assert gc.staged_misses(scratch / "moco", need) == ["E1T3DMD2_REGSTATS-80Hz.h5",
+                                                        "E1T5DMD1_REGISTERED_DOWNSAMPLED-80Hz.h5"]
 
 
 def test_a_failed_original_leaves_the_published_one(stubbed, monkeypatch, capsys):
-    """The original is staged and replaces the published one only once it and this run's copies are made: a failed
-    registration, layout export or room check, or an exception, leaves the published original, its log, the copies
-    and the shared files as they were; the failed attempt's log is kept beside them."""
+    """A failed registration, layout export or room check, or an exception, leaves every published file (the
+    original, its log, the copies, stage_asset.json) as it was; the attempt's log is kept apart. A refused move
+    while publishing puts everything back."""
     data, out, scratch = stubbed
     assert run(data, out, "--copies", "base,busy", "--device", "cpu", "--scratch", str(scratch)) == 0
     sess = out / "gfp_2026-02-24"
-
-    def snapshot():
-        return {str(p.relative_to(sess)): (p.stat().st_mtime_ns, p.read_bytes())
-                for p in sess.rglob("*") if p.is_file() and not p.name.startswith("orig_failed_")}
-
-    before = snapshot()
+    before = _snapshot(sess)
     log = (sess / "orig" / "orig.log").read_text()
     failures = [("STUB_FAIL_REGISTER", "orig", "not registered"), ("STUB_LAYOUT", "crash", "layouts were not written")]
-    for i, (var, value, said) in enumerate(failures):
+    for var, value, said in failures:
         monkeypatch.setenv(var, value)
         assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 1
         monkeypatch.delenv(var)
-        rep = json.loads((out / "summary.json").read_text())["sessions"][0]
+        rep = _session_report(out)
         assert said in rep["orig"]["error"] and rep["copies"] == []
-        assert snapshot() == before and (sess / "orig" / "orig.log").read_text() == log
-        failed = sorted(sess.glob("orig_failed_*.log"))
-        assert failed and Path(rep["orig"]["log"]) in failed
-        assert not (sess / "orig.staging").exists() and not (sess / "orig.replaced").exists()
+        assert _snapshot(sess) == before and (sess / "orig" / "orig.log").read_text() == log
+        assert (Path(rep["failed_dir"]) / "orig.log").is_file()
+        assert not list(sess.glob("*.staging")) and not list(sess.glob("*.replaced"))
         assert not scratch.exists() or not list(scratch.iterdir())
-        for f in failed:
-            f.unlink()  # (the next attempt may share its second)
-    # not enough room on the disks: stopped after the trial table, nothing published touched
-    with monkeypatch.context() as m:
+    with monkeypatch.context() as m:  # not enough room on the disks: stopped after the trial table
         m.setattr(gc, "room", lambda *a, **k: {"error": "not enough room: test"})
         assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 1
-    assert "not enough room: test" in capsys.readouterr().out
-    assert snapshot() == before and list(sess.glob("orig_failed_*.log"))
-    for f in sess.glob("orig_failed_*.log"):
-        f.unlink()
+    assert "not enough room: test" in capsys.readouterr().out and _snapshot(sess) == before
 
-    # an exception while this run's copies are made: the published original stays, the work is removed
     def boom(*a, **k):
         raise RuntimeError("boom")
 
-    with monkeypatch.context() as m:
+    with monkeypatch.context() as m:  # an exception while the copies are made
         m.setattr(gc, "run_copy", boom)
         with pytest.raises(RuntimeError, match="boom"):
             run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch))
-    assert snapshot() == before and not list(sess.glob("orig_failed_*.log"))
+    assert _snapshot(sess) == before and not list(sess.glob("*.staging"))
     assert not scratch.exists() or not list(scratch.iterdir())
-    # an error while the new original is moved in: the old one is put back
     real = gc._rename
 
-    def refuse_second(src, dst, tries=50):
-        if Path(src).name.endswith(".staging"):
+    def refuse_late(src, dst, tries=50):  # the last target's move in refused: every target put back
+        if Path(src).name == "base.staging":
             raise PermissionError("denied")
         real(src, dst, tries)
 
     with monkeypatch.context() as m:
-        m.setattr(gc, "_rename", refuse_second)
+        m.setattr(gc, "_rename", refuse_late)
         with pytest.raises(PermissionError):
             run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch))
-    assert (sess / "orig" / "orig.log").read_text() == log and (sess / "orig" / "trial_table.h5").exists()
-    assert not (sess / "orig.replaced").exists()
-    # and a run that succeeds replaces the original, the staging folders gone
+    assert _snapshot(sess) == before
+    assert not list(sess.glob("*.staging")) and not list(sess.glob("*.replaced"))
     assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 0
-    assert not (sess / "orig.staging").exists() and not (sess / "orig.replaced").exists()
+    assert not list(sess.glob("*.staging")) and not list(sess.glob("*.replaced"))
+
+
+def test_an_interrupted_publication_stops_for_recovery(stubbed, capsys):
+    """What a stopped publication left (a <name>.replaced, possibly the only complete version, or a .staging) is
+    never removed: the run stops before anything is made and says how to recover."""
+    data, out, scratch = stubbed
+    assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 0
+    sess = out / "gfp_2026-02-24"
+    (sess / "orig").rename(sess / "orig.replaced")  # stopped between the two moves: no published orig
+    before = _snapshot(sess)
+    assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 1
+    said = capsys.readouterr().out
+    assert "interrupted publication" in said and "orig.replaced" in said and "Recover by hand" in said
+    assert _snapshot(sess) == before and not list(sess.glob("failed_*"))
+    (sess / "orig.replaced").rename(sess / "orig")  # recovered by hand
+    (sess / "base.staging").mkdir()
+    assert run(data, out, "--copies", "busy", "--device", "cpu", "--scratch", str(scratch)) == 1
+    assert "base.staging" in capsys.readouterr().out and (sess / "base.staging").is_dir()
+    (sess / "base.staging").rmdir()
+    assert run(data, out, "--copies", "busy", "--device", "cpu", "--scratch", str(scratch)) == 0
+
+
+def test_the_original_stems_the_copies_left_in_place_need(stubbed, monkeypatch, capsys, tmp_path):
+    """The staged original must hold the full stems (epoch included) and 80 Hz files the copies left in place are
+    compared with: an original registered as E2 does not replace the E1 one."""
+    data, out, scratch = stubbed
+    assert run(data, out, "--copies", "base,busy", "--device", "cpu", "--scratch", str(scratch)) == 0
+    sess = out / "gfp_2026-02-24"
+    before = _snapshot(sess)
+    monkeypatch.setenv("STUB_EPOCH", "E2")
+    assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 1
+    rep = _session_report(out)
+    assert rep["refused"] and "busy: E1T1DMD1_REGSTATS-80Hz.h5" in rep["orig"]["error"]
+    assert "give a separate OUT" in capsys.readouterr().out and _snapshot(sess) == before
+    # the stems a truth file records for the original are used where it has them
+    import h5py
+
+    copy = tmp_path / "copy"
+    (copy / "motion_correction").mkdir(parents=True)
+    (copy / "motion_correction" / "E7T4DMD1_REGSTATS-80Hz.h5").write_bytes(b"x")
+    (copy / "motion_correction" / "E7T4DMD1_REGISTERED_DOWNSAMPLED-80Hz.h5").write_bytes(b"x")
+    with h5py.File(copy / "injection_truth.h5", "w") as f:
+        d = f.create_group("path1/trials_detail/T4")
+        d.attrs["alignment"] = "C:\\build\\orig\\motion_correction\\E1T4DMD1_ALIGNMENTDATA.h5"
+        d.attrs["copy_alignment"] = "/build/copy/motion_correction/E7T4DMD1_ALIGNMENTDATA.h5"
+    assert gc.needed_stems(copy) == {"stems": {"E1T4DMD1"}, "movie_stems": {"E1T4DMD1"}}
