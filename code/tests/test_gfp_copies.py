@@ -21,11 +21,11 @@ STUB = textwrap.dedent('''
     tool, cmd, a = sys.argv[1], sys.argv[2], sys.argv[3:]
     TRIALS = (1, 2, 3, 4, 5)
 
-    def moco_files(folder, trials):
+    def moco_files(folder, trials, paths=(1, 2)):
         moco = Path(folder, "motion_correction")
         moco.mkdir(exist_ok=True)
         for t in trials:
-            for k in (1, 2):
+            for k in paths:
                 for tail in ("_ALIGNMENTDATA.h5", "_REGISTERED_DOWNSAMPLED-80Hz.h5", "_REGSTATS-80Hz.h5"):
                     (moco / f"E1T{t}DMD{k}{tail}").write_bytes(b"x")
         (moco / "E1T1DMD1_REGISTERED_DOWNSAMPLED-80Hz.h5.partial").write_bytes(b"x")  # an interrupted write
@@ -40,7 +40,8 @@ STUB = textwrap.dedent('''
         assert a[1] == "--compensate-online" and a[2:] == ["--device", "cpu"]
         if os.environ.get("STUB_FAIL_REGISTER") == folder.name:
             sys.exit(4)
-        moco_files(folder, TRIALS)
+        paths = tuple(int(k) for k in os.environ.get("STUB_PATHS", "1,2").split(","))  # the paths registered
+        moco_files(folder, TRIALS, paths)
     elif tool == "giant" and cmd == "export-f0-layout":
         assert a[1:] == ["--device", "cpu"]
         files = sorted(Path(a[0]).parent.glob("motion_correction/*_ALIGNMENTDATA.h5"))
@@ -440,10 +441,13 @@ def test_copies_left_in_place_keep_what_they_need(stubbed, capsys):
     data, out, scratch = stubbed
     dyn = data / "gfp_2026-02-24" / "slap2" / "dynamic_data"
     for t in range(1, 6):
-        (dyn / f"rec_DMD1-TRIAL{t:06d}.dat").write_bytes(b"")
+        for k in (1, 2):
+            (dyn / f"rec_DMD{k}-TRIAL{t:06d}.dat").write_bytes(b"")
     assert run(data, out, "--copies", "base,busy", "--device", "cpu", "--scratch", str(scratch)) == 0
     sess = out / "gfp_2026-02-24"
-    assert gc.copy_needs(sess / "busy") == {"trials": {1, 2, 3, 4, 5}, "movies": {4, 5}}
+    need = gc.copy_needs(sess / "busy")
+    assert need["trials"] == {1, 2, 3, 4, 5} and need["movies"] == {4, 5}
+    assert need["paths"] == {(t, k) for t in range(1, 6) for k in (1, 2)} and (4, 2) in need["movie_paths"]
     before = _tree(sess)
     # base alone on the first three trials: busy would lose trials 4-5 and their movies
     assert run(data, out, "--copies", "base", "--max_trials", "3", "--keep_movie_trials", "1,2,3", "--device",
@@ -467,3 +471,40 @@ def test_copies_left_in_place_keep_what_they_need(stubbed, capsys):
                "cpu", "--scratch", str(scratch)) == 0
     assert gc.unsupported_copies(sess, ["base", "busy"], dyn, 3, 0, {1}) == []
     assert gc.unsupported_copies(tmp := sess.parent / "none", [], dyn, 3, 0, {1}) == [] and not tmp.exists()
+
+
+def test_a_path_the_copies_left_in_place_need(stubbed, monkeypatch, capsys):
+    """Trial-paths, not only trials: a copy left in place that needs path 2 is not supported by an original with
+    path 1 only. Found before anything is made where the raw file names tell the paths; else on the original
+    staged in the work folder, before the old one is replaced: the folder is left as it was."""
+    data, out, scratch = stubbed
+    assert run(data, out, "--copies", "base,busy", "--device", "cpu", "--scratch", str(scratch)) == 0
+    sess = out / "gfp_2026-02-24"
+    before = _tree(sess)
+    stamp = {p: p.stat().st_mtime_ns for p in sess.rglob("*") if p.is_file()}
+    # the raw data in chunks (no file per trial): the trial-paths are known only after the registration
+    monkeypatch.setenv("STUB_PATHS", "1")
+    assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 1
+    said = capsys.readouterr().out
+    assert "give a separate OUT" in said and "busy: T1DMD2 statistics" in said
+    assert _tree(sess) == before and all(p.stat().st_mtime_ns == t for p, t in stamp.items())
+    assert not list(scratch.iterdir()) if scratch.exists() else True  # the staged original is gone
+    rep = json.loads((out / "summary.json").read_text())["sessions"][0]
+    assert rep["refused"] and "busy" in rep["orig"]["error"]
+    # with files per trial-path whose names show path 1 only: refused before anything is made
+    dyn = data / "gfp_2026-02-24" / "slap2" / "dynamic_data"
+    for t in range(1, 6):
+        (dyn / f"rec_DMD1-TRIAL{t:06d}.dat").write_bytes(b"")
+    got = gc.unsupported_copies(sess, ["base"], dyn, 0, 0, {4, 5})
+    assert [label for label, _ in got] == ["busy"] and "T1DMD2" in got[0][1]
+    assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 1
+    assert "trial-paths" in capsys.readouterr().out and _tree(sess) == before
+    # both paths registered again: allowed
+    monkeypatch.setenv("STUB_PATHS", "1,2")
+    for t in range(1, 6):
+        (dyn / f"rec_DMD2-TRIAL{t:06d}.dat").write_bytes(b"")
+    assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 0
+    need = gc.copy_needs(sess / "busy")
+    assert gc.staged_misses(sess / "orig" / "motion_correction", need, {4, 5}) == []
+    assert gc.staged_misses(sess / "orig" / "motion_correction", need, {4}) == ["T5DMD1 movie and alignment",
+                                                                              "T5DMD2 movie and alignment"]

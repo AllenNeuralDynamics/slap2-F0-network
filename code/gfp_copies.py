@@ -35,7 +35,11 @@ folders (``datadr``, ``savedr``) are those of the run, not of the asset. It need
 registration, one copy's raw data and its registration at a time in the work folder, and every copy's trial files
 in OUT (``WORK_FACTOR``, ``COPY_FACTOR`` times the raw data used); a recording that would not fit on their disks
 is stopped after its trial table, before any registration. A folder ``OUT/<session>/<copy>`` (or ``orig``) of an
-earlier run is replaced by the copy made now.
+earlier run is replaced by the copy made now. The copies an earlier run left there and this run does not make
+again must find every trial-path they need (statistics; movie and alignment of their kept trials) in the new
+original: checked from the raw files before anything is made, and on the original staged in the work folder
+before the old one is replaced; otherwise the run stops for that recording ("give a separate OUT") and leaves
+its folder as it was.
 
 For training: ``slap2-f0 train ... --shares gfp=<share>,... --gfp_root OUT/<session> --gfp_holdout 4,5 --regstats
 OUT/<session>`` (the copies' statistics files are paired with their trial files by name and mean image).
@@ -216,8 +220,8 @@ def good_copies(folder: Path) -> list:
     return out
 
 
-STEM_TRIAL = re.compile(r"T(\d+)DMD\d+")
-"""The trial of a registration file's stem (``E1T<trial>DMD<path>_...``)."""
+STEM_TRIAL = re.compile(r"T(\d+)DMD(\d+)")
+"""The trial and path of a registration file's stem (``E1T<trial>DMD<path>_...``)."""
 
 
 def copy_needs(folder: Path) -> dict | None:
@@ -228,20 +232,53 @@ def copy_needs(folder: Path) -> dict | None:
     info = Path(folder) / "copy.json"
     if not info.is_file() or json.loads(info.read_text()).get("error"):
         return None
-    trials, movies = set(), set()
-    for f in (Path(folder) / "motion_correction").glob("*"):
+    return moco_needs(Path(folder) / "motion_correction")
+
+
+def moco_needs(moco: Path) -> dict:
+    """The trial-paths (trial, path) of a copy's registration files: every one (``paths``; its trials,
+    ``trials``) and those with a registered movie (``movie_paths``, ``movies``)."""
+    paths, movie_paths = set(), set()
+    for f in Path(moco).glob("*"):
         m = STEM_TRIAL.search(f.name.split("_", 1)[0])
         if m:
-            trials.add(int(m.group(1)))
-            if "_REGISTERED_DOWNSAMPLED-" in f.name:
-                movies.add(int(m.group(1)))
-    return {"trials": trials, "movies": movies}
+            tp = (int(m.group(1)), int(m.group(2)))
+            paths.add(tp)
+            if "_REGISTERED_DOWNSAMPLED-" in f.name and not f.name.endswith(".partial"):
+                movie_paths.add(tp)
+    return {"trials": {t for t, _ in paths}, "movies": {t for t, _ in movie_paths}, "paths": paths,
+            "movie_paths": movie_paths}
+
+
+def staged_misses(moco: Path, need: dict, keep) -> list:
+    """What a copy left in place (``copy_needs``) would miss in a staged original's registration ``moco`` (made
+    in the work folder, before the old original is replaced): the statistics file of each of its trial-paths, and
+    the registered movie and alignment file of each trial-path whose movie it kept (which also needs its trial in
+    ``keep``, the trials whose movies the original keeps). Returns readable stems, empty if nothing is missing."""
+    moco, keep = Path(moco), set(keep)
+    have = {}
+    for f in moco.glob("*"):
+        m = STEM_TRIAL.search(f.name.split("_", 1)[0])
+        if m and not f.name.endswith(".partial"):
+            have.setdefault((int(m.group(1)), int(m.group(2))), set()).add(f.name.split("_", 1)[1])
+    stem = lambda tp: f"T{tp[0]}DMD{tp[1]}"  # noqa: E731
+    miss = []
+    for tp in sorted(need["paths"]):
+        if not any(k.startswith("REGSTATS-") for k in have.get(tp, ())):
+            miss.append(f"{stem(tp)} statistics")
+    for tp in sorted(need["movie_paths"]):
+        kinds = have.get(tp, set())
+        if tp[0] not in keep or "ALIGNMENTDATA.h5" not in kinds or not any(
+                k.startswith("REGISTERED_DOWNSAMPLED-") for k in kinds):
+            miss.append(f"{stem(tp)} movie and alignment")
+    return miss
 
 
 def original_trials(raw: Path, max_trials: int, max_duration_s: float):
     """The trials the original of this run will have: every trial (None) when the whole recording is used, the
     lowest ``max_trials`` trial numbers of ``raw`` (``first_trials``), or "unknown" when ``max_duration_s`` cuts the
-    recording (the trial table decides where)."""
+    recording (the trial table decides where). A first check only: the trial-paths are checked on the staged
+    original (``staged_misses``)."""
     if max_duration_s:
         return "unknown"
     if not max_trials:
@@ -250,12 +287,26 @@ def original_trials(raw: Path, max_trials: int, max_duration_s: float):
     return set(numbers[:max_trials]) if numbers else None  # no file per trial: first_trials keeps everything
 
 
+RAW_TRIAL_PATH = re.compile(r"DMD(\d+)-TRIAL(\d+)\.dat$")
+"""A trial's raw file of one path (``<name>_DMD<path>-TRIAL<number>.dat``)."""
+
+
+def raw_trial_paths(raw: Path) -> set:
+    """The (trial, path) pairs of a raw folder's per-trial files (empty for a recording in chunks)."""
+    return {(int(m.group(2)), int(m.group(1))) for f in Path(raw).rglob("*") for m in [RAW_TRIAL_PATH.search(f.name)]
+            if m}
+
+
 def unsupported_copies(folder: Path, rebuilt, raw: Path, max_trials: int, max_duration_s: float, keep) -> list:
     """The copies a run would leave in a recording's results folder (those not rebuilt: ``rebuilt`` are the labels
     it makes anew) that the new original could not be shown to support: its trials (``original_trials``) must hold
     every trial a copy was injected into, and its kept movies (``keep``) every trial whose movie the copy kept, or
-    the copy loses the original's files it is compared with. Returns ``[(label, why)]``."""
+    the copy loses the original's files it is compared with. Returns ``[(label, why)]``. Checked before anything
+    is made; ``run_session`` checks every trial-path again on the staged original before it replaces the old."""
     trials = original_trials(raw, max_trials, max_duration_s)
+    pairs = raw_trial_paths(raw)
+    if trials not in (None, "unknown"):
+        pairs = {tp for tp in pairs if tp[0] in trials}
     keep = set(keep)
     out = []
     for info in sorted(Path(folder).glob("*/copy.json")):
@@ -267,13 +318,17 @@ def unsupported_copies(folder: Path, rebuilt, raw: Path, max_trials: int, max_du
             out.append((label, "the run cuts the recording (--max_duration_s), so its trials are not known before"))
             continue
         lost = sorted(need["trials"] - trials) if trials is not None else []
+        lost_paths = sorted(f"T{t}DMD{q}" for t, q in need.get("paths", set()) - pairs if t not in lost) \
+            if pairs else []
         if trials is not None:
             movies = keep & trials
         else:
             movies = keep
         gone = sorted(need["movies"] - movies)
-        if lost or gone:
+        if lost or gone or lost_paths:
             out.append((label, ", ".join(x for x in (f"trials {lost} not in the new original" if lost else "",
+                                                     f"trial-paths {lost_paths} not in the raw data" if lost_paths
+                                                     else "",
                                                      f"the original's movies of trials {gone} not kept" if gone
                                                      else "") if x)))
     return out
@@ -460,12 +515,30 @@ def run_session(name: str, raw: Path, out: Path, scratch: Path, copies: dict, se
         shutil.rmtree(work)
     rep = {"session": name, "copies": []}
     dest = out / name / "orig"
+    if args.max_trials:
+        raw = first_trials(raw, work / "raw.first", args.max_trials)  # no copy can have this name
+    # the original is staged in the work folder; the copies left in place (not rebuilt, not failed) must find
+    # every trial-path they need in it before the old one is replaced
+    rep["orig"] = run_original(name, raw, work / "orig", args.device, args.max_duration_s, len(copies), out)
+    if "error" not in rep["orig"]:
+        misses = {}
+        for info in sorted((out / name).glob("*/copy.json")):
+            need = None if info.parent.name in copies else copy_needs(info.parent)
+            miss = staged_misses(work / "orig" / "motion_correction", need, keep) if need else []
+            if miss:
+                misses[info.parent.name] = miss
+        if misses:  # the folder is left as it was: the staged original goes with the work folder
+            shutil.rmtree(work, ignore_errors=True)
+            rep["orig"]["error"] = ("the new original would not support the copies left in place ("
+                                    + "; ".join(f"{k}: {', '.join(v[:4])}" + (" ..." if len(v) > 4 else "")
+                                                for k, v in misses.items()) + "): give a separate OUT")
+            rep["refused"] = True
+            rep["seconds"] = round(time.time() - t0, 1)
+            print(f"{name}: {rep['orig']['error']}", flush=True)
+            return rep
     if dest.exists():  # this run makes the original anew
         shutil.rmtree(dest)
     dest.mkdir(parents=True)
-    if args.max_trials:
-        raw = first_trials(raw, work / "raw.first", args.max_trials)  # no copy can have this name
-    rep["orig"] = run_original(name, raw, work / "orig", args.device, args.max_duration_s, len(copies), out)
     if rep["orig"].get("error"):
         print(f"{name}: {rep['orig']['error']}", flush=True)
     if "error" not in rep["orig"]:
