@@ -597,7 +597,7 @@ def test_gfp_copies_refuses_an_out_whose_copies_it_would_lose(tmp_path, capsys):
     assert gc.main(args) == 1 and "give --replace" in capsys.readouterr().out
     assert gc.main(args + ["--replace"]) == 1
     said = capsys.readouterr().out
-    assert "would be lost" in said and "(base)" in said and "separate OUT" in said
+    assert "would lack it" in said and "(base)" in said and "separate OUT" in said
     assert (out / "rec" / "orig" / "keep.txt").read_text() == "4f original"
     assert not (out / "rec" / "inj847983_4s").exists()
     assert sorted(p.name for p in out.iterdir()) == ["rec"]
@@ -710,19 +710,20 @@ def test_peak_reference_at_the_registered_frames(tmp_path):
     with h5py.File(copy / "motion_correction" / "E1T1DMD1_ALIGNMENTDATA.h5", "w") as f:
         f["DSframes"] = ds[None]
     frame_t, kern, note = inv.frame_clock(copy, "E1T1DMD1", 40, hz, (first, period))
-    assert "DSframes" in note and kern == {"dt_s": dtk * period, "reach_s": 3 * dtk * period}
+    assert "DSframes" in note and kern == {"dtk": dtk, "line_s": period}
     np.testing.assert_allclose(frame_t, (ds - first) * period)
     k, got_at = 10, {}
-    for t0, label in ((frame_t[k] + 0.2 * dtk * period, "after"), (frame_t[k] - 0.2 * dtk * period, "before")):
+    for t0, label in ((frame_t[k] + 0.2 * dtk * period, "after"), (frame_t[k] - 0.2 * dtk * period, "before"),
+                      (frame_t[k] + 1.0 * period, "a line after"), (frame_t[k] + 0.4 * period, "between lines")):
         (i0, vals), = inv.event_courses([np.array([t0])], [0], 40, hz, 0.153, 0.0, frame_t, kern)[0]
         # brute force: the kernel over every line within 3 dtk of the frame line
         lines = np.arange(-3 * dtk, 3 * dtk + 1)
-        u = frame_t[k] + lines * period - t0
+        u = lines * period - (t0 - frame_t[k])
         c = np.where(u >= 0, np.exp(-np.clip(u, 0, None) / 0.153), 0.0)
         w = np.exp(-np.abs(lines) / dtk)
         want = (c * w).sum() / w.sum()
         got = vals[k - i0]
-        assert abs(got - want) < 0.01, (label, got, want)
+        assert abs(got - want) < 1e-9, (label, got, want)
         got_at[label] = got
     # point sampling at the frame line would give 0 (after) and 0.97 (before): the kernel gives 0.38 and 0.55
     assert 0.3 < got_at["after"] < got_at["before"] < 0.7

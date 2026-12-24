@@ -186,7 +186,7 @@ def frame_clock(copy_dir: Path, stem: str, T: int, hz: float, timing) -> tuple:
         return t, None, f"frames at k / alignHz, no kernel ({why})"
     first, period = timing
     dtk = int(np.ceil((1.0 / period) / float(hz)))
-    kernel = {"dt_s": dtk * period, "reach_s": 3 * dtk * period}
+    kernel = {"dtk": dtk, "line_s": period}
     return (ds[:T] - first) * period, kernel, f"DSframes with the registration's kernel (dtk {dtk} lines)"
 
 
@@ -217,18 +217,21 @@ def event_courses(onsets: list, sources, T: int, hz: float, tau_s: float, rise_s
             out.append(evs)
         return out
     frame_t = np.asarray(frame_t, np.float64)[:T]
-    reach = kernel["reach_s"] if kernel else 0.0
-    if kernel:  # the kernel on a grid of an eighth of its time constant, out to its reach
-        step = kernel["dt_s"] / 8
-        g = np.arange(-int(reach // step), int(reach // step) + 1) * step
-        w = np.exp(-np.abs(g) / kernel["dt_s"])
+    reach = 0.0
+    if kernel:  # the kernel at every line within its reach of the frame's
+        k = np.arange(-3 * kernel["dtk"], 3 * kernel["dtk"] + 1)
+        g, w = k * kernel["line_s"], np.exp(-np.abs(k) / kernel["dtk"])
+        w, reach = w / w.sum(), g[-1]
     for j in sources:
         evs = []
         for t0 in onsets[int(j)]:
             i0 = int(np.searchsorted(frame_t, t0 - reach, "left"))
             i1 = int(np.searchsorted(frame_t, t0 + extent + reach, "right"))
             u = frame_t[i0:i1] - t0
-            vals = (course(u[:, None] + g[None, :]) * w).sum(1) / w.sum() if kernel else course(u)
+            vals = course(u)
+            if kernel:  # 64 frames at a time: a long decay reaches many frames, each of 6 dtk lines
+                vals = np.concatenate([course(u[b:b + 64, None] + g[None, :]) @ w for b in range(0, u.size, 64)]
+                                      or [np.zeros(0)])
             evs.append((i0, vals))
         out.append(evs)
     return out
