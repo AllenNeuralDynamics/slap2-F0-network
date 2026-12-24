@@ -153,3 +153,13 @@ def test_overlay_out_adds_the_optional_maps(tmp_path, monkeypatch):
     plain = S.load_stats([fn], None, workers=0, write_sidecars=True)[str(fn)]
     assert calls == [1] and "act_nan" in again and "act_nan" not in plain
     assert side.read_bytes() == before
+
+
+def test_overlay_keeps_export_assets_apart(tmp_path):
+    """Trials of two export assets (<asset>/f0_export/Path1/trial_001.h5) have overlay sidecars of their own; an
+    export without that folder keeps its place."""
+    root = tmp_path / "ov"
+    a, b = (S.overlay_path(tmp_path / s / "f0_export" / "Path1" / "trial_001.h5", root) for s in ("f0v4_x", "f0v4_y"))
+    name = S.sidecar_path("trial_001.h5").name
+    assert a == root / "f0v4_x" / "Path1" / name and b == root / "f0v4_y" / "Path1" / name
+    assert S.overlay_path(tmp_path / "x" / "Path1" / "trial_001.h5", root) == root / "x" / "Path1" / name

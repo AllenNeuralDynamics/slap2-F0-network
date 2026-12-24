@@ -337,9 +337,14 @@ def _cached(args) -> dict:
 def overlay_path(fn: str | Path, root: str | Path) -> Path:
     """Where a stats overlay folder holds a trial's sidecar: <root>/<session>/<path>/<sidecar>,
     the layout of an export (so a folder of sidecars made elsewhere can stand in
-    for sidecars that cannot be written next to read-only trials)."""
+    for sidecars that cannot be written next to read-only trials). An export asset
+    holds its trials in <asset>/f0_export/<path>: its session is the asset's folder,
+    since "f0_export" is every session's and their sidecars would replace each other."""
     fn = Path(fn)
-    return Path(root) / fn.parent.parent.name / fn.parent.name / sidecar_path(fn).name
+    session = fn.parent.parent
+    if session.name == "f0_export" and session.parent.name:
+        session = session.parent
+    return Path(root) / session.name / fn.parent.name / sidecar_path(fn).name
 
 
 def load_stats(files, cache_dir: str | Path | None = None, workers: int = 0, max_workers: int = 6,
