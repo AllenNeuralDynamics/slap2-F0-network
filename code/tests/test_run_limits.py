@@ -41,7 +41,7 @@ def _train(tmp_path, *args, sleep=0, **more):
     stub = tmp_path / "bin"
     stub.mkdir(parents=True, exist_ok=True)
     for name in ("python3", "nvidia-smi"):
-        (stub / name).write_bytes((STUB if name == "python3" else "#!/usr/bin/env bash\n").encode())
+        (stub / name).write_bytes((STUB if name == "python3" else "#!/usr/bin/env bash\nexec sleep ${STUB_SMI_SLEEP:-0}\n").encode())
         (stub / name).chmod(0o755)
     env = dict(os.environ, CAPSULE_ROOT=root.as_posix(), STUB_SLEEP=str(sleep),
                PATH=f"{stub}{os.pathsep}{os.environ['PATH']}")
@@ -83,9 +83,16 @@ def test_a_stuck_memory_check_ends_at_the_limit(tmp_path):
     assert not (root / "results/logs/too_small.txt").exists()
 
 
+def test_a_stuck_nvidia_smi_ends_at_the_limit(tmp_path):
+    res, secs, calls, _ = _train(tmp_path, "--stop_after_min", "1", STUB_SMI_SLEEP="60",
+                                 F0_RUN_START=str(int(time.time()) - 50))
+    assert res.returncode == 124 and not calls and secs < 45, res.stdout + res.stderr
+
+
 @pytest.mark.parametrize("name", ["OMP_NUM_THREADS", "OMP_THREAD_LIMIT"])
 def test_cpus_are_counted_without_the_thread_settings(tmp_path, name):
-    if (os.cpu_count() or 1) < 2:
+    count = subprocess.run([BASH, "-c", "env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc"], capture_output=True, text=True)
+    if int(count.stdout or 0) < 2:  # the CPUs this process may use, as code/run counts them
         pytest.skip("one CPU")
     res, _, calls, _ = _train(tmp_path, "--min_cpus", "2", **{name: "1"})
     assert res.returncode == 0 and len(calls) == 2, res.stdout + res.stderr
