@@ -580,9 +580,8 @@ def test_sparse_event_courses_match_the_dense_computation(tau_s, rise_s):
                                rtol=1e-12, atol=1e-15)
 
 
-def test_gfp_copies_refuses_an_out_whose_copies_it_would_lose(tmp_path, capsys):
-    """The 4s copy run into a folder holding 4f copies: refused without --replace, and with it, since the 4f copies
-    would be lost; nothing is made or changed."""
+def test_gfp_copies_refuses_a_published_recording(tmp_path, capsys):
+    """The 4s copy run into a folder holding 4f copies: refused, nothing made or changed."""
     import gfp_copies as gc
 
     raw = tmp_path / "raw"
@@ -594,10 +593,7 @@ def test_gfp_copies_refuses_an_out_whose_copies_it_would_lose(tmp_path, capsys):
     (out / "rec" / "orig" / "keep.txt").write_text("4f original")
     args = [str(tmp_path), str(out), "--raw", f"rec={raw}", "--spec", "4s", "--max_trials", "3",
             "--keep_movie_trials", "1,2,3", "--device", "cpu"]
-    assert gc.main(args) == 1 and "give --replace" in capsys.readouterr().out
-    assert gc.main(args + ["--replace"]) == 1
-    said = capsys.readouterr().out
-    assert "would lack it" in said and "(base)" in said and "separate OUT" in said
+    assert gc.main(args) == 1 and "move it away or give another OUT" in capsys.readouterr().out
     assert (out / "rec" / "orig" / "keep.txt").read_text() == "4f original"
     assert not (out / "rec" / "inj847983_4s").exists()
     assert sorted(p.name for p in out.iterdir()) == ["rec"]
@@ -643,7 +639,7 @@ def test_review_round_nine(tmp_path, capsys):
     assert unpublished(tmp_path / "_work" / "rec" / "orig" / "x.h5", tmp_path)
     assert not unpublished(tmp_path / "rec" / "b.h5", tmp_path)
     assert not unpublished(tmp_path / "base.staging" / "b.h5", tmp_path)  # only gfp_copies' own folders
-    for folder in ("rec", "_staging/rec", "_replaced/rec", "_failed/rec_20261223T1"):
+    for folder in ("rec", "_staging/rec", "_work/rec_x", "_failed/rec_20261223T1"):
         write_field(tmp_path / "gfp" / folder / "base" / "motion_correction", stem="E1T4DMD1")
     stats = index_statistics([tmp_path / "gfp"])
     assert [p.parents[2].name for p in stats["E1T4DMD1"]] == ["rec"] and stats["E1T4DMD1"][0].parents[3].name == "gfp"
@@ -651,7 +647,7 @@ def test_review_round_nine(tmp_path, capsys):
         str(tmp_path / "gfp" / "rec" / "base" / "motion_correction" / f"E1T4DMD1{gi.MOVIE_SUFFIX}")]
     from test_predict import _trial
 
-    for folder in ("rec", "_staging/rec", "_replaced/rec", "_failed/rec_x"):
+    for folder in ("rec", "_staging/rec", "_work/rec_x", "_failed/rec_x"):
         (tmp_path / "exp" / folder / "base" / "Path1").mkdir(parents=True)
         _trial(tmp_path / "exp" / folder / "base" / "Path1" / "trial_001.h5", 1)
     assert [p.relative_to(tmp_path / "exp").parts[0] for p in list_trials(tmp_path / "exp")] == ["rec"]

@@ -210,67 +210,32 @@ def test_a_failed_copy(stubbed, monkeypatch, capsys):
     assert _names(out) == ["_failed", "gfp_2026-02-24", "summary.json"]  # no build or backup folder left
 
 
-def test_an_existing_folder_is_built_anew_whole(stubbed, capsys):
-    """An existing recording folder is refused without --replace, and with it unless everything it holds is made
-    again (none is lost); a replace builds the whole folder anew, nothing of the old one kept."""
+def test_an_existing_folder_is_refused(stubbed, capsys):
+    """An existing recording folder is never changed, whatever the run would make: moved away, the recording is
+    built anew whole."""
     data, out, scratch = stubbed
     assert run(data, out, "--copies", "base,busy", "--device", "cpu", "--scratch", str(scratch)) == 0
     sess = out / "gfp_2026-02-24"
     before = _snapshot(sess)
-    assert run(data, out, "--copies", "base,busy", "--device", "cpu", "--scratch", str(scratch)) == 1
-    assert "exists: give --replace" in capsys.readouterr().out and _snapshot(sess) == before
-    assert run(data, out, "--copies", "base", "--replace", "--device", "cpu", "--scratch", str(scratch)) == 1
-    said = capsys.readouterr().out
-    assert "would lack it" in said and "(busy)" in said and _snapshot(sess) == before
-    assert gc.not_remade(sess, ["base"]) == ["busy"] and gc.not_remade(sess, ["base", "busy"]) == []
-    # a loader copy of tools/inject_parity.py (no copy.json) or a file put there stops it too
-    (sess / "base_loader").mkdir()
-    (sess / "base_loader" / "loader.json").write_text("{}")
-    (sess / "notes.txt").write_text("x")
-    before = _snapshot(sess)
-    assert run(data, out, "--copies", "base,busy", "--replace", "--device", "cpu", "--scratch", str(scratch)) == 1
-    assert "(base_loader, notes.txt)" in capsys.readouterr().out and _snapshot(sess) == before
-    (sess / "base_loader" / "loader.json").unlink()
-    (sess / "base_loader").rmdir()
-    (sess / "notes.txt").unlink()
-    # the same under a label the run makes: a folder there without a stored copy's report is not one
-    (sess / "sparse").mkdir()
-    (sess / "sparse" / "loader.json").write_text("{}")
-    before = _snapshot(sess)
-    assert run(data, out, "--copies", "base,busy,sparse", "--replace", "--device", "cpu", "--scratch",
-               str(scratch)) == 1
-    assert "(sparse)" in capsys.readouterr().out and _snapshot(sess) == before
-    (sess / "sparse" / "loader.json").unlink()
-    (sess / "sparse").rmdir()
-    (sess / "base" / "f0_export" / "Path1" / "trial_099.h5").write_text("stale")
-    before = _snapshot(sess)
-    assert run(data, out, "--copies", "base,busy,sparse", "--replace", "--device", "cpu", "--scratch",
-               str(scratch)) == 0
-    assert _names(sess) == ["base", "busy", "orig", "sparse", "stage_asset.json"]  # nothing of the old folder
-    assert not (sess / "base" / "f0_export" / "Path1" / "trial_099.h5").exists()
-    assert json.loads((sess / "stage_asset.json").read_text())["copies"] == ["base", "busy", "sparse"]
-    assert _names(out) == ["_replaced", "gfp_2026-02-24", "summary.json"]
-    kept, = (out / "_replaced").iterdir()  # the old version is kept whole, and training never reads it
-    assert _snapshot(kept) == before and _session_report(out)["replaced"] == str(kept)
-    assert "kept in" in capsys.readouterr().out
-    # a further replace keeps both
-    assert run(data, out, "--copies", "base,busy,sparse", "--replace", "--device", "cpu", "--scratch",
-               str(scratch)) == 0
-    assert len(list((out / "_replaced").iterdir())) == 2 and _snapshot(kept) == before
+    for copies in ("base,busy", "base", "sparse"):
+        assert run(data, out, "--copies", copies, "--device", "cpu", "--scratch", str(scratch)) == 1
+        assert "move it away or give another OUT" in capsys.readouterr().out and _snapshot(sess) == before
+    old = _set_aside(out)
+    assert run(data, out, "--copies", "base,sparse", "--device", "cpu", "--scratch", str(scratch)) == 0
+    assert _names(sess) == ["base", "orig", "sparse", "stage_asset.json"] and _snapshot(old) == before
+    assert json.loads((sess / "stage_asset.json").read_text())["copies"] == ["base", "sparse"]
+    assert _names(out) == ["gfp_2026-02-24", "summary.json"]
 
 
-def test_a_failed_build_leaves_the_published_folder(stubbed, monkeypatch, capsys):
-    """A failed original, copy, layout export or room check, an exception, or a refused move in: the published
-    folder is untouched (contents and times), the attempt's logs kept in OUT/_failed, no build or backup left."""
+def test_a_failed_build_publishes_nothing(stubbed, monkeypatch, capsys):
+    """A failed original, copy, layout export or room check, an exception, or a refused move in: nothing is
+    published, the attempt's logs are kept in OUT/_failed and no build is left."""
     data, out, scratch = stubbed
-    assert run(data, out, "--copies", "base,busy", "--device", "cpu", "--scratch", str(scratch)) == 0
     sess = out / "gfp_2026-02-24"
-    before = _snapshot(sess)
-    again = ["--copies", "base,busy", "--replace", "--device", "cpu", "--scratch", str(scratch)]
+    again = ["--copies", "base,busy", "--device", "cpu", "--scratch", str(scratch)]
 
     def unchanged(logs=True):
-        assert _snapshot(sess) == before
-        assert not (out / "_staging").exists() and not (out / "_replaced").exists()
+        assert not sess.exists() and not (out / "_staging").exists()
         assert not scratch.exists() or not list(scratch.iterdir())
         if logs:
             assert (Path(_session_report(out)["failed_logs"]) / "orig.log").is_file()
@@ -305,33 +270,29 @@ def test_a_failed_build_leaves_the_published_folder(stubbed, monkeypatch, capsys
             raise PermissionError("denied")
         real(src, dst, tries)
 
-    with monkeypatch.context() as m:  # the new folder's move in refused: the old one put back
+    with monkeypatch.context() as m:  # the new folder's move in refused
         m.setattr(gc, "_rename", refuse_move_in)
         with pytest.raises(PermissionError):
             run(data, out, *again)
     unchanged(logs=False)
-    assert run(data, out, *again) == 0 and _snapshot(sess) != before
+    assert run(data, out, *again) == 0 and _names(sess) == ["base", "busy", "orig", "stage_asset.json"]
 
 
 def test_an_interrupted_run_stops_for_recovery(stubbed, capsys):
     """A build an interrupted run left (OUT/_staging/<recording>) is never removed: the next run stops before
-    anything is made and says how to recover. A version kept by --replace stops nothing."""
+    anything is made and says how to recover."""
     data, out, scratch = stubbed
-    kept = out / "_replaced" / "gfp_2026-02-24_20260101T000000"
     folder = out / "_staging" / "gfp_2026-02-24"
-    for f in (kept, folder):
-        f.mkdir(parents=True)
-        (f / "keep.txt").write_text(f.name)
+    folder.mkdir(parents=True)
+    (folder / "keep.txt").write_text(folder.name)
     assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 1
     said = capsys.readouterr().out
-    assert "interrupted run" in said and "recover by hand" in said and str(folder) in said
-    assert str(out / "_replaced") in said
+    assert "interrupted run" in said and "delete it and run again" in said and str(folder) in said
     assert (folder / "keep.txt").read_text() == folder.name and not (out / "gfp_2026-02-24").exists()
     assert not (out / "_failed").exists()
     (folder / "keep.txt").unlink()
     folder.rmdir()
     assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 0
-    assert (kept / "keep.txt").read_text() == kept.name
 
 
 def test_the_original_must_register_and_the_choices(stubbed, monkeypatch, capsys, tmp_path):
@@ -371,8 +332,8 @@ def test_the_original_must_register_and_the_choices(stubbed, monkeypatch, capsys
                                          "seed": 7},
                                 "fast": {"rate_hz": 2.0}}))
     # (into its own OUT: the built-in list's folder holds base, which this run does not make)
-    assert run(data, out, "--spec", str(spec), "--copies", "slow", "--device", "cpu", "--replace") == 1
-    assert "would lack it" in capsys.readouterr().out
+    assert run(data, out, "--spec", str(spec), "--copies", "slow", "--device", "cpu") == 1
+    assert "exists:" in capsys.readouterr().out
     out = tmp_path / "own"
     assert run(data, out, "--spec", str(spec), "--copies", "slow", "--device", "cpu",
                "--scratch", str(scratch)) == 0
@@ -408,7 +369,9 @@ def test_a_skipped_trial_does_not_fail_the_copy(stubbed, monkeypatch, capsys):
     monkeypatch.delenv("STUB_SKIP_TRIAL")
     for crash, code in (("killed", 137), ("quiet", 1)):
         monkeypatch.setenv("STUB_CRASH", crash)
-        assert run(data, out, "--copies", "base", "--replace", "--device", "cpu", "--scratch", str(scratch)) == 1
+        if (out / "gfp_2026-02-24").exists():
+            _set_aside(out)
+        assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 1
         info = _session_report(out)["copies"][0]
         assert info["error"].startswith(f"export failed (exit {code})") and info["trial_files"] == 1
     # a skipped trial and then an uncaught error on a later one: exit 1 as well, but not every trial-path is
@@ -416,7 +379,9 @@ def test_a_skipped_trial_does_not_fail_the_copy(stubbed, monkeypatch, capsys):
     monkeypatch.delenv("STUB_CRASH")
     monkeypatch.setenv("STUB_SKIP_TRIAL", "2")
     monkeypatch.setenv("STUB_DIES_AT_TRIAL", "4")
-    assert run(data, out, "--copies", "base", "--replace", "--device", "cpu", "--scratch", str(scratch)) == 1
+    if (out / "gfp_2026-02-24").exists():
+        _set_aside(out)
+    assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 1
     info = _session_report(out)["copies"][0]
     assert info["error"].startswith("export failed (exit 1)") and info["trial_files"] == 4 and len(info["skipped"]) == 2
     assert gc.export_trials("$ x export-f0-injected a b\n[export-f0-injected] c path 1 trial 3 (original 3): 10 "
@@ -441,7 +406,9 @@ def test_an_injection_that_cannot_calibrate_a_source_is_tried_with_other_sources
     assert sparse["seed"] == 20261131 and sparse["seeds_tried"] == [20261131]
     # three seeds without luck: the copy fails, with what the tool said in its log
     monkeypatch.setenv("STUB_UNCALIBRATED_SEEDS", "20261130,20262130,20263130")
-    assert run(data, out, "--copies", "base,sparse", "--replace", "--device", "cpu", "--scratch", str(scratch)) == 1
+    if (out / "gfp_2026-02-24").exists():
+        _set_aside(out)
+    assert run(data, out, "--copies", "base,sparse", "--device", "cpu", "--scratch", str(scratch)) == 1
     rep = _session_report(out)
     base = rep["copies"][0]
     assert base["error"].startswith("inject failed (exit 1)") and len(base["seeds_tried"]) == 3
@@ -450,7 +417,9 @@ def test_an_injection_that_cannot_calibrate_a_source_is_tried_with_other_sources
     # another failure of the injection is not retried
     monkeypatch.delenv("STUB_UNCALIBRATED_SEEDS")
     monkeypatch.setenv("STUB_FAIL_COPY", "base")
-    assert run(data, out, "--copies", "base,sparse", "--replace", "--device", "cpu", "--scratch", str(scratch)) == 1
+    if (out / "gfp_2026-02-24").exists():
+        _set_aside(out)
+    assert run(data, out, "--copies", "base,sparse", "--device", "cpu", "--scratch", str(scratch)) == 1
     base = _session_report(out)["copies"][0]
     assert base["seeds_tried"] == [20261130] and base["error"].startswith("inject failed (exit 3)")
 
@@ -490,7 +459,9 @@ def test_the_first_trials_only(stubbed):
         f"activity_DMD{k}-TRIAL{t:06d}.dat" for k in (1, 2) for t in (1, 3)]
     assert len(_names(gc.first_trials(gaps, scratch / "gaps_all", 9))) == 6  # more than there are: all
     # all of it without the option
-    assert run(data, out, "--copies", "base", "--scratch", str(scratch), "--device", "cpu", "--replace") == 0
+    if (out / "gfp_2026-02-24").exists():
+        _set_aside(out)
+    assert run(data, out, "--copies", "base", "--scratch", str(scratch), "--device", "cpu") == 0
     table = json.loads((out / "gfp_2026-02-24" / "orig" / "trial_table.h5").read_text())
     assert Path(table["datadr"]) == dyn and len(table["files"]) == 17
 
@@ -521,16 +492,22 @@ def test_a_recording_without_room_is_stopped_before_its_registration(stubbed, mo
     monkeypatch.setattr(gc, "_same_disk", lambda a, b: False)
     monkeypatch.setattr(gc.shutil, "disk_usage", lambda folder: types.SimpleNamespace(
         free=int(free["out" if Path(folder) == out else "work"])))
-    assert run(data, out, "--copies", "base", "--scratch", str(scratch), "--device", "cpu", "--replace") == 1
+    if (out / "gfp_2026-02-24").exists():
+        _set_aside(out)
+    assert run(data, out, "--copies", "base", "--scratch", str(scratch), "--device", "cpu") == 1
     orig = json.loads((out / "summary.json").read_text())["sessions"][0]["orig"]
     assert "the copies need about 7.5 GB" in orig["error"] and "5.0 GB free" in orig["error"]
     assert str(out) in orig["error"] and orig["out_free_gb"] == 5.0
     free.update(work=30e9, out=100e9)
-    assert run(data, out, "--copies", "base", "--scratch", str(scratch), "--device", "cpu", "--replace") == 1
+    if (out / "gfp_2026-02-24").exists():
+        _set_aside(out)
+    assert run(data, out, "--copies", "base", "--scratch", str(scratch), "--device", "cpu") == 1
     orig = json.loads((out / "summary.json").read_text())["sessions"][0]["orig"]
     assert "the work needs about 35.0 GB" in orig["error"] and "30.0 GB free" in orig["error"]
     free.update(work=36e9, out=8e9)  # less than both together, enough for each
-    assert run(data, out, "--copies", "base", "--scratch", str(scratch), "--device", "cpu", "--replace") == 0
+    if (out / "gfp_2026-02-24").exists():
+        _set_aside(out)
+    assert run(data, out, "--copies", "base", "--scratch", str(scratch), "--device", "cpu") == 0
 
     # the raw data of a trial table: the files it lists; nothing for a table or a file that cannot be read
     h5py = pytest.importorskip("h5py")
@@ -559,6 +536,12 @@ def test_seeds_do_not_depend_on_what_is_made():
     assert "--sync-share" not in " ".join(gc.inject_args(gc.COPIES["base"], 1))
 
 
+def _set_aside(out):
+    """Move the published recording away, as is done by hand before it is built anew; where it went."""
+    k = len(list(out.parent.glob("aside_*")))
+    return (out / "gfp_2026-02-24").rename(out.parent / f"aside_{k}")
+
+
 def _snapshot(folder):
     """Every file's time and contents."""
     return {str(p.relative_to(folder)): (p.stat().st_mtime_ns, p.read_bytes()) for p in Path(folder).rglob("*")
@@ -566,32 +549,40 @@ def _snapshot(folder):
 
 
 def test_names_scratch_and_concurrent_builds(stubbed, monkeypatch, capsys, tmp_path):
-    """Reserved names (a leading _) are refused for copies and recordings; a scratch that is OUT or lies in a
-    recording's folder is refused (a replace would delete it with the folder); each run works in a folder of its
-    own and removes only that; a build is claimed by making OUT/_staging/<recording>, and a recording published by
-    another run during the build is not replaced without --replace."""
+    """Reserved names (a leading _) are refused for copies and recordings, and recording names that are paths; a
+    scratch in OUT other than OUT/_work is refused; each run works in a folder of its own and removes only that; a
+    build is claimed by making OUT/_staging/<recording>, and a recording published by another run during the build
+    is not replaced."""
     data, out, scratch = stubbed
     spec = tmp_path / "spec.json"
     spec.write_text(json.dumps({"_hidden": {"rate_hz": 1.0}}))
     with pytest.raises(ValueError, match="cannot name a copy"):
         gc.read_spec(spec)
     raw = data / "gfp_2026-02-24" / "slap2" / "dynamic_data"
-    assert gc.main([str(data), str(out), "--raw", f"_rec={raw}", "--copies", "base", "--device", "cpu"]) == 1
-    assert "cannot start with _" in capsys.readouterr().out
+    for bad in ("_rec", "..", "../rec", "a/b", "a\\b", str(tmp_path / "abs")):
+        assert gc.main([str(data), str(out), "--raw", f"{bad}={raw}", "--copies", "base", "--device", "cpu"]) == 1
+        assert "one folder name" in capsys.readouterr().out
+    assert not out.exists() and not (tmp_path / "abs").exists()
     assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 0
     sess = out / "gfp_2026-02-24"
     before = _snapshot(sess)
-    for bad in (out, sess, sess / "work"):
-        assert run(data, out, "--copies", "base", "--replace", "--device", "cpu", "--scratch", str(bad)) == 1
+    aside = _set_aside(out)
+    for bad in (out, sess, sess / "work", out / "_scratch", out / "_staging" / "gfp_2026-02-24"):
+        if (out / "gfp_2026-02-24").exists():
+            _set_aside(out)
+        assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(bad)) == 1
         assert "--scratch" in capsys.readouterr().out
-    assert _snapshot(sess) == before
+        assert _names(out) == ["summary.json"]
+    assert _snapshot(aside) == before
     import slap2_f0.io as sio
 
-    assert {gc.STAGING, gc.BACKUP, gc.FAILED, gc.WORK} <= set(sio.UNPUBLISHED)  # the default scratch is skipped too
+    assert {gc.STAGING, gc.FAILED, gc.WORK} <= set(sio.UNPUBLISHED)  # the default scratch is skipped too
     # another run's work under the same scratch (its own folder) is left alone
     (scratch / "gfp_2026-02-24").mkdir(parents=True)
     (scratch / "gfp_2026-02-24" / "theirs.txt").write_text("another run")
-    assert run(data, out, "--copies", "base", "--replace", "--device", "cpu", "--scratch", str(scratch)) == 0
+    if (out / "gfp_2026-02-24").exists():
+        _set_aside(out)
+    assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 0
     assert (scratch / "gfp_2026-02-24" / "theirs.txt").read_text() == "another run"
     assert sorted(p.name for p in scratch.iterdir()) == ["gfp_2026-02-24"]
     # the claim: another run holds OUT/_staging/<recording> (made after this run's first check)
@@ -599,19 +590,19 @@ def test_names_scratch_and_concurrent_builds(stubbed, monkeypatch, capsys, tmp_p
     stg.mkdir(parents=True)
     (stg / "theirs.txt").write_text("another build")
     real = gc.check_target
-    def unclaimed_ok(out_, name, labels, replace, claimed=False):  # this run's first check passed before the claim
-        return real(out_, name, labels, replace, claimed) if claimed else ""
+
+    def unclaimed_ok(out_, name, claimed=False):  # this run's first check passed before the claim
+        return real(out_, name, claimed) if claimed else ""
 
     monkeypatch.setattr(gc, "check_target", unclaimed_ok)
-    args = types.SimpleNamespace(keep_movie_trials="4,5", replace=True, max_trials=0, device="cpu", max_duration_s=0)
+    args = types.SimpleNamespace(keep_movie_trials="4,5", max_trials=0, device="cpu", max_duration_s=0)
     rep = gc.run_session("gfp_2026-02-24", raw, out, scratch, {"base": gc.COPIES["base"]}, {"base": 1}, args, {})
     assert "another run is building" in rep["error"] and (stg / "theirs.txt").read_text() == "another build"
     monkeypatch.setattr(gc, "check_target", real)
     (stg / "theirs.txt").unlink()
     stg.rmdir()
-    # published by another run while this one built (no --replace): not replaced
-    shutil_rmtree = __import__("shutil").rmtree
-    shutil_rmtree(sess)
+    # published by another run while this one built: not replaced
+    _set_aside(out)
     real_copy = gc.run_copy
 
     def copy_and_race(*a, **k):
@@ -622,25 +613,11 @@ def test_names_scratch_and_concurrent_builds(stubbed, monkeypatch, capsys, tmp_p
 
     monkeypatch.setattr(gc, "run_copy", copy_and_race)
     assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 1
-    assert "nothing published" in _session_report(out)["error"] and "exists: give" in _session_report(out)["error"]
+    assert "nothing published" in _session_report(out)["error"] and "exists:" in _session_report(out)["error"]
     assert sorted(p.name for p in sess.iterdir()) == ["theirs.txt"] and not stg.exists()
     monkeypatch.setattr(gc, "run_copy", real_copy)
     (sess / "theirs.txt").unlink()
     sess.rmdir()
-    # a loader copy written into the published folder during a --replace: the replace stops, the folder stays
-    assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 0
-
-    def copy_and_parity(*a, **k):
-        one = real_copy(*a, **k)
-        (sess / "base_loader").mkdir(exist_ok=True)
-        (sess / "base_loader" / "loader.json").write_text("{}")
-        return one
-
-    monkeypatch.setattr(gc, "run_copy", copy_and_parity)
-    assert run(data, out, "--copies", "base", "--replace", "--device", "cpu", "--scratch", str(scratch)) == 1
-    assert "base_loader" in _session_report(out)["error"] and (sess / "base_loader" / "loader.json").is_file()
-    assert (sess / "base" / "copy.json").is_file() and not stg.exists()
-    monkeypatch.setattr(gc, "run_copy", real_copy)
     # a scratch that cannot be made: the claim is given back
     blocked = tmp_path / "blocked"
     blocked.write_text("a file")

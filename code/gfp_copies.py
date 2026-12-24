@@ -30,8 +30,8 @@ training) are kept for the original and every copy, so that ``tools/injection_in
 raw data are deleted as each copy is finished. Every trial is injected in every copy (the loader holds trials out),
 so a copy's trials are the original's. ``--max_trials`` uses only the recording's first trials (the lowest trial
 numbers it has, whole and under their own numbers: the work folder gets links to their raw files). The work is
-done in a folder of the run's own under ``--scratch`` (default ``OUT/_work``; not OUT itself or a recording's
-folder) and only these files are moved to OUT, so the trial tables' own
+done in a folder of the run's own under ``--scratch`` (default ``OUT/_work``; another must lie
+outside OUT) and only these files are moved to OUT, so the trial tables' own
 folders (``datadr``, ``savedr``) are those of the run, not of the asset. It needs room: the original's
 registration, one copy's raw data and its registration at a time in the work folder, and every copy's trial files
 in OUT (``WORK_FACTOR``, ``COPY_FACTOR`` times the raw data used); a recording that would not fit on their disks
@@ -39,15 +39,11 @@ is stopped after its trial table, before any registration.
 
 Each recording's folder is built whole, never in part: the original and every copy of the run in
 ``OUT/_staging/<session>`` (on OUT's disk, outside the recording's folder, which training and the data asset read),
-moved into place in one step only if all of them were made. An existing ``OUT/<session>`` is refused unless
-``--replace`` is given, and then only if the run makes everything it holds again (another copy, or a loader copy of
-``tools/inject_parity.py``, stops it); the old folder is moved to
-``OUT/_replaced/<session>_<time>``, put back if the new one's move in fails, and otherwise kept there: no run ever
-deletes a published folder, delete it by hand when it is not needed. On any failure the published folder is not
-touched and the attempt's logs are kept in ``OUT/_failed/<session>_<time>``. A build an interrupted run left
-(``_staging/<session>``) stops the next run for recovery by hand; a run claims a recording by making that
-folder, so two runs never build it at once. Names starting with ``_`` are OUT's own and cannot name a recording or
-a copy.
+moved into place by one rename only if all of them were made. An existing ``OUT/<session>`` is refused: move it away
+or give another OUT to build the recording anew (no run changes or deletes a published folder). On any failure
+nothing is published and the attempt's logs are kept in ``OUT/_failed/<session>_<time>``. A run claims a recording by
+making ``_staging/<session>``, so two runs never build it at once; one an interrupted run left stops the next run and
+is deleted by hand. Names starting with ``_`` are OUT's own and cannot name a recording or a copy.
 
 For training: ``slap2-f0 train ... --shares gfp=<share>,... --gfp_root OUT/<session> --gfp_holdout 4,5 --regstats
 OUT/<session>`` (the copies' statistics files are paired with their trial files by name and mean image).
@@ -411,41 +407,24 @@ def run_copy(label: str, settings: dict, seed: int, orig: Path, work: Path, dest
     return rep
 
 
-STAGING, BACKUP, FAILED, WORK = "_staging", "_replaced", "_failed", "_work"
+STAGING, FAILED, WORK = "_staging", "_failed", "_work"
 """Folders of OUT beside the recordings' (on the same disk, outside every recording's folder, which is what training
 and the data assets read): ``_staging/<recording>`` a recording being built (made by the run that builds it: its
-claim), ``_replaced/<recording>_<time>`` a version ``--replace`` moved aside (kept), ``_failed/<recording>_<time>`` a
-failed attempt's logs, ``_work`` the default scratch (each run works in a folder of its own there). Recordings and
-copies cannot be named with a leading ``_``; ``slap2_f0.io.UNPUBLISHED`` lists these names, so that discovery never
-reads them."""
+claim), ``_failed/<recording>_<time>`` a failed attempt's logs, ``_work`` the default scratch (each run works in a
+folder of its own there). Recordings and copies cannot be named with a leading ``_``; ``slap2_f0.io.UNPUBLISHED``
+lists these names, so that discovery never reads them."""
 
 
-def not_remade(folder: Path, labels) -> list:
-    """What a recording's results folder holds that a run making the copies ``labels`` would not make again: other
-    copies, and anything put there by hand or by another tool (``tools/inject_parity.py`` writes its loader copies
-    beside the stored ones), also under one of the labels (a stored copy has its report, ``copy.json``)."""
-    made = {"orig", "stage_asset.json", *labels}
-    return sorted(p.name for p in Path(folder).iterdir()
-                  if p.name not in made or (p.name in labels and not (p / "copy.json").is_file()))
-
-
-def check_target(out: Path, name: str, labels, replace: bool, claimed: bool = False) -> str:
-    """Why a run cannot build recording ``name`` into ``out`` (empty if it can): a build in progress or left by an
-    interrupted run (``_staging``: recovered by hand, never removed by another run), a published folder without
-    ``replace``, or one holding anything this run does not make again (``not_remade``).
-    ``claimed``: the run holds ``_staging/<name>`` itself (checked again after its claim)."""
+def check_target(out: Path, name: str, claimed: bool = False) -> str:
+    """Why a run cannot build recording ``name`` into ``out`` (empty if it can): a published folder, which no run
+    changes, or a build in progress or left by an interrupted run (``_staging``, never removed by another run).
+    ``claimed``: the run holds ``_staging/<name>`` itself."""
     dest, stg = out / name, out / STAGING / name
+    if dest.exists():
+        return f"{dest} exists: a recording is built whole into a new folder; move it away or give another OUT"
     if stg.exists() and not claimed:
-        return (f"{stg} exists: another run is building {name}, or an interrupted run left it; nothing was changed. "
-                f"If no run is, recover by hand: delete {stg}, and if {dest} is missing move its last version back "
-                f"from {out / BACKUP} (if there is one); then run again")
-    if dest.exists() and not replace:
-        return (f"{dest} exists: give --replace to build it anew (the run must make everything it holds again), "
-                "or another OUT")
-    lost = not_remade(dest, labels) if dest.exists() else []
-    if lost:
-        return (f"{dest} holds what this run does not make ({', '.join(lost)}): the new folder would lack it; make "
-                "the copies too (--copies), move the rest away, or give a separate OUT")
+        return (f"{stg} exists: another run is building {name}, or an interrupted run left it (nothing of it was "
+                "published). If no run is, delete it and run again")
     return ""
 
 
@@ -461,34 +440,14 @@ def _rename(src: Path, dst: Path, tries: int = 50) -> None:
             time.sleep(0.1)
 
 
-def publish(stg: Path, dest: Path, bak: Path) -> None:
-    """Move the built recording ``stg`` into place: the published one, if any, moved aside to ``bak`` first, where
-    it stays, or put back if the move in fails. Nothing published is ever deleted."""
-    if dest.exists():
-        bak.parent.mkdir(parents=True, exist_ok=True)
-        _rename(dest, bak)
-    try:
-        _rename(stg, dest)
-    except BaseException:
-        if bak.exists() and not dest.exists():
-            _rename(bak, dest)
-        raise
-
-
-def _dated(folder: Path, name: str) -> Path:
-    """A path in ``folder`` for what is set aside of recording ``name`` now (``<name>_<time>``), not taken yet."""
-    stamp = f"{name}_{time.strftime('%Y%m%dT%H%M%S')}"
-    dest, k = folder / stamp, 1
-    while dest.exists():
-        k += 1
-        dest = folder / f"{stamp}_{k}"
-    return dest
-
-
 def keep_logs(out: Path, name: str, work_orig: Path, stg: Path) -> Path:
     """A failed attempt's logs, apart from the published folder: ``_failed/<recording>_<time>/`` with the
     original's log (``orig.log``) and each copy's report and log (``<copy>/copy.json``, ``copy.log``)."""
-    dest = _dated(out / FAILED, name)
+    stamp = f"{name}_{time.strftime('%Y%m%dT%H%M%S')}"
+    dest, k = out / FAILED / stamp, 1
+    while dest.exists():
+        k += 1
+        dest = out / FAILED / f"{stamp}_{k}"
     dest.mkdir(parents=True)
     if (work_orig / "orig.log").is_file():
         shutil.copy2(work_orig / "orig.log", dest / "orig.log")
@@ -502,16 +461,15 @@ def keep_logs(out: Path, name: str, work_orig: Path, stg: Path) -> Path:
 def run_session(name: str, raw: Path, out: Path, scratch: Path, copies: dict, seeds: dict, args,
                 env_info: dict) -> dict:
     """One recording's complete folder, built anew: the original and every copy (``seeds``: each copy's seed), in
-    ``out/_staging/<name>`` (nothing of a published folder is kept or reused), published by one folder swap
-    (``publish``) only if the original and every copy were made. On any failure, an exception included, the
-    published folder is not touched, the build is removed and its logs kept in ``out/_failed`` (``keep_logs``);
-    an exception is raised again. Returns the recording's report."""
+    ``out/_staging/<name>``, published by one rename to ``out/<name>`` only if the original and every copy were made
+    and nothing is there (``check_target``). On any failure, an exception included, nothing is published, the build
+    is removed and its logs kept in ``out/_failed`` (``keep_logs``); an exception is raised again.
+    Returns the recording's report."""
     t0 = time.time()
     keep = {int(t) for t in args.keep_movie_trials.split(",") if t}
-    replace = getattr(args, "replace", False)
     dest, stg = out / name, out / STAGING / name
     rep = {"session": name, "copies": [], "orig": {}}
-    why = check_target(out, name, copies, replace)
+    why = check_target(out, name)
     if not why:
         try:  # the claim: one run builds a recording at a time (made atomically, never by two runs)
             stg.parent.mkdir(parents=True, exist_ok=True)
@@ -519,7 +477,7 @@ def run_session(name: str, raw: Path, out: Path, scratch: Path, copies: dict, se
         except FileExistsError:
             why = f"{stg} exists: another run is building {name}"
         else:
-            why = check_target(out, name, copies, replace, claimed=True)  # again, now that the build is ours
+            why = check_target(out, name, claimed=True)  # again, now that the build is ours
             if why:
                 stg.rmdir()
     if why:
@@ -563,20 +521,16 @@ def run_session(name: str, raw: Path, out: Path, scratch: Path, copies: dict, se
                       "copies": good_copies(stg), "kept_movie_trials": sorted(keep), "online_compensation": True,
                       **env_info}
             (stg / "stage_asset.json").write_text(json.dumps(record, indent=1))
-            why = check_target(out, name, copies, replace, claimed=True)  # what came there during the build
+            why = check_target(out, name, claimed=True)  # what came there during the build
             if why:
                 rep["error"] = f"nothing published: {why}"
             else:
-                bak = _dated(out / BACKUP, name)
-                publish(stg, dest, bak)
+                _rename(stg, dest)
                 ok = True
-                if bak.exists():
-                    rep["replaced"] = str(bak)
-                    print(f"{name}: the previous version is kept in {bak}; delete it when it is not needed", flush=True)
         else:
             rep["error"] = "nothing published: " + (rep["orig"].get("error") or f"copies failed: {', '.join(failed)}")
     finally:
-        if not ok:  # the published folder is untouched; the attempt's logs are kept, the build removed
+        if not ok:  # nothing was published: the attempt's logs are kept, the build removed
             try:
                 rep["failed_logs"] = str(keep_logs(out, name, work / "orig", stg))
             except OSError as e:
@@ -584,11 +538,10 @@ def run_session(name: str, raw: Path, out: Path, scratch: Path, copies: dict, se
             shutil.rmtree(stg, ignore_errors=True)
             print(f"{name}: {rep.get('error', 'stopped by an exception')}; logs in {rep['failed_logs']}", flush=True)
         shutil.rmtree(work, ignore_errors=True)
-        for d in (out / STAGING, out / BACKUP):  # helper folders go when empty
-            try:
-                d.rmdir()
-            except OSError:
-                pass
+        try:  # goes when no run builds there
+            (out / STAGING).rmdir()
+        except OSError:
+            pass
     rep["seconds"] = round(time.time() - t0, 1)
     return rep
 
@@ -604,9 +557,6 @@ def main(argv=None) -> int:
     p.add_argument("--spec", default="", help="JSON file {label: settings} in place of the built-in list, or the "
                                               f"name of a built-in list ({', '.join(SPECS)})")
     p.add_argument("--keep_movie_trials", default="4,5", help="trials whose registered movies are kept")
-    p.add_argument("--replace", action="store_true",
-                   help="build a recording's existing folder anew (refused if it holds anything else than this "
-                        "run makes); the old one is kept in OUT/_replaced")
     p.add_argument("--max_duration_s", type=float, default=0, help="use only the recording's first seconds (the "
                                                                    "last trial is cut short)")
     p.add_argument("--max_trials", type=int, default=0,
@@ -657,19 +607,18 @@ def main(argv=None) -> int:
     if not sessions:
         print(f"no SLAP2 recordings ({args.raw or args.datasets}) under {args.data}", flush=True)
         return 1
-    reserved = [name for name, _ in sessions if name.startswith("_")]
-    if reserved:  # OUT's own folders (STAGING, ...) start with _
-        print(f"recording names cannot start with _ ({', '.join(reserved)})", flush=True)
+    wrong = [name for name, _ in sessions if name.startswith("_") or name in (".", "..") or re.search(r"[\\/:]", name)]
+    if wrong:  # OUT's own folders (STAGING, ...) start with _; a path would lead out of OUT
+        print(f"a recording's name is one folder name that does not start with _ (not {', '.join(wrong)})", flush=True)
         return 1
     scratch = (args.scratch or args.out / WORK).resolve()
     out_r = args.out.resolve()
-    if scratch == out_r or (out_r in scratch.parents and not scratch.relative_to(out_r).parts[0].startswith("_")):
-        # a work folder in OUT itself or in a recording's folder would be read, published or deleted with it
-        print(f"--scratch {scratch} is OUT or lies in a recording's folder of OUT: give another", flush=True)
+    if scratch == out_r or (out_r in scratch.parents and scratch.relative_to(out_r).parts[0] != WORK):
+        # a work folder elsewhere in OUT would be read by training or published with a recording
+        print(f"--scratch {scratch} lies in OUT: give one outside it or under {out_r / WORK} (the default)", flush=True)
         return 1
-    # each recording's folder is built whole: refused before anything is made where it exists (without --replace,
-    # or holding anything this run would not make again) or an interrupted run left its build or backup
-    why = [w for w in (check_target(args.out, name, spec, args.replace) for name, _ in sessions) if w]
+    # each recording's folder is built whole into a new folder: refused before anything is made
+    why = [w for w in (check_target(args.out, name) for name, _ in sessions) if w]
     if why:
         print("; ".join(why), flush=True)
         return 1
