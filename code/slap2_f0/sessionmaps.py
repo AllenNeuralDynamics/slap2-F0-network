@@ -217,8 +217,9 @@ def _session(files: Sequence, channel: int) -> dict:
     first file's grid (``shift_of`` of the mean images, the expensive part), the canvas, and the pooled ``mean``.
     The maps pooled so far are kept in it (``maps``, and their weight sums ``den``), so asking for other maps of
     the same session neither aligns the trials again nor pools a map twice."""
-    key = (tuple(str(Path(f).resolve()) for f in files), int(channel),
-           tuple(Path(f).stat().st_mtime_ns for f in files))
+    files = [Path(f).resolve() for f in files]  # as the key names them: another process may run in another folder
+    key = (tuple(str(f) for f in files), int(channel),
+           tuple(f.stat().st_mtime_ns for f in files))
     if key in _CACHE:
         _CACHE.move_to_end(key)
         return _CACHE[key]

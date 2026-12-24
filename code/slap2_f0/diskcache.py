@@ -11,6 +11,7 @@ file at once: each writes its own, then publishes it.
 from __future__ import annotations
 
 import os
+import pickle
 import shutil
 import uuid
 from pathlib import Path
@@ -37,8 +38,11 @@ def publish(path: Path, write: Callable) -> None:
         with open(tmp, "wb") as f:
             write(f)
         os.replace(tmp, path)
-    except OSError:
-        tmp.unlink(missing_ok=True)
+    except (OSError, RuntimeError):  # torch.save raises a RuntimeError when its file cannot be written
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 MIN_FREE_GB = 20.0
@@ -61,10 +65,14 @@ class KeptItems(Dataset):
         if path.exists():
             try:
                 return torch.load(path, weights_only=True)
-            except (OSError, RuntimeError, EOFError):  # unreadable: made again
+            except (OSError, RuntimeError, EOFError, pickle.UnpicklingError):  # unreadable: made again
                 pass
         item = self.dataset[i]
-        self.folder.mkdir(parents=True, exist_ok=True)
-        if shutil.disk_usage(self.folder).free > self.min_free_gb * 2**30:
+        try:
+            self.folder.mkdir(parents=True, exist_ok=True)
+            room = shutil.disk_usage(self.folder).free > self.min_free_gb * 2**30
+        except OSError:  # a disk that cannot be written: the item is only not kept
+            room = False
+        if room:
             publish(path, lambda f: torch.save(item, f))
         return item

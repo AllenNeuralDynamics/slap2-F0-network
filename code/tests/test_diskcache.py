@@ -63,6 +63,18 @@ def test_an_unreadable_entry_is_made_again(cache, tmp_path):
     np.testing.assert_array_equal(sessionmaps.pooled(files, ("slow_rel",))["maps"]["slow_rel"], first)
 
 
+def test_a_session_kept_from_relative_paths(cache, tmp_path, monkeypatch):
+    """The kept session names its files so that a process in another folder pools further maps from them."""
+    files = three_trials(tmp_path / "moco")
+    monkeypatch.chdir(tmp_path)
+    sessionmaps.pooled([f.relative_to(tmp_path) for f in files], ("mean",))
+    sessionmaps._CACHE.clear()
+    (tmp_path / "other").mkdir()
+    monkeypatch.chdir(tmp_path / "other")
+    monkeypatch.setattr(sessionmaps, "shift_of", lambda *a, **k: pytest.fail("aligned again"))
+    assert "slow_rel" in sessionmaps.pooled(files, ("slow_rel",))["maps"]
+
+
 def test_focus_statistic_is_read_back(cache, tmp_path, monkeypatch):
     focus_session(tmp_path / "moco")
     stem = sorted((tmp_path / "moco").glob("*_ALIGNMENTDATA.h5"))[0].name[: -len("_ALIGNMENTDATA.h5")]
@@ -108,10 +120,26 @@ def test_kept_items(tmp_path):
     assert ds.made == [0, 1, 2, 0, 0] and not list((tmp_path / "full").glob("*"))
 
 
-def test_publish_leaves_nothing_behind_when_it_fails(tmp_path):
+@pytest.mark.parametrize("content", [b"", b"cut off", b"\x80\x02garbage"])
+def test_an_unreadable_window_is_made_again(tmp_path, content):
+    ds = Counted()
+    kept = diskcache.KeptItems(ds, tmp_path, min_free_gb=0)
+    (tmp_path / "2.pt").write_bytes(content)
+    assert kept[2]["kind"] == 2 and kept[2]["kind"] == 2 and ds.made == [2]
+
+
+def test_a_folder_that_cannot_be_made_costs_only_the_time_saved(tmp_path):
+    (tmp_path / "file").write_bytes(b"")
+    ds = Counted()
+    kept = diskcache.KeptItems(ds, tmp_path / "file" / "kept", min_free_gb=0)
+    assert kept[0]["kind"] == 0 and kept[0]["kind"] == 0 and ds.made == [0, 0]
+
+
+@pytest.mark.parametrize("error", [OSError, RuntimeError])
+def test_publish_leaves_nothing_behind_when_it_fails(tmp_path, error):
     def fails(f):
         f.write(b"half")
-        raise OSError("disk full")
+        raise error("disk full")
 
     diskcache.publish(tmp_path / "a.npy", fails)
     assert not list(tmp_path.iterdir())
