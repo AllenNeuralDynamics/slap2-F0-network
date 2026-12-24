@@ -25,8 +25,12 @@ TAU_S = _p.parse_args().tau_s
 
 rng = np.random.default_rng(1)
 T, HZ, N = 2240, 80, 4000
-gam = np.exp(-1 / (TAU_S * HZ))
+if not (np.isfinite(TAU_S) and TAU_S > 0):
+    _p.error(f"--tau_s must be finite and positive, not {TAU_S}")
 L = max(30, int(np.ceil(15 * TAU_S * HZ)))  # the kernel's length: 30 frames at 24 ms (15 tau)
+if L >= T:
+    _p.error(f"--tau_s {TAU_S}: its kernel ({L} frames) does not fit the {T}-frame trial")
+gam = np.exp(-1 / (TAU_S * HZ))
 k = gam ** np.arange(L)                     # event kernel, peak 1 at onset
 h = (1 - gam) * gam ** np.arange(L)
 h = h / np.sqrt((h ** 2).sum())             # unit null variance

@@ -51,7 +51,7 @@ from typing import Iterable, Optional, Sequence
 
 import numpy as np
 
-from .io import TrialFile, _path_id
+from .io import TrialFile, _path_id, unpublished
 from .trialmaps import MAPS, read_maps
 
 SESSION = re.compile(r"\d{6}_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}")
@@ -85,6 +85,8 @@ def index_statistics(roots: Iterable) -> dict:
     out = defaultdict(list)
     for root in roots:
         for p in sorted(Path(root).rglob("*_REGSTATS-*Hz.h5")):
+            if unpublished(p, root):
+                continue
             m = STATS_NAME.match(p.name)
             if m:
                 out[m["stem"]].append(p)

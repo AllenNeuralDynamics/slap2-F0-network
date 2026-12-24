@@ -112,42 +112,55 @@ def stem_of(alignment_file) -> str | None:
     return name[: -len("_ALIGNMENTDATA.h5")] if name.endswith("_ALIGNMENTDATA.h5") else None
 
 
-def read_truth(copy_dir: Path, dmd: int, epoch: str = "E1") -> dict:
+def _by_source(values: np.ndarray, source: np.ndarray, n: int) -> list:
+    """One trial's event values split by source (``n`` sources), each source's in their order in the file."""
+    order = np.argsort(source, kind="stable")
+    cuts = np.searchsorted(source[order], np.arange(n + 1))
+    v = values[order]
+    return [v[cuts[j]:cuts[j + 1]] for j in range(n)]
+
+
+def read_truth(copy_dir: Path, dmd: int, epoch: str = "E1", events: bool = False, trials=None) -> dict:
     """The injected sources of one path: its trials, each trial's source positions on the original's and on
     the copy's registered grid (zero-based row, col), the stems of the trial's two registrations (those the
     file records, else <epoch>T<trial>DMD<path> for both), the injected footprint's width and the radius at
-    which it ends (px), and the channel the events were injected into (zero-based)."""
+    which it ends (px), and the channel the events were injected into (zero-based). With ``events`` also each
+    trial's event onsets and sizes by source (``onsets``, ``sizes``), of the ``trials`` given only (default
+    all); without it they are not read (empty)."""
     with h5py.File(Path(copy_dir) / "injection_truth.h5", "r") as f:
         g = f[f"path{dmd}"]
-        trials = [int(t) for t in g["trials"][:]]
+        all_trials = [int(t) for t in g["trials"][:]]
         settings = json.loads(f.attrs["settings"]) if "settings" in f.attrs else {}
         sigma = float(settings.get("sigma_px", 1.33))
         radius = float(settings.get("radius_sigmas", 4.0)) * sigma
-        ev = g["events"] if "events" in g else None
-        ev_trial = np.asarray(ev["trial"][:]) if ev is not None else np.zeros(0)
-        ev_source = np.asarray(ev["source"][:], np.int64) if ev is not None else np.zeros(0, np.int64)
-        if ev is not None and "onset_s" in ev:  # seconds from the trial's first line
-            ev_onset = np.asarray(ev["onset_s"][:], np.float64)
-        else:
-            ev_onset = None
-        ev_line = np.asarray(ev["onset_line"][:], np.float64) if ev is not None and "onset_line" in ev else None
-        ev_size = np.asarray(ev["size"][:], np.float64) if ev is not None and "size" in ev else None
+        ev = g["events"] if events and "events" in g else None
+        if ev is not None:
+            ev_trial = np.asarray(ev["trial"][:])
+            ev_source = np.asarray(ev["source"][:], np.int64)
+            ev_onset = np.asarray(ev["onset_s"][:], np.float64) if "onset_s" in ev else None  # s from first line
+            ev_line = np.asarray(ev["onset_line"][:], np.float64) if "onset_line" in ev else None
+            ev_size = np.asarray(ev["size"][:], np.float64) if "size" in ev else None
+        wanted = set(all_trials if trials is None else trials)
         pos, stems, onsets, sizes = {}, {}, {}, {}
-        for n in trials:
+        for n in all_trials:
             d = g[f"trials_detail/T{n}"]
             pos[n] = (np.asarray(d["positions_rc"][:], float), np.asarray(d["positions_copy_rc"][:], float),
                       np.asarray(d["copy_shift_rc"][:], float))
-            sel = ev_trial == n
-            t = ev_onset[sel] if ev_onset is not None else None
-            if t is None and ev_line is not None and "first_line" in d.attrs and "line_period_s" in d.attrs:
-                t = (ev_line[sel] - float(d.attrs["first_line"])) * float(d.attrs["line_period_s"])
-            onsets[n] = None if t is None else [t[ev_source[sel] == j] for j in range(len(pos[n][0]))]
-            sizes[n] = None if t is None or ev_size is None else [ev_size[sel][ev_source[sel] == j]
-                                                                  for j in range(len(pos[n][0]))]
+            if events and n in wanted:
+                onsets[n] = sizes[n] = None
+                if ev is not None:
+                    sel = np.flatnonzero(ev_trial == n)
+                    t = ev_onset[sel] if ev_onset is not None else None
+                    if t is None and ev_line is not None and "first_line" in d.attrs and "line_period_s" in d.attrs:
+                        t = (ev_line[sel] - float(d.attrs["first_line"])) * float(d.attrs["line_period_s"])
+                    if t is not None:
+                        k = len(pos[n][0])
+                        onsets[n] = _by_source(t, ev_source[sel], k)
+                        sizes[n] = None if ev_size is None else _by_source(ev_size[sel], ev_source[sel], k)
             fallback = f"{epoch}T{n}DMD{dmd}"
             stems[n] = (stem_of(d.attrs.get("alignment")) or fallback,
                         stem_of(d.attrs.get("copy_alignment")) or fallback)
-    return {"trials": trials, "positions": pos, "stems": stems, "sigma": sigma, "radius": radius,
+    return {"trials": all_trials, "positions": pos, "stems": stems, "sigma": sigma, "radius": radius,
             "channel": int(settings.get("channel", 0) or 0), "onsets": onsets, "sizes": sizes,
             "tau_s": float(settings.get("tau_s", 0.024)), "rise_s": float(settings.get("rise_s", 0.0))}
 
@@ -550,7 +563,7 @@ def run(models: list, inj: Path, copy: str, orig: str | None = None, trials=None
     res = {name: {"parts": {}, "src": [], "ctl": []} for name, _ in models}
     shifts, placed, rules, chans = {}, {}, {}, {}
     for dmd in dmds:
-        tr = read_truth(inj / copy, dmd, epoch)
+        tr = read_truth(inj / copy, dmd, epoch, events=size_by == "peak", trials=trials)
         s = sigma or tr["sigma"]
         ch = tr["channel"] if channel is None else int(channel) - 1
         for n in (tr["trials"] if trials is None else [t for t in trials if t in tr["trials"]]):

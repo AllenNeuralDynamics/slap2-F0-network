@@ -94,15 +94,26 @@ from #83): activity in many sources at once, which pooling over the pixels of a 
 the baseline."""
 
 KEYS = {"rate_hz", "sizes", "class_weights", "n_sources", "min_separation_px", "tau_s", "sigma_px", "seed",
-        "sync_share", "rise_s", "min_interval_s", "edge_s"}
+        "sync_share", "rise_s", "min_interval_s", "edge_s", "calibration_s"}
 
 KINETICS_4S = {"tau_s": 0.153, "rise_s": 0.0, "min_interval_s": 0.6, "edge_s": 0.6}
 """iGluSnFR4s events (the user, 2026-12-23): decay 153 ms, an instant rise, a source's onsets at least 0.6 s apart
 (about 4 tau) and none within 0.6 s of a trial's ends (at least the 4s blind window, +-46 frames = 0.575 s). The
 injection tool's defaults are iGluSnFR4f's (24 ms, 0, 0.1 s, 0.25 s)."""
 
+CALIBRATION_4S = {"calibration_s": 16.0}
+"""The injection tool's calibration window for 4s events (its default, 4 s, is iGluSnFR4f's). It calibrates
+each source's frame peak from isolated events, one source class (sources whose footprints overlap take turns,
+a greedy colouring of the sources less than 2 footprint radii = 10.6 px apart) per slot of 6 tau + 2 frame
+reaches: 0.92 + 0.03 = 0.95 s at 153 ms (0.17 s at 24 ms), so 4 s holds 4 slots (23 at 24 ms) and the draw stops
+when there are more classes. Base placements (60 sources, 6 px apart) on 847983's fields need 2-4 classes (300
+draws per path, gfpinject.place on the stored copy's labeled pixels), but denser fields can need more: a source
+has at most 12 neighbours within 10.6 px at 6 px spacing in a hexagonal packing, so 16 s (16 slots) holds any
+realistic placement. The tool caps the window at the trial's length (trials shorter than about 17 s hold fewer
+slots)."""
+
 COPIES_4S = {
-    "inj847983_4s": {**COPIES["base"], **KINETICS_4S, "seed": 20261223},
+    "inj847983_4s": {**COPIES["base"], **KINETICS_4S, **CALIBRATION_4S, "seed": 20261223},
 }
 """The iGluSnFR4s copies (``--spec 4s``): ``inj847983_4s``, the parity copy of the loader's 4s injection
 (``tools/inject_parity.py --copies inj847983_4s --trials 1,2,3``), ``base``'s design with 4s kinetics on the
@@ -153,7 +164,7 @@ def inject_args(settings: dict, seed: int) -> list:
     """The injection tool's options for a copy's settings."""
     out = ["--seed", str(int(settings.get("seed", seed)))]
     for key in ("rate_hz", "n_sources", "min_separation_px", "tau_s", "sigma_px", "sync_share", "rise_s",
-                "min_interval_s", "edge_s"):
+                "min_interval_s", "edge_s", "calibration_s"):
         if key in settings:
             out += ["--" + key.replace("_", "-"), str(settings[key])]
     for key in ("sizes", "class_weights"):

@@ -314,7 +314,8 @@ def test_4s_copies_and_recipes():
     a = gc.inject_args(gc.COPIES_4S["inj847983_4s"], 7)
     assert a[a.index("--seed") + 1] == "20261223" and a[a.index("--tau-s") + 1] == "0.153"
     assert a[a.index("--min-interval-s") + 1] == "0.6" and a[a.index("--edge-s") + 1] == "0.6"
-    assert a[a.index("--rise-s") + 1] == "0.0"
+    assert a[a.index("--rise-s") + 1] == "0.0" and a[a.index("--calibration-s") + 1] == "16.0"
+    assert "--calibration-s" not in gc.inject_args(gc.COPIES["small_busy"], 7)  # 4f: the tool's default window
     assert set(gc.SPECS) == {"4s"} and list(gc.SPECS["4s"][0]) == ["inj847983_4s"]
     for name, (orig, copy) in {"g890_4s_base": ("g890_orig", "base"), "g890_4s_small_busy": ("g890_orig", "small_busy"),
                                "g895_4s_base": ("g895_orig", "base"),
@@ -324,9 +325,10 @@ def test_4s_copies_and_recipes():
         assert r["original"] == four_f["original"] == orig
         assert r["cli"][2:] == four_f["cli"][2:] == gc.inject_args(gc.COPIES[copy], 0)[2:]  # all but the seed
         assert r["cli"][1] != four_f["cli"][1]
-        assert qi.kinetics_of(r) == gc.KINETICS_4S and qi.kinetics_of(four_f) == {}
+        assert qi.kinetics_of(r) == {**gc.KINETICS_4S, **gc.CALIBRATION_4S} and qi.kinetics_of(four_f) == {}
     assert qi.kinetics_args(qi.RECIPES["g890_4s_base"]) == ["--tau-s", "0.153", "--rise-s", "0.0",
-                                                            "--min-interval-s", "0.6", "--edge-s", "0.6"]
+                                                            "--min-interval-s", "0.6", "--edge-s", "0.6",
+                                                            "--calibration-s", "16.0"]
     seeds = [int(r["cli"][1]) for r in qi.RECIPES.values() if r.get("cli") and r["cli"][0] == "--seed"]
     assert len(seeds) == len(set(seeds))
 
@@ -604,3 +606,89 @@ def test_gfp_copies_refuses_an_out_whose_copies_it_would_not_support(tmp_path, c
                   "--keep_movie_trials", "1,2,3", "--device", "cpu"])
     assert rc == 1 and "give a separate OUT" in capsys.readouterr().out
     assert (out / "rec" / "orig" / "keep.txt").read_text() == "4f original" and not (out / "rec" / "inj847983_4s").exists()
+
+
+def test_review_round_nine(tmp_path, capsys):
+    """Invalid virtual kinetics are refused before any work and before sampling; the detection tools refuse decays
+    they cannot use; training and map discovery skip unpublished folders; the loader's inherited shares are marked
+    in the JSON record; events are read only for peak scoring and the selected trials."""
+    import subprocess
+
+    from slap2_f0.cli import main
+
+    for bad in (["--virtual_tau_s", "inf"], ["--virtual_tau_s", "0"], ["--virtual_rise_s", "nan"],
+                ["--virtual_tau_s", "0.05", "--virtual_rise_s", "0.05"]):
+        with pytest.raises(SystemExit, match="--virtual_"):
+            main(["train", str(tmp_path / "nowhere"), "--out", str(tmp_path / "o")] + bad)
+    assert not (tmp_path / "o").exists()
+    import slap2_f0.virtual as v
+    from test_virtual import moving_layout, simple_model, stats_record
+
+    layout = moving_layout(n_frames=60)
+    eng = FrameEngine(layout, (3, 17, 3, 21), upstream=simple_model().reach)
+    r0, r1, c0, c1 = eng.tissue_area()
+    stats = v.EventStats.from_record(stats_record(), labeled_pixels=41 / 0.05)
+    for cfg in (v.EventConfig(decay_s=float("inf")), v.EventConfig(rise_s=0.03),  # rise 30 ms > the 24 ms decay
+                v.EventConfig(decay_s=0.1, rise_s=0.1)):
+        with pytest.raises(ValueError, match="kinetics"):
+            v.draw_sources(eng, np.full((r1 - r0, c1 - c0), 0.4), (r0, c0), stats, cfg, 1e-3, np.random.default_rng(0))
+    tools = Path(__file__).resolve().parents[2] / "tools"
+    for script, bad in (("aggregate_sim.py", ["0"]), ("aggregate_sim.py", ["nan"]), ("aggregate_sim.py", ["2"]),
+                        ("poisson_null.py", ["-1"]), ("poisson_null.py", ["inf"]), ("poisson_null.py", ["5.1"])):
+        r = subprocess.run([sys.executable, str(tools / "detection" / script), "--tau_s"] + bad, capture_output=True,
+                           text=True, timeout=120)
+        assert r.returncode == 2 and "--tau_s" in r.stderr, (script, bad, r.stderr[-300:])
+    # discovery: a publication in progress or a failed attempt is never read
+    from slap2_f0.io import list_trials, unpublished
+    from slap2_f0.regmaps import index_statistics
+    from test_gfpinject import write_field
+
+    assert unpublished(tmp_path / "s" / "base.staging" / "f0_export" / "trial_001.h5", tmp_path)
+    assert unpublished(tmp_path / "s" / "failed_1" / "x.h5", tmp_path) and not unpublished(tmp_path / "s" / "b.h5",
+                                                                                           tmp_path)
+    for folder in ("base", "base.staging", "orig.replaced", "failed_20261223T1"):
+        write_field(tmp_path / "gfp" / "rec" / folder / "motion_correction", stem="E1T4DMD1")
+    stats = index_statistics([tmp_path / "gfp"])
+    assert [p.parent.parent.name for p in stats["E1T4DMD1"]] == ["base"]
+    assert [f.movie for f in gi.find_fields([tmp_path / "gfp"])] == [
+        str(tmp_path / "gfp" / "rec" / "base" / "motion_correction" / f"E1T4DMD1{gi.MOVIE_SUFFIX}")]
+    from test_predict import _trial
+
+    for folder in ("base", "base.staging", "orig.replaced", "failed_x"):
+        (tmp_path / "exp" / folder / "Path1").mkdir(parents=True)
+        _trial(tmp_path / "exp" / folder / "Path1" / "trial_001.h5", 1)
+    assert [p.parent.parent.name for p in list_trials(tmp_path / "exp")] == ["base"]
+    # parity: the loader's shares inherited, in the JSON record too
+    spec = __import__("importlib.util").util.spec_from_file_location("inject_parity", tools / "inject_parity.py")
+    sys.path.insert(0, str(tools))
+    tool = __import__("importlib.util").util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    k = tool.inherited({"tau_s": 0.153, "keep_measured": True, "keep_median": 0.6, "keep_iqr": [0.5, 0.7],
+                        "sources": 3})
+    assert k["keep_measured"] is False and k["keep_inherited"] is True
+    # events read only when asked, for the selected trials
+    import injection_invariance as inv
+
+    truth = tmp_path / "copy" / "injection_truth.h5"
+    truth.parent.mkdir()
+    import h5py
+
+    with h5py.File(truth, "w") as f:
+        f.attrs["settings"] = json.dumps({"tau_s": 0.153})
+        g = f.create_group("path1")
+        g["trials"] = np.array([4, 5])
+        for t in (4, 5):
+            d = g.create_group(f"trials_detail/T{t}")
+            d["positions_rc"] = d["positions_copy_rc"] = np.zeros((3, 2))
+            d["copy_shift_rc"] = np.zeros(2)
+        ev = g.create_group("events")
+        ev["trial"] = np.array([4, 4, 5, 4, 5])
+        ev["source"] = np.array([2, 0, 1, 2, 1])
+        ev["onset_s"] = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
+        ev["size"] = np.array([0.5, 1.0, 2.0, 4.0, 8.0])
+    plain = inv.read_truth(truth.parent, 1)
+    assert plain["onsets"] == {} and plain["sizes"] == {} and plain["trials"] == [4, 5]
+    got = inv.read_truth(truth.parent, 1, events=True, trials=[4])
+    assert list(got["onsets"]) == [4]
+    assert [list(x) for x in got["onsets"][4]] == [[2.0], [], [1.0, 4.0]]  # by source, in file order
+    assert [list(x) for x in got["sizes"][4]] == [[1.0], [], [0.5, 4.0]]

@@ -61,7 +61,7 @@ import sys
 import time
 from pathlib import Path
 
-from gfp_copies import COPIES, KINETICS_4S, TRIAL_FILE, _link, inject_args, raw_bytes
+from gfp_copies import CALIBRATION_4S, COPIES, KINETICS_4S, TRIAL_FILE, _link, inject_args, raw_bytes
 from predict_registered import _git_commit
 from register_gpu import _sessions
 
@@ -156,22 +156,29 @@ RECIPES = {
     "g895_full": dict(original="g895_full_orig", cli=inject_args(COPIES["base"], 20261220)),
     # their iGluSnFR4s versions (the 4s plan, step 2): the same designs and originals with 4s kinetics (gfp_copies'
     # KINETICS_4S: decay 153 ms, instant rise, onsets 0.6 s apart and 0.6 s from a trial's ends), each its own seed
-    "g890_4s_base": dict(original="g890_orig", cli=inject_args(COPIES["base"], 20261224), **KINETICS_4S),
-    "g890_4s_small_busy": dict(original="g890_orig", cli=inject_args(COPIES["small_busy"], 20261225), **KINETICS_4S),
-    "g895_4s_base": dict(original="g895_orig", cli=inject_args(COPIES["base"], 20261226), **KINETICS_4S),
-    "g895_4s_small_busy": dict(original="g895_orig", cli=inject_args(COPIES["small_busy"], 20261227), **KINETICS_4S),
+    # (and the calibration window 4s events need: CALIBRATION_4S)
+    "g890_4s_base": dict(original="g890_orig", cli=inject_args(COPIES["base"], 20261224), **KINETICS_4S,
+                         **CALIBRATION_4S),
+    "g890_4s_small_busy": dict(original="g890_orig", cli=inject_args(COPIES["small_busy"], 20261225), **KINETICS_4S,
+                               **CALIBRATION_4S),
+    "g895_4s_base": dict(original="g895_orig", cli=inject_args(COPIES["base"], 20261226), **KINETICS_4S,
+                         **CALIBRATION_4S),
+    "g895_4s_small_busy": dict(original="g895_orig", cli=inject_args(COPIES["small_busy"], 20261227), **KINETICS_4S,
+                               **CALIBRATION_4S),
 }
 """The sets. ``steps``: vendored scripts and their arguments ({out}: the set's folder, {design}: its design folder);
 ``cli``: options of the injection tool's ``inject``; ``xset``: ``qc_inject/xset_inject.py <set>``. ``tau_s``,
-``rise_s``, ``min_interval_s``, ``edge_s`` (optional, ``KINETICS``): the events' kinetics where they are not the
-injection tool's defaults (iGluSnFR4f's: 0.024, 0, 0.1, 0.25 s), given to ``inject`` as its options (after ``cli``)
+``rise_s``, ``min_interval_s``, ``edge_s``, ``calibration_s`` (optional, ``KINETICS``): the events' kinetics and
+calibration window where they are not the injection tool's defaults (iGluSnFR4f's: 0.024, 0, 0.1, 0.25, 4 s),
+given to ``inject`` as its options (after ``cli``)
 and to the vendored scripts as ``QC_INJ_KINETICS`` (JSON), which their ``InjectionSettings`` take. ``needs``: a set
 whose truth the design reads (QC_TRUTH0), made first (and pruned after the run unless named too). ``env``: settings the scripts read from the environment (the
 pairs design ran locally with 10 restarts, not its default 20: with them and the local truth the vendored scripts
 write the local designs byte for byte)."""
 
-KINETICS = ("tau_s", "rise_s", "min_interval_s", "edge_s")
-"""The kinetics a recipe may set (the injection tool's settings and options of these names)."""
+KINETICS = ("tau_s", "rise_s", "min_interval_s", "edge_s", "calibration_s")
+"""The kinetics a recipe may set, and the calibration window they need (the injection tool's settings and options
+of these names)."""
 
 
 def kinetics_of(recipe: dict) -> dict:

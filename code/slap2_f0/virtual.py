@@ -517,6 +517,9 @@ def draw_sources(engine: FrameEngine, tissue: np.ndarray, origin: Sequence[int],
     n_lines = engine.n_cycles * engine.p
     seconds = n_lines * line_period_s
     decay_s = stats.decay_s if cfg.decay_s is None else float(cfg.decay_s)
+    if not (np.isfinite(decay_s) and decay_s > 0 and np.isfinite(cfg.rise_s) and 0 <= cfg.rise_s < decay_s):
+        raise ValueError(f"the events' kinetics need a finite decay > 0 and 0 <= rise < decay, not decay {decay_s} "
+                         f"and rise {cfg.rise_s}")
     lead = 10 * decay_s  # events from before the first line leave their tails
     out = {"sources": [], "position": np.zeros((0, 2)), "width": np.zeros(0), "brightness": np.zeros(0),
            "events": np.zeros((0, 3)), "shared": np.zeros(0)}

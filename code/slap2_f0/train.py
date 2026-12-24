@@ -1199,6 +1199,13 @@ def gfpinj_set(fields, cfg, seed, n, flip, args, inject, map_names, out, equal, 
 
 
 def train(args) -> None:
+    vt, vr = getattr(args, "virtual_tau_s", None), getattr(args, "virtual_rise_s", None)
+    for flag, v in (("--virtual_tau_s", vt), ("--virtual_rise_s", vr)):
+        if v is not None and not (math.isfinite(v) and (v > 0 if flag == "--virtual_tau_s" else v >= 0)):
+            raise SystemExit(f"{flag} must be finite and {'positive' if flag == '--virtual_tau_s' else '>= 0'}, "
+                             f"not {v}")
+    if vt is not None and vr is not None and not vr < vt:
+        raise SystemExit(f"--virtual_rise_s ({vr}) must be shorter than --virtual_tau_s ({vt})")
     try:  # the indicator record every checkpoint is saved with: refused before any work
         indicator_record(getattr(args, "indicator", "iGluSnFR4f"), getattr(args, "indicator_tau_s", 0.024), args.gap)
     except ValueError as e:

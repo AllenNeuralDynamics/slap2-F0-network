@@ -57,7 +57,7 @@ import torch
 from torch.utils.data import Dataset
 
 from .data import SessionShares, WindowConfig, _dilate_time
-from .io import _path_id, _scalar, subpixel_blur
+from .io import _path_id, _scalar, subpixel_blur, unpublished
 from .rawsim import FrameEngine, PhotonModel, read_layout
 from .regmaps import SESSION, STATS_NAME
 from .sessionmaps import SQUARED, base_name, is_session
@@ -75,6 +75,8 @@ def index_layouts(roots: Iterable) -> dict:
     out = defaultdict(list)
     for root in roots:
         for p in sorted(Path(root).rglob("*_F0LAYOUT.h5")):
+            if unpublished(p, root):
+                continue
             m = LAYOUT_NAME.match(p.name)
             if m:
                 out[m["stem"]].append(p)

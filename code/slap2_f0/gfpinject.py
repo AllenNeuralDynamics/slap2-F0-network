@@ -109,7 +109,7 @@ import torch
 from torch.utils.data import Dataset
 
 from .data import SessionShares, WindowConfig
-from .io import _discard_masked_varfac, subpixel_blur
+from .io import _discard_masked_varfac, subpixel_blur, unpublished
 from .rawsim import FrameEngine, PhotonModel, read_layout
 from .regmaps import SESSION
 from .trialmaps import (COUNT_MAPS, GEOMETRY, MAPS, SVD_BIN, SVD_BIN_VALID, SVD_MAPS, _regression_weights,
@@ -555,10 +555,14 @@ def find_fields(roots: Iterable, layout_roots: Iterable = (), channel: int = 0) 
     layouts: dict = {}
     for root in [Path(r) for r in layout_roots if str(r)]:
         for f in root.rglob("*_F0LAYOUT.h5"):
+            if unpublished(f, root):
+                continue
             layouts.setdefault((_session_of(f), f.name[: -len("_F0LAYOUT.h5")]), f)
     out, failed = [], {}
     for root in [Path(r) for r in roots if str(r)]:
         for mv in sorted(root.rglob("*" + MOVIE_SUFFIX)):
+            if unpublished(mv, root):  # a publication in progress or a failed attempt: not a field
+                continue
             folder, stem = mv.parent, mv.name[: -len(MOVIE_SUFFIX)]
             if (folder / "injection_truth.h5").exists() or (folder.parent / "injection_truth.h5").exists():
                 continue

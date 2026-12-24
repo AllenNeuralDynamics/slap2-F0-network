@@ -211,6 +211,12 @@ def truth_kinetics(truth_file: Path) -> dict:
     return out
 
 
+def inherited(k: dict) -> dict:
+    """A loader copy's ``truth_kinetics``: its frame-peak shares are the stored copy's, used to scale its events,
+    not measured at its decay (``keep_measured`` false, ``keep_inherited`` true)."""
+    return dict(k, keep_measured=False, keep_inherited="keep_median" in k)
+
+
 def effective_kinetics(k: dict | None, tau_s: float, rise_s: float) -> dict:
     """The decay and rise a loader copy is rendered with: the truth file's (``truth_kinetics``), each value it
     lacks from the fallback (``--tau_s``, ``--rise_s``), and where each came from."""
@@ -584,7 +590,7 @@ def cmd_compare(a) -> dict:
         truth = root / copy / "injection_truth.h5"
         rec = root / lc / "loader.json"
         kin = {"stored": truth_kinetics(truth) if truth.exists() else None,
-               "loader": truth_kinetics(root / lc / "injection_truth.h5"),
+               "loader": inherited(truth_kinetics(root / lc / "injection_truth.h5")),
                "loader_effective": json.loads(rec.read_text()).get("effective_kinetics") if rec.exists() else None}
         for name, _ in models:
             if name not in st["models"] or name not in lo["models"]:

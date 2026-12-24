@@ -31,6 +31,8 @@ from scipy.stats import norm
 _p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
 _p.add_argument("--tau_s", type=float, default=0.024, help="decay time constant of SiLo's temporal filter, s")
 TAU_S = _p.parse_args().tau_s
+if not (np.isfinite(TAU_S) and TAU_S > 0):
+    _p.error(f"--tau_s must be finite and positive, not {TAU_S}")
 
 rng = np.random.default_rng(0)
 H, W, T = 96, 400, 2000
@@ -61,6 +63,8 @@ L = max(40, int(np.ceil(20 * TAU)))  # the filter's length: 40 frames at 24 ms
 # the anticausal filter starts from zero at the last frame: frames within 5 tau of the end hold less than the
 # stationary variance k2 assumes, so they are left out of the tail estimates (10 frames at 24 ms)
 DROP = max(10, int(np.ceil(5 * TAU)))
+if DROP >= T:
+    _p.error(f"--tau_s {TAU_S}: dropping 5 tau ({DROP} frames) leaves none of the {T}-frame trial")
 ht = (1 - gam) * gam ** np.arange(L)
 d = np.zeros((1, 41, 41), np.float32); d[0, 20, 20] = 1
 ds = sfilt(d)[0]
