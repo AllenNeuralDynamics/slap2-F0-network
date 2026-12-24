@@ -216,12 +216,67 @@ def good_copies(folder: Path) -> list:
     return out
 
 
-def foreign_copies(folder: Path, labels) -> list:
-    """The copies in a recording's results folder (``<copy>/copy.json``) that are not of this run's copy list
-    ``labels`` (the whole list, not only the copies made): another list's copies, made with its own original
-    (``--spec 4s``: three trials), which this run would leave beside an original of other trials."""
-    labels = set(labels)
-    return sorted(p.parent.name for p in Path(folder).glob("*/copy.json") if p.parent.name not in labels)
+STEM_TRIAL = re.compile(r"T(\d+)DMD\d+")
+"""The trial of a registration file's stem (``E1T<trial>DMD<path>_...``)."""
+
+
+def copy_needs(folder: Path) -> dict | None:
+    """What a finished copy needs of the original beside it: the trials it was injected into (its statistics,
+    alignment and movie files in ``motion_correction``) and those whose registered movies it kept (the trials
+    ``tools/injection_invariance.py`` compares with the original's movies). None for a copy that failed (it needs
+    nothing) or without its report."""
+    info = Path(folder) / "copy.json"
+    if not info.is_file() or json.loads(info.read_text()).get("error"):
+        return None
+    trials, movies = set(), set()
+    for f in (Path(folder) / "motion_correction").glob("*"):
+        m = STEM_TRIAL.search(f.name.split("_", 1)[0])
+        if m:
+            trials.add(int(m.group(1)))
+            if "_REGISTERED_DOWNSAMPLED-" in f.name:
+                movies.add(int(m.group(1)))
+    return {"trials": trials, "movies": movies}
+
+
+def original_trials(raw: Path, max_trials: int, max_duration_s: float):
+    """The trials the original of this run will have: every trial (None) when the whole recording is used, the
+    lowest ``max_trials`` trial numbers of ``raw`` (``first_trials``), or "unknown" when ``max_duration_s`` cuts the
+    recording (the trial table decides where)."""
+    if max_duration_s:
+        return "unknown"
+    if not max_trials:
+        return None
+    numbers = sorted({int(m.group(1)) for f in Path(raw).rglob("*") for m in [TRIAL_FILE.search(f.name)] if m})
+    return set(numbers[:max_trials]) if numbers else None  # no file per trial: first_trials keeps everything
+
+
+def unsupported_copies(folder: Path, rebuilt, raw: Path, max_trials: int, max_duration_s: float, keep) -> list:
+    """The copies a run would leave in a recording's results folder (those not rebuilt: ``rebuilt`` are the labels
+    it makes anew) that the new original could not be shown to support: its trials (``original_trials``) must hold
+    every trial a copy was injected into, and its kept movies (``keep``) every trial whose movie the copy kept, or
+    the copy loses the original's files it is compared with. Returns ``[(label, why)]``."""
+    trials = original_trials(raw, max_trials, max_duration_s)
+    keep = set(keep)
+    out = []
+    for info in sorted(Path(folder).glob("*/copy.json")):
+        label = info.parent.name
+        need = None if label in set(rebuilt) else copy_needs(info.parent)
+        if not need:
+            continue
+        if trials == "unknown":
+            out.append((label, "the run cuts the recording (--max_duration_s), so its trials are not known before"))
+            continue
+        lost = sorted(need["trials"] - trials) if trials is not None else []
+        if trials is not None:
+            movies = keep & trials
+        else:
+            movies = keep
+        gone = sorted(need["movies"] - movies)
+        if lost or gone:
+            out.append((label, ", ".join(x for x in (f"trials {lost} not in the new original" if lost else "",
+                                                     f"the original's movies of trials {gone} not kept" if gone
+                                                     else "") if x)))
+    return out
 
 
 def _link(src: Path, to: Path) -> None:
@@ -499,13 +554,17 @@ def main(argv=None) -> int:
     if not sessions:
         print(f"no SLAP2 recordings ({args.raw or args.datasets}) under {args.data}", flush=True)
         return 1
-    # each recording's folder holds one copy list's original: a run of another list (the 4s copies' three trials,
-    # say) would replace it under the copies already there. Checked for every recording before anything is made
-    clash = {name: foreign_copies(args.out / name, seeds) for name, _ in sessions}
+    # a run makes each recording's original anew under the copies it leaves in place: those must still find the
+    # trials and movies they need in it (a 3-trial run, --spec 4s or base alone with --max_trials 3, would take
+    # trials 4-5 from the other copies). Checked for every recording before anything is made or deleted
+    keep = {int(t) for t in args.keep_movie_trials.split(",") if t}
+    clash = {name: unsupported_copies(args.out / name, spec, raw, args.max_trials, args.max_duration_s, keep)
+             for name, raw in sessions}
     clash = {k: v for k, v in clash.items() if v}
     if clash:
-        print("; ".join(f"{args.out / k} holds copies of another copy list ({', '.join(v)}), whose original this run "
-                        "would replace" for k, v in clash.items()) + ": give a separate OUT", flush=True)
+        print("; ".join(f"{args.out / k}: the new original would not support the copies left in place ("
+                        + "; ".join(f"{label}: {why}" for label, why in v) + ")" for k, v in clash.items())
+              + ": give a separate OUT", flush=True)
         return 1
     env_info = {"giant_python_ref": os.environ.get("GIANT_PYTHON_REF", ""),  # exported by code/run
                 "giant_python_commit": os.environ.get("GIANT_PYTHON_COMMIT", ""),

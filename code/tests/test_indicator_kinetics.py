@@ -578,21 +578,28 @@ def test_sparse_event_courses_match_the_dense_computation(tau_s, rise_s):
                                rtol=1e-12, atol=1e-15)
 
 
-def test_gfp_copies_refuses_another_lists_out(tmp_path, capsys):
-    """A copy list run into a folder that holds another list's copies would replace their original: refused before
-    anything is made; the same list's copies are fine."""
+def test_gfp_copies_refuses_an_out_whose_copies_it_would_not_support(tmp_path, capsys):
+    """The 4s copy (three trials, their movies kept) run into a 4f folder would replace the original the 4f copies
+    use (trials 4-5 and their movies): refused before anything is made."""
     import gfp_copies as gc
 
     raw = tmp_path / "raw"
     raw.mkdir()
+    for t in range(1, 6):
+        (raw / f"rec_DMD1-TRIAL{t:06d}.dat").write_bytes(b"")
     out = tmp_path / "out"
-    (out / "rec" / "base").mkdir(parents=True)
+    moco = out / "rec" / "base" / "motion_correction"
+    moco.mkdir(parents=True)
     (out / "rec" / "base" / "copy.json").write_text("{}")
+    for t in range(1, 6):
+        (moco / f"E1T{t}DMD1_REGSTATS-80Hz.h5").write_bytes(b"x")
+    for t in (4, 5):
+        (moco / f"E1T{t}DMD1_REGISTERED_DOWNSAMPLED-80Hz.h5").write_bytes(b"x")
     (out / "rec" / "orig").mkdir()
     (out / "rec" / "orig" / "keep.txt").write_text("4f original")
-    assert gc.foreign_copies(out / "rec", gc.SPECS["4s"][0]) == ["base"]
-    assert gc.foreign_copies(out / "rec", gc.COPIES) == []
-    assert gc.foreign_copies(tmp_path / "none", gc.COPIES) == []
+    got = gc.unsupported_copies(out / "rec", ["inj847983_4s"], raw, 3, 0, {1, 2, 3})
+    assert [label for label, _ in got] == ["base"]
+    assert gc.unsupported_copies(out / "rec", ["base"], raw, 3, 0, {1, 2, 3}) == []  # base itself rebuilt
     rc = gc.main([str(tmp_path), str(out), "--raw", f"rec={raw}", "--spec", "4s", "--max_trials", "3",
                   "--keep_movie_trials", "1,2,3", "--device", "cpu"])
     assert rc == 1 and "give a separate OUT" in capsys.readouterr().out

@@ -193,7 +193,9 @@ def test_a_failed_copy(stubbed, monkeypatch, capsys):
     # a copy whose registration fails: reported, its raw data deleted all the same
     monkeypatch.delenv("STUB_FAIL_COPY")
     monkeypatch.setenv("STUB_FAIL_REGISTER", "large")
-    assert run(data, out, "--copies", "large", "--device", "cpu", "--scratch", str(scratch)) == 1
+    # (with busy's kept movie trial: the original made anew must still hold it)
+    assert run(data, out, "--copies", "large", "--device", "cpu", "--scratch", str(scratch),
+               "--keep_movie_trials", "2") == 1
     large = json.loads((sess / "large" / "copy.json").read_text())
     assert large["error"].startswith("register failed (exit 4)") and not list(scratch.iterdir())
     # a copy made again replaces the earlier one: nothing of it is left or counted
@@ -243,13 +245,7 @@ def test_the_original_must_register_and_the_choices(stubbed, monkeypatch, capsys
     spec.write_text(json.dumps({"slow": {"rate_hz": 0.5, "tau_s": 0.05, "class_weights": [3, 1], "sizes": [1, 2],
                                          "seed": 7},
                                 "fast": {"rate_hz": 2.0}}))
-    # into the folder of the built-in list's copies: refused (it would replace their original), nothing touched
-    before = sorted(p.name for p in (out / "gfp_2026-02-24").iterdir())
-    assert run(data, out, "--spec", str(spec), "--copies", "slow", "--device", "cpu",
-               "--scratch", str(scratch)) == 1
-    assert "give a separate OUT" in capsys.readouterr().out
-    assert sorted(p.name for p in (out / "gfp_2026-02-24").iterdir()) == before
-    out = tmp_path / "own_list"
+    # beside the built-in list's copies: the whole recording again, so the copies left in place keep what they need
     assert run(data, out, "--spec", str(spec), "--copies", "slow", "--device", "cpu",
                "--scratch", str(scratch)) == 0
     sess = out / "gfp_2026-02-24"
@@ -430,3 +426,44 @@ def test_seeds_do_not_depend_on_what_is_made():
                                "sync"]
     assert "--sync-share 0.5" in " ".join(gc.inject_args(gc.COPIES["sync"], 1))
     assert "--sync-share" not in " ".join(gc.inject_args(gc.COPIES["base"], 1))
+
+
+def _tree(folder):
+    return sorted(str(p.relative_to(folder)) for p in Path(folder).rglob("*"))
+
+
+def test_copies_left_in_place_keep_what_they_need(stubbed, capsys):
+    """A run makes the recording's original anew under the copies it does not rebuild: when its trials or kept
+    movies would not hold what those copies need it is refused before anything is made or deleted (a partial
+    rerun with fewer trials; a custom list reusing a label; a cut recording); a selection that covers them, or a
+    rebuild of every copy there, is made."""
+    data, out, scratch = stubbed
+    dyn = data / "gfp_2026-02-24" / "slap2" / "dynamic_data"
+    for t in range(1, 6):
+        (dyn / f"rec_DMD1-TRIAL{t:06d}.dat").write_bytes(b"")
+    assert run(data, out, "--copies", "base,busy", "--device", "cpu", "--scratch", str(scratch)) == 0
+    sess = out / "gfp_2026-02-24"
+    assert gc.copy_needs(sess / "busy") == {"trials": {1, 2, 3, 4, 5}, "movies": {4, 5}}
+    before = _tree(sess)
+    # base alone on the first three trials: busy would lose trials 4-5 and their movies
+    assert run(data, out, "--copies", "base", "--max_trials", "3", "--keep_movie_trials", "1,2,3", "--device",
+               "cpu", "--scratch", str(scratch)) == 1
+    said = capsys.readouterr().out
+    assert "give a separate OUT" in said and "busy: trials [4, 5] not in the new original" in said
+    assert _tree(sess) == before
+    # a custom list reusing the label base: rebuilt, but busy stays and is not supported
+    spec = Path(str(scratch) + "_spec.json")
+    spec.write_text(json.dumps({"base": {"rate_hz": 2.0}}))
+    assert run(data, out, "--spec", str(spec), "--max_trials", "3", "--device", "cpu", "--scratch", str(scratch)) == 1
+    assert "busy" in capsys.readouterr().out and _tree(sess) == before
+    # the movies kept elsewhere, or a cut recording: refused as well
+    assert run(data, out, "--copies", "base", "--keep_movie_trials", "1,2", "--device", "cpu") == 1
+    assert "movies of trials [4, 5] not kept" in capsys.readouterr().out
+    assert run(data, out, "--copies", "base", "--max_duration_s", "60", "--device", "cpu") == 1
+    assert "--max_duration_s" in capsys.readouterr().out and _tree(sess) == before
+    # allowed: base alone on the whole recording (busy keeps its trials and movies), and a rebuild of both on three
+    assert run(data, out, "--copies", "base", "--device", "cpu", "--scratch", str(scratch)) == 0
+    assert run(data, out, "--copies", "base,busy", "--max_trials", "3", "--keep_movie_trials", "1,2,3", "--device",
+               "cpu", "--scratch", str(scratch)) == 0
+    assert gc.unsupported_copies(sess, ["base", "busy"], dyn, 3, 0, {1}) == []
+    assert gc.unsupported_copies(tmp := sess.parent / "none", [], dyn, 3, 0, {1}) == [] and not tmp.exists()
