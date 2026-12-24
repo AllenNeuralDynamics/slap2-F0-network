@@ -48,10 +48,11 @@
 #   If eval_args is given (e.g. "--windows 192"), the best checkpoints are
 #   then scored on every session (results/eval, see eval below).
 #   Limits (a computation deleted while it runs loses its logs and results):
-#   --stop_after_min N ends the run N minutes after its start, with exit code
-#   124 and everything written so far kept; --min_cpus N and
-#   --min_memory_gb N end it before training on a smaller machine (exit code
-#   3). All default to 0: no limit.
+#   --stop_after_min N ends the run N minutes after its start (the checkout
+#   of --f0_ref included), with exit code 124 and everything written so far
+#   kept; --min_cpus N and --min_memory_gb N (GiB) end it before training on
+#   a smaller machine or in a container with a lower limit (exit code 3).
+#   All default to 0: no limit.
 #
 # predict: full-trial baselines of saved checkpoints and SiLo for `slap2-f0 view`
 #   ./run --mode predict --predict_args "--ckpt v6=/root/capsule/data/<run>/train/best.pt
@@ -178,6 +179,8 @@
 #
 # See README.md for the output formats.
 set -uo pipefail
+# when the run started, in seconds; kept when it goes on in another checkout (--f0_ref)
+export F0_RUN_START="${F0_RUN_START:-$(date +%s)}"
 
 # Check out a commit, tag or branch of a clone ($1: the clone, $2: the revision), detached. Anything that is
 # not a revision fails: `git checkout` alone would take a file's path, restore that file, stay on the default
@@ -243,6 +246,41 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# the train mode's limits
+if [[ "$mode" == "train" ]]; then
+    for v in stop_after_min min_cpus min_memory_gb; do
+        if ! [[ "${!v}" =~ ^[0-9]+$ ]]; then
+            echo "--$v must be a whole number, not '${!v}'"
+            exit 2
+        fi
+        printf -v "$v" '%d' "$((10#${!v}))"
+    done
+else
+    stop_after_min=0
+fi
+
+# Runs a command within what is left of --stop_after_min. SIGINT ends Python with a traceback that shows
+# what it was doing; a process that ignores it is killed a minute later.
+within_limit() {
+    if (( stop_after_min == 0 )); then
+        "$@"
+        return
+    fi
+    local left=$((F0_RUN_START + stop_after_min * 60 - $(date +%s)))
+    if (( left <= 0 )); then
+        echo "Time limit (--stop_after_min $stop_after_min) reached"
+        return 124
+    fi
+    timeout --signal=INT --kill-after=60 "$left" "$@"
+    local code=$?
+    # 124: ended by the limit; 137: killed after it
+    if (( code == 124 || (code == 137 && $(date +%s) >= F0_RUN_START + stop_after_min * 60) )); then
+        echo "Time limit (--stop_after_min $stop_after_min) reached"
+        return 124
+    fi
+    return "$code"
+}
+
 # the capsule's folders; CAPSULE_ROOT and F0_REPO are for trying this script outside a capsule
 ROOT=${CAPSULE_ROOT:-/root/capsule}
 F0_REPO=${F0_REPO:-https://github.com/AllenNeuralDynamics/slap2-F0-network.git}
@@ -251,8 +289,10 @@ F0_REPO=${F0_REPO:-https://github.com/AllenNeuralDynamics/slap2-F0-network.git}
 if [[ -n "$f0_ref" && -z "${F0_BOOTSTRAPPED:-}" ]]; then
     src=$ROOT/results/_work/f0_src
     rm -rf "$src" && mkdir -p "$(dirname "$src")"
-    if ! git clone -q "$F0_REPO" "$src" \
-        || ! checkout_ref "$src" "$f0_ref"; then
+    within_limit git clone -q "$F0_REPO" "$src"
+    status=$?
+    [[ "$status" -eq 124 ]] && exit 124
+    if [[ "$status" -ne 0 ]] || ! checkout_ref "$src" "$f0_ref"; then
         echo "Could not check out slap2-F0-network $f0_ref"
         exit 1
     fi
@@ -331,46 +371,18 @@ if [[ "$mode" == "selfcheck" ]]; then
     } | tee "$RESULTS/logs/selfcheck.txt"
     exit 0
 elif [[ "$mode" == "train" ]]; then
-    for v in stop_after_min min_cpus min_memory_gb; do
-        if ! [[ "${!v}" =~ ^[0-9]+$ ]]; then
-            echo "--$v must be a whole number, not '${!v}'"
-            exit 2
-        fi
-        printf -v "$v" '%d' "$((10#${!v}))"
-    done
     cpus=$(nproc 2>/dev/null || echo 0)
-    # the smaller of the machine's memory and the container's limit, in GB (10^9 bytes)
-    memory_gb=$(awk '/^MemTotal/ {print int($2 * 1024 / 1e9)}' /proc/meminfo 2>/dev/null || echo 0)
-    limit=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max)
-    if [[ "$limit" =~ ^[0-9]{1,18}$ ]] && (( limit / 1000000000 < memory_gb )); then
-        memory_gb=$((limit / 1000000000))
+    memory_gb=0
+    if (( min_memory_gb > 0 )); then  # the smaller of the machine's memory and the container's limits, in GiB
+        memory_gb=$(PYTHONPATH="$CODE" python3 -c 'from slap2_f0.predict import host_memory_gb
+print(int(host_memory_gb()[0] or 0))' | tail -n 1)
+        [[ "$memory_gb" =~ ^[0-9]+$ ]] || memory_gb=0
     fi
-    if (( cpus < min_cpus || ${memory_gb:-0} < min_memory_gb )); then
-        echo "Machine too small: $cpus CPUs and ${memory_gb:-0} GB of memory; asked for at least $min_cpus CPUs" \
-            "and $min_memory_gb GB (choose a larger machine in the capsule's environment)" | tee "$RESULTS/logs/too_small.txt"
+    if (( cpus < min_cpus || memory_gb < min_memory_gb )); then
+        echo "Machine too small: $cpus CPUs (at least $min_cpus asked for), $memory_gb GiB of memory" \
+            "(at least $min_memory_gb asked for; 0: not checked or unknown). Choose a larger machine in the capsule's environment." | tee "$RESULTS/logs/too_small.txt"
         exit 3
     fi
-    # Runs a command within what is left of --stop_after_min. SIGINT ends Python with a traceback that shows
-    # what it was doing; a process that ignores it is killed a minute later.
-    within_limit() {
-        if (( stop_after_min == 0 )); then
-            "$@"
-            return
-        fi
-        local left=$((stop_after_min * 60 - SECONDS))
-        if (( left <= 0 )); then
-            echo "Time limit (--stop_after_min $stop_after_min) reached"
-            return 124
-        fi
-        timeout --signal=INT --kill-after=60 "$left" "$@"
-        local code=$?
-        # 124: ended by the limit; 137: killed after it
-        if (( code == 124 || (code == 137 && SECONDS >= stop_after_min * 60) )); then
-            echo "Time limit (--stop_after_min $stop_after_min) reached"
-            return 124
-        fi
-        return "$code"
-    }
     export PYTHONPATH="$CODE" PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
     nvidia-smi 2>&1 | tee "$RESULTS/logs/nvidia-smi.txt" || true
     # shellcheck disable=SC2086  # train_args is a list of arguments
