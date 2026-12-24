@@ -83,6 +83,15 @@ def test_a_stuck_memory_check_ends_at_the_limit(tmp_path):
     assert not (root / "results/logs/too_small.txt").exists()
 
 
+def test_a_stuck_package_check_ends_at_the_limit(tmp_path):
+    """After a handover (F0_BOOTSTRAPPED) the run checks which slap2_f0 python3 imports, before it trains."""
+    res, secs, calls, _ = _train(tmp_path, "--stop_after_min", "1", STUB_PROBE_SLEEP="60", F0_BOOTSTRAPPED="1",
+                                 F0_RUN_START=str(int(time.time()) - 50))
+    assert res.returncode == 124 and not calls and secs < 45, res.stdout + res.stderr
+    res, _, calls, _ = _train(tmp_path / "ok", F0_BOOTSTRAPPED="1")
+    assert res.returncode == 0 and len(calls) == 2, res.stdout + res.stderr
+
+
 def test_a_stuck_nvidia_smi_ends_at_the_limit(tmp_path):
     res, secs, calls, _ = _train(tmp_path, "--stop_after_min", "1", STUB_SMI_SLEEP="60",
                                  F0_RUN_START=str(int(time.time()) - 50))

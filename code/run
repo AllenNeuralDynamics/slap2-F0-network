@@ -341,10 +341,13 @@ print(s.origin if s and s.origin else "nowhere")' 2>/dev/null || echo "nowhere"
 # with --f0_ref the package must be the checkout's too: a Python before 3.11 knows no PYTHONSAFEPATH and
 # would run the working directory's package under the checkout's commit
 if [[ -n "${F0_BOOTSTRAPPED:-}" ]]; then
-    if ! PYTHONPATH="$CODE" python3 -c 'import importlib.util as u, os, sys
+    PYTHONPATH="$CODE" within_limit python3 -c 'import importlib.util as u, os, sys
 s = u.find_spec("slap2_f0")
 real = lambda f: os.path.normcase(os.path.realpath(f))
-sys.exit(0 if s and s.origin and real(os.path.dirname(os.path.dirname(s.origin))) == real(sys.argv[1]) else 1)' "$CODE"; then
+sys.exit(0 if s and s.origin and real(os.path.dirname(os.path.dirname(s.origin))) == real(sys.argv[1]) else 1)' "$CODE"
+    status=$?
+    [[ "$status" -eq 124 ]] && exit 124
+    if [[ "$status" -ne 0 ]]; then
         echo "With --f0_ref, python3 would import slap2_f0 from $(package_origin), not from $CODE"
         exit 1
     fi
