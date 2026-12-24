@@ -608,7 +608,8 @@ def test_review_round_nine(tmp_path, capsys):
     from slap2_f0.cli import main
 
     for bad in (["--virtual_tau_s", "inf"], ["--virtual_tau_s", "0"], ["--virtual_rise_s", "nan"],
-                ["--virtual_tau_s", "0.05", "--virtual_rise_s", "0.05"]):
+                ["--virtual_tau_s", "0.05", "--virtual_rise_s", "0.05"],
+                ["--virtual_tau_s", "0.001"]):  # the default rise is 2 ms
         with pytest.raises(SystemExit, match="--virtual_"):
             main(["train", str(tmp_path / "nowhere"), "--out", str(tmp_path / "o")] + bad)
     assert not (tmp_path / "o").exists()
@@ -728,6 +729,32 @@ def test_peak_reference_at_the_registered_frames(tmp_path):
     old = inv.unit_courses([np.array([0.1])], [0], 40, hz, 0.153)  # the k / hz sampling, as before
     np.testing.assert_allclose(inv.unit_courses([np.array([0.1])], [0], 40, hz, 0.153, 0.0, t_old, None), old,
                                atol=1e-12)
+
+
+def test_crowded_sources_get_no_peak():
+    """A bright neighbour's activity in a dim source's window keeps the source out of the peak classes; a neighbour
+    of its own size at the recipes' smallest distance does not, nor a far bright one."""
+    from test_injection_invariance import load_tool
+
+    inv = load_tool()
+    pos = np.array([[20.0, 20.0], [20.0, 26.0], [50.0, 20.0], [50.0, 60.0], [80.0, 20.0], [80.0, 27.0]])
+    srcs, clear = np.array([0, 1, 2, 3, 4]), inv.clearance(4 * 1.33, 1.33)
+    # 6 px: 0.6% of the neighbour's (exp(-36 / (4 x 1.33^2))); source 5 has no window: its activity is not known
+    alike = inv.crowded(pos, srcs, np.array([1.0, 1.0, 1.0, 100.0, 1.0]), 1.33, 1.33, clear)
+    assert alike.tolist() == [False, False, False, False, True]
+    bright = inv.crowded(pos, srcs, np.array([1.0, 20.0, 1.0, 1.0, np.nan]), 1.33, 1.33, clear)
+    assert bright.tolist() == [True, False, False, False, True]
+
+
+def test_registered_sessions_leave_out_unpublished_builds(tmp_path):
+    """predict_registered's session search: a build under OUT/_staging or OUT/_work is no session."""
+    import predict_registered as pr
+
+    for folder in ("rec/orig", "_staging/rec/base", "_work/rec_x/orig", "_failed/rec_1/orig"):
+        (tmp_path / folder / "motion_correction").mkdir(parents=True)
+        (tmp_path / folder / "trial_table.h5").write_text("x")
+        (tmp_path / folder / "motion_correction" / "E1T1DMD1_ALIGNMENTDATA.h5").write_text("x")
+    assert [str(p.relative_to(tmp_path).as_posix()) for _, p in pr.find_sessions(tmp_path)] == ["rec/orig"]
 
 
 def test_virtual_rise_against_the_templates_decay(tmp_path):

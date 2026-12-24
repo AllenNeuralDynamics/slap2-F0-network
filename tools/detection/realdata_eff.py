@@ -9,7 +9,10 @@ built on one fold and scored on the other:
     SNR(w) = (w . D_test)^2 / var_t(w . n_test)      (per unit trace amplitude)
 
 n = movie - activity - baseline (real noise, including correlated noise and
-GIAnT's misfit). The spatial schemes:
+GIAnT's misfit). An event's segment (frames -5 to 19) counts for the temporal kernel only if every frame
+of it is valid and in its own fold, and the temporal comparison is left out where the
+noise covariance is not positive definite (both since slap2-F0-network#94: results of
+earlier versions can differ). The spatial schemes:
 
     silo      DoG(1.33 px, 5x) applied to z = (y - b)/sigma      (SiLo today)
     z_gauss   Gaussian(1.33) on z                                  (no surround)

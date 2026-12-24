@@ -62,6 +62,8 @@ def find_sessions(data: Path, max_depth: int = MAX_DEPTH) -> list:
     ValueError
         If two sessions have the same name.
     """
+    from slap2_f0.io import UNPUBLISHED  # gfp_copies' builds and work folders: no session yet
+
     found = {}
 
     def walk(folder: Path, depth: int) -> None:
@@ -79,7 +81,7 @@ def find_sessions(data: Path, max_depth: int = MAX_DEPTH) -> list:
         except OSError:
             return
         for sub in subs:
-            if sub.name != "motion_correction":
+            if sub.name != "motion_correction" and sub.name not in UNPUBLISHED:
                 walk(sub, depth + 1)
 
     walk(Path(data), 0)

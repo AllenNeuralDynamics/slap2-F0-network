@@ -171,7 +171,8 @@ def frame_clock(copy_dir: Path, stem: str, T: int, hz: float, timing) -> tuple:
     """When the copy's registered frames were formed, in the truth onsets' time base (s from the trial's first
     line), and how: GIAnT-Python forms the frame at line ``L = DSframes[k]`` (alignment file) from the samples within
     ``max(3 dtk, P)`` lines of it, weighted by ``exp(-|L - l| / dtk)`` with ``dtk = ceil(line rate / alignHz)``
-    (``registration.frames.FrameFormer``); P, the lines per cycle, is not in the files (3 dtk is used). Returns
+    (``registration.frames.FrameFormer``); P, the lines per cycle, is not in the files (3 dtk is used),
+    nor are the lines each pixel was sampled at: every line counts, an approximation, which the note says. Returns
     ``(frame times, kernel or None, note)``; without DSframes or the truth file's ``first_line`` and
     ``line_period_s`` the frames are taken at k / hz with no kernel, and the note says so."""
     t = np.arange(T) / float(hz)
@@ -187,7 +188,8 @@ def frame_clock(copy_dir: Path, stem: str, T: int, hz: float, timing) -> tuple:
     first, period = timing
     dtk = int(np.ceil((1.0 / period) / float(hz)))
     kernel = {"dtk": dtk, "line_s": period}
-    return (ds[:T] - first) * period, kernel, f"DSframes with the registration's kernel (dtk {dtk} lines)"
+    return (ds[:T] - first) * period, kernel, (f"DSframes with the registration's kernel over every line (dtk {dtk}); "
+                                               "an approximation: a pixel is sampled at some of them")
 
 
 def event_courses(onsets: list, sources, T: int, hz: float, tau_s: float, rise_s: float = 0.0, frame_t=None,
@@ -344,6 +346,28 @@ def clearance(radius: float, sigma: float) -> float:
     footprint's radius plus the window's reach (3 sigma, rounded up as ``window`` does, and half a pixel for
     its rounded centre)."""
     return float(radius + np.ceil(3 * sigma) + 0.5)
+
+
+NEIGHBOUR_SHARE = 0.05
+"""A source whose neighbours add more than this share of its own window's injected activity gets no event peak."""
+
+
+def crowded(pos_rc: np.ndarray, srcs: np.ndarray, inj: np.ndarray, footprint: float, sigma: float,
+            clear: float) -> np.ndarray:
+    """Per window (of the sources ``srcs`` of all ``pos_rc``) whether other sources add more than NEIGHBOUR_SHARE to
+    its injected activity ``inj``. A Gaussian window of width ``sigma`` d px from a source with a footprint of width
+    ``footprint`` sees ``exp(-d^2 / (2 (sigma^2 + footprint^2)))`` of what the source's own window sees. A source
+    within ``clear`` (``clearance``) without a measured activity of its own counts as too much."""
+    d2 = ((pos_rc[srcs][:, None] - pos_rc[None]) ** 2).sum(-1)
+    share = np.exp(-d2 / (2 * (sigma ** 2 + footprint ** 2)))
+    share[np.arange(len(srcs)), srcs] = 0.0
+    seen = np.full(len(pos_rc), np.nan)
+    seen[srcs] = inj
+    known = np.isfinite(seen)
+    near = d2 < clear ** 2
+    near[np.arange(len(srcs)), srcs] = False
+    added = share[:, known] @ np.maximum(seen[known], 0.0)
+    return (near & ~known).any(1) | (added > NEIGHBOUR_SHARE * np.maximum(np.nan_to_num(inj), 0.0))
 
 
 def window(pos_rc, sigma: float, shape: tuple):
@@ -540,6 +564,7 @@ def scores(src: dict, ctl: dict, truth: bool, size_by: str = "mean", bins=None) 
                               np.array_split(order, 3)):
             out[name] = ratio(src["db"][part], src["inj"][part])
     if size_by == "peak":
+        out["sources without a peak, close neighbours"] = int((ok & src["crowded"]).sum()) if "crowded" in src else 0
         size, what = rel * src["peak_per_mean"], "peak"
         ok_s = ok & np.isfinite(size)
         bins = PEAK_BINS if bins is None else bins
@@ -599,7 +624,7 @@ def run(models: list, inj: Path, copy: str, orig: str | None = None, trials=None
     running means of the following (default 8 frames). ``size_by``, ``size_bins``: the classes of the leak by size
     (``scores``); with ``peak`` the sums also hold each window's ``peak_per_mean``: 1 over the mean, on the frames
     its movies are averaged over, of its source's truth events with unit peaks (the truth file's onsets, decay and
-    rise), NaN where no event reaches those frames."""
+    rise), NaN where no event reaches those frames or other sources add to the window (``crowded``)."""
     if size_by not in ("mean", "peak"):
         raise ValueError(f"size_by must be mean or peak, not {size_by!r}")
     if int(smooth_frames) != smooth_frames or smooth_frames < 1:
@@ -686,6 +711,9 @@ def run(models: list, inj: Path, copy: str, orig: str | None = None, trials=None
                         with np.errstate(divide="ignore", invalid="ignore"):
                             part[kind]["peak_per_mean"] = np.where(np.isfinite(part[kind]["inj"]) & (u > 1e-12),
                                                                    1.0 / u, np.nan)
+                        part[kind]["crowded"] = crowded(pos_o, ws["source"][kind], part[kind]["inj"], tr["sigma"],
+                                                        s, clearance(tr["radius"], s))
+                        part[kind]["peak_per_mean"][part[kind]["crowded"]] = np.nan
                     if keep_sums:
                         part[kind]["id"] = np.array([f"{stem}:{j}" for j in ws["source"][kind]], dtype=object)
                     res[name][kind].append(part[kind])
@@ -761,7 +789,9 @@ def main():
                         "3 tau of iGluSnFR4f)")
     p.add_argument("--size_by", choices=["mean", "peak"], default="mean",
                    help="the leak by size in classes of the injected mean activity (mean, % of the original) or of the "
-                        "sources' mean event peak (peak, % of the original; comparable across indicators)")
+                        "sources' mean event peak (peak, % of the original; comparable across indicators; the peak is "
+                        "worked out from the truth events at the registered frames, as if every line sampled the "
+                        "source, and sources whose neighbours add more than 5%% are left out of its classes)")
     p.add_argument("--size_bins", default="",
                    help="comma-separated class edges in % (default SIZE_BINS for mean, PEAK_BINS for peak; 'inf' for "
                         "an open last class)")

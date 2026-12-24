@@ -1204,8 +1204,10 @@ def train(args) -> None:
         if v is not None and not (math.isfinite(v) and (v > 0 if flag == "--virtual_tau_s" else v >= 0)):
             raise SystemExit(f"{flag} must be finite and {'positive' if flag == '--virtual_tau_s' else '>= 0'}, "
                              f"not {v}")
-    if vt is not None and vr is not None and not vr < vt:
-        raise SystemExit(f"--virtual_rise_s ({vr}) must be shorter than --virtual_tau_s ({vt})")
+    rise = EventConfig().rise_s if vr is None else vr  # the rise the trials get without the flag
+    if vt is not None and not rise < vt:
+        raise SystemExit(f"--virtual_rise_s ({rise}{' by default' if vr is None else ''}) must be shorter than "
+                         f"--virtual_tau_s ({vt})")
     try:  # the indicator record every checkpoint is saved with: refused before any work
         indicator_record(getattr(args, "indicator", "iGluSnFR4f"), getattr(args, "indicator_tau_s", 0.024), args.gap)
     except ValueError as e:

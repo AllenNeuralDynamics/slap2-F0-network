@@ -22,7 +22,7 @@ Outputs::
     OUT/<session>/<copy>/motion_correction/                   the copy's statistics files
     OUT/<session>/<copy>/copy.json                            settings, commands, exit codes, times
     OUT/<session>/stage_asset.json                            what the folder is as a data asset (kind "gfp_copies")
-    OUT/summary.json                                          every session and copy
+    OUT/summary.json                                          every session and copy of the last run that ended
 
 The registered movies and alignment files of ``--keep_movie_trials`` (default 4,5: the trials held out of
 training) are kept for the original and every copy, so that ``tools/injection_invariance.py --inj OUT/<session>
@@ -440,9 +440,22 @@ def _rename(src: Path, dst: Path, tries: int = 50) -> None:
             time.sleep(0.1)
 
 
+def _in_shared(parent: Path, make, tries: int = 20):
+    """``make()`` a folder in ``parent``, a folder runs share and remove when it is empty: made again if another run
+    removes it in between."""
+    for k in range(tries):
+        parent.mkdir(parents=True, exist_ok=True)
+        try:
+            return make()
+        except FileNotFoundError:
+            if k == tries - 1:
+                raise
+
+
 def keep_logs(out: Path, name: str, work_orig: Path, stg: Path) -> Path:
     """A failed attempt's logs, apart from the published folder: ``_failed/<recording>_<time>/`` with the
-    original's log (``orig.log``) and each copy's report and log (``<copy>/copy.json``, ``copy.log``)."""
+    original's log (``orig.log``), the recording's report (``report.json``) and each copy's
+    report and log (``<copy>/copy.json``, ``copy.log``)."""
     stamp = f"{name}_{time.strftime('%Y%m%dT%H%M%S')}"
     dest, k = out / FAILED / stamp, 1
     while dest.exists():
@@ -472,8 +485,7 @@ def run_session(name: str, raw: Path, out: Path, scratch: Path, copies: dict, se
     why = check_target(out, name)
     if not why:
         try:  # the claim: one run builds a recording at a time (made atomically, never by two runs)
-            stg.parent.mkdir(parents=True, exist_ok=True)
-            stg.mkdir()
+            _in_shared(stg.parent, stg.mkdir)
         except FileExistsError:
             why = f"{stg} exists: another run is building {name}"
         else:
@@ -485,8 +497,8 @@ def run_session(name: str, raw: Path, out: Path, scratch: Path, copies: dict, se
         print(f"{name}: {why}", flush=True)
         return rep
     try:
-        scratch.mkdir(parents=True, exist_ok=True)
-        work = Path(tempfile.mkdtemp(prefix=f"{name}_", dir=scratch))  # this run's own: never another's or a recording
+        # this run's own: never another's or a recording
+        work = Path(_in_shared(scratch, lambda: tempfile.mkdtemp(prefix=f"{name}_", dir=scratch)))
     except BaseException:
         stg.rmdir()  # nothing was built: the claim goes with the run
         raise
@@ -525,14 +537,16 @@ def run_session(name: str, raw: Path, out: Path, scratch: Path, copies: dict, se
             if why:
                 rep["error"] = f"nothing published: {why}"
             else:
-                _rename(stg, dest)
+                _rename(stg, dest)  # fails if a folder with anything in it came there since the check
                 ok = True
         else:
             rep["error"] = "nothing published: " + (rep["orig"].get("error") or f"copies failed: {', '.join(failed)}")
     finally:
         if not ok:  # nothing was published: the attempt's logs are kept, the build removed
             try:
-                rep["failed_logs"] = str(keep_logs(out, name, work / "orig", stg))
+                logs = keep_logs(out, name, work / "orig", stg)
+                rep["failed_logs"] = str(logs)
+                (logs / "report.json").write_text(json.dumps({**rep, **env_info}, indent=1))
             except OSError as e:
                 rep["failed_logs"] = f"not kept: {e}"
             shutil.rmtree(stg, ignore_errors=True)
@@ -633,7 +647,11 @@ def main(argv=None) -> int:
         (args.out / WORK).rmdir()
     except OSError:
         pass
-    (args.out / "summary.json").write_text(json.dumps({"sessions": reports, **env_info}, indent=1))
+    # the last run that ends writes it, whole (each recording's own record is stage_asset.json with its copies'
+    # copy.json, or report.json in _failed)
+    part = args.out / f"summary.json.{os.getpid()}.part"
+    part.write_text(json.dumps({"sessions": reports, **env_info}, indent=1))
+    part.replace(args.out / "summary.json")
     bad = [r["session"] for r in reports if r.get("error") or r["orig"].get("error") or not r["copies"]
            or any(c.get("error") for c in r["copies"])]
     return 1 if bad else 0

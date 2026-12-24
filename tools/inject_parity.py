@@ -87,6 +87,11 @@ def field(root: Path, stem: str) -> gi.Field:
                     path=int(m["path"]))
 
 
+def truth_channel(f) -> int:
+    """The channel an open truth file's events were injected into (zero-based; 0 if it does not say)."""
+    return int(json.loads(f.attrs["settings"]).get("channel", 0) or 0) if "settings" in f.attrs else 0
+
+
 def make_copy(root: Path, copy: str, stem: str, suffix: str, cfg: gi.InjectConfig, seed: int, log=print,
               svd: str = "fixed") -> dict:
     """One trial-path of a loader copy of ``copy``'s events: movie, alignment, statistics; returns timings."""
@@ -95,7 +100,7 @@ def make_copy(root: Path, copy: str, stem: str, suffix: str, cfg: gi.InjectConfi
     m = gi.STEM.match(stem)
     truth = root / copy / "injection_truth.h5"
     with h5py.File(truth, "r") as f:
-        ch = int(json.loads(f.attrs["settings"]).get("channel", 0) or 0)
+        ch = truth_channel(f)
     fl.channel = ch
     inj = gi.truth_events(truth, int(m["path"]), int(m["trial"]))
     layout = read_layout(fl.layout)
@@ -476,7 +481,7 @@ def cmd_maps(a) -> dict:
             ctl_o, of = inv.controls(pos_o, clear)
             ctl_c = ctl_o + (pos_c - pos_o)[of] if len(ctl_o) else ctl_o
             with h5py.File(root / copy / "injection_truth.h5", "r") as f:
-                ch = int(json.loads(f.attrs["settings"]).get("channel", 0) or 0)
+                ch = truth_channel(f)
             mo, mc, ml = (read_maps(p, MAPS[2:], ch) for p in (st_o, st_c, st_l))
             for name, p in (("mean", None), ("var", None)):
                 for mp, path in ((mo, st_o), (mc, st_c), (ml, st_l)):

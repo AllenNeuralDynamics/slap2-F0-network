@@ -194,6 +194,7 @@ def test_a_failed_copy(stubbed, monkeypatch, capsys):
     assert logs.parent == out / "_failed" and logs.name.startswith("gfp_2026-02-24_")
     assert "placement failed" in (logs / "small" / "copy.log").read_text()
     assert json.loads((logs / "busy" / "copy.json").read_text())["trial_files"] == 10
+    assert json.loads((logs / "report.json").read_text())["error"] == rep["error"]
     assert (logs / "orig.log").is_file() and not sess.exists() and _names(out) == ["_failed", "summary.json"]
     assert "small: 0 trial files" in capsys.readouterr().out and not list(scratch.iterdir())
     # without the failing copy: published, with busy's kept movie trial
@@ -481,7 +482,7 @@ def test_a_recording_without_room_is_stopped_before_its_registration(stubbed, mo
     assert "not enough room" in capsys.readouterr().out
     assert not (out / "gfp_2026-02-24").exists()  # nothing published: the attempt's log apart
     logs = list((out / "_failed").iterdir())
-    assert len(logs) == 1 and _names(logs[0]) == ["orig.log"]
+    assert len(logs) == 1 and _names(logs[0]) == ["orig.log", "report.json"]
     # one copy fits (42.5 GB)
     assert run(data, out, "--copies", "base", "--scratch", str(scratch), "--device", "cpu") == 0
     orig = json.loads((out / "summary.json").read_text())["sessions"][0]["orig"]
@@ -618,6 +619,17 @@ def test_names_scratch_and_concurrent_builds(stubbed, monkeypatch, capsys, tmp_p
     monkeypatch.setattr(gc, "run_copy", real_copy)
     (sess / "theirs.txt").unlink()
     sess.rmdir()
+    # a shared parent another run removes in between is made again
+    shared, calls = tmp_path / "shared", []
+
+    def make():
+        calls.append(1)
+        if len(calls) == 1:
+            shared.rmdir()
+        (shared / "mine").mkdir()
+        return shared / "mine"
+
+    assert gc._in_shared(shared, make).is_dir() and len(calls) == 2
     # a scratch that cannot be made: the claim is given back
     blocked = tmp_path / "blocked"
     blocked.write_text("a file")

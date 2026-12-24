@@ -710,3 +710,7 @@ def test_loader_copy_statistics_describe_its_movie(tmp_path):
     st = p.stat()
     os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns + 1000))  # rewritten within the same second, same size
     assert gi._key([p], "") != before
+    # a truth file without settings: the events are in channel 0, as truth_events reads it
+    with h5py.File(root / "base" / "injection_truth.h5", "r+") as f:
+        del f.attrs["settings"]
+    assert tool.make_copy(root, "base", "E1T4DMD1", "_plain", gi.InjectConfig(), 0)["events"] == inj.source.size
