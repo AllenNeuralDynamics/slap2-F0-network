@@ -109,7 +109,7 @@ import torch
 from torch.utils.data import Dataset
 
 from .data import SessionShares, WindowConfig
-from .io import _discard_masked_varfac, subpixel_blur
+from .io import _discard_masked_varfac, subpixel_blur, unpublished
 from .rawsim import FrameEngine, PhotonModel, read_layout
 from .regmaps import SESSION
 from .trialmaps import (COUNT_MAPS, GEOMETRY, MAPS, SVD_BIN, SVD_BIN_VALID, SVD_MAPS, _regression_weights,
@@ -134,7 +134,12 @@ DESIGNS = {
 second of a source, size classes drawn alike, sources per path, their smallest distance, the share of the rate
 common to every source of the path)."""
 
-DESIGN_KEYS = {"rate_hz", "sizes", "class_weights", "n_sources", "min_separation_px", "sync_share"}
+DESIGN_KEYS = {"rate_hz", "sizes", "class_weights", "n_sources", "min_separation_px", "sync_share", "tau_s", "rise_s",
+               "min_interval_s", "edge_s"}
+"""What a design may set. The kinetics (``tau_s``, ``rise_s``: the indicator's decay and rise; ``min_interval_s``: a
+source's dead time between onsets; ``edge_s``: no onsets this close to the trial's ends) default to the
+``InjectConfig``'s (``--gfpinj_tau_s`` and the like); a truth file's own ``tau_s`` and ``rise_s`` take precedence over
+both."""
 
 STEM = re.compile(r"^(?P<epoch>.+?)T(?P<trial>\d+)DMD(?P<path>\d+)$")
 MOVIE_SUFFIX = "_REGISTERED_DOWNSAMPLED-80Hz.h5"
@@ -185,6 +190,15 @@ class InjectConfig:
                 raise ValueError(f"design {name}: needs sizes, a rate >= 0 and a number of sources >= 0")
         if not (self.keep > 0 and self.sigma_px > 0 and self.radius_sigmas > 0 and self.photon_scale > 0):
             raise ValueError("keep, sigma_px, radius_sigmas and photon_scale must be positive")
+        for where, k in [("", vars(self))] + [(f"design {n}: ", d) for n, d in self.designs.items()]:
+            tau = float(k.get("tau_s", self.tau_s))
+            rise = float(k.get("rise_s", self.rise_s))
+            if not (math.isfinite(tau) and math.isfinite(rise) and tau > 0 and 0 <= rise < tau):
+                raise ValueError(f"{where}tau_s must be finite and positive and rise_s in [0, tau_s), not {tau} and "
+                                 f"{rise}")
+            gaps = (float(k.get("min_interval_s", self.min_interval_s)), float(k.get("edge_s", self.edge_s)))
+            if not all(math.isfinite(v) and v >= 0 for v in gaps):
+                raise ValueError(f"{where}min_interval_s and edge_s must be finite and >= 0, not {gaps}")
 
     @property
     def radius(self) -> float:
@@ -222,8 +236,8 @@ class Injection:
         layout's), size.
     sigma_px, radius_px : the footprints (Gaussian, zero beyond the radius).
     raw_per_photon : raw units per photon (None: unknown).
-    tau_s, rise_s, photon_scale : the events' decay and rise and the raw counts of a size unit (a truth file's;
-        None: the ``InjectConfig``'s).
+    tau_s, rise_s, photon_scale : the events' decay and rise and the raw counts of a size unit (a truth file's,
+        or the kinetics of the design drawn; None: the ``InjectConfig``'s).
     """
 
     positions: np.ndarray
@@ -319,14 +333,14 @@ def draw_events(n_sources: int, first_line: float, last_line: float, line_period
                 cfg: InjectConfig, rng: np.random.Generator) -> tuple:
     """Each source's onsets and sizes in one trial (the injection tool's ``draw_events``): (source, onset_line,
     size)."""
-    edge = cfg.edge_s / line_period_s
+    edge = float(design.get("edge_s", cfg.edge_s)) / line_period_s  # a design's own kinetics, else the config's
     lo, hi = float(first_line) + edge, float(last_line) - edge
     rate = float(design.get("rate_hz", 1.0))
     empty = (np.zeros(0, np.int64), np.zeros(0), np.zeros(0))
     if rate <= 0 or n_sources == 0 or hi <= lo:
         return empty
     mean_gap = 1.0 / rate / line_period_s
-    dead = cfg.min_interval_s / line_period_s
+    dead = float(design.get("min_interval_s", cfg.min_interval_s)) / line_period_s
 
     def train(mean: float) -> np.ndarray:
         n = int((hi - lo) / (mean + dead) * 1.5) + 20
@@ -373,6 +387,12 @@ def time_course(t_s: np.ndarray, tau_s: float, rise_s: float = 0.0) -> np.ndarra
     return out
 
 
+def render_extent_s(tau_s: float, rise_s: float = 0.0) -> float:
+    """How long after its onset an event is rendered (s): to 6 decades of the decay past the peak."""
+    return (tau_s * 6 * math.log(10)
+            + (0 if rise_s <= 0 else tau_s * rise_s / (tau_s - rise_s) * math.log(tau_s / rise_s)))
+
+
 def traces(inj: Injection, engine: FrameEngine, line_period_s: float, cfg: InjectConfig) -> np.ndarray:
     """Each source's amplitude (size units x its scale) at every line of the engine's cycles, ``(sources,
     cycles x P)``: course index k is the recording's line ``cycle0 x P + 1 + k``."""
@@ -381,8 +401,7 @@ def traces(inj: Injection, engine: FrameEngine, line_period_s: float, cfg: Injec
     out = np.zeros((len(inj), n_lines))
     tau = cfg.tau_s if inj.tau_s is None else inj.tau_s  # a truth file's kinetics where it has them
     rise = cfg.rise_s if inj.rise_s is None else inj.rise_s
-    extent = (tau * 6 * math.log(10)
-              + (0 if rise <= 0 else tau * rise / (tau - rise) * math.log(tau / rise))) / line_period_s
+    extent = render_extent_s(tau, rise) / line_period_s
     for j, t0, a in zip(inj.source, inj.onset_line, inj.size):
         l0 = max(first, math.ceil(t0))
         l1 = min(first + n_lines - 1, math.floor(t0 + extent))
@@ -536,10 +555,14 @@ def find_fields(roots: Iterable, layout_roots: Iterable = (), channel: int = 0) 
     layouts: dict = {}
     for root in [Path(r) for r in layout_roots if str(r)]:
         for f in root.rglob("*_F0LAYOUT.h5"):
+            if unpublished(f, root):
+                continue
             layouts.setdefault((_session_of(f), f.name[: -len("_F0LAYOUT.h5")]), f)
     out, failed = [], {}
     for root in [Path(r) for r in roots if str(r)]:
         for mv in sorted(root.rglob("*" + MOVIE_SUFFIX)):
+            if unpublished(mv, root):  # a publication in progress or a failed attempt: not a field
+                continue
             folder, stem = mv.parent, mv.name[: -len(MOVIE_SUFFIX)]
             if (folder / "injection_truth.h5").exists() or (folder.parent / "injection_truth.h5").exists():
                 continue
@@ -1054,7 +1077,8 @@ class GFPInjectDataset(Dataset):
         src, on, sz = draw_events(pos.shape[0], first, last, float(at["line_period_s"]), d, self.inject, rng)
         inj = Injection(positions=pos, scale=np.full(pos.shape[0], 1.0 / self.inject.keep), source=src,
                         onset_line=on, size=sz, sigma_px=self.inject.sigma_px, radius_px=self.inject.radius,
-                        design=name)
+                        design=name, tau_s=float(d["tau_s"]) if "tau_s" in d else None,
+                        rise_s=float(d["rise_s"]) if "rise_s" in d else None)
         if keep_all:
             return inj
         # the registration moves a sample by up to its line's motion: sources that can reach the box

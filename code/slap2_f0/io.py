@@ -203,13 +203,29 @@ def _scalar(v):
     return a.item() if a.size == 1 else a.tolist()
 
 
+UNPUBLISHED = ("_staging", "_failed", "_work")
+"""Folders of ``gfp_copies``' results (OUT) that hold no published recording: one being built, a failed
+attempt's logs, and the default work folder."""
+
+
+def unpublished(path: str | Path, root: str | Path) -> bool:
+    """Whether ``path`` lies, below ``root``, in one of the ``UNPUBLISHED`` folders (a scan of a whole results
+    folder, OUT, would reach them; a recording's own folder holds none). Training, statistics and layout discovery
+    never read them."""
+    try:
+        parts = Path(path).relative_to(root).parts[:-1]
+    except ValueError:
+        parts = Path(path).parts[:-1]
+    return any(p in UNPUBLISHED for p in parts)
+
+
 def list_trials(root: str | Path) -> list[Path]:
     """All exported trial files (trial_<digits>.h5 with a movie) under a folder,
-    at any depth. Other HDF5 files that sit next to them, such as GIAnT's
-    trial_table.h5, are skipped."""
+    at any depth, outside unpublished folders (``unpublished``). Other HDF5 files
+    that sit next to them, such as GIAnT's trial_table.h5, are skipped."""
     out = []
     for p in sorted(Path(root).rglob("trial_*.h5")):
-        if not p.stem[len("trial_"):].isdigit():
+        if not p.stem[len("trial_"):].isdigit() or unpublished(p, root):
             continue
         try:
             with h5py.File(p, "r") as f:

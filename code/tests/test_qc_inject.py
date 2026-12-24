@@ -755,7 +755,8 @@ def test_held_out_sets_use_the_847983_copies_settings():
     take the first 20 trials, the full ones every trial."""
     import gfp_copies
 
-    sets = {k: v for k, v in qi.RECIPES.items() if k.startswith(("g890_", "g895_"))}
+    sets = {k: v for k, v in qi.RECIPES.items()  # the 4f sets (their 4s versions: test_indicator_kinetics.py)
+            if k.startswith(("g890_", "g895_")) and "_4s_" not in k}
     assert sorted(sets) == ["g890_base", "g890_full", "g890_small_busy", "g895_base", "g895_full", "g895_small_busy"]
     seeds = []
     for name, recipe in sets.items():

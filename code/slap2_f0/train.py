@@ -101,6 +101,7 @@ from .regmaps import find_statistics
 from .simulate import SimConfig, excess_summary
 from .stats import load_stats
 from .gfpinject import GFPInjectDataset, InjectConfig, find_fields, held_out, pair_keys, parse_holdout, read_designs
+from .checkpoints import agreed_indicator, indicator_of, indicator_record
 from .virtual import EventConfig
 from .virtualdata import VirtualWindowDataset, attach_event_stats, find_templates
 
@@ -235,10 +236,12 @@ def averaged_checkpoint(spec: str) -> dict:
     for (p, _), ck in zip(parts, cks):
         if ck["config"] != cks[0]["config"]:
             raise SystemExit(f"avg: {p} has another model configuration than {parts[0][0]}")
+    indicator = agreed_indicator(cks, [w for _, w in parts], [p for p, _ in parts])
     state = average_states([ck["model"] for ck in cks], [w for _, w in parts])
     tot = sum(w for _, w in parts)
     print("averaged: " + ", ".join(f"{w / tot:.3g} x {p}" for p, w in parts), flush=True)
-    return {"model": state, "config": cks[0]["config"], "window": cks[0]["window"], "step": None}
+    return {"model": state, "config": cks[0]["config"], "window": cks[0]["window"], "step": None,
+            "indicator": indicator}
 
 
 def quality_files(files: list[Path], args) -> list[Path]:
@@ -1009,6 +1012,9 @@ def load_compatible(model: torch.nn.Module, state: dict, src_config: dict | Mode
     state = dict(state)
     if not isinstance(src_config, ModelConfig):
         src_config = config_from_dict(src_config)
+    if int(src_config.gap) != int(model.cfg.gap):  # no weight's shape depends on it: the weights load as they are
+        print(f"load_compatible: the checkpoint's blind window is +-{src_config.gap} frames, the new model's "
+              f"+-{model.cfg.gap}: weights copied unchanged (no tensor depends on the gap)", flush=True)
     if any(k.startswith("hp_views.") for k in own) and any(k.startswith("hp.") for k in state):
         for k in own:  # a shared half-plane trunk (hp.*) starts every per-direction trunk (hp_views.<k>.*)
             src = "hp." + k.split(".", 2)[2] if k.startswith("hp_views.") else None
@@ -1051,7 +1057,9 @@ def load_compatible(model: torch.nn.Module, state: dict, src_config: dict | Mode
     if unused:
         raise SystemExit(f"checkpoint tensors the model does not have: {unused[:5]}")
     model.load_state_dict(own)
-    return f"{copied} tensors copied" + (f", {len(grown)} widened ({', '.join(grown)})" if grown else "") +         (f", {len(new)} new" if new else "")
+    gap = f", gap {src_config.gap} -> {model.cfg.gap}" if int(src_config.gap) != int(model.cfg.gap) else ""
+    return (f"{copied} tensors copied" + (f", {len(grown)} widened ({', '.join(grown)})" if grown else "")
+            + (f", {len(new)} new" if new else "") + gap)
 
 
 def stats_cache(args, out: Path) -> Path:
@@ -1160,6 +1168,10 @@ def gfpinj_fields(args) -> tuple:
     cfg = InjectConfig(designs=read_designs(getattr(args, "gfpinj_designs", "")), design_weights=weights,
                        photons=getattr(args, "gfpinj_photons", "tool"), maps=getattr(args, "gfpinj_maps", "recompute"),
                        keep=float(getattr(args, "gfpinj_keep", 0.59)),
+                       tau_s=float(getattr(args, "gfpinj_tau_s", 0.024)),
+                       rise_s=float(getattr(args, "gfpinj_rise_s", 0.0)),
+                       min_interval_s=float(getattr(args, "gfpinj_min_interval_s", 0.1)),
+                       edge_s=float(getattr(args, "gfpinj_edge_s", 0.25)),
                        session=getattr(args, "gfpinj_session", "fixed"), svd=getattr(args, "gfpinj_svd", "full"))
     sessions = sorted({f.session for f in fields})
     print(f"gfpinj: {len(train)} training and {len(val)} held-out fields of {len(sessions)} sessions ("
@@ -1187,6 +1199,19 @@ def gfpinj_set(fields, cfg, seed, n, flip, args, inject, map_names, out, equal, 
 
 
 def train(args) -> None:
+    vt, vr = getattr(args, "virtual_tau_s", None), getattr(args, "virtual_rise_s", None)
+    for flag, v in (("--virtual_tau_s", vt), ("--virtual_rise_s", vr)):
+        if v is not None and not (math.isfinite(v) and (v > 0 if flag == "--virtual_tau_s" else v >= 0)):
+            raise SystemExit(f"{flag} must be finite and {'positive' if flag == '--virtual_tau_s' else '>= 0'}, "
+                             f"not {v}")
+    rise = EventConfig().rise_s if vr is None else vr  # the rise the trials get without the flag
+    if vt is not None and not rise < vt:
+        raise SystemExit(f"--virtual_rise_s ({rise}{' by default' if vr is None else ''}) must be shorter than "
+                         f"--virtual_tau_s ({vt})")
+    try:  # the indicator record every checkpoint is saved with: refused before any work
+        indicator_record(getattr(args, "indicator", "iGluSnFR4f"), getattr(args, "indicator_tau_s", 0.024), args.gap)
+    except ValueError as e:
+        raise SystemExit(f"--indicator/--indicator_tau_s: {e}") from e
     if not (math.isfinite(args.ema) and 0 <= args.ema < 1):
         raise SystemExit(f"--ema must be a decay in [0, 1) (0: off), not {args.ema}")
     if not (math.isfinite(args.l2sp) and args.l2sp >= 0):
@@ -1284,6 +1309,13 @@ def train(args) -> None:
     found, kd = None, None
     if shares is not None or getattr(args, "regstats", ""):
         kd = kind_data(args, shares or {}, train_files, val_files, gfp_files, gfp_orig, stats, cache)
+        vr, vt = getattr(args, "virtual_rise_s", None), getattr(args, "virtual_tau_s", None)
+        if vr is not None and vt is None:  # the rise against each template recording's own decay
+            slow = sorted({v[2].decay_s for v in kd["templates"].values() if v[2] is not None and vr >= v[2].decay_s})
+            if slow:
+                raise SystemExit(f"--virtual_rise_s {vr} is not shorter than the decay of recordings whose templates "
+                                 f"the virtual kind draws ({', '.join(f'{d:g}' for d in slow)} s): give a shorter "
+                                 "rise or --virtual_tau_s")
         train_files, val_files, found = kd["train_files"], kd["val_files"], kd["found"]
         files = train_files + val_files
         secs = seconds_by_session(train_files)
@@ -1300,6 +1332,11 @@ def train(args) -> None:
             state = adapt_varfac_input(state, mcfg.width)
             print("variance-factor weights folded from the window-median input to the trial-median input")
         print(f"initialized from {args.init} (step {ck.get('step')}): {load_compatible(model, state, ck['config'])}")
+        src_ind = indicator_of(ck)
+        run_ind = (getattr(args, "indicator", "iGluSnFR4f"), float(getattr(args, "indicator_tau_s", 0.024)))
+        if (src_ind["name"], src_ind["tau_s"]) != run_ind:
+            print(f"--init: the checkpoint was trained for {src_ind['name']} (tau {1000 * src_ind['tau_s']:g} ms), "
+                  f"this run is for {run_ind[0]} (tau {1000 * run_ind[1]:g} ms)", flush=True)
     n_params = sum(p.numel() for p in model.parameters())
     net = fast_model(model, device, args)  # forward passes; model for saving and the optimizer
     anchor =[p.detach().clone() for p in model.parameters()] if args.l2sp else None
@@ -1344,7 +1381,11 @@ def train(args) -> None:
         if hasattr(EventConfig, "sub_rate_factor"):
             ev_kw["sub_rate_factor"] = tuple(float(v) for v in getattr(args, "sub_rate_factor", "0,0").split(","))
             ev_kw["sub_size_scale"] = tuple(float(v) for v in getattr(args, "sub_size_scale", "0.1,0.5").split(","))
-        ev_cfg = EventConfig(**ev_kw)
+        # the events' kinetics (--virtual_tau_s, --virtual_rise_s; None: the recording's decay, a 2 ms rise), in the
+        # training and the validation windows alike
+        kin_kw = {k: float(v) for k, v in (("decay_s", getattr(args, "virtual_tau_s", None)),
+                                           ("rise_s", getattr(args, "virtual_rise_s", None))) if v is not None}
+        ev_cfg = EventConfig(**ev_kw, **kin_kw)
 
         def virtual_set(fl, cfg, seed, n, per_trial, flip, events_cfg=ev_cfg):
             """Windows of virtual trials rendered from these trials' templates (None without any)."""
@@ -1369,7 +1410,7 @@ def train(args) -> None:
             if "virtual" in shares:
                 parts["virtual"] = virtual_set(
                     fl, cfg, seed + 2, n, args.per_trial, flip,
-                    events_cfg=ev_cfg if train else EventConfig())
+                    events_cfg=ev_cfg if train else EventConfig(**kin_kw))
             if "gfpinj" in shares:
                 parts["gfpinj"] = gfpinj_set(inj_train, cfg, seed + 3, n, flip, args, inj_cfg, map_names, out,
                                              equal)
@@ -1418,7 +1459,7 @@ def train(args) -> None:
             evals["gfpinj"] = {"all": DataLoader(vds, batch_size=args.batch, persistent_workers=False, **kw)}
         if "virtual" in shares:  # virtual trials of the validation sessions; every batch is one rendered trial
             vsets = {g: virtual_set(fl, wcfg, 60_000 + args.seed, args.val_windows, max(args.batch, 1), "none",
-                                    events_cfg=EventConfig())
+                                    events_cfg=EventConfig(**kin_kw))
                      for g, fl in vgroups.items()} if val_files else {}
             vsets = {g: DataLoader(ds, batch_size=args.batch, persistent_workers=False, **kw)
                      for g, ds in vsets.items() if ds is not None}
@@ -1436,8 +1477,13 @@ def train(args) -> None:
         raise SystemExit(f"--select_on {','.join(missing)}: no such validation set ({', '.join(evals)})")
     sel_key = "+".join(sel_kinds) + f"_{args.select}"
 
+    indicator = indicator_record(getattr(args, "indicator", "iGluSnFR4f"), getattr(args, "indicator_tau_s", 0.024),
+                                 mcfg.gap)  # saved with every checkpoint
     (out / "config.json").write_text(json.dumps({
         "model": asdict(mcfg), "window": asdict(wcfg), "args": vars(args), "n_params": n_params,
+        "indicator": indicator,
+        "virtual_kinetics": {"tau_s": getattr(args, "virtual_tau_s", None),
+                             "rise_s": getattr(args, "virtual_rise_s", None)},
         "device": str(device), "amp": str(amp_dtype), "split": how, "sim": asdict(sim or SimConfig()),
         "train_files": [str(f) for f in train_files], "val_files": [str(f) for f in val_files],
         "train_seconds": secs,
@@ -1470,13 +1516,13 @@ def train(args) -> None:
 
     def save(name, step):
         torch.save({**weights(), "optimizer": opt.state_dict(), "config": asdict(mcfg),
-                    "window": asdict(wcfg), "step": step}, out / name)
+                    "window": asdict(wcfg), "step": step, "indicator": indicator}, out / name)
 
     def keep(step):  # --keep_every: the model at this step, for later selection studies (no optimizer state)
         if args.keep_every:
             (out / "steps").mkdir(exist_ok=True)
-            torch.save({**weights(), "config": asdict(mcfg), "window": asdict(wcfg), "step": step},
-                       out / "steps" / f"step_{step:06d}.pt")
+            torch.save({**weights(), "config": asdict(mcfg), "window": asdict(wcfg), "step": step,
+                        "indicator": indicator}, out / "steps" / f"step_{step:06d}.pt")
 
     def validate(step):
         nonlocal fields, best
@@ -1953,6 +1999,11 @@ def add_arguments(p) -> None:
     p.add_argument("root", help="folder with exported trial files (searched recursively)")
     p.add_argument("--out", default="results/train")
     p.add_argument("--gap", type=int, default=8, help="frames hidden on each side of the output frame")
+    p.add_argument("--indicator", default="iGluSnFR4f",
+                   help="the indicator the checkpoint is for, saved with it (checkpoint key 'indicator') and written "
+                        "on the baselines predicted from it (iGluSnFR4s: --gap 46 --event_margin 46)")
+    p.add_argument("--indicator_tau_s", type=float, default=0.024,
+                   help="the indicator's decay time constant, s, saved with the checkpoint (iGluSnFR4s 0.153)")
     p.add_argument("--width", type=int, default=32)
     p.add_argument("--spatial_kernel", type=int, default=3, help="1 = each pixel's own trace only (v0)")
     p.add_argument("--temporal_dilations", default="", help="comma-separated, default 1,2,4,...,64")
@@ -1995,6 +2046,11 @@ def add_arguments(p) -> None:
                         "(EventConfig.sub_size_scale)")
     p.add_argument("--sync_prob", type=float, default=0.0,
                    help="virtual kind probability of shared synchronous onsets across sources (EventConfig.sync_prob)")
+    p.add_argument("--virtual_tau_s", type=float, default=None,
+                   help="virtual kind: the events' decay time constant, s, in place of the recording's (SILo's tau_s "
+                        "in event_statistics.json, else 0.024), e.g. 0.153 for iGluSnFR4s events on 4f templates")
+    p.add_argument("--virtual_rise_s", type=float, default=None,
+                   help="virtual kind: the events' rise time constant, s (default EventConfig's 0.002)")
     p.add_argument("--real_edge_s", type=float, default=2.0,
                    help="real windows: no loss within this many seconds of a trial's first or last frame, where "
                         "GIAnT's baseline (so the target) is biased; also in validation (0 = keep the edges)")
@@ -2066,6 +2122,14 @@ def add_arguments(p) -> None:
     p.add_argument("--gfpinj_keep", type=float, default=0.59,
                    help="gfpinj kind: an event's share of its peak that SILo's 200 Hz frames keep (sizes are peaks "
                         "in those frames; injection tool on 847983: 0.55-0.64)")
+    p.add_argument("--gfpinj_tau_s", type=float, default=0.024,
+                   help="gfpinj kind: the events' decay time constant, s (iGluSnFR4f 0.024, iGluSnFR4s 0.153; a "
+                        "design's tau_s or a truth file's takes precedence); re-measure --gfpinj_keep for it")
+    p.add_argument("--gfpinj_rise_s", type=float, default=0.0, help="gfpinj kind: the events' rise time constant, s")
+    p.add_argument("--gfpinj_min_interval_s", type=float, default=0.1,
+                   help="gfpinj kind: a source's dead time between onsets, s (4s: 0.6, about 4 tau)")
+    p.add_argument("--gfpinj_edge_s", type=float, default=0.25,
+                   help="gfpinj kind: no onsets this close to a trial's ends, s (4s: 0.6, at least the blind window)")
     p.add_argument("--gfpinj_per_trial", type=int, default=4, help="gfpinj kind: windows cut from one rendered trial")
     p.add_argument("--gfpinj_discards", choices=["focus", "recnegerr"], default="focus",
                    help="gfpinj kind: frames discarded as SILo discards them (focus: its default since December 2026)")

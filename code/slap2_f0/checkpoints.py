@@ -7,12 +7,21 @@ The weights are assets of this repository's GitHub releases ``s8_ft`` and
 sha256 is checked, and the cached file is used from then on.
 ``slap2-f0 checkpoint NAME`` does the same and prints the file's path, for
 programs that need a path (``giant silo --f0-ckpt``).
+
+A checkpoint records the indicator it was trained for (``indicator``:
+name, decay time constant ``tau_s``, ``frame_hz`` and the blind window's
+``gap``; ``indicator_of``). Checkpoints from before the key are iGluSnFR4f
+(tau 24 ms) at 80 Hz. The baseline files written from a checkpoint carry the
+same as attributes (``baseline_attrs``: ``f0_indicator``, ``f0_tau_s``,
+``f0_gap``, ``f0_frame_hz``), so that GIAnT-Python can warn when they do not
+match the recording.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import math
 import os
 import re
 import shutil
@@ -32,6 +41,70 @@ RELEASED = {
     "s7_ft": ("s7_ft", "slap2_f0_s7_ft.pt", "196353df71c591e811eb1b69b76dee7398d0e0e71e28eb9ef98c08e9667b8e51"),
     "s6_ft": ("s7_ft", "slap2_f0_s6_ft.pt", "7f0658ef51e4c32a0332586bfa495a97bd13c44f3a62fbc9ef35fab731fb543d"),
 }
+
+
+INDICATOR = "iGluSnFR4f"
+"""The indicator of a checkpoint without an ``indicator`` record (every checkpoint before iGluSnFR4s)."""
+INDICATOR_TAU_S = 0.024
+"""Its decay time constant, s (SILo's tau_s)."""
+FRAME_HZ = 80.0
+"""The frame rate of every checkpoint: the 80 Hz registered movies."""
+DEFAULT_GAP = 8
+"""``ModelConfig.gap`` where a checkpoint's config does not give it."""
+
+
+def indicator_record(name: str = INDICATOR, tau_s: float = INDICATOR_TAU_S, gap: int = DEFAULT_GAP,
+                     frame_hz: float = FRAME_HZ) -> dict:
+    """The ``indicator`` entry a checkpoint is saved with: the indicator it was trained for, its decay time
+    constant (s), the frame rate and the blind window's gap (frames on each side). A decay or frame rate that is
+    not finite and positive, a negative gap or an empty name is refused (ValueError)."""
+    tau_s, frame_hz, gap = float(tau_s), float(frame_hz), int(gap)
+    if not (math.isfinite(tau_s) and tau_s > 0 and math.isfinite(frame_hz) and frame_hz > 0 and gap >= 0
+            and str(name).strip()):
+        raise ValueError(f"indicator {name!r}: tau_s and frame_hz must be finite and positive and the gap >= 0, not "
+                         f"{tau_s}, {frame_hz}, {gap}")
+    return {"name": str(name), "tau_s": tau_s, "frame_hz": frame_hz, "gap": gap}
+
+
+def indicator_of(ck: dict) -> dict:
+    """A loaded checkpoint's indicator record (``indicator_record``): its own, else iGluSnFR4f, 24 ms, 80 Hz.
+    The gap is always the model's (``config["gap"]``), which is what the network hides."""
+    rec = ck.get("indicator") or {}
+    cfg = ck.get("config") or {}
+    gap = cfg.get("gap", rec.get("gap", DEFAULT_GAP))
+    return indicator_record(rec.get("name", INDICATOR), rec.get("tau_s", INDICATOR_TAU_S), int(gap),
+                            rec.get("frame_hz", FRAME_HZ))
+
+
+def baseline_attrs(ck: dict) -> dict:
+    """The attributes a baseline file written from the checkpoint ``ck`` carries (``f0_indicator``,
+    ``f0_tau_s``, ``f0_gap``, ``f0_frame_hz``), read by GIAnT-Python to warn on a mismatch with the recording."""
+    rec = indicator_of(ck)
+    return {"f0_indicator": rec["name"], "f0_tau_s": rec["tau_s"], "f0_gap": rec["gap"],
+            "f0_frame_hz": rec["frame_hz"]}
+
+
+def agreed_indicator(cks: list, weights: list, names: list | None = None) -> dict:
+    """The indicator record (``indicator_of``) that the checkpoints with a nonzero weight share, for a weighted
+    average of them (``average``, ``avg:``); a checkpoint without a record counts as iGluSnFR4f. Stops when they
+    differ. With every weight zero, the first checkpoint's (the average itself refuses such weights)."""
+    names = names or [f"checkpoint {i + 1}" for i in range(len(cks))]
+    used = [(n, indicator_of(ck)) for n, ck, w in zip(names, cks, weights) if float(w) != 0]
+    if not used:
+        return indicator_of(cks[0]) if cks else indicator_record()
+    for n, rec in used[1:]:
+        if rec != used[0][1]:
+            raise SystemExit(f"{n} was trained for {rec}, {used[0][0]} for {used[0][1]}: checkpoints of different "
+                             "indicators (or blind windows) cannot be averaged")
+    return used[0][1]
+
+
+def describe_indicator(ck: dict) -> str:
+    """One line naming the checkpoint's indicator, tau and blind window, for logs."""
+    rec = indicator_of(ck)
+    note = "" if ck.get("indicator") else " (no indicator record: read as iGluSnFR4f)"
+    return (f"indicator {rec['name']}, tau {1000 * rec['tau_s']:g} ms, blind window +-{rec['gap']} frames at "
+            f"{rec['frame_hz']:g} Hz{note}")
 
 
 def cache_dir() -> Path:

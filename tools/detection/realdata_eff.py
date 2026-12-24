@@ -9,7 +9,10 @@ built on one fold and scored on the other:
     SNR(w) = (w . D_test)^2 / var_t(w . n_test)      (per unit trace amplitude)
 
 n = movie - activity - baseline (real noise, including correlated noise and
-GIAnT's misfit). The spatial schemes:
+GIAnT's misfit). An event's segment (frames -5 to 19) counts for the temporal kernel only if every frame
+of it is valid and in its own fold, and the temporal comparison is left out where the
+noise covariance is not positive definite (both since slap2-F0-network#94: results of
+earlier versions can differ). The spatial schemes:
 
     silo      DoG(1.33 px, 5x) applied to z = (y - b)/sigma      (SiLo today)
     z_gauss   Gaussian(1.33) on z                                  (no surround)
@@ -25,7 +28,10 @@ the noise autocorrelation that of the projected noise. Filters: SiLo's
 anticausal exponential (tau 24 ms), the plain matched filter k, and the
 whitened matched filter C^-1 k.
 
-usage: python -I realdata_eff.py <trial.h5> [<trial.h5> ...]
+usage: python -I realdata_eff.py <trial.h5> [<trial.h5> ...] [--tau_s 0.024]
+
+A 4f-only analysis (24 ms): its windows, isolation test and lags are not generalized to other decays, and
+--tau_s refuses any other value.
 """
 
 import sys
@@ -173,7 +179,9 @@ def main(files):
                 on = np.where((da > thr) & te)[0]
                 on = [t for t in on if 10 <= t < T - 20 and np.all(da[t - 10:t] < thr / 2) and np.all(da[t + 1:t + 20] < thr)]
                 if len(on) >= 3:
-                    seg = np.array([proj[t - 5:t + 20] for t in on if np.all(np.isfinite(proj[t - 5:t + 20]))])
+                    # the whole segment held out (te: valid and not in the fold fp_pois was fitted on)
+                    seg = np.array([proj[t - 5:t + 20] for t in on if np.all(te[t - 5:t + 20])
+                                    and np.all(np.isfinite(proj[t - 5:t + 20]))])
                     if len(seg) >= 3:
                         ktr.append(seg.mean(0) / seg.mean(0)[5:12].max())
                 pn = projn[te]
@@ -209,6 +217,10 @@ def report(rows, ktr, ctr):
         kk = k[5:]                         # onset at index 0
         L = len(kk)
         C = np.array([[ac[abs(i - j)] if abs(i - j) < len(ac) else 0 for j in range(L)] for i in range(L)])
+        if not positive_definite(C):  # a filter could get a negative noise variance: no temporal comparison
+            print("temporal comparison skipped: the noise covariance from the autocorrelation is not positive "
+                  "definite")
+            return
         gam = np.exp(-1 / (0.024 * 80))
         h_exp = (1 - gam) * gam ** np.arange(L)
 
@@ -242,6 +254,36 @@ def report(rows, ktr, ctr):
             print(f"   exp tau {tau*1000:.0f} ms: d' ratio {np.sqrt(snr((1 - gg) * gg ** np.arange(L))/opt):.3f}")
 
 
+TAU_S = 0.024
+"""The only decay this analysis is built for (iGluSnFR4f)."""
+
+
+def positive_definite(C: np.ndarray) -> bool:
+    """Whether a symmetric matrix is positive definite (finite, and its Cholesky factorization exists)."""
+    C = np.asarray(C, np.float64)
+    if not np.all(np.isfinite(C)):
+        return False
+    try:
+        np.linalg.cholesky(C)
+    except np.linalg.LinAlgError:
+        return False
+    return True
+
+
+def parse_args(argv=None):
+    """The trial files; --tau_s is accepted only at 0.024 (4f-only analysis)."""
+    import argparse
+
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    p.add_argument("files", nargs="+", help="exported trial files")
+    p.add_argument("--tau_s", type=float, default=TAU_S, help="the indicator's decay, s: 0.024 only")
+    a = p.parse_args(argv)
+    if a.tau_s != TAU_S:
+        p.error(f"--tau_s {a.tau_s}: 4f-only analysis; not generalized to other decays (only {TAU_S})")
+    return a
+
+
 if __name__ == "__main__":
-    rows, ktr, ctr = main(sys.argv[1:])
+    args = parse_args(sys.argv[1:])
+    rows, ktr, ctr = main(args.files)
     report(rows, ktr, ctr)

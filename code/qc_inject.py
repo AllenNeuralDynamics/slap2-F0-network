@@ -61,7 +61,7 @@ import sys
 import time
 from pathlib import Path
 
-from gfp_copies import COPIES, TRIAL_FILE, _link, inject_args, raw_bytes
+from gfp_copies import CALIBRATION_4S, COPIES, KINETICS_4S, TRIAL_FILE, _link, inject_args, raw_bytes
 from predict_registered import _git_commit
 from register_gpu import _sessions
 
@@ -154,12 +154,42 @@ RECIPES = {
     "g895_base": dict(original="g895_orig", cli=inject_args(COPIES["base"], 20261215)),
     "g895_small_busy": dict(original="g895_orig", cli=inject_args(COPIES["small_busy"], 20261219)),
     "g895_full": dict(original="g895_full_orig", cli=inject_args(COPIES["base"], 20261220)),
+    # their iGluSnFR4s versions (the 4s plan, step 2): the same designs and originals with 4s kinetics (gfp_copies'
+    # KINETICS_4S: decay 153 ms, instant rise, onsets 0.6 s apart and 0.6 s from a trial's ends), each its own seed
+    # (and the calibration window 4s events need: CALIBRATION_4S)
+    "g890_4s_base": dict(original="g890_orig", cli=inject_args(COPIES["base"], 20261224), **KINETICS_4S,
+                         **CALIBRATION_4S),
+    "g890_4s_small_busy": dict(original="g890_orig", cli=inject_args(COPIES["small_busy"], 20261225), **KINETICS_4S,
+                               **CALIBRATION_4S),
+    "g895_4s_base": dict(original="g895_orig", cli=inject_args(COPIES["base"], 20261226), **KINETICS_4S,
+                         **CALIBRATION_4S),
+    "g895_4s_small_busy": dict(original="g895_orig", cli=inject_args(COPIES["small_busy"], 20261227), **KINETICS_4S,
+                               **CALIBRATION_4S),
 }
 """The sets. ``steps``: vendored scripts and their arguments ({out}: the set's folder, {design}: its design folder);
-``cli``: options of the injection tool's ``inject``; ``xset``: ``qc_inject/xset_inject.py <set>``. ``needs``: a set
+``cli``: options of the injection tool's ``inject``; ``xset``: ``qc_inject/xset_inject.py <set>``. ``tau_s``,
+``rise_s``, ``min_interval_s``, ``edge_s``, ``calibration_s`` (optional, ``KINETICS``): the events' kinetics and
+calibration window where they are not the injection tool's defaults (iGluSnFR4f's: 0.024, 0, 0.1, 0.25, 4 s),
+given to ``inject`` as its options (after ``cli``)
+and to the vendored scripts as ``QC_INJ_KINETICS`` (JSON), which their ``InjectionSettings`` take. ``needs``: a set
 whose truth the design reads (QC_TRUTH0), made first (and pruned after the run unless named too). ``env``: settings the scripts read from the environment (the
 pairs design ran locally with 10 restarts, not its default 20: with them and the local truth the vendored scripts
 write the local designs byte for byte)."""
+
+KINETICS = ("tau_s", "rise_s", "min_interval_s", "edge_s", "calibration_s")
+"""The kinetics a recipe may set, and the calibration window they need (the injection tool's settings and options
+of these names)."""
+
+
+def kinetics_of(recipe: dict) -> dict:
+    """The kinetics a recipe sets (``KINETICS``), as floats; empty for the injection tool's defaults."""
+    return {k: float(recipe[k]) for k in KINETICS if k in recipe}
+
+
+def kinetics_args(recipe: dict) -> list:
+    """The injection tool's options for a recipe's kinetics (``--tau-s 0.153 ...``)."""
+    return [a for k, v in kinetics_of(recipe).items() for a in ("--" + k.replace("_", "-"), str(v))]
+
 
 SILO_MODULES = ("bottleneck", "cv2")
 """Modules giant silo imports only when it needs them (localization's moving median, morphology): an
@@ -459,6 +489,9 @@ def make_set(name: str, out: Path, work: Path, device: str, done: dict) -> dict:
         rep["error"] = f"not enough room: about {need / 1e9:.1f} GB needed, {free / 1e9:.1f} GB free"
         return finish(rep, dest, t0)
     env = dict(os.environ, QC_ORIG_TABLE=str(orig / "trial_table.h5"), INJ_DEVICE=device, **recipe.get("env", {}))
+    env.pop("QC_INJ_KINETICS", None)  # only the recipe's own
+    if kinetics_of(recipe):
+        env["QC_INJ_KINETICS"] = json.dumps(kinetics_of(recipe))
     if recipe.get("needs"):
         if done.get(recipe["needs"], {"error": "not made"}).get("error"):
             rep["error"] = f"needs {recipe['needs']}, which was not made"
@@ -483,8 +516,8 @@ def make_set(name: str, out: Path, work: Path, device: str, done: dict) -> dict:
         finally:
             remove_link(link)
     elif recipe.get("cli"):
-        ok = run(INJECTION + ["inject", orig / "trial_table.h5", dest, "--device", device] + recipe["cli"],
-                 log, steps, "inject", env)
+        ok = run(INJECTION + ["inject", orig / "trial_table.h5", dest, "--device", device] + recipe["cli"]
+                 + kinetics_args(recipe), log, steps, "inject", env)
     else:
         for step in recipe["steps"]:
             args = [a.format(out=dest, design=design) for a in step[1:]]

@@ -22,7 +22,7 @@ Outputs::
     OUT/<session>/<copy>/motion_correction/                   the copy's statistics files
     OUT/<session>/<copy>/copy.json                            settings, commands, exit codes, times
     OUT/<session>/stage_asset.json                            what the folder is as a data asset (kind "gfp_copies")
-    OUT/summary.json                                          every session and copy
+    OUT/summary.json                                          every session and copy of the last run that ended
 
 The registered movies and alignment files of ``--keep_movie_trials`` (default 4,5: the trials held out of
 training) are kept for the original and every copy, so that ``tools/injection_invariance.py --inj OUT/<session>
@@ -30,12 +30,20 @@ training) are kept for the original and every copy, so that ``tools/injection_in
 raw data are deleted as each copy is finished. Every trial is injected in every copy (the loader holds trials out),
 so a copy's trials are the original's. ``--max_trials`` uses only the recording's first trials (the lowest trial
 numbers it has, whole and under their own numbers: the work folder gets links to their raw files). The work is
-done in ``--scratch`` (default ``OUT/_work``) and only these files are moved to OUT, so the trial tables' own
+done in a folder of the run's own under ``--scratch`` (default ``OUT/_work``; another must lie
+outside OUT) and only these files are moved to OUT, so the trial tables' own
 folders (``datadr``, ``savedr``) are those of the run, not of the asset. It needs room: the original's
 registration, one copy's raw data and its registration at a time in the work folder, and every copy's trial files
 in OUT (``WORK_FACTOR``, ``COPY_FACTOR`` times the raw data used); a recording that would not fit on their disks
-is stopped after its trial table, before any registration. A folder ``OUT/<session>/<copy>`` (or ``orig``) of an
-earlier run is replaced by the copy made now.
+is stopped after its trial table, before any registration.
+
+Each recording's folder is built whole, never in part: the original and every copy of the run in
+``OUT/_staging/<session>`` (on OUT's disk, outside the recording's folder, which training and the data asset read),
+moved into place by one rename only if all of them were made. An existing ``OUT/<session>`` is refused: move it away
+or give another OUT to build the recording anew (no run changes or deletes a published folder). On any failure
+nothing is published and the attempt's logs are kept in ``OUT/_failed/<session>_<time>``. A run claims a recording by
+making ``_staging/<session>``, so two runs never build it at once; one an interrupted run left stops the next run and
+is deleted by hand. Names starting with ``_`` are OUT's own and cannot name a recording or a copy.
 
 For training: ``slap2-f0 train ... --shares gfp=<share>,... --gfp_root OUT/<session> --gfp_holdout 4,5 --regstats
 OUT/<session>`` (the copies' statistics files are paired with their trial files by name and mean image).
@@ -50,6 +58,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -88,7 +97,36 @@ from #83): activity in many sources at once, which pooling over the pixels of a 
 the baseline."""
 
 KEYS = {"rate_hz", "sizes", "class_weights", "n_sources", "min_separation_px", "tau_s", "sigma_px", "seed",
-        "sync_share"}
+        "sync_share", "rise_s", "min_interval_s", "edge_s", "calibration_s"}
+
+KINETICS_4S = {"tau_s": 0.153, "rise_s": 0.0, "min_interval_s": 0.6, "edge_s": 0.6}
+"""iGluSnFR4s events (the user, 2026-12-23): decay 153 ms, an instant rise, a source's onsets at least 0.6 s apart
+(about 4 tau) and none within 0.6 s of a trial's ends (at least the 4s blind window, +-46 frames = 0.575 s). The
+injection tool's defaults are iGluSnFR4f's (24 ms, 0, 0.1 s, 0.25 s)."""
+
+CALIBRATION_4S = {"calibration_s": 16.0}
+"""The injection tool's calibration window for 4s events (its default, 4 s, is iGluSnFR4f's). It calibrates
+each source's frame peak from isolated events, one source class (sources whose footprints overlap take turns,
+a greedy colouring of the sources less than 2 footprint radii = 10.6 px apart) per slot of 6 tau + 2 frame
+reaches: 0.92 + 0.03 = 0.95 s at 153 ms (0.17 s at 24 ms), so 4 s holds 4 slots (23 at 24 ms) and the draw stops
+when there are more classes. Base placements (60 sources, 6 px apart) on 847983's fields need 2-4 classes (300
+draws per path, gfpinject.place on the stored copy's labeled pixels), but denser fields can need more: a source
+has at most 12 neighbours within 10.6 px at 6 px spacing in a hexagonal packing, so 16 s (16 slots) holds any
+realistic placement. The tool caps the window at the trial's length (trials shorter than about 17 s hold fewer
+slots)."""
+
+COPIES_4S = {
+    "inj847983_4s": {**COPIES["base"], **KINETICS_4S, **CALIBRATION_4S, "seed": 20261223},
+}
+"""The iGluSnFR4s copies (``--spec 4s``): ``inj847983_4s``, the parity copy of the loader's 4s injection
+(``tools/inject_parity.py --copies inj847983_4s --trials 1,2,3``), ``base``'s design with 4s kinetics on the
+training field 847983's trials 1-3 (its trials 4-5 stay held out). Run it with the first three trials and their
+movies kept: ``--datasets 847983_2026-02-24_08-47-45 --spec 4s --max_trials 3 --keep_movie_trials 1,2,3``
+(code/run: ``--gfp_spec 4s --gfp_max_trials 3 --keep_movie_trials 1,2,3``)."""
+
+SPECS = {"4s": (COPIES_4S, {"max_trials": 3, "keep_movie_trials": "1,2,3"})}
+"""Built-in copy lists ``--spec`` takes by name, with the run settings they are meant for (a run with others is
+made, with a note)."""
 
 WORK_FACTOR = 3.5
 """Room the work needs at a time, in units of the raw data used: the original's registration (registered movies
@@ -120,15 +158,16 @@ def read_spec(path) -> dict:
     for label, s in spec.items():
         if not isinstance(s, dict) or set(s) - KEYS:
             raise ValueError(f"{path}: copy {label!r} has settings other than {sorted(KEYS)}")
-        if label == "orig" or not label.replace("_", "").isalnum():
-            raise ValueError(f"{path}: {label!r} cannot name a copy (letters, digits and _; not 'orig')")
+        if label == "orig" or label.startswith("_") or not label.replace("_", "").isalnum():
+            raise ValueError(f"{path}: {label!r} cannot name a copy (letters, digits and _, not first; not 'orig')")
     return spec
 
 
 def inject_args(settings: dict, seed: int) -> list:
     """The injection tool's options for a copy's settings."""
     out = ["--seed", str(int(settings.get("seed", seed)))]
-    for key in ("rate_hz", "n_sources", "min_separation_px", "tau_s", "sigma_px", "sync_share"):
+    for key in ("rate_hz", "n_sources", "min_separation_px", "tau_s", "sigma_px", "sync_share", "rise_s",
+                "min_interval_s", "edge_s", "calibration_s"):
         if key in settings:
             out += ["--" + key.replace("_", "-"), str(settings[key])]
     for key in ("sizes", "class_weights"):
@@ -368,46 +407,159 @@ def run_copy(label: str, settings: dict, seed: int, orig: Path, work: Path, dest
     return rep
 
 
+STAGING, FAILED, WORK = "_staging", "_failed", "_work"
+"""Folders of OUT beside the recordings' (on the same disk, outside every recording's folder, which is what training
+and the data assets read): ``_staging/<recording>`` a recording being built (made by the run that builds it: its
+claim), ``_failed/<recording>_<time>`` a failed attempt's logs, ``_work`` the default scratch (each run works in a
+folder of its own there). Recordings and copies cannot be named with a leading ``_``; ``slap2_f0.io.UNPUBLISHED``
+lists these names, so that discovery never reads them."""
+
+
+def check_target(out: Path, name: str, claimed: bool = False) -> str:
+    """Why a run cannot build recording ``name`` into ``out`` (empty if it can): a published folder, which no run
+    changes, or a build in progress or left by an interrupted run (``_staging``, never removed by another run).
+    ``claimed``: the run holds ``_staging/<name>`` itself."""
+    dest, stg = out / name, out / STAGING / name
+    if dest.exists():
+        return f"{dest} exists: a recording is built whole into a new folder; move it away or give another OUT"
+    if stg.exists() and not claimed:
+        return (f"{stg} exists: another run is building {name}, or an interrupted run left it (nothing of it was "
+                "published). If no run is, delete it and run again")
+    return ""
+
+
+def _rename(src: Path, dst: Path, tries: int = 50) -> None:
+    """Rename a folder, retrying for up to 5 s while Windows refuses it (a scanner holding a file just written)."""
+    for k in range(tries):
+        try:
+            Path(src).rename(dst)
+            return
+        except PermissionError:
+            if k == tries - 1:
+                raise
+            time.sleep(0.1)
+
+
+def _in_shared(parent: Path, make, tries: int = 20):
+    """``make()`` a folder in ``parent``, a folder runs share and remove when it is empty: made again if another run
+    removes it in between."""
+    for k in range(tries):
+        parent.mkdir(parents=True, exist_ok=True)
+        try:
+            return make()
+        except FileNotFoundError:
+            if k == tries - 1:
+                raise
+
+
+def keep_logs(out: Path, name: str, work_orig: Path, stg: Path) -> Path:
+    """A failed attempt's logs, apart from the published folder: ``_failed/<recording>_<time>/`` with the
+    original's log (``orig.log``), the recording's report (``report.json``) and each copy's
+    report and log (``<copy>/copy.json``, ``copy.log``)."""
+    stamp = f"{name}_{time.strftime('%Y%m%dT%H%M%S')}"
+    dest, k = out / FAILED / stamp, 1
+    while dest.exists():
+        k += 1
+        dest = out / FAILED / f"{stamp}_{k}"
+    dest.mkdir(parents=True)
+    if (work_orig / "orig.log").is_file():
+        shutil.copy2(work_orig / "orig.log", dest / "orig.log")
+    for info in sorted(Path(stg).glob("*/copy.*")):
+        if info.name in ("copy.json", "copy.log"):
+            (dest / info.parent.name).mkdir(exist_ok=True)
+            shutil.copy2(info, dest / info.parent.name / info.name)
+    return dest
+
+
 def run_session(name: str, raw: Path, out: Path, scratch: Path, copies: dict, seeds: dict, args,
                 env_info: dict) -> dict:
-    """The original and every copy of one recording (``seeds``: each copy's seed); the session's report."""
+    """One recording's complete folder, built anew: the original and every copy (``seeds``: each copy's seed), in
+    ``out/_staging/<name>``, published by one rename to ``out/<name>`` only if the original and every copy were made
+    and nothing is there (``check_target``). On any failure, an exception included, nothing is published, the build
+    is removed and its logs kept in ``out/_failed`` (``keep_logs``); an exception is raised again.
+    Returns the recording's report."""
     t0 = time.time()
     keep = {int(t) for t in args.keep_movie_trials.split(",") if t}
-    work = scratch / name
-    if work.exists():
-        shutil.rmtree(work)
-    rep = {"session": name, "copies": []}
-    dest = out / name / "orig"
-    if dest.exists():  # this run makes the original anew
-        shutil.rmtree(dest)
-    dest.mkdir(parents=True)
-    if args.max_trials:
-        raw = first_trials(raw, work / "raw.first", args.max_trials)  # no copy can have this name
-    rep["orig"] = run_original(name, raw, work / "orig", args.device, args.max_duration_s, len(copies), out)
-    if rep["orig"].get("error"):
-        print(f"{name}: {rep['orig']['error']}", flush=True)
-    if "error" not in rep["orig"]:
-        for label, settings in copies.items():
-            one = run_copy(label, settings, seeds[label], work / "orig", work / label, out / name / label, args.device,
-                           keep, env_info.get("giant_python_commit", ""))
-            rep["copies"].append(one)
-            why = f" ({one['error']})" if one.get("error") else ""
-            left = f", {len(one['skipped'])} trial(s) skipped" if one.get("skipped") else ""
-            print(f"{name} {label}: {one['trial_files']} trial files{left}, {one['seconds']:.0f} s{why}", flush=True)
-        # the original's files last: the copies read its registration where it was made
-        shutil.copy2(work / "orig" / "trial_table.h5", dest / "trial_table.h5")
-        rep["orig"]["files"] = publish_moco(work / "orig" / "motion_correction", dest / "motion_correction", keep)
-    if (work / "orig" / "orig.log").is_file():  # in every case: after a failure it is all there is to go by
-        shutil.copy2(work / "orig" / "orig.log", dest / "orig.log")
-    shutil.rmtree(work, ignore_errors=True)
+    dest, stg = out / name, out / STAGING / name
+    rep = {"session": name, "copies": [], "orig": {}}
+    why = check_target(out, name)
+    if not why:
+        try:  # the claim: one run builds a recording at a time (made atomically, never by two runs)
+            _in_shared(stg.parent, stg.mkdir)
+        except FileExistsError:
+            why = f"{stg} exists: another run is building {name}"
+        else:
+            why = check_target(out, name, claimed=True)  # again, now that the build is ours
+            if why:
+                stg.rmdir()
+    if why:
+        rep["orig"]["error"] = rep["error"] = why
+        print(f"{name}: {why}", flush=True)
+        return rep
+    try:
+        # this run's own: never another's or a recording
+        work = Path(_in_shared(scratch, lambda: tempfile.mkdtemp(prefix=f"{name}_", dir=scratch)))
+    except BaseException:
+        stg.rmdir()  # nothing was built: the claim goes with the run
+        raise
+    ok = False
+    try:
+        if args.max_trials:
+            raw = first_trials(raw, work / "raw.first", args.max_trials)  # no copy can have this name
+        rep["orig"] = run_original(name, raw, work / "orig", args.device, args.max_duration_s, len(copies), out)
+        if "error" not in rep["orig"]:
+            for label, settings in copies.items():
+                one = run_copy(label, settings, seeds[label], work / "orig", work / label, stg / label, args.device,
+                               keep, env_info.get("giant_python_commit", ""))
+                rep["copies"].append(one)
+                said = f" ({one['error']})" if one.get("error") else ""
+                left = f", {len(one['skipped'])} trial(s) skipped" if one.get("skipped") else ""
+                print(f"{name} {label}: {one['trial_files']} trial files{left}, {one['seconds']:.0f} s{said}",
+                      flush=True)
+        failed = [c["copy"] for c in rep["copies"] if c.get("error")]
+        if "error" not in rep["orig"] and not failed:
+            # the original last (the copies read its registration where it was made), then the folder's record
+            orig = stg / "orig"
+            orig.mkdir()
+            shutil.copy2(work / "orig" / "trial_table.h5", orig / "trial_table.h5")
+            rep["orig"]["files"] = publish_moco(work / "orig" / "motion_correction", orig / "motion_correction", keep)
+            if (work / "orig" / "orig.log").is_file():
+                shutil.copy2(work / "orig" / "orig.log", orig / "orig.log")
+            record = {"kind": "gfp_copies", "format": STAGE_FORMAT, "session": name,
+                      "layout": "orig/motion_correction (statistics, layouts; movies and alignment files of the kept "
+                                "trials); <copy>/f0_export/Path<k>/trial_<NNN>.h5 (kind gfp_injected), <copy>/"
+                                "injection_truth.h5, <copy>/motion_correction (statistics; kept trials), "
+                                "<copy>/copy.json",
+                      "copies": good_copies(stg), "kept_movie_trials": sorted(keep), "online_compensation": True,
+                      **env_info}
+            (stg / "stage_asset.json").write_text(json.dumps(record, indent=1))
+            why = check_target(out, name, claimed=True)  # what came there during the build
+            if why:
+                rep["error"] = f"nothing published: {why}"
+            else:
+                _rename(stg, dest)  # fails if a folder with anything in it came there since the check
+                ok = True
+        else:
+            rep["error"] = "nothing published: " + (rep["orig"].get("error") or f"copies failed: {', '.join(failed)}")
+    except BaseException as e:  # for the report kept with the logs
+        rep["error"] = f"nothing published: {type(e).__name__}: {e}"
+        raise
+    finally:
+        if not ok:  # nothing was published: the attempt's logs are kept, the build removed
+            try:
+                logs = keep_logs(out, name, work / "orig", stg)
+                rep["failed_logs"] = str(logs)
+                (logs / "report.json").write_text(json.dumps({**rep, **env_info}, indent=1))
+            except OSError as e:
+                rep["failed_logs"] = f"not kept: {e}"
+            shutil.rmtree(stg, ignore_errors=True)
+            print(f"{name}: {rep.get('error', 'stopped by an exception')}; logs in {rep['failed_logs']}", flush=True)
+        shutil.rmtree(work, ignore_errors=True)
+        try:  # goes when no run builds there
+            (out / STAGING).rmdir()
+        except OSError:
+            pass
     rep["seconds"] = round(time.time() - t0, 1)
-    record = {"kind": "gfp_copies", "format": STAGE_FORMAT, "session": name,
-              "layout": "orig/motion_correction (statistics, layouts; movies and alignment files of the kept "
-                        "trials); <copy>/f0_export/Path<k>/trial_<NNN>.h5 (kind gfp_injected), <copy>/"
-                        "injection_truth.h5, <copy>/motion_correction (statistics; kept trials), <copy>/copy.json",
-              "copies": good_copies(out / name),
-              "kept_movie_trials": sorted(keep), "online_compensation": True, **env_info}
-    (out / name / "stage_asset.json").write_text(json.dumps(record, indent=1))
     return rep
 
 
@@ -419,7 +571,8 @@ def main(argv=None) -> int:
     p.add_argument("--datasets", default="", help="the GFP recordings (folder names under DATA), comma-separated; "
                                                   "they must be named: events are injected into each")
     p.add_argument("--copies", default="all", help="copies to make, comma-separated (default: all of the list)")
-    p.add_argument("--spec", default="", help="JSON file {label: settings} in place of the built-in list")
+    p.add_argument("--spec", default="", help="JSON file {label: settings} in place of the built-in list, or the "
+                                              f"name of a built-in list ({', '.join(SPECS)})")
     p.add_argument("--keep_movie_trials", default="4,5", help="trials whose registered movies are kept")
     p.add_argument("--max_duration_s", type=float, default=0, help="use only the recording's first seconds (the "
                                                                    "last trial is cut short)")
@@ -433,7 +586,15 @@ def main(argv=None) -> int:
                                              "under DATA (local runs)")
     args = p.parse_args(argv)
     try:
-        spec = read_spec(args.spec) if args.spec else {k: dict(v) for k, v in COPIES.items()}
+        if args.spec in SPECS:
+            spec = {k: dict(v) for k, v in SPECS[args.spec][0].items()}
+            meant = SPECS[args.spec][1]
+            if int(args.max_trials) != meant["max_trials"] or args.keep_movie_trials != meant["keep_movie_trials"]:
+                print(f"note: the copies of --spec {args.spec} are meant for --max_trials {meant['max_trials']} "
+                      f"--keep_movie_trials {meant['keep_movie_trials']} (given {args.max_trials}, "
+                      f"{args.keep_movie_trials})", flush=True)
+        else:
+            spec = read_spec(args.spec) if args.spec else {k: dict(v) for k, v in COPIES.items()}
     except (OSError, ValueError) as err:
         print(err, flush=True)
         return 1
@@ -463,18 +624,38 @@ def main(argv=None) -> int:
     if not sessions:
         print(f"no SLAP2 recordings ({args.raw or args.datasets}) under {args.data}", flush=True)
         return 1
+    wrong = [name for name, _ in sessions if name.startswith("_") or name in (".", "..") or re.search(r"[\\/:]", name)]
+    if wrong:  # OUT's own folders (STAGING, ...) start with _; a path would lead out of OUT
+        print(f"a recording's name is one folder name that does not start with _ (not {', '.join(wrong)})", flush=True)
+        return 1
+    scratch = (args.scratch or args.out / WORK).resolve()
+    out_r = args.out.resolve()
+    if scratch == out_r or (out_r in scratch.parents and scratch.relative_to(out_r).parts[0] != WORK):
+        # a work folder elsewhere in OUT would be read by training or published with a recording
+        print(f"--scratch {scratch} lies in OUT: give one outside it or under {out_r / WORK} (the default)", flush=True)
+        return 1
+    # each recording's folder is built whole into a new folder: refused before anything is made
+    why = [w for w in (check_target(args.out, name) for name, _ in sessions) if w]
+    if why:
+        print("; ".join(why), flush=True)
+        return 1
     env_info = {"giant_python_ref": os.environ.get("GIANT_PYTHON_REF", ""),  # exported by code/run
                 "giant_python_commit": os.environ.get("GIANT_PYTHON_COMMIT", ""),
                 "slap2_f0_network_commit": _git_commit(Path(__file__).resolve().parent)}
-    scratch = args.scratch or args.out / "_work"
     args.out.mkdir(parents=True, exist_ok=True)
     print(f"{len(sessions)} recording(s), copies {', '.join(spec)}, device {args.device}; GIAnT-Python "
           f"{env_info['giant_python_ref']} -> {env_info['giant_python_commit']}", flush=True)
     reports = [run_session(name, raw, args.out, scratch, spec, seeds, args, env_info) for name, raw in sessions]
-    if scratch == args.out / "_work":
-        shutil.rmtree(scratch, ignore_errors=True)
-    (args.out / "summary.json").write_text(json.dumps({"sessions": reports, **env_info}, indent=1))
-    bad = [r["session"] for r in reports if r["orig"].get("error") or not r["copies"]
+    try:  # the default scratch goes when no run works there any more (each removed its own folder)
+        (args.out / WORK).rmdir()
+    except OSError:
+        pass
+    # the last run that ends writes it, whole (each recording's own record is stage_asset.json with its copies'
+    # copy.json, or report.json in _failed)
+    part = args.out / f"summary.json.{os.getpid()}.part"
+    part.write_text(json.dumps({"sessions": reports, **env_info}, indent=1))
+    part.replace(args.out / "summary.json")
+    bad = [r["session"] for r in reports if r.get("error") or r["orig"].get("error") or not r["copies"]
            or any(c.get("error") for c in r["copies"])]
     return 1 if bad else 0
 

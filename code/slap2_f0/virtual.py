@@ -402,6 +402,10 @@ class EventConfig:
     rate_factor: tuple = (0.5, 2.0)  # per trial, log-uniform
     size_factor: tuple = (0.5, 1.5)  # per trial, uniform
     rise_s: float = 0.002
+    # the events' decay time constant (s): None takes the recording's (EventStats.decay_s: SILo's tau_s in
+    # event_statistics.json, else 0.024); a value overrides it, so that 4f templates make events of a slower
+    # indicator (train --virtual_tau_s 0.153 for iGluSnFR4s)
+    decay_s: Optional[float] = None
     max_width: float = 3.0  # footprint widths are limited to this (pixels)
     sync_prob: float = 0.0
     sync_rate_hz: tuple = (0.2, 2.0)  # shared onsets, log-uniform per trial
@@ -512,7 +516,11 @@ def draw_sources(engine: FrameEngine, tissue: np.ndarray, origin: Sequence[int],
     tissue = np.asarray(tissue, dtype=np.float64)
     n_lines = engine.n_cycles * engine.p
     seconds = n_lines * line_period_s
-    lead = 10 * stats.decay_s  # events from before the first line leave their tails
+    decay_s = stats.decay_s if cfg.decay_s is None else float(cfg.decay_s)
+    if not (np.isfinite(decay_s) and decay_s > 0 and np.isfinite(cfg.rise_s) and 0 <= cfg.rise_s < decay_s):
+        raise ValueError(f"the events' kinetics need a finite decay > 0 and 0 <= rise < decay, not decay {decay_s} "
+                         f"and rise {cfg.rise_s}")
+    lead = 10 * decay_s  # events from before the first line leave their tails
     out = {"sources": [], "position": np.zeros((0, 2)), "width": np.zeros(0), "brightness": np.zeros(0),
            "events": np.zeros((0, 3)), "shared": np.zeros(0)}
     if stats.width.size == 0:
@@ -567,7 +575,7 @@ def draw_sources(engine: FrameEngine, tissue: np.ndarray, origin: Sequence[int],
         yy, xx = np.mgrid[-half:half + 1, -half:half + 1]
         shape = np.exp(-((yy - (centre[i, 0] - r_int)) ** 2 + (xx - (centre[i, 1] - c_int)) ** 2) / (2 * width[i] ** 2))
         bright[i] = max(_at(tissue, centre[i, 0], centre[i, 1]), 0.0)  # as the samples see the tissue there
-        course = event_course(n_lines, line_period_s, onsets, sizes, cfg.rise_s, stats.decay_s)
+        course = event_course(n_lines, line_period_s, onsets, sizes, cfg.rise_s, decay_s)
         sources.append(Source((shape * bright[i]).astype(np.float32),
                               (origin[0] + r_int - half, origin[1] + c_int - half), course))
         events.append(np.stack([np.full(onsets.size, i, dtype=np.float64), onsets, sizes], 1))

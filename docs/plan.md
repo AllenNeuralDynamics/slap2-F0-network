@@ -50,6 +50,7 @@ Caveat: these are one trial of one session. Phase 0 repeats them on more session
 
 - **Radius 4 px** covers 95% of a footprint (3.5 px) and all of the noise correlation (≤ 2 px).
 - **±8 frames** follows from the event's extent. An event that affects frame t starts between t−7 and t+1, and is visible from 1 frame before its onset to 7 after. Hiding all of it takes ±8 frames, which also covers the 2-frame noise correlation.
+  The same rule for another indicator: gap = 1 + ceil(3.6 τ · 80 Hz). iGluSnFR4s (τ = 153 ms, 2026-12-23) gives ±46 frames (±575 ms), with `--event_margin 46`; the checkpoint records its indicator (README, "Indicator metadata and slower indicators").
 - **The blind spot is a box in space × time, not a slab.** Pixels inside the 9 × 9 box are visible more than 8 frames away. That matters, because the most informative pixels for the slow baseline are the pixel itself and its immediate neighbours (slow-component correlation 0.5 at 1–2 px).
 - **±3.2 s of time** covers the 1–4 s fluctuations that temporal context predicts. Predictive value peaked with context out to 2 s, and today's baseline window is 4 s.
 - **±32 px of space** covers the spatially shared slow drifts (correlation 0.03–0.07 out to 64 px). Global changes such as z-drift, laser power or bleaching go in as cheap per-frame features: field mean, motion offsets, `recNegErr`, mean `varFacDS`.

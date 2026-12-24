@@ -20,6 +20,8 @@ from pathlib import Path
 
 import torch
 
+from .checkpoints import agreed_indicator
+
 
 def average_states(states: list[dict], weights: list[float]) -> dict:
     """The weighted mean of state dicts (weights normalized to sum 1), each
@@ -69,12 +71,14 @@ def run(args) -> None:
             raise SystemExit(f"{p} has no '{args.key}' weights")
         if ck["config"] != cks[0]["config"]:
             raise SystemExit(f"{p}: model configuration differs from {specs[0][0]}")
+    indicator = agreed_indicator(cks, [w for _, w in specs], [p for p, _ in specs])
     model = average_states([ck[args.key] for ck in cks], [w for _, w in specs])
     tot = sum(w for _, w in specs)
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     torch.save({"model": model, "config": cks[0]["config"], "window": cks[0]["window"], "step": None,
-                "averaged": [{"path": p, "weight": w / tot, "step": ck.get("step")} for (p, w), ck in zip(specs, cks)]},
+                "averaged": [{"path": p, "weight": w / tot, "step": ck.get("step")} for (p, w), ck in zip(specs, cks)],
+                "indicator": indicator},
                out)
     print(f"{out}: " + ", ".join(f"{w / tot:.3g} x {p} (step {ck.get('step')})" for (p, w), ck in zip(specs, cks)))
 

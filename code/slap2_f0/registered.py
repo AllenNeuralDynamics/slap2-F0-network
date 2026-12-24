@@ -14,7 +14,12 @@ and writes DIR/<stem>_BASELINE-80Hz.h5:
                pixels.
     sd         the same for the network's noise SD (unless --no-sd)
     attrs      checkpoint, step, gain, scale, n_discarded, motion_discards,
-               focus_loss_thresh, focus_z_thresh, seconds, ...
+               focus_loss_thresh, focus_z_thresh, seconds, ...; the
+               checkpoint's indicator, decay time constant (s), blind window
+               (frames on each side) and frame rate: f0_indicator, f0_tau_s,
+               f0_gap, f0_frame_hz (``checkpoints.baseline_attrs``; checkpoints
+               without an indicator record give iGluSnFR4f, 0.024, their gap,
+               80), which GIAnT-Python checks against the recording
 
 Frames are discarded as SILo discards them (``--motion_discards``): by the
 loss of in-focus structure, the trial's paths pooled (``focus``, SILo's
@@ -43,6 +48,7 @@ import h5py
 import numpy as np
 import torch
 
+from .checkpoints import baseline_attrs, describe_indicator
 from .io import _discard_masked_varfac, subpixel_blur
 from .predict import host_memory_gb, load_checkpoint, movie_gain, predict_trial, prepare, tile_frames, valid_index
 from .trialmaps import read_maps
@@ -526,6 +532,7 @@ def run(args: argparse.Namespace) -> None:
         cfg = model.cfg
         model = torch.compile(model)
         model.cfg = cfg
+    print(f"{args.ckpt}: {describe_indicator(ck)}", flush=True)
     print(f"{args.ckpt} (step {ck.get('step')}, box radius {model.cfg.box_radius}, varfac {model.cfg.varfac_norm}) "
           f"on {device}, {dtype}; engine {args.engine}, prefetch {args.prefetch}, async write "
           f"{bool(args.async_write)}, cuDNN benchmark {bool(args.cudnn_benchmark)}, compile {bool(args.compile)}",
@@ -627,7 +634,7 @@ def run(args: argparse.Namespace) -> None:
             shape = movie.shape
             T, R, C = shape
             del movie
-            attrs = {"checkpoint": str(args.ckpt), "step": int(ck.get("step") or 0),
+            attrs = {"checkpoint": str(args.ckpt), "step": int(ck.get("step") or 0), **baseline_attrs(ck),
                      "box_radius": int(model.cfg.box_radius), "gain": float(st["gain"]), "scale": tr.scale,
                      "align_hz": hz, "n_frames": T, "n_valid": int(valid.sum()), "n_discarded": int(discard.sum()),
                      **discard_attrs(args), "source": movie_path.name, "precision": dtype,
