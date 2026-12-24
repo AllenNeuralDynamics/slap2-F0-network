@@ -39,11 +39,11 @@ is stopped after its trial table, before any registration.
 Each recording's folder is built whole, never in part: the original and every copy of the run in
 ``OUT/_staging/<session>`` (on OUT's disk, outside the recording's folder, which training and the data asset read),
 moved into place in one step only if all of them were made. An existing ``OUT/<session>`` is refused unless
-``--replace`` is given, and then only if the run makes every copy it holds again (none is lost); the old folder is
-moved to ``OUT/_replaced/<session>`` while the new one moves in, put back if that fails, and deleted last. On any
-failure the published folder is not touched and the attempt's logs are kept in ``OUT/_failed/<session>_<time>``.
-What an interrupted run left (``_staging/<session>``, ``_replaced/<session>``) stops the next run for recovery by
-hand.
+``--replace`` is given, and then only if the run makes everything it holds again (another copy, or a loader copy of
+``tools/inject_parity.py``, stops it: nothing is lost); the old folder is moved to
+``OUT/_replaced/<session>`` while the new one moves in, put back if that fails, and deleted last. On any failure the
+published folder is not touched and the attempt's logs are kept in ``OUT/_failed/<session>_<time>``. What an
+interrupted run left (``_staging/<session>``, ``_replaced/<session>``) stops the next run for recovery by hand.
 
 For training: ``slap2-f0 train ... --shares gfp=<share>,... --gfp_root OUT/<session> --gfp_holdout 4,5 --regstats
 OUT/<session>`` (the copies' statistics files are paired with their trial files by name and mean image).
@@ -412,27 +412,30 @@ and the data assets read): ``_staging/<recording>`` a recording being built, ``_
 version while the new one moves in, ``_failed/<recording>_<time>`` a failed attempt's logs."""
 
 
-def copies_in(folder: Path) -> list:
-    """The copies a recording's results folder holds: its subfolders with a copy report (``copy.json``)."""
-    return sorted(p.parent.name for p in Path(folder).glob("*/copy.json"))
+def not_remade(folder: Path, labels) -> list:
+    """What a recording's results folder holds that a run making the copies ``labels`` would not make again: other
+    copies, and anything put there by hand or by another tool (``tools/inject_parity.py`` writes its loader copies
+    beside the stored ones)."""
+    made = {"orig", "stage_asset.json", *labels}
+    return sorted(p.name for p in Path(folder).iterdir() if p.name not in made)
 
 
 def check_target(out: Path, name: str, labels, replace: bool) -> str:
     """Why a run cannot build recording ``name`` into ``out`` (empty if it can): what an interrupted run left
     (``_staging``, ``_replaced``: recovered by hand, never removed by a run), a published folder without
-    ``replace``, or one holding copies this run does not make again (they would be lost)."""
+    ``replace``, or one holding anything this run does not make again (``not_remade``: it would be lost)."""
     dest, stg, bak = out / name, out / STAGING / name, out / BACKUP / name
     if stg.exists() or bak.exists():
         return (f"{', '.join(str(p) for p in (stg, bak) if p.exists())} left by an interrupted run: nothing was "
                 f"changed. Recover by hand: {bak} is the previous complete {name} (move it back to {dest} if that is "
                 f"missing; else delete it), {stg} an unfinished build (delete it); then run again")
     if dest.exists() and not replace:
-        return (f"{dest} exists: give --replace to build it anew (every copy it holds must be made again), or "
-                "another OUT")
-    lost = sorted(set(copies_in(dest)) - set(labels)) if dest.exists() else []
+        return (f"{dest} exists: give --replace to build it anew (the run must make everything it holds again), "
+                "or another OUT")
+    lost = not_remade(dest, labels) if dest.exists() else []
     if lost:
-        return (f"{dest} holds copies this run does not make ({', '.join(lost)}): they would be lost; make them too "
-                "(--copies) or give a separate OUT")
+        return (f"{dest} holds what this run does not make ({', '.join(lost)}): it would be lost; make the copies too "
+                "(--copies), move the rest away, or give a separate OUT")
     return ""
 
 
@@ -564,7 +567,8 @@ def main(argv=None) -> int:
                                               f"name of a built-in list ({', '.join(SPECS)})")
     p.add_argument("--keep_movie_trials", default="4,5", help="trials whose registered movies are kept")
     p.add_argument("--replace", action="store_true",
-                   help="build a recording's existing folder anew (every copy it holds must be among the copies made)")
+                   help="build a recording's existing folder anew (refused if it holds anything else than this "
+                        "run makes)")
     p.add_argument("--max_duration_s", type=float, default=0, help="use only the recording's first seconds (the "
                                                                    "last trial is cut short)")
     p.add_argument("--max_trials", type=int, default=0,
@@ -615,11 +619,8 @@ def main(argv=None) -> int:
     if not sessions:
         print(f"no SLAP2 recordings ({args.raw or args.datasets}) under {args.data}", flush=True)
         return 1
-    # a run makes each recording's original anew under the copies it leaves in place: those must still find the
-    # trials and movies they need in it (a 3-trial run, --spec 4s or base alone with --max_trials 3, would take
-    # trials 4-5 from the other copies). Checked for every recording before anything is made or deleted
     # each recording's folder is built whole: refused before anything is made where it exists (without --replace,
-    # or holding copies this run would not make again) or an interrupted run left its build or backup
+    # or holding anything this run would not make again) or an interrupted run left its build or backup
     why = [w for w in (check_target(args.out, name, spec, args.replace) for name, _ in sessions) if w]
     if why:
         print("; ".join(why), flush=True)

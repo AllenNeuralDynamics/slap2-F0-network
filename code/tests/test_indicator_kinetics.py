@@ -639,6 +639,7 @@ def test_review_round_nine(tmp_path, capsys):
 
     assert unpublished(tmp_path / "_staging" / "rec" / "base" / "f0_export" / "trial_001.h5", tmp_path)
     assert unpublished(tmp_path / "_failed" / "rec_1" / "x.h5", tmp_path)
+    assert unpublished(tmp_path / "_work" / "rec" / "orig" / "x.h5", tmp_path)
     assert not unpublished(tmp_path / "rec" / "b.h5", tmp_path)
     assert not unpublished(tmp_path / "base.staging" / "b.h5", tmp_path)  # only gfp_copies' own folders
     for folder in ("rec", "_staging/rec", "_replaced/rec", "_failed/rec_20261223T1"):

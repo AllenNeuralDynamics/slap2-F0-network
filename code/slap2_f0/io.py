@@ -203,9 +203,9 @@ def _scalar(v):
     return a.item() if a.size == 1 else a.tolist()
 
 
-UNPUBLISHED = ("_staging", "_replaced", "_failed")
+UNPUBLISHED = ("_staging", "_replaced", "_failed", "_work")
 """Folders of ``gfp_copies``' results (OUT) that hold no published recording: one being built, the previous one
-while the new one moves in, a failed attempt's logs."""
+while the new one moves in, a failed attempt's logs, and the default work folder."""
 
 
 def unpublished(path: str | Path, root: str | Path) -> bool:

@@ -211,7 +211,7 @@ def test_a_failed_copy(stubbed, monkeypatch, capsys):
 
 
 def test_an_existing_folder_is_built_anew_whole(stubbed, capsys):
-    """An existing recording folder is refused without --replace, and with it unless every copy it holds is made
+    """An existing recording folder is refused without --replace, and with it unless everything it holds is made
     again (none is lost); a replace builds the whole folder anew, nothing of the old one kept."""
     data, out, scratch = stubbed
     assert run(data, out, "--copies", "base,busy", "--device", "cpu", "--scratch", str(scratch)) == 0
@@ -222,9 +222,18 @@ def test_an_existing_folder_is_built_anew_whole(stubbed, capsys):
     assert run(data, out, "--copies", "base", "--replace", "--device", "cpu", "--scratch", str(scratch)) == 1
     said = capsys.readouterr().out
     assert "would be lost" in said and "(busy)" in said and _snapshot(sess) == before
-    assert gc.copies_in(sess) == ["base", "busy"] and gc.copies_in(out / "none") == []
+    assert gc.not_remade(sess, ["base"]) == ["busy"] and gc.not_remade(sess, ["base", "busy"]) == []
+    # a loader copy of tools/inject_parity.py (no copy.json) or a file put there stops it too
+    (sess / "base_loader").mkdir()
+    (sess / "base_loader" / "loader.json").write_text("{}")
+    (sess / "notes.txt").write_text("x")
+    before = _snapshot(sess)
+    assert run(data, out, "--copies", "base,busy", "--replace", "--device", "cpu", "--scratch", str(scratch)) == 1
+    assert "(base_loader, notes.txt)" in capsys.readouterr().out and _snapshot(sess) == before
+    (sess / "base_loader" / "loader.json").unlink()
+    (sess / "base_loader").rmdir()
+    (sess / "notes.txt").unlink()
     (sess / "base" / "f0_export" / "Path1" / "trial_099.h5").write_text("stale")
-    (sess / "notes.txt").write_text("not of a build")
     assert run(data, out, "--copies", "base,busy,sparse", "--replace", "--device", "cpu", "--scratch",
                str(scratch)) == 0
     assert _names(sess) == ["base", "busy", "orig", "sparse", "stage_asset.json"]  # nothing of the old folder
