@@ -362,7 +362,7 @@ def trial_path_loss(moco_dir: str | Path, stem: str) -> tuple[np.ndarray, float,
     side = read_sidecar(sidecar_path(movie), adata, movie)
     if side is not None:
         return side, hz, "sidecar"
-    key = tuple((str(p), p.stat().st_mtime_ns, p.stat().st_size) for p in (adata, movie))
+    key = tuple((str(p.resolve()), p.stat().st_mtime_ns, p.stat().st_size) for p in (adata, movie))
     if key in _CACHE:
         _CACHE.move_to_end(key)
         return _CACHE[key], hz, "movie"

@@ -180,6 +180,39 @@ def test_training_with_the_shared_and_the_validation_cache(tmp_path, capsys):
                 assert float(ra[k]) == pytest.approx(float(rb[k]), rel=1e-5, abs=1e-6, nan_ok=True), k
 
 
+def test_kept_windows_are_removed_when_the_first_validation_fails(tmp_path, monkeypatch):
+    from slap2_f0 import train
+    from slap2_f0.cli import main
+    from test_mixdata import MODEL, SESSIONS, make_data
+
+    data, reg, lays, _ = make_data(tmp_path, gfp=False)
+
+    def fails(net, loader, *a, **k):
+        next(iter(loader))
+        if any((tmp_path / "val").rglob("*.pt")):  # the first of the sets whose windows are kept
+            raise RuntimeError("stop here")
+        return {}
+
+    monkeypatch.setattr(train, "evaluate", fails)
+    with pytest.raises(RuntimeError, match="stop here"):
+        main(["train", str(data), "--out", str(tmp_path / "a"), "--shares", "real=0.5,virtual=0.5", "--regstats",
+              str(reg), "--layouts", str(lays), "--val_sessions", SESSIONS[3], "--stats_width", "4", "--steps", "2",
+              "--val_every", "2", "--val_cache", str(tmp_path / "val"), "--device", "cpu"] + MODEL)
+    assert not any((tmp_path / "val").iterdir())
+
+
+def test_a_file_of_another_size_is_another_session(cache, tmp_path):
+    """The size counts as well as the time: a file replaced with its time kept is read."""
+    files = three_trials(tmp_path / "moco")
+    first = sessionmaps.pooled(files, ("slow_rel",))["maps"]["slow_rel"]
+    st, img = files[2].stat(), texture()
+    write_stats(files[2], {"mean": np.roll(img, 2, 0), "n_valid": np.full(img.shape, 300.0), "slow_rel": img * 9,
+                           "more": np.zeros((64, 64))})
+    os.utime(files[2], ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert files[2].stat().st_size != st.st_size
+    assert not np.array_equal(sessionmaps.pooled(files, ("slow_rel",))["maps"]["slow_rel"], first, equal_nan=True)
+
+
 def test_fill_cache_stops_at_its_time(tmp_path, capsys):
     """No entry is started after --fill_minutes; what is left is counted and training goes on without it."""
     from slap2_f0.train import fill_cache

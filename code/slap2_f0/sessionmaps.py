@@ -219,7 +219,7 @@ def _session(files: Sequence, channel: int) -> dict:
     the same session neither aligns the trials again nor pools a map twice."""
     files = [Path(f).resolve() for f in files]  # as the key names them: another process may run in another folder
     key = (tuple(str(f) for f in files), int(channel),
-           tuple(f.stat().st_mtime_ns for f in files))
+           tuple((st.st_mtime_ns, st.st_size) for st in map(Path.stat, files)))
     if key in _CACHE:
         _CACHE.move_to_end(key)
         return _CACHE[key]

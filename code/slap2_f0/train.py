@@ -85,7 +85,7 @@ import shutil
 import time
 import uuid
 from collections import defaultdict
-from concurrent.futures import ProcessPoolExecutor, wait
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, replace
 from multiprocessing import get_context
 from pathlib import Path
@@ -1209,8 +1209,11 @@ def shared_cache(args, out) -> Path:
     return Path(getattr(args, "gfpinj_cache", "") or Path(out) / "gfpinj_cache")
 
 
-def _fill_one(job) -> float:
-    """One entry of the shared cache made if it is not there yet (``fill_cache``): the seconds it took."""
+def _fill_one(job, until: float = math.inf) -> float | None:
+    """One entry of the shared cache made if it is not there yet (``fill_cache``): the seconds it took, None once
+    the time (``time.time()``) is past ``until``."""
+    if time.time() > until:
+        return None
     kind, what, *rest = job
     t0 = time.time()
     torch.set_num_threads(1)
@@ -1237,10 +1240,10 @@ def fill_cache(fields, rule: str, cache: Path, found, map_names, workers: int, m
                 jobs.append(("session", file, session, channel))
     jobs += [("field", f, 0.33, rule, cache) for f in fields]
     with ProcessPoolExecutor(max_workers=max(int(workers), 1), mp_context=get_context("spawn")) as pool:
-        runs = [pool.submit(_fill_one, job) for job in jobs]
-        wait(runs, timeout=60 * minutes if minutes > 0 else None)
-        left = sum(r.cancel() for r in runs)  # those not started when the time is over (0 without a limit)
-        took = [None if r.cancelled() else r.result() for r in runs]
+        # each job looks at the clock itself: the pool takes some from its queue ahead of time, past cancelling
+        until = t0 + 60 * minutes if minutes > 0 else math.inf
+        took = list(pool.map(_fill_one, jobs, [until] * len(jobs)))
+    left = sum(t is None for t in took)
     n = len(jobs) - len(fields)
     parts = [[t for t in part if t is not None] for part in (took[:n], took[n:])]
     print(f"shared cache {cache}: {len(parts[0])} of {n} sessions' maps ({sum(parts[0]):.0f} s of work) and "
@@ -1668,17 +1671,17 @@ def train(args) -> None:
             best = row[sel_key]
             save("best.pt", step)
 
-    validate(0)
-    keep(0)
     step = 0
     opt.zero_grad(set_to_none=True)
     # time spent waiting for the data loaders, per log interval: the rest is the
-    # model (and validation); near the interval's length means data-bound
-    waits = LoaderWait()
+    # model (and validation); near the interval's length means data-bound (``waits``)
     n_prof = getattr(args, "profile_steps", 0)
     prof = StepProfiler(n_prof, StepProfiler.quiet_start(n_prof, (args.val_every, args.save_every, args.keep_every)),
                         device=device)
     try:
+        validate(0)
+        keep(0)
+        waits = LoaderWait()
         for micro, b in enumerate(dl, 1):  # accum micro-batches per optimizer step
             waits.got()
             b, mu, var = _forward(net, b, device, amp_dtype, region)
