@@ -1551,9 +1551,12 @@ def train(args) -> None:
 
         def rendered(name, ds):
             """The loader of a validation set of rendered trials: a trial's windows go to one worker."""
-            if val_per > args.batch:
-                ds = MixedWindows({name: ds}, {name: 1.0}, len(ds), batch=args.batch, lanes=max(args.workers, 1))
-            return DataLoader(keep_items(name, ds), batch_size=args.batch, persistent_workers=False, **kw)
+            workers = args.workers
+            if val_per > args.batch:  # no more workers than trials: with more, each would render one for few windows
+                workers = min(workers, -(-len(ds) // val_per))
+                ds = MixedWindows({name: ds}, {name: 1.0}, len(ds), batch=args.batch, lanes=max(workers, 1))
+            return DataLoader(keep_items(name, ds), batch_size=args.batch, persistent_workers=False,
+                              **{**kw, "num_workers": workers})
 
         tr = mixed(30_000 + args.seed, args.val_windows, wcfg, "none")
         evals["tr"] = {"all": DataLoader(keep_items("tr", tr.dataset), batch_size=args.batch,
