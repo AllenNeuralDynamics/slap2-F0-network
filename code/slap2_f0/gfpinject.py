@@ -49,7 +49,8 @@ The shared-mode maps (``svd``): registration estimates a trial's shared modes on
 with events they take up the events (the stored 847983 copies' ``svd_var_share`` rises 10-30 times more at the
 sources than with the original's modes kept). ``full`` (default) renders the events over the whole field and
 estimates the modes again on the whole injected movie (``full_svd_maps``), which restores parity with the stored
-copies; it costs a whole-field render and read per rendered trial. ``fixed`` keeps the original's modes (the
+copies; it costs a whole-field render and read per rendered trial (in blocks of
+``FIELD_BLOCK`` frames: a worker peaks at 2-4 GB, not at several copies of the field). ``fixed`` keeps the original's modes (the
 regression above), at a fraction of the cost.
 
 The original window's maps are the statistics file's, as the network reads them at inference.
@@ -133,6 +134,10 @@ DESIGNS = {
 """The designs a rendered trial's events are drawn from: the nine copies of ``code/gfp_copies.py`` (events per
 second of a source, size classes drawn alike, sources per path, their smallest distance, the share of the rate
 common to every source of the path)."""
+
+FIELD_BLOCK = 128
+"""Frames of a whole field held at once (a multiple of ``SVD_BIN``): a whole field of a long trial is 5-7 GB, and
+every loader worker renders its own."""
 
 DESIGN_KEYS = {"rate_hz", "sizes", "class_weights", "n_sources", "min_separation_px", "sync_share", "tau_s", "rise_s",
                "min_interval_s", "edge_s"}
@@ -690,8 +695,8 @@ def field_summary(fl: Field, nan_thresh: float = 0.33, rule: str = "focus", cach
     s2 = np.zeros((R, C), np.float64)
     with h5py.File(fl.movie, "r") as f:
         data = f[next(iter(f.keys()))]
-        for i0 in range(0, n, 256):
-            i1 = min(n, i0 + 256)
+        for i0 in range(0, n, FIELD_BLOCK):
+            i1 = min(n, i0 + FIELD_BLOCK)
             pages = read_pages_direct(data, range(i0 * n_ch + fl.channel, i1 * n_ch, n_ch))
             if pages is None:
                 pages = data[i0 * n_ch + fl.channel:i1 * n_ch:n_ch]
@@ -707,7 +712,7 @@ def field_summary(fl: Field, nan_thresh: float = 0.33, rule: str = "focus", cach
         var = np.where(valid & (cnt > 0), s2 / np.maximum(cnt, 1) - mean ** 2, np.nan)
     good = valid & np.isfinite(mean)
     with h5py.File(adata, "r") as f:
-        vf = _discard_masked_varfac(f["slap2/varFacDS"], discard, n_max=n) if "slap2/varFacDS" in f else None
+        vf = _discard_masked_varfac(f["slap2/varFacDS"], discard, n_max=n, chunk=FIELD_BLOCK) if "slap2/varFacDS" in f else None
         sub = (subpixel_blur(np.asarray(f["motionDSr"]).ravel()[:n], np.asarray(f["motionDSc"]).ravel()[:n], discard)
                if "motionDSr" in f and "motionDSc" in f else np.zeros((n, 2), np.float32))
     varfac = np.nan_to_num(vf.T.astype(np.float32)) if vf is not None else np.ones((R, C), np.float32)
@@ -847,19 +852,37 @@ def full_svd_maps(stats_file, channel: int, movie: np.ndarray, curves: dict) -> 
     the statistics file's geometry terms and the recording's gain curves: ``SVD_MAPS`` and ``svd_weight_ph``
     ``(3, rows, cols)``. The loader's maps keep the original's modes (``injected_maps``); the parity tool's
     ``--svd full`` uses this to see what re-estimated modes change."""
+    return _svd_maps_of_blocks(stats_file, channel, (movie[i0:i0 + FIELD_BLOCK]
+                                                     for i0 in range(0, movie.shape[0], FIELD_BLOCK)),
+                               movie.shape, curves)
+
+
+def _svd_maps_of_blocks(stats_file, channel: int, blocks: Iterable, shape: Sequence[int], curves: dict) -> dict:
+    """``full_svd_maps`` of a movie of ``shape`` ``(frames, rows, cols)`` given as successive blocks of
+    ``FIELD_BLOCK`` frames (the last one shorter): only the 8-frame means are kept, an eighth of the movie."""
     from .trialmaps import read_svd_geometry, shared_modes_from_bins
 
-    n_t, h, w = movie.shape
+    n_t, h, w = (int(v) for v in shape)
     nb = n_t // SVD_BIN
-    part = movie[: nb * SVD_BIN].reshape(nb, SVD_BIN, h * w)
-    valid = np.isfinite(part)
-    cnt = valid.sum(1)
+    bins = np.full((nb, h * w), np.nan, np.float32)
+    cnt = np.zeros((nb, h * w), np.uint8)  # at most SVD_BIN frames each
+    n, total, i0 = np.zeros((h, w), np.int64), np.zeros((h, w), np.float64), 0
+    for block in blocks:
+        fin = np.isfinite(block)
+        x = np.where(fin, block, np.float32(0))
+        n += fin.sum(0)
+        total += x.sum(0, dtype=np.float64)
+        b0 = i0 // SVD_BIN  # a block starts at a bin: FIELD_BLOCK is a multiple of SVD_BIN
+        k = min(block.shape[0] // SVD_BIN, nb - b0)
+        c = fin[: k * SVD_BIN].reshape(k, SVD_BIN, h * w).sum(1, dtype=np.uint8)
+        s = x[: k * SVD_BIN].reshape(k, SVD_BIN, h * w).sum(1, dtype=np.float64)
+        cnt[b0:b0 + k] = c
+        bins[b0:b0 + k] = np.where(c >= SVD_BIN_VALID, s / np.maximum(c, 1), np.nan)
+        i0 += block.shape[0]
+    if i0 != n_t:
+        raise ValueError(f"the blocks hold {i0} frames, the movie {n_t}")
     with np.errstate(invalid="ignore", divide="ignore"):
-        bins = np.where(cnt >= SVD_BIN_VALID, np.where(valid, part, 0.0).sum(1, dtype=np.float64)
-                        / np.maximum(cnt, 1), np.nan).astype(np.float32)
-        n = np.isfinite(movie).sum(0)
-        mu = np.where(n > 0, np.where(np.isfinite(movie), movie, 0.0).sum(0, dtype=np.float64) / np.maximum(n, 1),
-                      np.nan)
+        mu = np.where(n > 0, total / np.maximum(n, 1), np.nan)
     geo = read_maps(stats_file, ("var_q", "var_qa"), channel)
     g = gains_at(curves, np.nan_to_num(mu))
     svd_geo = read_svd_geometry(stats_file, channel)
@@ -882,6 +905,66 @@ def full_svd_maps(stats_file, channel: int, movie: np.ndarray, curves: dict) -> 
 # ------------------------------------------------------------------ one injected trial
 
 
+def _event_engine(fl: Field, layout: dict, inner: Sequence[int], inj: Injection, cfg: InjectConfig,
+                  rng: np.random.Generator, model: Optional[PhotonModel], expected: bool) -> tuple:
+    """The frame engine at ``inner`` (inside the grid), the raw pixels' sums of the events' drawn photons and,
+    with ``expected``, of their expectation (else None), and the raw units per photon; ``(None, None, None, g)``
+    where no raster pixel shows. ``FrameEngine.register`` forms frames from the sums, any part of them."""
+    eng = FrameEngine(layout, tuple(inner), upstream=(model.reach if model is not None else 0))
+    g = inj.raw_per_photon
+    if eng.slots.size == 0:  # on the grid, but no raster pixel shows there
+        return None, None, None, g
+    courses = traces(inj, eng, float(layout["attrs"]["line_period_s"]), cfg)
+    e = expected_counts(eng, inj, courses, cfg.photon_scale if inj.photon_scale is None else inj.photon_scale)
+    del courses
+    if cfg.photons == "tool" and not g:
+        g = raw_per_photon_of(fl.stats, fl.channel)
+    if cfg.photons == "model" and model is None:
+        raise ValueError("photons 'model' needs the recording's PhotonModel")
+    sums = eng.pixel_sums(draw_photons(e, cfg.photons, rng, g, model, eng.photon_next))
+    mean = None
+    if expected:  # the expectation of what was drawn (the pulse model's spill into the next sample included)
+        mean = eng.pixel_sums(e if cfg.photons == "tool" else model.expected(
+            model_rate(e, model), eng.photon_next, background=False).astype(np.float32))
+    return eng, sums, mean, g
+
+
+def render_field(fl: Field, layout: dict, box: Sequence[int], inj: Injection, cfg: InjectConfig,
+                 rng: np.random.Generator, model: Optional[PhotonModel], shape: Sequence[int], n_ch: int,
+                 curves: dict) -> tuple:
+    """The events drawn over the whole field ``shape`` ``(rows, cols)``: ``render_events``' result cut to
+    ``box``, the recording at ``box`` and the shared-mode maps of the whole injected movie (``full_svd_maps``).
+    The field is formed and read ``FIELD_BLOCK`` frames at a time, so that a worker never holds a whole field."""
+    R, C = (int(v) for v in shape)
+    n = int(np.asarray(layout["frames/lines"]).size)
+    r0, r1, c0, c1 = (int(v) for v in box)
+    inner = (max(r0, 0), min(r1, R), max(c0, 0), min(c1, C))
+    eng, sums, mean, g = _event_engine(fl, layout, (0, R, 0, C), inj, cfg, rng, model, True)
+    ev = {k: np.full((n, r1 - r0, c1 - c0), np.nan, np.float32) for k in ("frames", "mean_frames")}
+    if eng is not None and inner[0] < inner[1] and inner[2] < inner[3]:
+        place = (slice(None), slice(inner[0] - r0, inner[1] - r0), slice(inner[2] - c0, inner[3] - c0))
+        ev["frames"][place] = eng.register(sums, sub_box=inner)
+        ev["mean_frames"][place] = eng.register(mean, sub_box=inner)
+    del mean
+    ev["raw_per_photon"] = g
+    with h5py.File(fl.movie, "r") as f:
+        n_movie = f[next(iter(f.keys()))].shape[0] // n_ch
+    raw = np.full((n_movie, r1 - r0, c1 - c0), np.nan, np.float32)
+
+    def blocks():
+        for i0 in range(0, n_movie, FIELD_BLOCK):
+            i1 = min(i0 + FIELD_BLOCK, n_movie)
+            x = _read_box(Path(fl.movie), n_ch, fl.channel, (0, R, 0, C), (R, C), (i0, i1))
+            raw[i0:i1] = _crop_frames(x, box)
+            if eng is not None and i0 < n:  # a layout with fewer frames than the movie: no events in the rest
+                e = eng.register(sums, frame_range=(i0, min(i1, n)))
+                x[: e.shape[0]] += np.nan_to_num(e)  # NaN stays NaN where the movie has no data
+            yield x
+
+    maps = _svd_maps_of_blocks(fl.stats, fl.channel, blocks(), (n_movie, R, C), curves)
+    return ev, raw, maps
+
+
 def render_events(fl: Field, layout: dict, box: Sequence[int], inj: Injection, cfg: InjectConfig,
                   rng: np.random.Generator, model: Optional[PhotonModel] = None,
                   expected: bool = True) -> dict:
@@ -900,24 +983,13 @@ def render_events(fl: Field, layout: dict, box: Sequence[int], inj: Injection, c
         out["mean_frames"] = out["frames"].copy()
     if inner[0] >= inner[1] or inner[2] >= inner[3]:
         return out
-    eng = FrameEngine(layout, inner, upstream=(model.reach if model is not None else 0))
-    if eng.slots.size == 0:  # on the grid, but no raster pixel shows there
+    eng, sums, mean, g = _event_engine(fl, layout, inner, inj, cfg, rng, model, expected)
+    if eng is None:
         return out
-    period = float(at["line_period_s"])
-    courses = traces(inj, eng, period, cfg)
-    e = expected_counts(eng, inj, courses, cfg.photon_scale if inj.photon_scale is None else inj.photon_scale)
-    g = inj.raw_per_photon
-    if cfg.photons == "tool" and not g:
-        g = raw_per_photon_of(fl.stats, fl.channel)
-    if cfg.photons == "model" and model is None:
-        raise ValueError("photons 'model' needs the recording's PhotonModel")
-    samples = draw_photons(e, cfg.photons, rng, g, model, eng.photon_next)
     place = (slice(None), slice(inner[0] - r0, inner[1] - r0), slice(inner[2] - c0, inner[3] - c0))
-    out["frames"][place] = eng.frames(samples)
-    if expected:  # the expectation of what was drawn (the pulse model's spill into the next sample included)
-        mean_samples = e if cfg.photons == "tool" else model.expected(model_rate(e, model), eng.photon_next,
-                                                                       background=False).astype(np.float32)
-        out["mean_frames"][place] = eng.frames(mean_samples)
+    out["frames"][place] = eng.register(sums)
+    if expected:
+        out["mean_frames"][place] = eng.register(mean)
     out["raw_per_photon"] = g
     return out
 
@@ -1101,17 +1173,8 @@ class GFPInjectDataset(Dataset):
         names = tuple(self.map_names)
         full = self._full_svd()
         if full:  # the whole field's events and movie: the shared modes are estimated again on them
-            ev_full = render_events(fl, layout, (0, R, 0, C), inj, self.inject, rng, model)
-            raw_full = _read_box(Path(fl.movie), int(summ["n_ch"]), fl.channel, (0, R, 0, C), (R, C))
-            n_full = raw_full.shape[0]
-            evf = ev_full["frames"][:n_full]
-            if evf.shape[0] < n_full:
-                evf = np.concatenate([evf, np.zeros((n_full - evf.shape[0], R, C), np.float32)])
-            svd_full = full_svd_maps(fl.stats, fl.channel, np.where(np.isfinite(raw_full), raw_full + np.nan_to_num(evf),
-                                                                    np.nan), curves)
-            ev = {k: _crop_frames(ev_full[k], box) for k in ("frames", "mean_frames")}
-            raw = _crop_frames(raw_full, box)
-            del raw_full, evf, ev_full
+            ev, raw, svd_full = render_field(fl, layout, box, inj, self.inject, rng, model, (R, C),
+                                             int(summ["n_ch"]), curves)
         else:
             ev = render_events(fl, layout, box, inj, self.inject, rng, model)
             raw = _read_box(Path(fl.movie), int(summ["n_ch"]), fl.channel, box, (R, C))
