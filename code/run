@@ -47,6 +47,12 @@
 #   e.g. simulation pretraining followed by fine-tuning on real residuals.
 #   If eval_args is given (e.g. "--windows 192"), the best checkpoints are
 #   then scored on every session (results/eval, see eval below).
+#   Limits (a computation deleted while it runs loses its logs and results):
+#   --stop_after_min N ends the run N minutes after its start (the checkout
+#   of --f0_ref included), with exit code 124 and everything written so far
+#   kept; --min_cpus N and --min_memory_gb N (GiB) end it before training on
+#   a smaller machine or in a container with a lower limit (exit code 3).
+#   All default to 0: no limit.
 #
 # predict: full-trial baselines of saved checkpoints and SiLo for `slap2-f0 view`
 #   ./run --mode predict --predict_args "--ckpt v6=/root/capsule/data/<run>/train/best.pt
@@ -173,6 +179,8 @@
 #
 # See README.md for the output formats.
 set -uo pipefail
+# when the run started, in seconds; kept when it goes on in another checkout (--f0_ref)
+export F0_RUN_START="${F0_RUN_START:-$(date +%s)}"
 
 # Check out a commit, tag or branch of a clone ($1: the clone, $2: the revision), detached. Anything that is
 # not a revision fails: `git checkout` alone would take a file's path, restore that file, stay on the default
@@ -181,7 +189,7 @@ checkout_ref() {
     local commit
     commit=$(git -C "$1" rev-parse --verify -q "$2^{commit}") \
         || commit=$(git -C "$1" rev-parse --verify -q "origin/$2^{commit}") || return 1
-    git -C "$1" checkout -q --detach "$commit"
+    within_limit git -C "$1" checkout -q --detach "$commit"
 }
 
 mode=export
@@ -220,6 +228,9 @@ keep_movie_trials=4,5  # gfp_copies: trials whose registered movies are kept
 gfp_seed=20261130  # gfp_copies: the first copy's seed
 gfp_max_trials=0  # gfp_copies: use only the recording's first trials (0: all)
 qc_recipes=""  # qc_inject: the sets to make (names in code/qc_inject.py)
+stop_after_min=0  # train: end the run after this many minutes, keeping its results (0: no limit)
+min_cpus=0  # train: do not start on a machine with fewer CPUs
+min_memory_gb=0  # train: do not start on a machine with less memory
 f0_ref=""  # any mode: run slap2-F0-network's code at this commit, branch or tag in place of the capsule's
 args=("$@")
 
@@ -230,10 +241,45 @@ while [[ $# -gt 0 ]]; do
         *) shift; continue ;;
     esac
     case $name in
-        mode|giant_ref|max_duration_s|datasets|n_workers|export_workers|channels|keep_giant_outputs|compensate_online|save_tif|peak_method|wmf_peakth|stats|disk_gb|train_args|finetune_args|eval_args|predict_args|giant_python_ref|ckpt|keep_registered|ckpt_label|trial_paths|out_frames|asset_ids|activity_channel|f0_args|layout_jobs|layout_threads|copies|gfp_spec|keep_movie_trials|gfp_seed|gfp_max_trials|qc_recipes|f0_ref|motion_discards) printf -v "$name" '%s' "$value" ;;
+        mode|giant_ref|max_duration_s|datasets|n_workers|export_workers|channels|keep_giant_outputs|compensate_online|save_tif|peak_method|wmf_peakth|stats|disk_gb|train_args|finetune_args|eval_args|predict_args|giant_python_ref|ckpt|keep_registered|ckpt_label|trial_paths|out_frames|asset_ids|activity_channel|f0_args|layout_jobs|layout_threads|copies|gfp_spec|keep_movie_trials|gfp_seed|gfp_max_trials|qc_recipes|stop_after_min|min_cpus|min_memory_gb|f0_ref|motion_discards) printf -v "$name" '%s' "$value" ;;
         *) echo "Ignoring unknown parameter --$name" ;;
     esac
 done
+
+# the train mode's limits
+if [[ "$mode" == "train" ]]; then
+    for v in stop_after_min min_cpus min_memory_gb; do
+        if ! [[ "${!v}" =~ ^[0-9]+$ ]]; then
+            echo "--$v must be a whole number, not '${!v}'"
+            exit 2
+        fi
+        printf -v "$v" '%d' "$((10#${!v}))"
+    done
+else
+    stop_after_min=0
+fi
+
+# Runs a command within what is left of --stop_after_min. SIGINT ends Python with a traceback that shows
+# what it was doing; a process that ignores it is killed a minute later.
+within_limit() {
+    if (( stop_after_min == 0 )); then
+        "$@"
+        return
+    fi
+    local left=$((F0_RUN_START + stop_after_min * 60 - $(date +%s)))
+    if (( left <= 0 )); then
+        echo "Time limit (--stop_after_min $stop_after_min) reached"
+        return 124
+    fi
+    timeout --signal=INT --kill-after=60 "$left" "$@"
+    local code=$?
+    # 124: ended by the limit; 137: killed after it
+    if (( code == 124 || (code == 137 && $(date +%s) >= F0_RUN_START + stop_after_min * 60) )); then
+        echo "Time limit (--stop_after_min $stop_after_min) reached"
+        return 124
+    fi
+    return "$code"
+}
 
 # the capsule's folders; CAPSULE_ROOT and F0_REPO are for trying this script outside a capsule
 ROOT=${CAPSULE_ROOT:-/root/capsule}
@@ -243,8 +289,14 @@ F0_REPO=${F0_REPO:-https://github.com/AllenNeuralDynamics/slap2-F0-network.git}
 if [[ -n "$f0_ref" && -z "${F0_BOOTSTRAPPED:-}" ]]; then
     src=$ROOT/results/_work/f0_src
     rm -rf "$src" && mkdir -p "$(dirname "$src")"
-    if ! git clone -q "$F0_REPO" "$src" \
-        || ! checkout_ref "$src" "$f0_ref"; then
+    within_limit git clone -q "$F0_REPO" "$src"
+    status=$?
+    if [[ "$status" -eq 0 ]]; then
+        checkout_ref "$src" "$f0_ref"
+        status=$?
+    fi
+    [[ "$status" -eq 124 ]] && exit 124
+    if [[ "$status" -ne 0 ]]; then
         echo "Could not check out slap2-F0-network $f0_ref"
         exit 1
     fi
@@ -289,10 +341,13 @@ print(s.origin if s and s.origin else "nowhere")' 2>/dev/null || echo "nowhere"
 # with --f0_ref the package must be the checkout's too: a Python before 3.11 knows no PYTHONSAFEPATH and
 # would run the working directory's package under the checkout's commit
 if [[ -n "${F0_BOOTSTRAPPED:-}" ]]; then
-    if ! PYTHONPATH="$CODE" python3 -c 'import importlib.util as u, os, sys
+    PYTHONPATH="$CODE" within_limit python3 -c 'import importlib.util as u, os, sys
 s = u.find_spec("slap2_f0")
 real = lambda f: os.path.normcase(os.path.realpath(f))
-sys.exit(0 if s and s.origin and real(os.path.dirname(os.path.dirname(s.origin))) == real(sys.argv[1]) else 1)' "$CODE"; then
+sys.exit(0 if s and s.origin and real(os.path.dirname(os.path.dirname(s.origin))) == real(sys.argv[1]) else 1)' "$CODE"
+    status=$?
+    [[ "$status" -eq 124 ]] && exit 124
+    if [[ "$status" -ne 0 ]]; then
         echo "With --f0_ref, python3 would import slap2_f0 from $(package_origin), not from $CODE"
         exit 1
     fi
@@ -323,9 +378,28 @@ if [[ "$mode" == "selfcheck" ]]; then
     } | tee "$RESULTS/logs/selfcheck.txt"
     exit 0
 elif [[ "$mode" == "train" ]]; then
-    nvidia-smi 2>&1 | tee "$RESULTS/logs/nvidia-smi.txt" || true
+    # nproc would take these settings for the number of CPUs
+    cpus=$(env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc 2>/dev/null || echo 0)
+    memory_gb=0
+    if (( min_memory_gb > 0 )); then  # the smaller of the machine's memory and the container's limits, in GiB
+        memory_gb=$(PYTHONPATH="$CODE" within_limit python3 -c 'from slap2_f0.predict import host_memory_gb
+print(int(host_memory_gb()[0] or 0))' | tail -n 1)
+        if [[ $? -eq 124 ]]; then  # pipefail: python3's or the limit's
+            echo "$memory_gb" | tee "$RESULTS/logs/train.log"
+            exit 124
+        fi
+        [[ "$memory_gb" =~ ^[0-9]+$ ]] || memory_gb=0
+    fi
+    if (( cpus < min_cpus || memory_gb < min_memory_gb )); then
+        echo "Machine too small: $cpus CPUs (at least $min_cpus asked for), $memory_gb GiB of memory" \
+            "(at least $min_memory_gb asked for; 0: not checked or unknown). Choose a larger machine in the capsule's environment." | tee "$RESULTS/logs/too_small.txt"
+        exit 3
+    fi
+    export PYTHONPATH="$CODE" PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+    # any failure is ignored; past the time limit the training below does not start (124)
+    within_limit nvidia-smi 2>&1 | tee "$RESULTS/logs/nvidia-smi.txt" || true
     # shellcheck disable=SC2086  # train_args is a list of arguments
-    PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True PYTHONPATH="$CODE" python3 -u -m slap2_f0.cli train "$DATA" --out "$RESULTS/train" \
+    within_limit python3 -u -m slap2_f0.cli train "$DATA" --out "$RESULTS/train" \
         --pairing_cache "$RESULTS/train/pairing.json" $train_args \
         2>&1 | tee "$RESULTS/logs/train.log"
     status="${PIPESTATUS[0]}"
@@ -333,7 +407,7 @@ elif [[ "$mode" == "train" ]]; then
     ckpts="pretrained=$RESULTS/train/best.pt"
     if [[ -n "$finetune_args" ]]; then
         # shellcheck disable=SC2086
-        PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True PYTHONPATH="$CODE" python3 -u -m slap2_f0.cli train "$DATA" --out "$RESULTS/finetune" \
+        within_limit python3 -u -m slap2_f0.cli train "$DATA" --out "$RESULTS/finetune" \
             --init "$RESULTS/train/best.pt" --stats_cache "$RESULTS/train/stats" \
             --pairing_cache "$RESULTS/train/pairing.json" $finetune_args \
             2>&1 | tee "$RESULTS/logs/finetune.log"
@@ -343,7 +417,7 @@ elif [[ "$mode" == "train" ]]; then
     fi
     if [[ -n "$eval_args" ]]; then  # then score the best checkpoints on every session
         # shellcheck disable=SC2086
-        PYTHONPATH="$CODE" python3 -u -m slap2_f0.cli evaluate "$DATA" --out "$RESULTS/eval" --ckpt $ckpts \
+        within_limit python3 -u -m slap2_f0.cli evaluate "$DATA" --out "$RESULTS/eval" --ckpt $ckpts \
             --stats_cache "$RESULTS/train/stats" $eval_args 2>&1 | tee "$RESULTS/logs/eval.log"
         status="${PIPESTATUS[0]}"
     fi

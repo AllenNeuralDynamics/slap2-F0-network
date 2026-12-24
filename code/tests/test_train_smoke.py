@@ -2,6 +2,7 @@
 
 import csv
 import json
+from pathlib import Path
 
 import h5py
 import numpy as np
@@ -798,6 +799,23 @@ def test_average_checkpoints(tmp_path):
           "--val_windows", "2", "--stats_cache", str(out / "stats"), "--width", "6"] + SMALL[2:])
     with pytest.raises(SystemExit):  # another width
         main(["average", str(tmp_path / "bad.pt"), str(out / "best.pt"), str(other / "best.pt")])
+
+
+def test_a_stop_during_a_save_keeps_the_last_checkpoint(tmp_path, monkeypatch):
+    from slap2_f0 import train as mod
+    path = tmp_path / "best.pt"
+    mod._save_whole({"step": 1}, path)
+    mod._save_whole({"step": 2}, path)
+
+    def stopped(obj, f):
+        Path(f).write_bytes(b"half a file")
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as m:
+        m.setattr(mod.torch, "save", stopped)
+        with pytest.raises(KeyboardInterrupt):
+            mod._save_whole({"step": 3}, path)
+    assert _load(path)["step"] == 2 and [p.name for p in tmp_path.iterdir()] == ["best.pt"]
 
 
 def test_loader_wait_accumulates_and_resets():
