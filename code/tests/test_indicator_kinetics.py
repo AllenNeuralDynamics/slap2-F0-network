@@ -731,6 +731,22 @@ def test_peak_reference_at_the_registered_frames(tmp_path):
                                atol=1e-12)
 
 
+@pytest.mark.parametrize("tau_s,tail", [("0.024", 0), ("0.153", 62)])
+def test_aggregate_sim_scores_no_filter_edge(tau_s, tail, monkeypatch):
+    """The trial's last 5 decays, where the filter runs out of samples, are not scored (at 24 ms they are, as in the
+    reference results), and SiLo's denominator counts the frames scored."""
+    src = (Path(__file__).resolve().parents[2] / "tools" / "detection" / "aggregate_sim.py").read_text(encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["aggregate_sim.py", "--tau_s", tau_s])
+    g = {"__name__": "aggregate_sim", "__doc__": "x"}
+    exec(src.split("\nu0 = make(")[0].replace("N = 2240, 80, 4000", "N = 2240, 80, 200"), g)  # without its table
+    u = g["make"](0, 0, False)
+    assert u.shape == (200, 2240 - tail)
+    if tail:
+        assert u[:, -20:].var() == pytest.approx(1.0, abs=0.15)  # unit null variance to the end
+    peaks = np.where((u[:, 1:-1] > u[:, :-2]) & (u[:, 1:-1] >= u[:, 2:]), u[:, 1:-1] ** 2, 0).sum(1)
+    np.testing.assert_allclose(g["scores"](u, 1.0, 1.0)["silo"], peaks / (300 + 2240 - tail), rtol=1e-6)
+
+
 def test_crowded_sources_get_no_peak():
     """A bright neighbour's activity in a dim source's window keeps the source out of the peak classes; a neighbour
     of its own size at the recipes' smallest distance does not, nor a far bright one."""
