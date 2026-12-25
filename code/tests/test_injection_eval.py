@@ -1,0 +1,99 @@
+"""code/injection_eval.py: checkpoints scored on injected sets (the pieces around the prediction and the scoring tool)."""
+
+import json
+import sys
+from pathlib import Path
+
+import h5py
+import numpy as np
+import pytest
+
+CODE = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(CODE), str(CODE.parent / "tools")]
+
+import injection_eval as ie  # noqa: E402
+
+
+def test_models_in_groups():
+    assert ie.parse_models("a=/x/a.pt, c+cuts=/x/c.pt; b=/x/b.pt;") == [
+        [("a", "/x/a.pt", False), ("c", "/x/c.pt", True)], [("b", "/x/b.pt", False)]]
+    for bad in ("a", "a=", "=x.pt", "a=x.pt;a=y.pt", "a=x.pt,a+cuts=x.pt"):
+        with pytest.raises(ValueError):
+            ie.parse_models(bad)
+
+
+def _session(folder):
+    (folder / "motion_correction").mkdir(parents=True)
+    (folder / "trial_table.h5").write_bytes(b"")
+    (folder / "motion_correction" / "E1T1DMD1_ALIGNMENTDATA.h5").write_bytes(b"")
+
+
+def test_sets_need_their_original_beside_them(tmp_path):
+    pytest.importorskip("giant_python")
+    for name in ("a_orig", "a_base", "a_lost", "a_untold"):
+        _session(tmp_path / "asset" / name)
+    for name, orig in (("a_base", "a_orig"), ("a_lost", "b_orig"), ("a_untold", "a_orig")):
+        (tmp_path / "asset" / name / "recipe.json").write_text(json.dumps({"original": orig}))
+        if name != "a_untold":
+            (tmp_path / "asset" / name / "injection_truth.h5").write_bytes(b"")
+    assert ie.find_sets(tmp_path) == {"a_base": (tmp_path / "asset", "a_orig")}
+
+
+def _field(T=4000, P=200, low=0.02, seed=0):
+    rng = np.random.default_rng(seed)
+    image = np.linspace(1.0, 9.0, P)
+    truth = np.broadcast_to(image * (1 + 0.1 * np.sin(np.arange(T) / 300))[:, None], (T, P))
+    movie = rng.poisson(truth).astype(np.float32)
+    return movie, (truth * (1 - low)).astype(np.float32), np.sqrt(truth).astype(np.float32)
+
+
+def test_field_scores_find_a_low_baseline_and_a_right_noise():
+    movie, base, sd = _field()
+    s = ie.field_scores([ie.field_sums(movie, base, sd, np.ones(len(movie), bool))])
+    assert s["all"]["bias %"] == pytest.approx(2.0, abs=0.2)
+    assert s["all"]["z_var"] == pytest.approx(1.0, abs=0.02)
+    assert s["bright tenth"]["8-frame error, % of the mean image's"] < 100  # it follows the drift
+    # two trial-paths pool as their sums do
+    m2, b2, s2 = _field(low=-0.02, seed=1)
+    both = ie.field_scores([ie.field_sums(movie, base, sd, np.ones(len(movie), bool)),
+                            ie.field_sums(m2, b2, s2, np.ones(len(m2), bool))])
+    assert both["all"]["bias %"] == pytest.approx(0.0, abs=0.2)
+
+
+def test_field_scores_leave_out_dropped_and_missing_frames():
+    movie, base, sd = _field(T=800, P=40)
+    keep = np.ones(800, bool)
+    keep[100:140] = False
+    want = ie.field_sums(movie, base, sd, keep)
+    movie[100:140] = 1e6  # dropped frames do not count, whatever they hold
+    assert ie.field_sums(movie, base, sd, keep) == want
+    movie[300, 0] = np.nan  # one frame of one pixel: one frame and one 8-frame mean less
+    got = ie.field_sums(movie, base, sd, keep)
+    assert got["dim half"]["frames"] == want["dim half"]["frames"] - 1
+    assert got["dim half"]["windows"] == want["dim half"]["windows"] - 1
+    assert ie.field_scores([ie.field_sums(movie, base, None, keep)])["all"]["z_var"] != 0  # NaN without an SD
+
+
+def test_field_reads_the_baselines_pixels_in_the_movies_order(tmp_path, monkeypatch):
+    """Baseline files hold (MATLAB col, row) pages: a baseline equal to the movie has no error at any pixel."""
+    rng = np.random.default_rng(0)
+    T, R, C = 640, 7, 11
+    movie = rng.uniform(1, 9, (T, R, C)).astype(np.float32)
+    valid = rng.uniform(size=(R, C)) > 0.3
+    movie[:, ~valid] = np.nan
+    folder = tmp_path / "x_orig"
+    out = tmp_path / "base" / "x_orig"
+    out.mkdir(parents=True)
+    with h5py.File(out / "E1T1DMD1_BASELINE-80Hz.h5", "w") as f:
+        f["baseline"] = movie.transpose(0, 2, 1)
+        f["sd"] = np.ones((T, C, R), np.float32)
+        f.attrs.update(motion_discards="focus", focus_loss_thresh=0.1, focus_z_thresh=4.0)
+    from slap2_f0 import registered
+
+    monkeypatch.setattr(registered, "load_registered",
+                        lambda *a, **k: (movie.copy(), valid, np.zeros(T, bool), None, 80.0))
+    s = ie.score_field(folder, "E1T1DMD1", [("m", tmp_path / "base")])["m"]
+    assert sum(c["se8_net"] for c in s.values()) == 0 and sum(c["pixels"] for c in s.values()) == valid.sum()
+    assert sum(c["frames"] for c in s.values()) == valid.sum() * (T - 320)  # 2 s off each end
+    with pytest.raises(FileNotFoundError):
+        ie.score_field(folder, "E1T2DMD1", [("m", tmp_path / "base")])

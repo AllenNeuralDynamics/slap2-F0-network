@@ -159,13 +159,14 @@ def speed_args(extra: str) -> list:
     return out
 
 
-def write_wrapper(folder: Path, report: Path, extra: str = "") -> Path:
+def write_wrapper(folder: Path, report: Path, extra: str = "", through_cuts: bool = False) -> Path:
     """An executable that runs this repository's ``slap2-f0`` with this
     interpreter and adds ``--report`` and the options in ``extra`` (say,
-    ``--engine stream --prefetch 1``; predict_baselines runs it)."""
+    ``--engine stream --prefetch 1``; predict_baselines runs it), and
+    ``--through_cuts`` if asked for."""
     folder.mkdir(parents=True, exist_ok=True)
     code = Path(__file__).resolve().parent
-    words = speed_args(extra)
+    words = speed_args(extra) + (["--through_cuts"] if through_cuts else [])
     if os.name == "nt":
         exe = folder / "slap2-f0.cmd"
         more = "".join(f' "{w}"' for w in words)
@@ -363,9 +364,9 @@ def run_session(name: str, folder: Path, args, env: dict, info: dict) -> None:
     out.mkdir(parents=True, exist_ok=True)
     info["removed_incomplete"] = clear_incomplete(session, out, units)
     report = out / "predict_report.jsonl"
-    if args.f0_command and args.f0_args:
-        raise SystemExit("--f0_args goes with this repository's slap2-f0, not with --f0_command")
-    exe = args.f0_command or str(write_wrapper(scratch / "bin", report, args.f0_args))
+    if args.f0_command and (args.f0_args or args.through_cuts):
+        raise SystemExit("--f0_args and --through_cuts go with this repository's slap2-f0, not with --f0_command")
+    exe = args.f0_command or str(write_wrapper(scratch / "bin", report, args.f0_args, args.through_cuts))
     t0 = time.time()
     rec = predict_baselines(session, params, out, args.ckpt, units=units, device=args.device, command=exe,
                             verbose=True, out_frames=args.out_frames or None, digests=True)
@@ -432,6 +433,10 @@ def main(argv=None) -> int:
     p.add_argument("--f0_command", default="", help="a slap2-f0 executable (default: this repository's)")
     p.add_argument("--f0_args", default="", help="speed options for this repository's slap2-f0 predict-registered "
                                                  "slap2-f0, e.g. '--engine stream --prefetch 1 --async_write'")
+    p.add_argument("--through_cuts", action="store_true",
+                   help="predict-registered's --through_cuts: context across the cuts of continuous recordings. The "
+                        "baseline files record the sides read through (attribute through_cuts); giant silo's records "
+                        "do not name it")
     p.add_argument("--scratch", type=Path, default=None, help="working folder (default OUT/../scratch_predict)")
     args = p.parse_args(argv)
     args.scratch = args.scratch or args.out.parent / "scratch_predict"
