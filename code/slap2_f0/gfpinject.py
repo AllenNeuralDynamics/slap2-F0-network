@@ -857,7 +857,7 @@ def full_svd_maps(stats_file, channel: int, movie: np.ndarray, curves: dict) -> 
 def _svd_maps_of_blocks(stats_file, channel: int, blocks: Iterable, shape: Sequence[int], curves: dict) -> dict:
     """``full_svd_maps`` of a movie of ``shape`` ``(frames, rows, cols)`` given as successive blocks of
     ``FIELD_BLOCK`` frames (the last one shorter): only the 8-frame means are kept, an eighth of the movie."""
-    from .trialmaps import read_svd_geometry, shared_modes_from_bins
+    from .trialmaps import shared_modes_from_bins, stored_svd_geometry
 
     n_t, h, w = (int(v) for v in shape)
     nb = n_t // SVD_BIN
@@ -886,18 +886,8 @@ def _svd_maps_of_blocks(stats_file, channel: int, blocks: Iterable, shape: Seque
         mu = np.where(n > 0, total / np.maximum(n, 1), np.nan)
     geo = read_maps(stats_file, ("var_q", "var_qa"), channel)
     g = gains_at(curves, np.nan_to_num(mu))
-    svd_geo = read_svd_geometry(stats_file, channel)
-    if not svd_geo:  # a file without the 8-frame terms: from its own 8-frame photon SD (as _sigma8)
-        m = read_maps(stats_file, ("sigma8_ph", "mean"), channel)
-        g_o = gains_at(curves, np.nan_to_num(m["mean"]))
-        with h5py.File(stats_file, "r") as f:
-            kappa = float(f.attrs.get("spatial_factor", 1.0))
-            lam = float(f.attrs.get("pair_bin_factor", 0.0))
-        with np.errstate(invalid="ignore", divide="ignore"):
-            r = np.where(geo["var_q"] > 0, geo["var_qa"] / geo["var_q"], 0.0)
-            v8 = m["sigma8_ph"] ** 2 / (m["mean"] * (g_o["g2"] + 2 * g_o["c2"] * r))
-        svd_geo = {"v8_q": v8, "v8_qa": r * v8, "spatial_factor": kappa if np.isfinite(kappa) else 1.0,
-                   "pair_bin_factor": lam if np.isfinite(lam) else 0.0}
+    g_o = gains_at(curves, np.nan_to_num(read_maps(stats_file, ("mean",), channel)["mean"]))
+    svd_geo = stored_svd_geometry(stats_file, channel, g_o)
     out = shared_modes_from_bins(bins, cnt, mu, g, geo, svd_geo)
     out["svd_weight_ph"] = np.stack([out[f"svd_w{j}"] for j in (1, 2, 3)]) * np.sqrt(max(nb, 1))
     return out
