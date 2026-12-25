@@ -472,12 +472,14 @@ def elementwise_steps(args: argparse.Namespace, device: torch.device) -> tuple[b
     """Whether the stream engine's elementwise steps are fused and compiled: (fused, compiled).
 
     ``--fused_ops`` and ``--compile_ops`` (or their ``--no-`` forms) decide where they are given. Else
-    ``--fast`` fuses them, and compiles them where torch.compile can (:func:`stream.can_compile`).
+    ``--fast`` fuses them, and compiles them where torch.compile can (:func:`stream.can_compile`). Only the
+    channels-last layout has such steps: with ``--stream_layout ncdhw`` ``--fast`` leaves them out.
 
     Raises
     ------
     SystemExit
-        For ``--compile_ops`` with ``--no-fused_ops``: compiled steps are fused ones.
+        For ``--compile_ops`` with ``--no-fused_ops`` (compiled steps are fused ones), and for either option
+        with ``--stream_layout ncdhw``.
     """
     from .stream import can_compile
 
@@ -485,6 +487,10 @@ def elementwise_steps(args: argparse.Namespace, device: torch.device) -> tuple[b
     if compiled and fused is False:
         raise SystemExit("--compile_ops needs the fused steps: not with --no-fused_ops")
     fast = bool(getattr(args, "fast", False))
+    if getattr(args, "stream_layout", "cl") != "cl":
+        if fused or compiled:
+            raise SystemExit("--fused_ops and --compile_ops need --stream_layout cl")
+        return False, False
     if compiled is None:
         compiled = fast and fused is not False and can_compile(device)
     return bool(compiled or (fast if fused is None else fused)), bool(compiled)
@@ -731,8 +737,8 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
                         "Default: with --fast, on a CUDA device where Triton is installed")
     p.add_argument("--fused_ops", action=argparse.BooleanOptionalAction, default=None,
                    help="--engine stream: fused elementwise steps (GELU in place, one-pass residuals and "
-                        "modulation; the same baselines to float16 rounding). Default: with --fast; "
-                        "--no-fused_ops leaves the compiled steps out too")
+                        "modulation; the same baselines to float16 rounding); only with --stream_layout cl. Default: "
+                        "with --fast; --no-fused_ops leaves the compiled steps out too")
     p.add_argument("--stream_layout", default="cl", choices=["cl", "ncdhw"],
                    help="--engine stream: channels-last frames with 2-D convolutions (cl), or the model's 3-D layers")
     p.add_argument("--stream_px", type=int, default=0,

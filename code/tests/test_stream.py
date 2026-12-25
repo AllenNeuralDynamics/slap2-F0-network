@@ -593,6 +593,7 @@ def test_compiled_steps_reuse_fall_back_and_pass_oom(monkeypatch):
     ("--engine stream --fused_ops", (True, False), (True, False)),
     ("--engine stream --compile_ops", (True, True), (True, True)),  # asked for: tried anywhere
     ("--fast --fused_ops --no-compile_ops", (True, False), (True, False)),
+    ("--fast --stream_layout ncdhw", (False, False), (False, False)),  # its layers have no such steps
 ])
 def test_fast_fuses_and_compiles_the_elementwise_steps(monkeypatch, given, where_it_compiles, elsewhere):
     """--fast fuses the elementwise steps and compiles them where torch.compile can; the options and
@@ -608,9 +609,12 @@ def test_fast_fuses_and_compiles_the_elementwise_steps(monkeypatch, given, where
     for can, want in ((True, where_it_compiles), (False, elsewhere)):
         monkeypatch.setattr(stream, "can_compile", lambda device, can=can: can)
         assert elementwise_steps(args, torch.device("cpu")) == want
-    with pytest.raises(SystemExit, match="no-fused_ops"):
-        elementwise_steps(p.parse_args(["moco", "--ckpt", "c.pt", "--out", "o", "--compile_ops", "--no-fused_ops"]),
-                          torch.device("cpu"))
+    for bad, why in (("--compile_ops --no-fused_ops", "no-fused_ops"),
+                     ("--fast --fused_ops --stream_layout ncdhw", "stream_layout cl"),
+                     ("--fast --compile_ops --stream_layout ncdhw", "stream_layout cl")):
+        with pytest.raises(SystemExit, match=why):
+            elementwise_steps(p.parse_args(["moco", "--ckpt", "c.pt", "--out", "o", *bad.split()]),
+                              torch.device("cpu"))
 
 
 def test_can_compile_needs_cuda_linux_and_triton(monkeypatch):
