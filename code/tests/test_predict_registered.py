@@ -277,6 +277,7 @@ def test_f0_args_take_speed_options_only(tmp_path):
     want = ["--fast", "--prefetch", "2", "--stream_frames=128"]
     assert pr.speed_args("--fast --prefetch 2 --stream_frames=128") == want
     assert pr.speed_args("") == []
+    assert pr.speed_args("--fast --no-compile_ops --no-fused_ops") == ["--fast", "--no-compile_ops", "--no-fused_ops"]
     for bad in ("--channel 2", "--motion_thresh 1.5", "--motion_discards recnegerr", "--ckpt other.pt", "--fast=1",
                 "--prefetch"):
         with pytest.raises(SystemExit):

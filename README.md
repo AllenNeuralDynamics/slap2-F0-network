@@ -229,9 +229,11 @@ Frames are discarded as SILo discards them (`--motion_discards`). Since 17 Decem
 - `--async_write` writes the files in a worker process.
 - `--valid_stats` computes the mean image and variance at the valid pixels only.
 - `--fast_read` reads HDF5 movies chunk by chunk. h5py's strided read of one channel is several times slower.
+- `--fused_ops` (with `--engine stream`) does the network's elementwise steps in fewer passes over the frames: GELU in place, and residuals and modulation in one pass each. On a T4 the network took 13% less time (801381, 82 trial-paths, `s8_ft`).
+- `--compile_ops` (with `--engine stream`; includes `--fused_ops`) also joins GELU to the residual add and to the concatenation with torch.compile: 17% less time in the same test, after about 13 s once per run. `--fast` turns it on where it can work: on a CUDA device under Linux with Triton, which PyTorch's Linux packages install. A step that does not compile prints why and runs as with `--fused_ops`.
 - `--cudnn_benchmark` lets cuDNN time its algorithms once per shape. On the 8 GB display GPU it was slower.
 
-`--valid_stats` and `--fast_read` give identical values; `code/tests/test_stream.py` and `test_registered_speed.py` check the rest. On Code Ocean: `--f0_args "--fast --prefetch 2"` in the `predict_registered` mode.
+`--valid_stats` and `--fast_read` give identical values. `--fused_ops` and `--compile_ops` change the baselines by float16 rounding (at most 0.13% on one trial-path of that test); `--fast --no-fused_ops` gives the baselines that `--fast` gave before it included them, bit for bit, and `--fast --no-compile_ops` leaves out only the compiled steps. The report records both (`fused_ops`, `compile_ops`). `code/tests/test_stream.py` and `test_registered_speed.py` check the rest. On Code Ocean: `--f0_args "--fast --prefetch 2"` in the `predict_registered` mode.
 
 ### Registration and baselines on the GPU, without MATLAB
 

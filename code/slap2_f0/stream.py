@@ -43,6 +43,8 @@ outputs agree with the reference to float16 rounding, not bit for bit.
 
 from __future__ import annotations
 
+import importlib.util
+import sys
 from dataclasses import dataclass
 
 import numpy as np
@@ -351,7 +353,7 @@ def _lin(x, conv):
     return out.reshape(*x.shape[:-1], out.shape[-1])
 
 
-# Fused elementwise steps (opt-in, ``--fused_ops``; :func:`set_fused`). The engine's GPU time goes mostly
+# Fused elementwise steps (``--fused_ops``, on with ``--fast``; :func:`set_fused`). The engine's GPU time goes mostly
 # to elementwise passes over the frames (GELU, residual scaling and adding, modulation; 2026-12-20, s8_ft
 # on the 4060 Ti: matrix products and convolutions ~21% of the CUDA time). Fused: GELU in place on a
 # fresh tensor, x + alpha * h in one pass (alpha read once per parameter), and the modulation
@@ -366,12 +368,18 @@ def set_fused(on: bool) -> None:
     FUSED = bool(on)
 
 
-# Compiled elementwise steps (opt-in, ``--compile_ops``; Linux with Triton; implies the fused steps):
+# Compiled elementwise steps (``--compile_ops``, on with ``--fast`` where :func:`can_compile`; implies the
+# fused steps):
 # GELU joined to the residual add (x + alpha * GELU(t): one kernel) and to the concatenation after the
 # block's spatial layer (cat([cache, GELU(h)]): one kernel), by torch.compile with dynamic shapes. A step
-# whose compilation fails runs eagerly from then on.
+# whose compilation fails runs as the fused step from then on.
 COMPILE = False
 _COMPILED: dict = {}
+
+
+def can_compile(device: torch.device) -> bool:
+    """Whether torch.compile's kernels can be built for the device: CUDA, on Linux, with Triton installed."""
+    return device.type == "cuda" and sys.platform == "linux" and importlib.util.find_spec("triton") is not None
 
 
 def set_compiled(on: bool) -> None:
@@ -423,16 +431,21 @@ def _run_compiled(name: str, eager, *args):
         return eager(*args)
 
 
+def _compiles(name: str, eager) -> bool:
+    """Whether a step runs through its compiled form: compiled steps are on and this one did not fail."""
+    return COMPILE and not torch.is_grad_enabled() and _COMPILED.get(name) is not eager
+
+
 def _gelu_residual(x: torch.Tensor, alpha: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
     """x + alpha * GELU(t) (``_residual(x, alpha, GELU(t))``): one kernel when compiled."""
-    if COMPILE and not torch.is_grad_enabled() and x.dtype == t.dtype == alpha.dtype and x.is_cuda:
+    if _compiles("gelu_residual", _gelu_residual_eager) and x.dtype == t.dtype == alpha.dtype and x.is_cuda:
         return _run_compiled("gelu_residual", _gelu_residual_eager, x, t, alpha)
     return _residual_cl(x, alpha, _gelu_fresh(t))
 
 
 def _gelu_cat(cache: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
     """cat([cache, GELU(h)], 0): one kernel when compiled."""
-    if COMPILE and not torch.is_grad_enabled() and cache.dtype == h.dtype and h.is_cuda:
+    if _compiles("gelu_cat", _gelu_cat_eager) and cache.dtype == h.dtype and h.is_cuda:
         return _run_compiled("gelu_cat", _gelu_cat_eager, cache, h)
     return torch.cat([cache, _gelu_fresh(h)], 0)
 
