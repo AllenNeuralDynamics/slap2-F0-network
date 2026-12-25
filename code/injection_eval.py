@@ -109,6 +109,14 @@ def usable(base: np.ndarray, sd: np.ndarray | None) -> np.ndarray:
     return ok if sd is None else ok & np.isfinite(sd) & (sd > 0)
 
 
+def without_activity(name: str) -> bool | None:
+    """Whether the set's original is a GFP recording, whose movie is the baseline's truth (qc_inject.py's recipes: the
+    ``xset`` ones are made in recordings with activity); None for a set that is not one of them."""
+    from qc_inject import RECIPES
+
+    return None if name not in RECIPES else not RECIPES[name].get("xset", False)
+
+
 def field_sums(movie: np.ndarray, base: np.ndarray, sd: np.ndarray | None, keep: np.ndarray,
                ok: np.ndarray | None = None) -> dict:
     """The whole-field sums of one trial-path, per class of brightness (``CLASSES``).
@@ -307,7 +315,8 @@ def main(argv=None) -> int:
     p.add_argument("out", type=Path)
     p.add_argument("--models", required=True, help="label=checkpoint,label+cuts=checkpoint;label=checkpoint,...")
     p.add_argument("--reference", default="", help="label=folder with baselines (<folder>/<session>/...),...")
-    p.add_argument("--sets", default="all", help="'all' or comma-separated sets (their originals are added)")
+    p.add_argument("--sets", default="all", help="'all' (every set qc_inject.py makes in a GFP recording) or comma-separated sets made in "
+                        "recordings without activity; their originals are added")
     p.add_argument("--trials", required=True, help="comma-separated trials to predict and score")
     p.add_argument("--asset_ids", default="", help="mount=id,... of the attached registration assets (recorded)")
     p.add_argument("--f0_args", default="", help="speed options for predict-registered, e.g. '--fast --prefetch 2'")
@@ -330,8 +339,16 @@ def main(argv=None) -> int:
         p.error(f"--reference takes label=folder, each label once and none of --models' ({args.reference})")
     trials = [int(t) for t in args.trials.split(",")]
     sets = find_sets(args.data)
-    if args.sets != "all":
+    if args.sets == "all":
+        other = [k for k in sets if not without_activity(k)]
+        if other:
+            print(f"Left out, not known to be made in a GFP recording: {', '.join(other)}", flush=True)
+        sets = {k: v for k, v in sets.items() if k not in other}
+    else:
         wanted = args.sets.split(",")
+        active = [k for k in wanted if without_activity(k) is False]
+        if active:
+            p.error(f"made in recordings with activity, where the movie is not the baseline's truth: {', '.join(active)}")
         if set(wanted) - set(sets):
             p.error(f"no such set: {', '.join(sorted(set(wanted) - set(sets)))} (found: {', '.join(sets)})")
         sets = {k: sets[k] for k in wanted}

@@ -135,7 +135,7 @@ def test_the_field_is_scored_on_the_same_samples_for_all(tmp_path, monkeypatch):
 def test_a_first_checkpoint_that_fails_does_not_stop_the_others(tmp_path, monkeypatch):
     """predict_registered.py makes no folder for a checkpoint it cannot find: the summary is written all the same."""
     asked = []
-    monkeypatch.setattr(ie, "find_sets", lambda data: {"a_base": (tmp_path, "a_orig")})
+    monkeypatch.setattr(ie, "find_sets", lambda data: {"gfp_dim": (tmp_path, "a_orig")})
     monkeypatch.setattr(ie, "predict", lambda args, label, *a: asked.append(label) or int(label == "a"))
     monkeypatch.setattr(ie, "score", lambda sets, models, *a: [])
     monkeypatch.setattr(ie, "kept_stems", lambda folders, stems, scratch: stems)
@@ -157,11 +157,11 @@ def test_a_trial_path_set_aside_in_one_set_is_left_out_of_all(tmp_path, monkeypa
     """890919_2026-12-16 registers without trials 1 and 2 of path 2: the other trial-paths are predicted and scored."""
     import predict_registered as pr
 
-    lost = {"a_orig": {"E1T1DMD2"}, "a_base": {"E1T3DMD1"}}
+    lost = {"a_orig": {"E1T1DMD2"}, "gfp_dim": {"E1T3DMD1"}}
     monkeypatch.setattr(pr, "open_session", lambda folder, scratch: folder.name)
     monkeypatch.setattr(pr, "kept_units", lambda name: {f"E1T{t}DMD{d}": (d - 1, t - 1) for t in range(1, 5)
                                                         for d in (1, 2) if f"E1T{t}DMD{d}" not in lost[name]})
-    monkeypatch.setattr(ie, "find_sets", lambda data: {"a_base": (tmp_path, "a_orig")})
+    monkeypatch.setattr(ie, "find_sets", lambda data: {"gfp_dim": (tmp_path, "a_orig")})
     got = {}
     monkeypatch.setattr(ie, "predict", lambda args, label, ckpt, cuts, stems: got.update(stems=stems) or 0)
     monkeypatch.setattr(ie, "score", lambda sets, models, units, *a: got.update(units=units) or [])
@@ -177,3 +177,18 @@ def test_missing_models_and_repeated_labels_are_refused(tmp_path, args):
     with pytest.raises(SystemExit) as e:
         ie.main([str(tmp_path), str(tmp_path / "out"), "--trials", "1", *args])
     assert e.value.code == 2
+
+
+def test_only_sets_of_recordings_without_activity_are_scored(tmp_path, monkeypatch):
+    """The movie of a recording with activity is not its baseline's truth: its sets are left out of 'all' and refused
+    by name. A set that is not qc_inject.py's is scored when named."""
+    monkeypatch.setattr(ie, "find_sets", lambda data: {k: (tmp_path, f"{k}_orig") for k in ("gfp_dim", "inj5", "own")})
+    monkeypatch.setattr(ie, "kept_stems", lambda folders, stems, scratch: stems)
+    monkeypatch.setattr(ie, "predict", lambda *a: 0)
+    got = []
+    monkeypatch.setattr(ie, "score", lambda sets, *a: got.append(list(sets)) or [])
+    args = [str(tmp_path), str(tmp_path / "out"), "--models", "a=a.pt", "--trials", "1"]
+    assert ie.main(args) == 0 and ie.main([*args, "--sets", "own"]) == 0
+    assert got == [["gfp_dim"], ["own"]]
+    with pytest.raises(SystemExit):
+        ie.main([*args, "--sets", "gfp_dim,inj5"])
