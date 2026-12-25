@@ -610,6 +610,8 @@ def run(args: argparse.Namespace) -> None:
                      "align_hz": hz, "n_frames": T, "n_valid": int(valid.sum()), "n_discarded": int(discard.sum()),
                      **discard_attrs(args), "source": movie_path.name, "precision": dtype,
                      "seconds_load": prep["load_s"], "seconds_stats": prep["stats_s"], "seconds_network": t3 - t2}
+            if table is not None:  # asked for, whether or not this trial ends at a cut
+                attrs["cut_context"] = True
             if prep.get("cuts"):  # the sides read through cuts of a continuous recording
                 attrs["through_cuts"] = ",".join(prep["cuts"])
             computed = sorted(s for s, src in prep["focus_sources"].items() if src == "movie")

@@ -322,10 +322,12 @@ def main(argv=None) -> int:
         groups = parse_models(args.models)
     except ValueError as e:
         p.error(str(e))
+    if not groups:
+        p.error("--models names no checkpoint")
     refs = [tuple(m.split("=", 1)) for m in args.reference.split(",") if m]
     clash = {r[0] for r in refs} & {m[0] for g in groups for m in g}
-    if clash or any(len(r) != 2 for r in refs):
-        p.error(f"--reference takes label=folder with labels other than --models' ({args.reference})")
+    if clash or any(len(r) != 2 for r in refs) or len({r[0] for r in refs}) < len(refs):
+        p.error(f"--reference takes label=folder, each label once and none of --models' ({args.reference})")
     trials = [int(t) for t in args.trials.split(",")]
     sets = find_sets(args.data)
     if args.sets != "all":

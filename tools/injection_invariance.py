@@ -632,7 +632,8 @@ def run(models: list, inj: Path, copy: str, orig: str | None = None, trials=None
         sigma: float | None = None, truth: bool = False, cache: Path | None = None, dmds=(1, 2), log=print,
         rule: str = "auto", channel: int | None = None, keep_sums: bool = False, smooth_frames: int = SMOOTH,
         size_by: str = "mean", size_bins=None) -> dict:
-    """The scores of every model (name, baseline root): pooled, and per path and trial. ``orig``: the folder
+    """The scores of every model (name, baseline root): pooled, and per path and trial, all on the same windows
+    and frames (those that every model's files have). ``orig``: the folder
     of the original (default: the one the copy's recipe.json names, as a qc_inject set's does). ``rule``: the
     frames' discard rule, 'focus', 'recnegerr' or 'auto' (the rule the baseline files record). ``channel``:
     the movie's channel (one-based; default: the one the events were injected into). ``keep_sums``: also each
@@ -684,10 +685,11 @@ def run(models: list, inj: Path, copy: str, orig: str | None = None, trials=None
                 pos_o, cs, placed[stem] = pos_c - seen, seen, "motion"
             shifts[stem] = [float(v) for v in cs]
             so, sc = grid_shape(files[models[0][0], orig]), grid_shape(files[models[0][0], copy])
+            shortest = min(grid_shape(f)[0] for f in files.values())
             ws = window_sets(pos_o, pos_c, s, so[1:], sc[1:], clearance(tr["radius"], s))
             mo, do, hz = movie_at(inj / orig, stem, ws["orig"]["idx"], cache, use, ch, **kw)
             mc, dc, _ = movie_at(inj / copy, cstem, ws["copy"]["idx"], cache, use, ch, **kw)
-            T = min(len(mo), len(mc), so[0], sc[0])
+            T = min(len(mo), len(mc), shortest)
             keep = ~(do[:T] | dc[:T])
             e = int(round(EDGE_S * hz))
             keep[:e] = False
@@ -708,6 +710,7 @@ def run(models: list, inj: Path, copy: str, orig: str | None = None, trials=None
                     unit_sizes = [tr["sizes"][n][int(j)] for j in srcs]
                 else:
                     units, unit_sizes = unit_courses(tr["onsets"][n], srcs, T, hz, *kin), None
+            preds = {}  # each model's window averages: (baseline, variance) on (the original, the copy), per kind
             for name, _ in models:
                 fo, fc = files[name, orig], files[name, copy]
                 bo = pages_at(fo, "baseline", ws["orig"]["idx"], chunk=256)[:T]
@@ -715,15 +718,20 @@ def run(models: list, inj: Path, copy: str, orig: str | None = None, trials=None
                 var = has_sd(fo) and has_sd(fc)
                 vo = pages_at(fo, "sd", ws["orig"]["idx"], chunk=256)[:T].astype(np.float64) ** 2 if var else None
                 vc = pages_at(fc, "sd", ws["copy"]["idx"], chunk=256)[:T].astype(np.float64) ** 2 if var else None
+                preds[name] = {kind: (series(bo, *ws["orig"][kind]), series(bc, *ws["copy"][kind]),
+                                      None if vo is None else series(vo, *ws["orig"][kind]),
+                                      None if vc is None else series(vc, *ws["copy"][kind])) for kind in ("src", "ctl")}
+                del bo, bc, vo, vc
+            for kind in ("src", "ctl"):  # every model is scored on the windows' frames that all of them have
+                ok = np.logical_and.reduce([np.isfinite(v) for p in preds.values() for v in p[kind] if v is not None])
+                win[kind] = tuple(np.where(ok, w, np.nan) for w in win[kind])
+            for name, _ in models:
                 part = {}
                 for kind in ("src", "ctl"):
-                    a, b = win[kind]
                     unit = units if kind == "src" else None
-                    part[kind] = trial_sums(
-                        a, b, series(bo, *ws["orig"][kind]), series(bc, *ws["copy"][kind]), keep,
-                        None if vo is None else series(vo, *ws["orig"][kind]),
-                        None if vc is None else series(vc, *ws["copy"][kind]), n_smooth=smooth_frames, unit=unit,
-                        unit_sizes=unit_sizes if kind == "src" else None)
+                    part[kind] = trial_sums(*win[kind], *preds[name][kind][:2], keep, *preds[name][kind][2:],
+                                            n_smooth=smooth_frames, unit=unit,
+                                            unit_sizes=unit_sizes if kind == "src" else None)
                     if unit is not None:  # mean activity = peak x the unit-peak events' mean on the same frames
                         u, J = part[kind].pop("unit"), part[kind].pop("frames")
                         with np.errstate(divide="ignore", invalid="ignore"):

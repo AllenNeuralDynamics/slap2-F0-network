@@ -45,6 +45,8 @@ import traceback
 from pathlib import Path
 from types import SimpleNamespace
 
+import h5py
+
 STAGE_FORMAT = 1
 """Version of the baseline asset's layout (stage_asset.json)."""
 
@@ -336,6 +338,29 @@ def clear_incomplete(session, out: Path, units: list) -> list:
     return removed
 
 
+def check_cut_context(session, out: Path, units: list, through_cuts: bool) -> None:
+    """Refuse baselines that an earlier run left in ``out`` with the other --through_cuts setting: slap2-f0 would keep
+    them as they are.
+
+    Raises
+    ------
+    ValueError
+        Naming the files.
+    """
+    from giant_python.pipeline.silo_baseline import baseline_path
+
+    other = []
+    for d, t in units:
+        base = baseline_path(out, session.movie(d, t))
+        if base.exists():
+            with h5py.File(base, "r") as f:
+                if bool(f.attrs.get("cut_context", "through_cuts" in f.attrs)) != bool(through_cuts):
+                    other.append(base.name)
+    if other:
+        raise ValueError(f"{out} holds baselines predicted {'without' if through_cuts else 'with'} --through_cuts "
+                         f"({', '.join(other)}): give another output folder, or remove them")
+
+
 def check_records(session, out: Path, units: list) -> None:
     """Every baseline of ``units`` has a complete record that describes it.
 
@@ -374,6 +399,7 @@ def run_session(name: str, folder: Path, args, env: dict, info: dict) -> None:
     info["trial_paths"] = [{"path": d + 1, "trial": t + 1, "movie": session.movie(d, t).name} for d, t in units]
     out.mkdir(parents=True, exist_ok=True)
     info["removed_incomplete"] = clear_incomplete(session, out, units)
+    check_cut_context(session, out, units, args.through_cuts)
     report = out / "predict_report.jsonl"
     if args.f0_command and (args.f0_args or args.through_cuts):
         raise SystemExit("--f0_args and --through_cuts go with this repository's slap2-f0, not with --f0_command")

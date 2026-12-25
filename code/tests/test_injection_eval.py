@@ -168,3 +168,12 @@ def test_a_trial_path_set_aside_in_one_set_is_left_out_of_all(tmp_path, monkeypa
     assert ie.main([str(tmp_path), str(tmp_path / "out"), "--models", "a=a.pt", "--trials", "1,3"]) == 0
     assert got == {"stems": "E1T1DMD1,E1T3DMD2", "units": [(1, 1), (2, 3)]}
     assert ie.main([str(tmp_path), str(tmp_path / "out"), "--models", "a=a.pt", "--trials", "7"]) == 1
+
+
+@pytest.mark.parametrize("args", [["--models", ""], ["--models", ";"],
+                                  ["--models", "a=a.pt", "--reference", "r=/x,r=/y"],
+                                  ["--models", "a=a.pt", "--reference", "a=/x"]])
+def test_missing_models_and_repeated_labels_are_refused(tmp_path, args):
+    with pytest.raises(SystemExit) as e:
+        ie.main([str(tmp_path), str(tmp_path / "out"), "--trials", "1", *args])
+    assert e.value.code == 2

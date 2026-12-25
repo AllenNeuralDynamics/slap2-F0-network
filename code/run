@@ -297,6 +297,14 @@ within_limit() {
     return "$code"
 }
 
+# end the run after a step of the setup that failed: 124 past the time limit, else 1
+setup_failed() {
+    if (( stop_after_min > 0 && $(date +%s) >= F0_RUN_START + stop_after_min * 60 )); then
+        exit 124
+    fi
+    exit 1
+}
+
 # the capsule's folders; CAPSULE_ROOT and F0_REPO are for trying this script outside a capsule
 ROOT=${CAPSULE_ROOT:-/root/capsule}
 F0_REPO=${F0_REPO:-https://github.com/AllenNeuralDynamics/slap2-F0-network.git}
@@ -441,7 +449,7 @@ print(int(host_memory_gb()[0] or 0))' | tail -n 1)
     fi
     exit "$status"
 elif [[ "$mode" == "eval" ]]; then
-    nvidia-smi 2>&1 | tee "$RESULTS/logs/nvidia-smi.txt" || true
+    within_limit nvidia-smi 2>&1 | tee "$RESULTS/logs/nvidia-smi.txt" || true
     # shellcheck disable=SC2086  # eval_args is a list of arguments
     PYTHONPATH="$CODE" within_limit python3 -u -m slap2_f0.cli evaluate "$DATA" --out "$RESULTS/eval" $eval_args \
         2>&1 | tee "$RESULTS/logs/eval.log"
@@ -485,31 +493,31 @@ elif [[ "$mode" == "disktest" ]]; then
     df -BG /root/capsule/results | tee -a "$RESULTS/logs/disktest.txt"
     exit 0
 elif [[ "$mode" == "register" || "$mode" == "predict_registered" || "$mode" == "layout" || "$mode" == "gfp_copies" || "$mode" == "qc_inject" || "$mode" == "injection_eval" ]]; then
-    nvidia-smi 2>&1 | tee "$RESULTS/logs/nvidia-smi.txt" || true
+    within_limit nvidia-smi 2>&1 | tee "$RESULTS/logs/nvidia-smi.txt" || true
     work="$WORK_ROOT/${mode}_env"
     rm -rf "$work" && mkdir -p "$work"
-    if ! git clone -q https://github.com/AllenNeuralDynamics/GIAnT-Python.git "$work/GIAnT-Python" \
+    if ! within_limit git clone -q https://github.com/AllenNeuralDynamics/GIAnT-Python.git "$work/GIAnT-Python" \
         || ! checkout_ref "$work/GIAnT-Python" "$giant_python_ref"; then
         echo "Could not check out GIAnT-Python $giant_python_ref"
-        exit 1
+        setup_failed
     fi
-    if ! git clone -q https://github.com/m-xie/SLAP2_Utils.git "$work/SLAP2_Utils" \
-        || ! git -C "$work/SLAP2_Utils" checkout -q d5a7cbc1476c52dd57d7530935776ca9b7bc26d5; then
+    if ! within_limit git clone -q https://github.com/m-xie/SLAP2_Utils.git "$work/SLAP2_Utils" \
+        || ! within_limit git -C "$work/SLAP2_Utils" checkout -q d5a7cbc1476c52dd57d7530935776ca9b7bc26d5; then
         echo "Could not check out SLAP2_Utils"
-        exit 1
+        setup_failed
     fi
     # only SLAP2_Utils' pure-Python header and parse-plan code is used, so it
     # goes on the path (a pip install would build its Cython extension)
-    python3 -m pip install -q --no-deps --target "$work/pydeps" \
-        tifffile==2026.11.16 tqdm==4.70.1 joblib==1.6.0 || exit 1
+    within_limit python3 -m pip install -q --no-deps --target "$work/pydeps" \
+        tifffile==2026.11.16 tqdm==4.70.1 joblib==1.6.0 || setup_failed
     # GIAnT-Python's lazily imported dependencies that the PyTorch environment may lack: giant silo's
     # localization needs bottleneck (qc_inject runs silo-localize and silo-plan on its originals) and its
     # morphology cv2. Wheels that need only numpy, installed without dependencies and only when missing, so
     # the environment's numpy is never shadowed.
     for dep in "bottleneck:bottleneck==1.4.2" "cv2:opencv-python-headless==4.10.0.84"; do
-        if ! python3 -c "import ${dep%%:*}" 2>/dev/null; then
+        if ! within_limit python3 -c "import ${dep%%:*}" 2>/dev/null; then
             echo "installing ${dep#*:} (the environment has no ${dep%%:*})"
-            python3 -m pip install -q --no-deps --target "$work/pydeps" "${dep#*:}" || exit 1
+            within_limit python3 -m pip install -q --no-deps --target "$work/pydeps" "${dep#*:}" || setup_failed
         fi
     done
     GIANT_PYTHON_COMMIT=$(git -C "$work/GIAnT-Python" rev-parse HEAD)
