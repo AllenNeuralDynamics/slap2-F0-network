@@ -808,6 +808,8 @@ class FrameEngine:
         """The registered frames at the flat pixel indices ``px`` of ``self.box``, some pixels at a time: yields
         ``(slice of px, values, weight)``, float32 ``(pixels, frames)``, with ``register(sums)``'s numbers (NaN:
         no value; None without ``sums``) and the summed weight they are divided by (NaN: a raw pixel is missing)."""
+        if not self._pixel_flat.size:  # no raster pixel shows in the box: no pixel has a value
+            return
         n, _, w = self.shape
         r0, _, c0, _ = self.box
         H, W = self.raw_shape

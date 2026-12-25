@@ -3751,15 +3751,17 @@ The fifth S9 probe (arm C's settings, L40S machine with 16 vCPU) spent its time 
 
 ## Faster virtual trials (2026-12-24)
 
-With the shared-mode maps on, a virtual trial forms the whole field, for three windows. Timed on the workstation, one thread, other work running:
+With the shared-mode maps on, a virtual trial forms the whole field, for three windows. Timed on the idle workstation, one thread, old and new code in turn:
 
 | trial | grid, frames | before | after |
 |---|---|---|---|
-| 885235 E1T9DMD1 | 420 x 748, 1495 | 559 s | 24 s |
-| 780125 E1T6DMD1 | 320 x 845, 2253 | 912 s | 59 s |
+| 885235 E1T9DMD1 | 420 x 748, 1495 | 69 s | 13 s |
+| 780125 E1T6DMD1 | 320 x 845, 2253 | 192 s | 39 s |
+
+Peak memory of the larger one: 7.5 GB before, 6.6 GB after. (The 15-23 times in the first commit's message compared runs under different load.)
 
 - **Scene and sources** (`FrameEngine._show`). All slots of a scan line are sampled at once, so they look the same whole-pixel step away with the same bilinear weights: a line's samples are a matrix product instead of four lookups per sample. Raw pixel sums are sparse products.
 - **Only what is used.** The noise-free frames are formed from the slots that the window's box needs (`slots_of`); the 8-frame means (`register_8bins`) and the variance factor's reference (`mean_varfac`) at the pixels with data, about 6-14% of the grid.
 - **Gain curves** go 64 slots at a time, which fit in the processor's cache.
-- **Noise scale of the shared-mode maps.** Virtual trials worked out the photon SD of an 8-frame mean from the raster (`svd_geometry_from_engine`, 70-130 s per template). They now take it from the statistics file's `sigma8_ph` (`stored_svd_geometry`), as injected windows do. **This changes the maps' scale:** the two differ by a factor that is nearly constant over a field (quartiles within 0.5%): the file's variance was 1.11 times the raster's on a compensated GFP trial with matching files, 0.94 on 885235 with an uncompensated layout. The files are version 1 of the statistics, whose frame pairs ignore the change of reference (GIAnT-Python#162), and `svd_geometry_from_engine` leaves such pairs out. Real and injected windows are divided by the file's value, so virtual ones now are too.
+- **Noise scale of the shared-mode maps.** Virtual trials worked out the photon SD of an 8-frame mean from the raster (`svd_geometry_from_engine`). They now take it from the statistics file's `sigma8_ph` (`stored_svd_geometry`), as injected windows do. **This changes the maps' scale:** the two differ by a factor that is nearly constant over a field (quartiles within 0.5%): the file's variance was 1.11 times the raster's on a compensated GFP trial with matching files, 0.94 on 885235 with an uncompensated layout. The files are version 1 of the statistics, whose frame pairs ignore the change of reference (GIAnT-Python#162), and `svd_geometry_from_engine` leaves such pairs out. Real and injected windows are divided by the file's value, so virtual ones now are too.
 - **Check.** Against the code before, same seeds: movies, variance factors and the other maps equal, noise-free frames to rounding; on 780125, 4 in a million movie values differ (a photon draw that rounding tips over).

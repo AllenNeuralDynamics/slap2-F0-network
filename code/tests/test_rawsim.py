@@ -984,3 +984,16 @@ def test_expectation_of_some_slots():
     for background in (True, False):
         whole = model.expected(rate, eng.photon_next, background)
         np.testing.assert_array_equal(model.expected(rate, eng.photon_next, background, rows), whole[rows])
+
+
+def test_a_box_without_raster_pixels_has_no_values():
+    """Bins and mean variance factor of a box that no raster pixel shows in: NaN and counts of 0, as ``register``."""
+    lay = make_layout(seed=5, win=(14, 18), margin=8)
+    lay["frames/motion"] = np.zeros_like(lay["frames/motion"])
+    eng = FrameEngine(lay, (0, 3, 0, 4))
+    assert eng.slots.size == 0
+    sums = eng.pixel_sums(np.zeros((0, eng.n_cycles), np.float32))
+    assert np.isnan(eng.register(sums)).all()
+    mu, bins, cnt = eng.register_8bins(sums)
+    assert mu.shape == (3, 4) and np.isnan(mu).all() and np.isnan(bins).all() and not cnt.any()
+    assert np.isnan(eng.mean_varfac(np.ones((3, 4), bool))).all()
