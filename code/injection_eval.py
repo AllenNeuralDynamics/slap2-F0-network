@@ -89,17 +89,23 @@ def find_sets(data: Path) -> dict:
     return out
 
 
-def field_sums(movie: np.ndarray, base: np.ndarray, sd: np.ndarray | None, keep: np.ndarray) -> dict:
+def usable(base: np.ndarray, sd: np.ndarray | None) -> np.ndarray:
+    """The samples (frames, pixels) at which a baseline and, where its file has one, its noise SD can be scored."""
+    ok = np.isfinite(base)
+    return ok if sd is None else ok & np.isfinite(sd) & (sd > 0)
+
+
+def field_sums(movie: np.ndarray, base: np.ndarray, sd: np.ndarray | None, keep: np.ndarray,
+               ok: np.ndarray | None = None) -> dict:
     """The whole-field sums of one trial-path, per class of brightness (``CLASSES``).
 
     ``movie``, ``base``, ``sd``: (frames, pixels) at the same pixels, NaN where missing; ``keep``: the frames that
-    count. A pixel's frames are those where all of them are finite. The squared errors are of means over ``BINS``
+    count; ``ok``: the samples to use (default: ``usable`` of this baseline; a comparison passes those usable in all of
+    its baselines). A pixel's frames are those where the movie is finite too. The squared errors are of means over ``BINS``
     consecutive frames that are all kept and observed; ``mse8_image`` is the pixel's own mean's.
     """
     T = len(keep) // BINS * BINS
-    ok = keep[:, None] & np.isfinite(movie) & np.isfinite(base)
-    if sd is not None:
-        ok &= np.isfinite(sd) & (sd > 0)
+    ok = keep[:, None] & np.isfinite(movie) & (usable(base, sd) if ok is None else ok)
     n = ok.sum(0)
     m = np.where(ok, movie, 0.0)
     b = np.where(ok, base, 0.0)
@@ -109,7 +115,8 @@ def field_sums(movie: np.ndarray, base: np.ndarray, sd: np.ndarray | None, keep:
     b8 = b[:T].reshape(-1, BINS, m.shape[1]).mean(1, dtype=np.float64)
     e_net = np.where(whole, (m8 - b8) ** 2, 0.0).sum(0)
     e_img = np.where(whole, (m8 - image) ** 2, 0.0).sum(0)
-    z2 = None if sd is None else np.where(ok, ((movie - base) / np.where(ok, sd, 1.0)) ** 2, 0.0).sum(0, dtype=np.float64)
+    z = None if sd is None else np.where(ok, (movie - base) / np.where(ok, sd, 1.0), 0.0)
+    z1, z2 = (None, None) if z is None else (z.sum(0, dtype=np.float64), np.square(z).sum(0, dtype=np.float64))
     used = n > 0
     out = {}
     cut = lambda q: np.quantile(image[used], q)  # noqa: E731
@@ -118,6 +125,7 @@ def field_sums(movie: np.ndarray, base: np.ndarray, sd: np.ndarray | None, keep:
         out[name] = {"pixels": int(sel.sum()), "frames": int(n[sel].sum()), "windows": int(whole[:, sel].sum()),
                      "movie": float(m[:, sel].sum(dtype=np.float64)), "baseline": float(b[:, sel].sum(dtype=np.float64)),
                      "se8_net": float(e_net[sel].sum()), "se8_image": float(e_img[sel].sum()),
+                     "z": None if z1 is None else float(z1[sel].sum()),
                      "z2": None if z2 is None else float(z2[sel].sum())}
     return out
 
@@ -125,16 +133,18 @@ def field_sums(movie: np.ndarray, base: np.ndarray, sd: np.ndarray | None, keep:
 def field_scores(parts: list) -> dict:
     """The scores of summed ``field_sums``: per class and over all pixels (``all``) the bias in % of the movie
     (positive = baseline below the truth), the 8-frame squared error of the baseline over the mean image's in %
-    (both hold the photon noise, so a small difference counts), and the noise's calibration ``z_var`` (1 = right)."""
+    (both hold the photon noise, so a small difference counts), and the noise's calibration ``z_var``, the variance of the residuals
+    over the predicted SD (1 = right; their mean is the bias's)."""
     out = {}
     for name in [c[0] for c in CLASSES] + ["all"]:
         rows = [v for p in parts for k, v in p.items() if name in (k, "all")]
         s = {k: sum(r[k] for r in rows) for k in ("frames", "windows", "movie", "baseline", "se8_net", "se8_image")}
-        z = [r["z2"] for r in rows]
+        z, n = [r["z2"] for r in rows], s["frames"]
         out[name] = {"bias %": 100 * (s["movie"] - s["baseline"]) / s["movie"] if s["movie"] else float("nan"),
                      "8-frame error, % of the mean image's": 100 * s["se8_net"] / s["se8_image"] if s["se8_image"]
                      else float("nan"),
-                     "z_var": sum(z) / s["frames"] if s["frames"] and None not in z else float("nan")}
+                     "z_var": sum(z) / n - (sum(r["z"] for r in rows) / n) ** 2 if n and None not in z
+                     else float("nan")}
     return out
 
 
@@ -171,13 +181,28 @@ def score_field(folder: Path, stem: str, models: list) -> dict:
             out[a:b] = d[a:b][:, pages][:, order]
         return out
 
+    def load(fn):
+        with h5py.File(fn, "r") as f:
+            return read(f, "baseline"), read(f, "sd") if "sd" in f else None
+
+    ok = np.ones(movie.shape, bool)  # the samples usable in every baseline: all are scored on the same ones
+    for fn in files.values():  # one baseline in memory at a time
+        base, sd = load(fn)
+        ok = ok[: len(base)]
+        ok &= usable(base, sd)[: len(ok)]
+    n = len(ok)
     res = {}
     for name, fn in files.items():
-        with h5py.File(fn, "r") as f:
-            base = read(f, "baseline")
-            sd = read(f, "sd") if "sd" in f else None
-        res[name] = field_sums(movie[: len(base)], base, sd, keep[: len(base)])
+        base, sd = load(fn)
+        res[name] = field_sums(movie[:n], base[:n], None if sd is None else sd[:n], keep[:n], ok)
     return res
+
+
+def write(path: Path, text: str) -> None:
+    """Write ``path`` through a neighbouring file, so that a run that is stopped leaves the earlier version."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text)
+    tmp.replace(path)
 
 
 def _setup():
@@ -229,7 +254,7 @@ def score(sets: dict, models: list, trials: list, out: Path, cache: Path, worker
             rec = {m: {"pooled": field_scores([u[m] for u in units.values()]),
                        "trials": {k: field_scores([u[m]]) for k, u in units.items()},
                        "sums": {k: u[m] for k, u in units.items()}} for m, _ in models}
-            (dest / f"field_{name}.json").write_text(json.dumps(rec, indent=1))
+            write(dest / f"field_{name}.json", json.dumps(rec, indent=1))
             print(f"\n{name}, whole field, {len(units)} trial-paths", flush=True)
             for m, r in rec.items():
                 print(f"  {m:12s}" + "; ".join(f"{c}: " + ", ".join(f"{k} {v:+.3f}" for k, v in s.items())
@@ -242,9 +267,11 @@ def score(sets: dict, models: list, trials: list, out: Path, cache: Path, worker
                       "trials": {k: u[m]["pooled"] for k, u in units.items()}}
             sums.update({f"{m}/{kind_}/{k}": (v.astype("U") if v.dtype == object else v)
                          for kind_, s in (("src", src), ("ctl", ctl)) for k, v in s.items()})
-        np.savez_compressed(dest / f"{name}_sums.npz", **sums)
+        tmp = dest / f"{name}_sums.tmp.npz"  # replaced whole: the group before's stay if this run is stopped
+        np.savez_compressed(tmp, **sums)
+        tmp.replace(dest / f"{name}_sums.npz")
         full = {"copy": name, "orig": sets[name][1], "models": rec}
-        (dest / f"{name}.json").write_text(json.dumps(full, indent=1))
+        write(dest / f"{name}.json", json.dumps(full, indent=1))
         ii.report(full, log=lambda s: print(s, flush=True))
     return failed
 
@@ -303,6 +330,7 @@ def main(argv=None) -> int:
     stems = ",".join(f"E1T{t}DMD{d}" for d in (1, 2) for t in trials)
     summary = {"sets": {k: v[1] for k, v in sets.items()}, "trials": trials, "references": dict(refs), "models": {},
                "scored": []}
+    args.out.mkdir(parents=True, exist_ok=True)  # a first checkpoint that fails makes no folder
     done, code = [], 0
     for group in groups:
         for label, ckpt, cuts in group:
@@ -313,14 +341,14 @@ def main(argv=None) -> int:
             code |= int(rc != 0)
             if rc == 0:
                 done.append((label, str(args.out / "baselines" / label)))
-            (args.out / "summary.json").write_text(json.dumps(summary, indent=1))
+            write(args.out / "summary.json", json.dumps(summary, indent=1))
         if done or refs:
             t0 = time.time()
             failed = score(sets, refs + done, trials, args.out, args.scratch / "cache", args.workers)
             code |= int(bool(failed))
             summary["scored"].append({"models": [m for m, _ in refs + done], "failed": failed,
                                       "seconds": round(time.time() - t0, 1)})
-            (args.out / "summary.json").write_text(json.dumps(summary, indent=1))
+            write(args.out / "summary.json", json.dumps(summary, indent=1))
     return code
 
 

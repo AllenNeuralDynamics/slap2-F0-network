@@ -97,3 +97,56 @@ def test_field_reads_the_baselines_pixels_in_the_movies_order(tmp_path, monkeypa
     assert sum(c["frames"] for c in s.values()) == valid.sum() * (T - 320)  # 2 s off each end
     with pytest.raises(FileNotFoundError):
         ie.score_field(folder, "E1T2DMD1", [("m", tmp_path / "base")])
+
+
+def test_z_var_is_a_variance():
+    """Residuals of 0 and 2 SD: a mean of 1 (a bias) and a variance of 1."""
+    movie = np.tile(np.array([[5.0], [7.0]], np.float32), (400, 10))
+    s = ie.field_scores([ie.field_sums(movie, np.full_like(movie, 5.0), np.ones_like(movie), np.ones(800, bool))])
+    assert s["all"]["z_var"] == pytest.approx(1.0)
+
+
+def test_the_field_is_scored_on_the_same_samples_for_all(tmp_path, monkeypatch):
+    """A sample that one baseline lacks (or has no SD for) is left out for every baseline, and so are the frames past
+    the shortest file."""
+    from slap2_f0 import registered
+
+    T, R, C = 640, 4, 5
+    movie = np.random.default_rng(0).uniform(1, 9, (T, R, C)).astype(np.float32)
+    valid = np.ones((R, C), bool)
+    monkeypatch.setattr(registered, "load_registered",
+                        lambda *a, **k: (movie.copy(), valid, np.zeros(T, bool), None, 80.0))
+    models = []
+    for name, n in (("whole", T), ("holes", T), ("short", T - 160)):
+        base, sd = movie[:n].transpose(0, 2, 1).copy(), np.ones((n, C, R), np.float32)
+        if name == "holes":
+            base[200:210, 0, 0] = np.nan
+            sd[300:304, 1, 1] = 0
+        (tmp_path / name / "x_orig").mkdir(parents=True)
+        with h5py.File(tmp_path / name / "x_orig" / "E1T1DMD1_BASELINE-80Hz.h5", "w") as f:
+            f["baseline"], f["sd"] = base, sd
+            f.attrs.update(motion_discards="focus", focus_loss_thresh=0.1, focus_z_thresh=4.0)
+        models.append((name, tmp_path / name))
+    s = ie.score_field(tmp_path / "x_orig", "E1T1DMD1", models)
+    assert s["whole"] == s["holes"] == s["short"]
+    assert sum(c["frames"] for c in s["whole"].values()) == (T - 320) * R * C - 14
+
+
+def test_a_first_checkpoint_that_fails_does_not_stop_the_others(tmp_path, monkeypatch):
+    """predict_registered.py makes no folder for a checkpoint it cannot find: the summary is written all the same."""
+    asked = []
+    monkeypatch.setattr(ie, "find_sets", lambda data: {"a_base": (tmp_path, "a_orig")})
+    monkeypatch.setattr(ie, "predict", lambda args, label, *a: asked.append(label) or int(label == "a"))
+    monkeypatch.setattr(ie, "score", lambda sets, models, *a: [])
+    out = tmp_path / "out"
+    assert ie.main([str(tmp_path), str(out), "--models", "a=a.pt,b=b.pt", "--trials", "1"]) == 1
+    s = json.loads((out / "summary.json").read_text())
+    assert asked == ["a", "b"] and s["models"]["a"]["exit_code"] == 1 and s["scored"][0]["models"] == ["b"]
+
+
+def test_a_write_that_stops_leaves_the_file_before(tmp_path, monkeypatch):
+    ie.write(tmp_path / "s.json", "first")
+    monkeypatch.setattr(Path, "replace", lambda *a: (_ for _ in ()).throw(KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt):
+        ie.write(tmp_path / "s.json", "second")
+    assert (tmp_path / "s.json").read_text() == "first"
