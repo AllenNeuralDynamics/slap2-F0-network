@@ -77,6 +77,7 @@ and the same under ORIG (a `predict_registered` run on a qc_inject asset writes 
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import h5py
@@ -452,7 +453,12 @@ def movie_at(folder: Path, stem: str, idx: np.ndarray, cache: Path | None = None
     out = pages_at(movie, "data", idx, n_ch, channel=channel)
     if cf is not None:
         cf.parent.mkdir(parents=True, exist_ok=True)
-        np.save(cf, out)
+        tmp = cf.with_name(f"{cf.stem}.{os.getpid()}.tmp.npy")  # another process may read or write the same movie
+        np.save(tmp, out)
+        try:
+            tmp.replace(cf)
+        except PermissionError:  # Windows: another process has it open, so it is there
+            tmp.unlink()
     return out, disc, hz
 
 

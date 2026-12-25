@@ -15,7 +15,7 @@ import injection_eval as ie  # noqa: E402
 
 
 def test_models_in_groups():
-    assert ie.parse_models("a=/x/a.pt, c+cuts=/x/c.pt; b=/x/b.pt;") == [
+    assert ie.parse_models("a=/x/a.pt, c+cuts = /x/c.pt; b=/x/b.pt;") == [
         [("a", "/x/a.pt", False), ("c", "/x/c.pt", True)], [("b", "/x/b.pt", False)]]
     for bad in ("a", "a=", "=x.pt", "a=x.pt;a=y.pt", "a=x.pt,a+cuts=x.pt"):
         with pytest.raises(ValueError):

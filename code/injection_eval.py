@@ -59,6 +59,7 @@ def parse_models(text: str) -> list:
         group = []
         for item in filter(None, (s.strip() for s in part.split(","))):
             label, _, ckpt = item.partition("=")
+            label = label.strip()
             cuts = label.endswith("+cuts")
             label = label.removesuffix("+cuts").strip()
             if not label or not ckpt.strip():
