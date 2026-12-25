@@ -257,6 +257,25 @@ def silo_params(args) -> Preparation:
     return Preparation(**{n: fields[n].default if given[n] is None else given[n] for n in PREPARATION})
 
 
+def open_session(folder: Path, scratch: Path):
+    """The registered session of ``folder``; what opening it writes goes to ``scratch``."""
+    from giant_python.pipeline.silo_session import SiloSession
+
+    return SiloSession.open(folder / "trial_table.h5", moco_dir=folder / "motion_correction", data_dir=folder,
+                            out_dir=scratch, work_dir=scratch / "silo", inputs="collect")
+
+
+def kept_units(session) -> dict:
+    """``{stem (E1T1DMD1): (d, t), zero-based}`` of the session's kept trial-paths (not those set aside)."""
+    out = {}
+    for d in range(session.n_paths):
+        for t in range(session.n_trials):
+            if session.keep[d, t]:
+                name = Path(str(session.fn_adata[d, t]).replace("\\", "/")).name
+                out[name.split("_", 1)[0]] = (d, t)
+    return out
+
+
 def select_units(session, stems: list) -> list:
     """Kept trial-paths ``(d, t)`` (zero-based) of the session, or those of
     the given stems (``E1T1DMD1``); each needs its registered movie.
@@ -267,13 +286,7 @@ def select_units(session, stems: list) -> list:
         For a stem that is not a kept trial-path, or a trial-path without
         its movie (a registration asset made with --keep_registered 0).
     """
-    units, by_stem = [], {}
-    for d in range(session.n_paths):
-        for t in range(session.n_trials):
-            if not session.keep[d, t]:
-                continue
-            name = Path(str(session.fn_adata[d, t]).replace("\\", "/")).name
-            by_stem[name.split("_", 1)[0]] = (d, t)
+    units, by_stem = [], kept_units(session)
     wanted = stems or sorted(by_stem, key=lambda s: by_stem[s])
     missing = [s for s in wanted if s not in by_stem]
     if missing:
@@ -347,7 +360,6 @@ def check_records(session, out: Path, units: list) -> None:
 def run_session(name: str, folder: Path, args, env: dict, info: dict) -> None:
     """Predict one session's baselines into OUT/<name>; fills ``info``."""
     from giant_python.pipeline.silo_baseline import predict_baselines, prediction_settings
-    from giant_python.pipeline.silo_session import SiloSession
 
     out = args.out / name
     scratch = args.scratch / name
@@ -356,8 +368,7 @@ def run_session(name: str, folder: Path, args, env: dict, info: dict) -> None:
     mount = mount_of(folder, args.data)
     info["registration"] = {"mount": mount, "asset_id": env["asset_ids"].get(mount, ""),
                             **stage_records(folder, args.data)}
-    session = SiloSession.open(folder / "trial_table.h5", moco_dir=folder / "motion_correction",
-                               data_dir=folder, out_dir=scratch, work_dir=scratch / "silo", inputs="collect")
+    session = open_session(folder, scratch)
     stems = [s.strip() for s in args.trial_paths.split(",") if s.strip()]
     units = select_units(session, stems)
     info["trial_paths"] = [{"path": d + 1, "trial": t + 1, "movie": session.movie(d, t).name} for d, t in units]

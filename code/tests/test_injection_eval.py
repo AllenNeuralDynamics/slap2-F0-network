@@ -138,6 +138,7 @@ def test_a_first_checkpoint_that_fails_does_not_stop_the_others(tmp_path, monkey
     monkeypatch.setattr(ie, "find_sets", lambda data: {"a_base": (tmp_path, "a_orig")})
     monkeypatch.setattr(ie, "predict", lambda args, label, *a: asked.append(label) or int(label == "a"))
     monkeypatch.setattr(ie, "score", lambda sets, models, *a: [])
+    monkeypatch.setattr(ie, "kept_stems", lambda folders, stems, scratch: stems)
     out = tmp_path / "out"
     assert ie.main([str(tmp_path), str(out), "--models", "a=a.pt,b=b.pt", "--trials", "1"]) == 1
     s = json.loads((out / "summary.json").read_text())
@@ -150,3 +151,20 @@ def test_a_write_that_stops_leaves_the_file_before(tmp_path, monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         ie.write(tmp_path / "s.json", "second")
     assert (tmp_path / "s.json").read_text() == "first"
+
+
+def test_a_trial_path_set_aside_in_one_set_is_left_out_of_all(tmp_path, monkeypatch):
+    """890919_2026-12-16 registers without trials 1 and 2 of path 2: the other trial-paths are predicted and scored."""
+    import predict_registered as pr
+
+    lost = {"a_orig": {"E1T1DMD2"}, "a_base": {"E1T3DMD1"}}
+    monkeypatch.setattr(pr, "open_session", lambda folder, scratch: folder.name)
+    monkeypatch.setattr(pr, "kept_units", lambda name: {f"E1T{t}DMD{d}": (d - 1, t - 1) for t in range(1, 5)
+                                                        for d in (1, 2) if f"E1T{t}DMD{d}" not in lost[name]})
+    monkeypatch.setattr(ie, "find_sets", lambda data: {"a_base": (tmp_path, "a_orig")})
+    got = {}
+    monkeypatch.setattr(ie, "predict", lambda args, label, ckpt, cuts, stems: got.update(stems=stems) or 0)
+    monkeypatch.setattr(ie, "score", lambda sets, models, units, *a: got.update(units=units) or [])
+    assert ie.main([str(tmp_path), str(tmp_path / "out"), "--models", "a=a.pt", "--trials", "1,3"]) == 0
+    assert got == {"stems": "E1T1DMD1,E1T3DMD2", "units": [(1, 1), (2, 3)]}
+    assert ie.main([str(tmp_path), str(tmp_path / "out"), "--models", "a=a.pt", "--trials", "7"]) == 1

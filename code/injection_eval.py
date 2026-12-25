@@ -89,6 +89,20 @@ def find_sets(data: Path) -> dict:
     return out
 
 
+def kept_stems(folders: list, stems: list, scratch: Path) -> list:
+    """Those of ``stems`` (E1T1DMD1) that every session of ``folders`` keeps: a trial-path that one of them set aside
+    has no baselines and cannot be compared."""
+    from predict_registered import kept_units, open_session
+
+    for folder in folders:
+        kept = kept_units(open_session(folder, scratch / folder.name))
+        lost = [s for s in stems if s not in kept]
+        if lost:
+            print(f"{folder.name}: set aside or absent, left out for all sets: {', '.join(lost)}", flush=True)
+        stems = [s for s in stems if s in kept]
+    return stems
+
+
 def usable(base: np.ndarray, sd: np.ndarray | None) -> np.ndarray:
     """The samples (frames, pixels) at which a baseline and, where its file has one, its noise SD can be scored."""
     ok = np.isfinite(base)
@@ -226,8 +240,8 @@ def _score_unit(job):
         return job[:6], None, log + [traceback.format_exc()]
 
 
-def score(sets: dict, models: list, trials: list, out: Path, cache: Path, workers: int) -> list:
-    """Score every set and original on ``trials`` with the baselines ``models`` ((label, root)); writes OUT/scores and
+def score(sets: dict, models: list, units: list, out: Path, cache: Path, workers: int) -> list:
+    """Score every set and original on the trial-paths ``units`` ((path, trial)) with the baselines ``models`` ((label, root)); writes OUT/scores and
     returns the trial-paths that failed, as text."""
     _setup()
     import injection_invariance as ii
@@ -236,9 +250,9 @@ def score(sets: dict, models: list, trials: list, out: Path, cache: Path, worker
     dest.mkdir(parents=True, exist_ok=True)
     originals = {orig: folder for folder, orig in sets.values()}
     jobs = [("set", folder, name, orig, d, n, models, cache) for name, (folder, orig) in sets.items()
-            for d in (1, 2) for n in trials]
+            for d, n in units]
     jobs += [("field", folder, "", orig, d, n, models, None) for orig, folder in originals.items()
-             for d in (1, 2) for n in trials]
+             for d, n in units]
     got, failed = {}, []
     with ProcessPoolExecutor(max(1, workers)) as ex:
         for key, res, log in ex.map(_score_unit, jobs):
@@ -327,8 +341,14 @@ def main(argv=None) -> int:
     if absent:  # before hours of prediction, not after
         p.error(f"no reference baselines of {', '.join(sorted(absent))}")
     args.names = sorted({*sets, *(o for _, o in sets.values())})
-    stems = ",".join(f"E1T{t}DMD{d}" for d in (1, 2) for t in trials)
-    summary = {"sets": {k: v[1] for k, v in sets.items()}, "trials": trials, "references": dict(refs), "models": {},
+    folders = sorted({p / s for k, (p, o) in sets.items() for s in (k, o)})
+    kept = kept_stems(folders, [f"E1T{t}DMD{d}" for d in (1, 2) for t in trials], args.scratch / "kept")
+    if not kept:
+        print(f"None of the trials {args.trials} is kept in every set")
+        return 1
+    units = [(d, t) for d in (1, 2) for t in trials if f"E1T{t}DMD{d}" in kept]
+    stems = ",".join(kept)
+    summary = {"sets": {k: v[1] for k, v in sets.items()}, "trials": trials, "trial_paths": kept, "references": dict(refs), "models": {},
                "scored": []}
     args.out.mkdir(parents=True, exist_ok=True)  # a first checkpoint that fails makes no folder
     done, code = [], 0
@@ -344,7 +364,7 @@ def main(argv=None) -> int:
             write(args.out / "summary.json", json.dumps(summary, indent=1))
         if done or refs:
             t0 = time.time()
-            failed = score(sets, refs + done, trials, args.out, args.scratch / "cache", args.workers)
+            failed = score(sets, refs + done, units, args.out, args.scratch / "cache", args.workers)
             code |= int(bool(failed))
             summary["scored"].append({"models": [m for m, _ in refs + done], "failed": failed,
                                       "seconds": round(time.time() - t0, 1)})
