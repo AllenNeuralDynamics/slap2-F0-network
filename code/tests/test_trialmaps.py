@@ -6,7 +6,7 @@ import pytest
 
 from slap2_f0.rawsim import FrameEngine, PhotonModel
 from slap2_f0.trialmaps import (GEOMETRY, SVD_MAPS, gain_curves, gains_at, moments, read_geometry, read_maps,
-                                read_svd_geometry, svd_geometry_from_engine, trial_maps)
+                                read_svd_geometry, stored_svd_geometry, svd_geometry_from_engine, trial_maps)
 
 
 def direct_moments(x):
@@ -233,6 +233,21 @@ def test_shared_modes_match_giant_svd_and_length_normalise(tmp_path):
     disk = read_maps(stats_file, SVD_MAPS)
     for k in SVD_MAPS:
         np.testing.assert_allclose(got[k], disk[k], rtol=1e-4, atol=1e-5, equal_nan=True, err_msg=k)
+    # a file without the separate 8-frame maps: the same noise scale from its sigma8_ph, so the same maps
+    assert stored_svd_geometry(stats_file).keys() == svd_geo.keys()
+    old = tmp_path / "old_REGSTATS-80Hz.h5"
+    old.write_bytes(stats_file.read_bytes())
+    with h5py.File(old, "r+") as f:
+        del f["maps/v8_q"], f["maps/v8_qa"]
+    assert read_svd_geometry(old) == {}
+    again = trial_maps(movie, geo, gains_fn, stored_svd_geometry(old))
+    for k in ("svd_w1", "svd_w2"):
+        ok = np.isfinite(disk[k])
+        assert np.corrcoef(again[k][ok], disk[k][ok])[0, 1] > 0.999
+        assert abs(np.linalg.norm(again[k][ok]) / np.linalg.norm(disk[k][ok]) - 1) < 0.01
+    with h5py.File(old, "r+") as f:
+        del f["maps/sigma8_ph"]
+    assert stored_svd_geometry(old) == {}
     assert np.isnan(got["svd_var_share"][0, 0]) and np.isnan(got["svd_var_share"][1, 1])
     active_share = float(np.nanmean(got["svd_var_share"][:h // 2, 2:]))
     quiet_share = float(np.nanmean(got["svd_var_share"][h // 2:, :w // 2]))

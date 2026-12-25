@@ -61,8 +61,8 @@ from .io import _path_id, _scalar, subpixel_blur, unpublished
 from .rawsim import FrameEngine, PhotonModel, read_layout
 from .regmaps import SESSION, STATS_NAME
 from .sessionmaps import SQUARED, base_name, is_session
-from .trialmaps import (GEOMETRY, MAPS, SVD_MAPS, gain_curves, gains_at, read_maps, read_svd_geometry,
-                        shared_modes_from_bins, svd_geometry_from_engine, trial_maps)
+from .trialmaps import (GEOMETRY, MAPS, SVD_MAPS, gain_curves, gains_at, read_maps,
+                        shared_modes_from_bins, stored_svd_geometry, svd_geometry_from_engine, trial_maps)
 from .virtual import (EventConfig, EventStats, SceneConfig, draw_scene, draw_sources, labeled_pixels, labeled_threshold,
                       render, tissue_rate)
 
@@ -322,27 +322,20 @@ class VirtualTemplate:
     varfac_ref: float = 1.0
     frame_varfac_ref: float = 0.0
 
-    def ensure_frame_varfac_ref(self, row_strip: int = 64) -> float:
-        """Median over ``valid`` of the retained-frame mean reciprocal summed
-        weight ``1 / D_t`` (computed once in bounded row strips and cached)."""
+    def ensure_frame_varfac_ref(self, eng: Optional[FrameEngine] = None) -> float:
+        """Median over ``valid`` of the retained-frame mean reciprocal summed weight ``1 / D_t`` (computed once and
+        kept), from ``eng``, the template's frame engine of the whole grid (default: made here)."""
         if self.frame_varfac_ref > 0:
             return self.frame_varfac_ref
-        h, w = self.mean.shape
-        vf_mean = np.full((h, w), np.nan, dtype=np.float32)
-        for r0 in range(0, h, row_strip):
-            r1 = min(h, r0 + row_strip)
-            if not self.valid[r0:r1].any():
-                continue
-            se = FrameEngine(self.layout, (r0, r1, 0, w), upstream=self.model.reach)
-            if se.slots.size == 0 or not se.moved.any():
-                continue
-            v3 = se.register_varfac()
-            pos = v3 > 0
-            cnt = pos.sum(0)
-            with np.errstate(invalid="ignore", divide="ignore"):
-                vf_mean[r0:r1] = np.where(cnt > 0, v3.sum(0, dtype=np.float64) / np.maximum(cnt, 1), np.nan)
-        ok = self.valid & np.isfinite(vf_mean) & (vf_mean > 0)
-        self.frame_varfac_ref = float(np.median(vf_mean[ok])) if ok.any() else 1.0
+        box = (0, self.mean.shape[0], 0, self.mean.shape[1])
+        if eng is None or tuple(eng.box) != box:
+            eng = FrameEngine(self.layout, box, upstream=self.model.reach)
+        self.frame_varfac_ref = 1.0
+        if eng.slots.size and eng.moved.any():
+            v = eng.mean_varfac(self.valid)[self.valid]
+            v = v[np.isfinite(v) & (v > 0)]
+            if v.size:
+                self.frame_varfac_ref = float(np.median(v))
         return self.frame_varfac_ref
 
     @classmethod
@@ -353,7 +346,7 @@ class VirtualTemplate:
         at = layout["attrs"]
         model = PhotonModel.from_layout(layout, channel)
         maps = read_maps(stats_file, ("mean", "n_valid") + GEOMETRY, channel)
-        svd_geo = read_svd_geometry(stats_file, channel)
+        svd_geo = stored_svd_geometry(stats_file, channel)  # the noise scale of the file's own shared-mode maps
         mean = maps["mean"]
         n_frames = int(np.asarray(layout["frames/lines"]).size)
         valid = np.isfinite(mean) & (np.nan_to_num(maps["n_valid"]) > (1 - nan_thresh) * n_frames)
@@ -455,7 +448,7 @@ def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, e
         for k in ("movie", "quiet", "truth", "activity"):
             got[k][:, hidden_inner] = np.nan
     if frame_varfac:
-        ref_fvf = tp.ensure_frame_varfac_ref()
+        ref_fvf = tp.ensure_frame_varfac_ref(eng)
         fvf_in = eng.register_varfac(sub_box=inner) / np.float32(max(ref_fvf, 1e-6))
         if hidden_inner.any():
             fvf_in[:, hidden_inner] = 0.0

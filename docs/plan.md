@@ -3747,4 +3747,21 @@ The fifth S9 probe (arm C's settings, L40S machine with 16 vCPU) spent its time 
 - **Shared cache** (`diskcache`, `--gfpinj_cache`). Each worker aligned and pooled a session's trials for itself, and the validation loaders start new workers for every set. The sessions' maps and the focal-shift statistics are now files that all workers read. `--fill_cache N` makes all of them, and the fields' summaries, before training (`--fill_minutes` limits it; the windows make the rest); `--cache_from` starts from an earlier run's.
 - **Validation.** `--val_per_trial N` cuts N windows from a rendered trial (before: one batch, so with `--batch 1` a whole-field render per window). It changes which windows are scored, so runs to be compared need the same value. `--val_cache DIR` keeps the rendered windows after the first validation. The log gives the seconds per set.
 - **Threads.** `code/run` sets `OPENBLAS_NUM_THREADS=1` for training: with 16 threads a render was no faster on the workstation, and every loader worker would start its own.
-- **Not measured yet:** the effect on Code Ocean, where the files are read from the data mounts.
+- **On Code Ocean** (probe 6, 16 vCPU, arm C's settings): 348 fields and 20 sessions' maps in 20 min on 16 processes, later validations 35 s, 4.2 s per training step when the data are ready. The first validations still took 12-13 min and training still waited (up to 556 s in 4 steps), for the virtual trials: 227 s for 8 virtual windows against 35 s for 8 injected ones.
+
+## Faster virtual trials (2026-12-24)
+
+With the shared-mode maps on, a virtual trial forms the whole field, for three windows. Timed on the idle workstation, one thread, old and new code in turn:
+
+| trial | grid, frames | before | after |
+|---|---|---|---|
+| 885235 E1T9DMD1 | 420 x 748, 1495 | 69 s | 13 s |
+| 780125 E1T6DMD1 | 320 x 845, 2253 | 192 s | 39 s |
+
+Peak memory of the larger one: 7.5 GB before, 6.6 GB after. (The 15-23 times in the first commit's message compared runs under different load.)
+
+- **Scene and sources** (`FrameEngine._show`). All slots of a scan line are sampled at once, so they look the same whole-pixel step away with the same bilinear weights: a line's samples are a matrix product instead of four lookups per sample. Raw pixel sums are sparse products.
+- **Only what is used.** The noise-free frames are formed from the slots that the window's box needs (`slots_of`); the 8-frame means (`register_8bins`) and the variance factor's reference (`mean_varfac`) at the pixels with data, about 6-14% of the grid.
+- **Gain curves** go 64 slots at a time, which fit in the processor's cache.
+- **Noise scale of the shared-mode maps.** Virtual trials worked out the photon SD of an 8-frame mean from the raster (`svd_geometry_from_engine`). They now take it from the statistics file's `sigma8_ph` (`stored_svd_geometry`), as injected windows do. **This changes the maps' scale:** the two differ by a factor that is nearly constant over a field (quartiles within 0.5%): the file's variance was 1.11 times the raster's on a compensated GFP trial with matching files, 0.94 on 885235 with an uncompensated layout. The files are version 1 of the statistics, whose frame pairs ignore the change of reference (GIAnT-Python#162), and `svd_geometry_from_engine` leaves such pairs out. Real and injected windows are divided by the file's value, so virtual ones now are too.
+- **Check.** Against the code before, same seeds: movies, variance factors and the other maps equal, noise-free frames to rounding; on 780125, 4 in a million movie values differ (a photon draw that rounding tips over).

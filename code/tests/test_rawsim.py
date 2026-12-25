@@ -4,7 +4,7 @@ import h5py
 import numpy as np
 import pytest
 
-from slap2_f0.rawsim import FrameEngine, read_layout
+from slap2_f0.rawsim import FrameEngine, PhotonModel, read_layout
 
 
 def make_layout(seed=0, p=7, n_cycles=60, win=(14, 18), margin=3, n_frames=40, holes=0.15):
@@ -889,3 +889,124 @@ def test_frames_formed_where_the_events_are(box, compensated):
         eng.add_registered(got[f0:f1], sums, reached, (f0, f1), chunk=11)
     np.testing.assert_array_equal(got, want)
     assert (got != base)[np.isfinite(base)].any()
+
+
+def moving_layout(compensated):
+    lay = make_layout(seed=5)
+    return compensate(lay) if compensated else lay
+
+
+@pytest.mark.parametrize("box", [None, (3, 12, 4, 17)])
+@pytest.mark.parametrize("compensated", [False, True])
+def test_bins_and_mean_variance_factor_at_some_pixels(box, compensated):
+    """``register_8bins`` and ``mean_varfac``, which visit only the wanted pixels, give what the whole registered
+    movie and the whole variance-factor movie give there, and nothing elsewhere."""
+    eng = FrameEngine(moving_layout(compensated), box)
+    rng = np.random.default_rng(4)
+    sums = eng.pixel_sums(rng.gamma(1.0, 30.0, (eng.slots.size, eng.n_cycles)).astype(np.float32))
+    n, h, w = eng.shape
+    hidden = rng.random((h, w)) < 0.4
+    movie = eng.register(sums)
+    movie[:, hidden] = np.nan
+    fin = np.isfinite(movie)
+    assert fin.any() and not fin.all()
+    mu, bins, cnt = eng.register_8bins(sums, hidden)
+    count = fin.sum(0)
+    want = np.where(count > 0, np.where(fin, movie, 0).sum(0, dtype=np.float64) / np.maximum(count, 1), np.nan)
+    np.testing.assert_allclose(mu, want, rtol=1e-12)
+    nb = n // 8
+    c = fin[:nb * 8].reshape(nb, 8, h * w).sum(1)
+    s = np.where(fin, movie, 0)[:nb * 8].reshape(nb, 8, h * w).sum(1, dtype=np.float64)
+    np.testing.assert_array_equal(cnt, c)
+    np.testing.assert_allclose(bins, np.where(c >= 6, s / np.maximum(c, 1), np.nan), rtol=1e-6)
+    vf = eng.register_varfac()
+    on = (vf > 0).sum(0)
+    want = np.where((on > 0) & ~hidden, vf.sum(0, dtype=np.float64) / np.maximum(on, 1), np.nan)
+    np.testing.assert_allclose(eng.mean_varfac(~hidden), want, rtol=1e-6)
+
+
+@pytest.mark.parametrize("compensated", [False, True])
+def test_frames_of_a_part_need_only_its_slots(compensated):
+    """The frames of a part of the box, summed over ``slots_of`` it alone, are the whole box's frames there."""
+    eng = FrameEngine(moving_layout(compensated))
+    rng = np.random.default_rng(6)
+    x = rng.gamma(1.0, 30.0, (eng.slots.size, eng.n_cycles)).astype(np.float32)
+    whole = eng.frames(x)
+    for r0, r1, c0, c1 in ((2, 6, 3, 9), (8, 9, 10, 11), (0, eng.shape[1], 0, eng.shape[2])):
+        use = eng.slots_of((r0, r1, c0, c1))
+        np.testing.assert_array_equal(eng.frames(x, (r0, r1, c0, c1)), whole[:, r0:r1, c0:c1])
+        x2 = np.where(use[:, None], x, 1e6)  # what the other slots hold does not matter
+        np.testing.assert_array_equal(eng.frames(x2, (r0, r1, c0, c1)), whole[:, r0:r1, c0:c1])
+    assert 0 < eng.slots_of((8, 9, 10, 11)).sum() < eng.slots.size / 2
+
+
+@pytest.mark.parametrize("compensated", [False, True])
+def test_samples_show_the_moving_images(compensated):
+    """``tissue_series`` and ``add_source`` against bilinear interpolation at every sample's own position: an
+    image's border is held beyond it, a footprint is 0 there."""
+    eng = FrameEngine(moving_layout(compensated), upstream=1)
+    rng = np.random.default_rng(8)
+    motion = eng.line_motion()
+
+    def look(img, origin, held):
+        pad = 40
+        big = np.pad(np.asarray(img, dtype=np.float64), pad, mode="edge" if held else "constant")
+        y, x, lines = eng._where(np.arange(eng.photon_slots.size), origin, motion)
+        y, x = y + pad, x + pad
+        i, j = np.floor(y).astype(int), np.floor(x).astype(int)
+        fy, fx = y - i, x - j
+        return ((big[i, j] * (1 - fx) + big[i, j + 1] * fx) * (1 - fy)
+                + (big[i + 1, j] * (1 - fx) + big[i + 1, j + 1] * fx) * fy), lines
+
+    images = rng.gamma(2.0, 1.0, (2, 12, 13)).astype(np.float32)  # smaller than the area: its border is seen
+    origin = (4, 5)
+    course = rng.random(motion.shape[0]).astype(np.float32)
+    a, lines = look(images[0], origin, True)
+    b, _ = look(images[1], origin, True)
+    got = eng.tissue_series(images, origin, [None, course])
+    np.testing.assert_allclose(got, a + b * course[lines], rtol=2e-5)
+    spot = rng.random((4, 3)).astype(np.float32)
+    lit = np.where(rng.random(motion.shape[0]) < 0.3, course, 0).astype(np.float32)
+    want, _ = look(spot, (9, 11), False)
+    out = got.copy()
+    seen = eng.add_source(out, spot, (9, 11), lit)
+    np.testing.assert_allclose(out - got, want * lit[lines], atol=2e-5)
+    assert 0 < seen.size < eng.photon_slots.size and (want * lit[lines])[seen].max() > 0.1
+
+
+def test_expectation_of_some_slots():
+    """``PhotonModel.expected`` for some slots alone gives their rows of the whole."""
+    eng = FrameEngine(make_layout(seed=5), upstream=2)
+    model = PhotonModel([np.array([[60.0], [80.0]]), np.array([[50.0, 30.0]]), np.array([[40.0, 30.0, 10.0]])],
+                        [5, 3, 1])
+    rate = np.random.default_rng(2).random((eng.photon_slots.size, eng.n_cycles)).astype(np.float32)
+    rows = np.flatnonzero(np.random.default_rng(3).random(eng.slots.size) < 0.3)
+    for background in (True, False):
+        whole = model.expected(rate, eng.photon_next, background)
+        np.testing.assert_array_equal(model.expected(rate, eng.photon_next, background, rows), whole[rows])
+
+
+def test_a_box_without_raster_pixels_has_no_values():
+    """Bins and mean variance factor of a box that no raster pixel shows in: NaN and counts of 0, as ``register``."""
+    lay = make_layout(seed=5, win=(14, 18), margin=8)
+    lay["frames/motion"] = np.zeros_like(lay["frames/motion"])
+    eng = FrameEngine(lay, (0, 3, 0, 4))
+    assert eng.slots.size == 0
+    sums = eng.pixel_sums(np.zeros((0, eng.n_cycles), np.float32))
+    assert np.isnan(eng.register(sums)).all()
+    mu, bins, cnt = eng.register_8bins(sums)
+    assert mu.shape == (3, 4) and np.isnan(mu).all() and np.isnan(bins).all() and not cnt.any()
+    assert np.isnan(eng.mean_varfac(np.ones((3, 4), bool))).all()
+
+
+def test_samples_follow_a_motion_changed_in_place():
+    """The steps and weights kept from the last motion are not used for an array whose values changed since."""
+    eng = FrameEngine(make_layout(seed=5))
+    r0, r1, c0, c1 = eng.tissue_area()
+    image = np.random.default_rng(1).random((r1 - r0, c1 - c0)).astype(np.float32)
+    motion = eng.line_motion()
+    before = eng.tissue_samples(image, (r0, c0), motion)
+    motion += 0.3
+    after = eng.tissue_samples(image, (r0, c0), motion)
+    np.testing.assert_array_equal(after, FrameEngine(make_layout(seed=5)).tissue_samples(image, (r0, c0), motion))
+    assert not np.array_equal(before, after)

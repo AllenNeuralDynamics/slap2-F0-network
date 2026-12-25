@@ -41,6 +41,7 @@ from typing import Optional, Sequence, Tuple, Union
 
 import h5py
 import numpy as np
+from scipy import sparse
 
 LAYOUT_VERSIONS = (3, 4)
 """Layout versions that are read. 3: slots/next links neighbouring pixels
@@ -185,6 +186,7 @@ class FrameEngine:
                 raise ValueError(f"{self._off.shape[0]} line offsets for {self.n_cycles} cycles of {self.p} lines")
             self._all_ref = np.asarray(layout["frames/ref_xy"], dtype=np.int64)[:, ::-1]
             self.ref = self._all_ref[index]
+        self._looked = None
         self._select(layout, win)
         self._kernel()
         self._groups()
@@ -421,24 +423,8 @@ class FrameEngine:
         x = (self.photon_col[rows, None] + self.margin - origin[1]) - mot[..., 1]
         return y, x, lines
 
-    @staticmethod
-    def _corners(shape, y: np.ndarray, x: np.ndarray):
-        """Bilinear corners and weights of positions on an image of
-        ``shape``; positions beyond it are held at its border."""
-        y = np.clip(y, 0, shape[0] - 1.001)
-        x = np.clip(x, 0, shape[1] - 1.001)
-        y0, x0 = np.floor(y).astype(np.int64), np.floor(x).astype(np.int64)
-        return y0, x0, (y - y0).astype(np.float32), (x - x0).astype(np.float32)
-
-    @staticmethod
-    def _bilinear(image: np.ndarray, y0, x0, fy, fx) -> np.ndarray:
-        """The image at the positions of ``_corners``."""
-        top = image[y0, x0] * (1 - fx) + image[y0, x0 + 1] * fx
-        bottom = image[y0 + 1, x0] * (1 - fx) + image[y0 + 1, x0 + 1] * fx
-        return top * (1 - fy) + bottom * fy
-
     def tissue_series(self, images: np.ndarray, origin: Sequence[int], courses=None,
-                      motion: Optional[np.ndarray] = None, chunk: int = 2048) -> np.ndarray:
+                      motion: Optional[np.ndarray] = None) -> np.ndarray:
         """What every sample shows of a tissue that moves with the brain and
         whose brightness changes in time: the sum over ``q`` of ``images[q]``
         at the sample's position times ``courses[q]`` at the sample's line.
@@ -464,8 +450,6 @@ class FrameEngine:
         motion : ndarray, optional
             ``(cycles x P, 2)`` motion at every line (default:
             ``line_motion()``, the registration's).
-        chunk : int
-            Photon slots sampled at once.
 
         Returns
         -------
@@ -485,19 +469,75 @@ class FrameEngine:
             raise ValueError(f"{len(courses)} courses for {images.shape[0]} images")
         courses = [None if c is None else np.asarray(c, dtype=np.float32) for c in courses]
         motion = self.line_motion() if motion is None else np.asarray(motion, dtype=np.float64)
-        out = np.empty((self.photon_slots.size, self.n_cycles), dtype=np.float32)
-        for a in range(0, self.photon_slots.size, chunk):
-            rows = np.arange(a, min(a + chunk, self.photon_slots.size))
-            y, x, lines = self._where(rows, origin, motion)
-            corners = self._corners(images.shape[1:], y, x)
-            total = None
-            for image, course in zip(images, courses):
-                v = self._bilinear(image, *corners)
-                if course is not None:
-                    v = v * course[lines]
-                total = v if total is None else total + v
-            out[rows] = total
+        out = np.zeros((self.photon_slots.size, self.n_cycles), dtype=np.float32)
+        self._show(out, None, images, origin, courses, motion, "edge")
         return out
+
+    def _looks(self, motion: np.ndarray) -> list:
+        """The samples of each line of the cycle by the whole-pixel step from their slot's position to the pixel
+        they see: per line ``(photon slots, lines, [(step rows, step cols, cycles)], weights)`` with the bilinear
+        weights ``(4, cycles)`` of the pixels (0, 0), (0, 1), (1, 0) and (1, 1) from there. All slots of a line
+        are sampled at once, so they share the steps and the weights. The last ``motion``'s are kept."""
+        if self._looked is not None and np.array_equal(self._looked[0], motion):
+            return self._looked[1]
+        order = np.argsort(self.photon_line, kind="stable")
+        at, start = np.unique(self.photon_line[order], return_index=True)
+        looks = []
+        for line, rows in zip(at, np.split(order, start[1:])):
+            lines = np.arange(self.n_cycles) * self.p + (line - 1)
+            pos = -motion[lines]
+            step = np.floor(pos)
+            fy, fx = (pos - step).astype(np.float32).T
+            step = step.astype(np.int64)
+            key = (step[:, 0] - step[:, 0].min()) * (np.ptp(step[:, 1]) + 1) + step[:, 1] - step[:, 1].min()
+            by = np.argsort(key, kind="stable")
+            cuts = np.flatnonzero(np.diff(key[by])) + 1
+            groups = [(int(step[c[0], 0]), int(step[c[0], 1]), c) for c in np.split(by, cuts)]
+            looks.append((rows, lines, groups,
+                          np.stack([(1 - fy) * (1 - fx), (1 - fy) * fx, fy * (1 - fx), fy * fx])))
+        self._looked = (motion.copy(), looks)  # a copy: the caller may change its array
+        return looks
+
+    def _show(self, out: np.ndarray, rows: Optional[np.ndarray], images: np.ndarray, origin: Sequence[int], courses,
+              motion: np.ndarray, beyond: str) -> None:
+        """Add to ``out`` ``(photon slots, cycles)`` the sum over the images of what the samples of the slots
+        ``rows`` (a bool per slot, or all) show of each, times its course: bilinear, and beyond an image its border
+        (``beyond`` "edge") or 0 ("zero"). The slots of a line that look the same whole-pixel step away have
+        common weights, so their samples are a matrix product."""
+        q, h, w = images.shape
+        r = self.photon_row + self.margin - int(origin[0])
+        c = self.photon_col + self.margin - int(origin[1])
+        stack = np.moveaxis(images, 0, -1).reshape(h * w, q)  # (pixels, images)
+        for members, lines, groups, weight in self._looks(motion):
+            at = members if rows is None else members[rows[members]]
+            if not at.size:
+                continue
+            course = np.stack([np.ones(lines.size, np.float32) if x is None else x[lines] for x in courses])
+            lit = None if course.all() else course.any(0)
+            part = np.zeros((at.size, lines.size), dtype=np.float32)
+            some = False
+            for dy, dx, cycles in groups:
+                if lit is not None:
+                    cycles = cycles[lit[cycles]]
+                    if not cycles.size:
+                        continue
+                y0, x0 = r[at] + dy, c[at] + dx
+                seen = []
+                for dr, dc in ((0, 0), (0, 1), (1, 0), (1, 1)):
+                    y, x = y0 + dr, x0 + dc
+                    yc, xc = np.clip(y, 0, h - 1), np.clip(x, 0, w - 1)
+                    v = stack[yc * w + xc]
+                    if beyond == "zero":
+                        v[(y != yc) | (x != xc)] = 0
+                    seen.append(v)
+                seen = np.concatenate(seen, 1)  # (slots, 4 x images)
+                if beyond == "zero" and not seen.any():
+                    continue
+                gain = (weight[:, None, cycles] * course[None][:, :, cycles]).reshape(4 * q, cycles.size)
+                part[:, cycles] = seen @ gain
+                some = True
+            if some:
+                out[at] += part
 
     def tissue_samples(self, image: np.ndarray, origin: Sequence[int],
                        motion: Optional[np.ndarray] = None) -> np.ndarray:
@@ -537,21 +577,31 @@ class FrameEngine:
             raise ValueError("the footprint has NaN or infinite values")
         motion = self.line_motion() if motion is None else np.asarray(motion, dtype=np.float64)
         course = np.asarray(course, dtype=np.float32)
-        # zero beyond the footprint: positions outside are held at the border, which reads the last two
-        # rows and columns (see _corners), so those are zero on the far side
-        pad = np.pad(footprint, ((1, 2), (1, 2)))
-        org = (origin[0] - 1, origin[1] - 1)
         lo, hi = motion.min(0), motion.max(0)
-        y = self.photon_row + self.margin - org[0]
-        x = self.photon_col + self.margin - org[1]
-        rows = np.flatnonzero((y - lo[0] > 0) & (y - hi[0] < pad.shape[0] - 1)
-                              & (x - lo[1] > 0) & (x - hi[1] < pad.shape[1] - 1))
-        if rows.size:
-            yy, xx, lines = self._where(rows, org, motion)
-            out[rows] += self._bilinear(pad, *self._corners(pad.shape, yy, xx)) * course[lines]
-        return rows
+        y = self.photon_row + self.margin - (origin[0] - 1)
+        x = self.photon_col + self.margin - (origin[1] - 1)
+        can = ((y - lo[0] > 0) & (y - hi[0] < footprint.shape[0] + 2)
+               & (x - lo[1] > 0) & (x - hi[1] < footprint.shape[1] + 2))
+        if can.any():
+            self._show(out, can, footprint[None], origin, [course], motion, "zero")
+        return np.flatnonzero(can)
 
-    def pixel_sums(self, samples: np.ndarray) -> np.ndarray:
+    def slots_of(self, sub_box: Sequence[int]) -> np.ndarray:
+        """The engine's slots (a bool for each) whose samples reach the registered pixels of ``sub_box`` in some
+        frame: those that land on a raw pixel the frames read for it."""
+        r0, r1, c0, c1 = (int(v) for v in sub_box)
+        want = np.zeros(self.raw_shape, dtype=bool)
+        for (lo_r, lo_c, step_r, step_c), _ in self._group:
+            a, b = r0 - self.margin + lo_r - self.raw_r0, c0 - self.margin + lo_c - self.raw_c0
+            want[max(a, 0):a + r1 - r0 + step_r, max(b, 0):b + c1 - c0 + step_c] = True
+        want = np.append(want.ravel()[self._pixel_flat], False)  # -1: no pixel
+        out = np.zeros(self.slots.size, dtype=bool)
+        for s0, s1, parts in zip(self._runs[:-1], self._runs[1:], self._land):
+            for _, _, dest in parts:
+                out[s0:s1] |= want[dest]
+        return out
+
+    def pixel_sums(self, samples: np.ndarray, slots: Optional[np.ndarray] = None) -> np.ndarray:
         """Each raw pixel's weighted sample sum at every frame.
 
         Parameters
@@ -559,6 +609,9 @@ class FrameEngine:
         samples : ndarray
             ``(slots, cycles)`` values of the engine's slots; further rows
             (the upstream slots of ``photon_slots``) are not used.
+        slots : ndarray of bool, optional
+            Only these of the engine's slots are summed (``slots_of``: the
+            ones a part of the frames needs).
 
         Returns
         -------
@@ -570,23 +623,35 @@ class FrameEngine:
             raise ValueError(f"samples are {samples.shape}, expected {(self.slots.size, self.n_cycles)} "
                              f"or {(self.photon_slots.size, self.n_cycles)}")
         out = np.zeros((self._pixel_flat.size, self.lines.size), dtype=np.float32)
-        some = samples[: self.slots.size].any(1)  # a slot of zeros (no event near it) adds nothing
         for a, (s0, s1) in enumerate(zip(self._runs[:-1], self._runs[1:])):
+            some = samples[s0:s1].any(1) if slots is None else np.asarray(slots[s0:s1], dtype=bool)
+            if not some.any():  # a slot of zeros (no event near it) adds nothing
+                continue
             for frames, weight, dest in self._land[a]:
-                at = (dest >= 0) & some[s0:s1]
-                if not at.any():
+                at = np.flatnonzero((dest >= 0) & some)
+                if not at.size:
                     continue
-                x = samples[s0:s1] if at.all() else samples[s0:s1][at]  # a view where it can be
                 cycle = self._cycle[a] if frames is None else self._cycle[a][frames]
-                acc = np.zeros((x.shape[0], cycle.shape[0]), dtype=np.float32)
-                for k in range(weight.shape[1]):
-                    w = weight[:, k]
-                    if w.any():
-                        acc += x[:, cycle[:, k]] * w[None, :]
-                if frames is None:
-                    np.add.at(out, dest[at], acc)
+                n, k = weight.shape
+                per = sparse.csr_matrix((weight.ravel(), cycle.ravel(), np.arange(n + 1) * k),
+                                        shape=(n, self.n_cycles))
+                used, near = np.unique(cycle, return_inverse=True)  # only the cycles these frames read
+                if used.size < 0.5 * self.n_cycles:
+                    per = sparse.csr_matrix((weight.ravel(), near.ravel(), np.arange(n + 1) * k), shape=(n, used.size))
+                    x = samples[s0:s1][np.ix_(at, used)]
                 else:
-                    np.add.at(out, (dest[at][:, None], frames[None, :]), acc)
+                    x = samples[s0:s1][at]
+                acc = np.ascontiguousarray((per @ np.ascontiguousarray(x.T, dtype=np.float32)).T)
+                to = dest[at]
+                once = np.unique(to).size == to.size
+                if frames is None and once:
+                    out[to] += acc
+                elif frames is None:
+                    np.add.at(out, to, acc)
+                elif once:
+                    out[np.ix_(to, frames)] += acc
+                else:
+                    np.add.at(out, (to[:, None], frames[None, :]), acc)
         return out
 
     def _images(self, values: np.ndarray, frames: np.ndarray, part: Optional[tuple] = None) -> np.ndarray:
@@ -722,11 +787,12 @@ class FrameEngine:
         for (lo_r, lo_c, step_r, step_c), grp_frames in self._group:
             a = r0 - self.margin + lo_r - self.raw_r0
             b = c0 - self.margin + lo_c - self.raw_c0
-            top, bottom = slice(a, a + h), slice(a + step_r, a + step_r + h)
-            left, right = slice(b, b + w), slice(b + step_c, b + step_c + w)
+            part = (a, a + step_r + h, b, b + step_c + w)
+            top, bottom = slice(0, h), slice(step_r, step_r + h)
+            left, right = slice(0, w), slice(step_c, step_c + w)
             for k0 in range(0, grp_frames.size, frame_chunk):
                 frames = grp_frames[k0:k0 + frame_chunk]
-                den = self._images(fresh, frames)
+                den = self._images(fresh, frames, part)
                 fr = self._frac[frames, 0][:, None, None]
                 fc = self._frac[frames, 1][:, None, None]
                 weight = np.zeros((frames.size, h, w), dtype=np.float32)
@@ -738,45 +804,104 @@ class FrameEngine:
                 out[frames] = np.nan_to_num(vf, nan=0.0, posinf=0.0, neginf=0.0)
         return out
 
+    def _at_pixels(self, px: np.ndarray, sums: Optional[np.ndarray] = None, chunk: int = 256):
+        """The registered frames at the flat pixel indices ``px`` of ``self.box``, some pixels at a time: yields
+        ``(slice of px, values, weight)``, float32 ``(pixels, frames)``, with ``register(sums)``'s numbers (NaN:
+        no value; None without ``sums``) and the summed weight they are divided by (NaN: a raw pixel is missing)."""
+        if not self._pixel_flat.size:  # no raster pixel shows in the box: no pixel has a value
+            return
+        n, _, w = self.shape
+        r0, _, c0, _ = self.box
+        H, W = self.raw_shape
+        i, j = np.divmod(np.asarray(px, dtype=np.int64), w)
+        stale = bool(self._stale.any())
+        groups = []
+        for (lo_r, lo_c, step_r, step_c), frames in self._group:
+            a, b = i + r0 - self.margin + lo_r - self.raw_r0, j + c0 - self.margin + lo_c - self.raw_c0
+            fr, fc = self._frac[frames, 0], self._frac[frames, 1]
+            coefs = ((1 - fc) * (1 - fr), fc * (1 - fr), (1 - fc) * fr, fc * fr)
+            # consecutive frames as a slice: read in place rather than gathered
+            run = frames.size and frames[-1] - frames[0] + 1 == frames.size
+            at = slice(int(frames[0]), int(frames[-1]) + 1) if run else frames
+            corners = []
+            for (dr, dc), coef in zip(((0, 0), (0, step_c), (step_r, 0), (step_r, step_c)), coefs):
+                y, x = a + dr, b + dc
+                on = (y >= 0) & (y < H) & (x >= 0) & (x < W)
+                corners.append((np.where(on, self._lookup[np.where(on, y * W + x, 0)], -1), coef))
+            groups.append((at, corners))
+        for k in range(0, i.size, chunk):
+            part = slice(k, min(k + chunk, i.size))
+            size = part.stop - k
+            values = None if sums is None else np.full((size, n), np.nan, dtype=np.float32)
+            weight = np.full((size, n), np.nan, dtype=np.float32)
+            for at, corners in groups:
+                den = num = np.float32(0)
+                for raw, coef in corners:
+                    raw = raw[part]
+                    rows, none = np.maximum(raw, 0), raw < 0
+                    ij = (rows, at) if isinstance(at, slice) else np.ix_(rows, at)
+                    d = self.freshness[ij]
+                    if none.any():
+                        d[none] = np.nan
+                    if stale:  # a raw pixel without samples has no value
+                        d[d <= 0] = np.nan
+                    den = den + coef * d
+                    if sums is not None:
+                        v = sums[ij]
+                        if none.any():
+                            v[none] = np.nan
+                        num = num + coef * v
+                weight[:, at] = den
+                if sums is not None:
+                    with np.errstate(invalid="ignore", divide="ignore"):
+                        v = num / den
+                    v[~np.isfinite(v)] = np.nan
+                    values[:, at] = v
+            yield part, values, weight
+
+    def mean_varfac(self, shown: np.ndarray) -> np.ndarray:
+        """``register_varfac``'s mean over the frames that have a value, ``(rows, cols)`` float32 on ``self.box``,
+        at the pixels ``shown`` (NaN elsewhere), without the movie."""
+        out = np.full(self.shape[1] * self.shape[2], np.nan, dtype=np.float32)
+        px = np.flatnonzero(shown)
+        for part, _, weight in self._at_pixels(px):
+            with np.errstate(invalid="ignore", divide="ignore"):
+                v = 1.0 / weight
+            on = np.isfinite(v) & (weight > 0)
+            count = on.sum(1)
+            total = np.where(on, v, 0).sum(1, dtype=np.float64)
+            out[px[part]] = np.where(count > 0, total / np.maximum(count, 1), np.nan)
+        return out.reshape(self.shape[1:])
+
     def register_8bins(
-        self, sums: np.ndarray, hidden: Optional[np.ndarray] = None, chunk_bins: int = 8
+        self, sums: np.ndarray, hidden: Optional[np.ndarray] = None
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Full-field ``(mu, bins_8, cnt_8)`` accumulated in ``8 * chunk_bins``
-        frame blocks without allocating a ``(frames, rows, cols)`` movie."""
+        """``register(sums)`` as its mean over the frames ``mu`` ``(rows, cols)``, the means of its 8-frame bins
+        ``(bins, rows * cols)`` (NaN with fewer than 6 values) and their counts, formed at the pixels that are
+        not ``hidden`` alone (NaN and 0 there) and without the movie."""
         n, h, w = self.shape
         n_bins = n // 8
-        mu_sum = np.zeros((h, w), dtype=np.float64)
-        mu_cnt = np.zeros((h, w), dtype=np.int32)
+        mu = np.full(h * w, np.nan, dtype=np.float64)
         bins = np.full((n_bins, h * w), np.nan, dtype=np.float32)
         cnt_8 = np.zeros((n_bins, h * w), dtype=np.uint8)
-        step = max(8, 8 * int(chunk_bins))
-        for f0 in range(0, n, step):
-            f1 = min(n, f0 + step)
-            part = self.register(sums, frame_range=(f0, f1), frame_chunk=step)
-            if hidden is not None and hidden.any():
-                part[:, hidden] = np.nan
-            fin = np.isfinite(part)
-            mu_sum += np.where(fin, part, 0.0).sum(0, dtype=np.float64)
-            mu_cnt += fin.sum(0, dtype=np.int32)
-            f1_bin = min(f1, n_bins * 8)
-            nb_c = (f1_bin - f0) // 8
-            if nb_c > 0:
-                sub = part[:nb_c * 8].reshape(nb_c, 8, h * w)
-                fin_b = fin[:nb_c * 8].reshape(nb_c, 8, h * w)
-                c_b = fin_b.sum(1, dtype=np.uint8)
-                s_b = np.where(fin_b, sub, 0.0).sum(1, dtype=np.float64)
-                b_idx = slice(f0 // 8, f0 // 8 + nb_c)
-                cnt_8[b_idx] = c_b
-                bins[b_idx] = np.where(c_b >= 6, s_b / np.maximum(c_b, 1), np.nan).astype(np.float32)
-            del part
-        with np.errstate(invalid="ignore", divide="ignore"):
-            mu = np.where(mu_cnt > 0, mu_sum / np.maximum(mu_cnt, 1), np.nan)
-        return mu, bins, cnt_8
+        px = np.arange(h * w) if hidden is None else np.flatnonzero(~np.asarray(hidden, dtype=bool))
+        for part, v, _ in self._at_pixels(px, sums):
+            fin = np.isfinite(v)
+            v[~fin] = 0
+            count = fin.sum(1)
+            mu[px[part]] = np.where(count > 0, v.sum(1, dtype=np.float64) / np.maximum(count, 1), np.nan)
+            if n_bins:
+                c = fin[:, :n_bins * 8].reshape(-1, n_bins, 8).sum(2, dtype=np.uint8)
+                s = v[:, :n_bins * 8].reshape(-1, n_bins, 8).sum(2, dtype=np.float64)
+                cnt_8[:, px[part]] = c.T
+                bins[:, px[part]] = np.where(c >= 6, s / np.maximum(c, 1), np.nan).astype(np.float32).T
+        return mu.reshape(h, w), bins, cnt_8
 
     def frames(self, samples: np.ndarray, sub_box: Optional[Tuple[int, int, int, int]] = None) -> np.ndarray:
         """Registered frames ``(frames, rows, cols)`` of ``samples``, one row
         per slot (or per photon slot) and one column per cycle."""
-        return self.register(self.pixel_sums(samples), sub_box=sub_box)
+        return self.register(self.pixel_sums(samples, None if sub_box is None else self.slots_of(sub_box)),
+                             sub_box=sub_box)
 
 
 class _Bursts:
@@ -821,12 +946,13 @@ class _Bursts:
             out.append(np.where(last >= 0, prev[np.maximum(last, 0)], -1))
         return out
 
-    def expected(self, rate: np.ndarray, slot_next: np.ndarray) -> np.ndarray:
-        """Expected samples for event rates ``(slots, ...)``."""
+    def expected(self, rate: np.ndarray, slot_next: np.ndarray, rows: Optional[np.ndarray] = None) -> np.ndarray:
+        """Expected samples for event rates ``(slots, ...)``; ``rows``: of these slots (indices) alone."""
         rate = np.asarray(rate)
-        out = self.mean_parts[0] * rate
+        out = self.mean_parts[0] * (rate if rows is None else rate[rows])
         for k, before in enumerate(self.before(slot_next), start=1):
-            has = before >= 0
+            before = before if rows is None else before[rows]
+            has = np.flatnonzero(before >= 0)
             out[has] += self.mean_parts[k] * rate[before[has]]
         return out
 
@@ -1135,16 +1261,19 @@ class PhotonModel:
             return np.zeros(n)
         return self.background.expected(np.full(n, self.background_rate), slot_next)
 
-    def expected(self, rate: np.ndarray, slot_next: np.ndarray, background: bool = True) -> np.ndarray:
+    def expected(self, rate: np.ndarray, slot_next: np.ndarray, background: bool = True,
+                 rows: Optional[np.ndarray] = None) -> np.ndarray:
         """Expected samples for photon event rates ``(slots, ...)`` per
         sample: what each slot's own events leave in it, what the events of
         the slots before it pass on, and the background (``background``
         False: the photon events alone, for a second kind of photons that is
-        added to samples which already hold the background)."""
+        added to samples which already hold the background). ``rows``: of
+        these slots (indices) alone."""
         rate = np.asarray(rate)
-        out = self.photon.expected(rate, slot_next)
+        out = self.photon.expected(rate, slot_next, rows)
         if background and self.background is not None:
-            out += self._background(slot_next).reshape((-1,) + (1,) * (rate.ndim - 1))
+            back = self._background(slot_next)
+            out += (back if rows is None else back[rows]).reshape((-1,) + (1,) * (rate.ndim - 1))
         return out
 
     def rates(self, mean: np.ndarray, slot_next: np.ndarray) -> np.ndarray:

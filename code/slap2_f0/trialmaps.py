@@ -225,6 +225,28 @@ def read_svd_geometry(path: Union[str, Path], channel: int = 0) -> dict:
                 "pair_bin_factor": lam if np.isfinite(lam) else 0.0}
 
 
+def stored_svd_geometry(path: Union[str, Path], channel: int = 0, gains: Optional[dict] = None) -> dict:
+    """``read_svd_geometry``, or for a file without the separate maps the same terms from its photon SD of an
+    8-frame mean: ``v8_q = sigma8_ph^2 / (mean (g2 + 2 c2 r))`` and ``v8_qa = r v8_q``, ``r = var_qa / var_q``
+    (as ``shared_modes_from_bins`` takes it). ``gains`` ``{"g2", "c2"}`` at the file's mean (default: the file's
+    own ``gain_g2`` and ``gain_c2``). Empty when the file has neither."""
+    geo = read_svd_geometry(path, channel)
+    if geo:
+        return geo
+    names = ("sigma8_ph", "mean", "var_q", "var_qa") + (("gain_g2", "gain_c2") if gains is None else ())
+    with h5py.File(path, "r") as f:
+        if not all(k in f["maps"] for k in names):
+            return {}
+        kappa, lam = float(f.attrs.get("spatial_factor", 1.0)), float(f.attrs.get("pair_bin_factor", 0.0))
+    m = read_maps(path, names, channel)
+    g2, c2 = (m["gain_g2"], m["gain_c2"]) if gains is None else (gains["g2"], gains["c2"])
+    with np.errstate(invalid="ignore", divide="ignore"):
+        r = np.where(m["var_q"] > 0, m["var_qa"] / m["var_q"], 0.0)
+        v8 = m["sigma8_ph"] ** 2 / (m["mean"] * (g2 + 2 * c2 * r))
+    return {"v8_q": v8, "v8_qa": r * v8, "spatial_factor": kappa if np.isfinite(kappa) else 1.0,
+            "pair_bin_factor": lam if np.isfinite(lam) else 0.0}
+
+
 _CORNERS = ((0, 0), (0, 1), (1, 0), (1, 1))
 
 
@@ -510,7 +532,7 @@ def _groups(order: np.ndarray, n_bins: int):
 
 
 def gain_curves(samples: np.ndarray, slot_next: Optional[np.ndarray] = None, n_bins: int = N_BINS,
-                chunk: int = 2048) -> dict:
+                chunk: int = 64) -> dict:
     """The gains of a trial's raw samples over brightness, measured as
     GIAnT-Python's registration measures them
     (``registration/stats/gain.py``).
@@ -561,7 +583,8 @@ def gain_curves(samples: np.ndarray, slot_next: Optional[np.ndarray] = None, n_b
         x = samples[a:a + chunk].astype(np.float64)
         d = second(x)
         total[a:a + chunk] = x.sum(1)
-        sums[a:a + chunk] = np.stack([x[:, 1:-1].sum(1), (d**2).sum(1), (d**3).sum(1)], 1)
+        d2 = d * d
+        sums[a:a + chunk] = np.stack([x[:, 1:-1].sum(1), d2.sum(1), (d2 * d).sum(1)], 1)
     use = np.flatnonzero(total > 0)
     order = use[np.argsort(total[use], kind="stable")]
     rows = []
@@ -583,8 +606,9 @@ def gain_curves(samples: np.ndarray, slot_next: Optional[np.ndarray] = None, n_b
         i = first[a:a + chunk]
         xa, xb = samples[i].astype(np.float64), samples[nxt[i]].astype(np.float64)
         da, db = second(xa), second(xb)
-        pair[a:a + chunk] = np.stack([(xa[:, 1:-1] + xb[:, 1:-1]).sum(1), (da * db).sum(1), (da**2 * db).sum(1),
-                                      (da * db**2).sum(1)], 1)
+        ab = da * db
+        pair[a:a + chunk] = np.stack([xa[:, 1:-1].sum(1) + xb[:, 1:-1].sum(1), ab.sum(1), (da * ab).sum(1),
+                                      (ab * db).sum(1)], 1)
     use = np.flatnonzero(pair[:, 0] > 0)
     order = use[np.argsort(pair[use, 0], kind="stable")]
     rows = []

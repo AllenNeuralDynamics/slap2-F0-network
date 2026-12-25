@@ -49,14 +49,14 @@ def test_register_8bins_matches_full_movie_svd(tmp_path):
     from slap2_f0.trialmaps import gain_curves
     curves = gain_curves(got["samples"], eng.photon_next)
     ref = trial_maps(full_movie, tp.geometry, curves, svd_geo, names=SVD_MAPS)
-    mu_b, bins_b, cnt_b = eng.register_8bins(got["movie_sums"], hidden, chunk_bins=4)
+    mu_b, bins_b, cnt_b = eng.register_8bins(got["movie_sums"], hidden)
     g_b = gains_at(curves, np.nan_to_num(mu_b))
     fast = shared_modes_from_bins(bins_b, cnt_b, mu_b, g_b, tp.geometry, svd_geo)
     np.testing.assert_allclose(mu_b, np.nanmean(full_movie.astype(np.float64), 0), rtol=1e-5, atol=1e-5)
     for k in SVD_MAPS:
         np.testing.assert_allclose(fast[k], ref[k], rtol=1e-4, atol=1e-4)
     # VirtualTemplate caches reciprocal-summed-weight frame_varfac_ref (median ~ 1.0 on valid pixels)
-    ref_fvf = tp.ensure_frame_varfac_ref(row_strip=8)
+    ref_fvf = tp.ensure_frame_varfac_ref()
     assert ref_fvf > 0 and ref_fvf != pytest.approx(tp.varfac_ref)
     v_norm = eng.register_varfac() / np.float32(ref_fvf)
     pos = v_norm > 0

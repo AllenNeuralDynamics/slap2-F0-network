@@ -175,9 +175,21 @@ def render(engine: FrameEngine, model: PhotonModel, images: np.ndarray, origin: 
     nxt = engine.photon_next
     rate = np.maximum(engine.tissue_series(images, origin, courses, motion), 0.0)
     out = {"moved": engine.moved.copy()}
-    out["truth"] = engine.frames(model.expected(rate, nxt).astype(np.float32), sub_box=sub_box)
+    slots = None if sub_box is None else engine.slots_of(sub_box)  # the ones the frames of the box need
+
+    def expected_frames(rate, background):
+        """The frames of ``sub_box`` without photon noise."""
+        if slots is None:
+            mean = model.expected(rate, nxt, background).astype(np.float32)
+        else:
+            rows = np.flatnonzero(slots)
+            mean = np.zeros(rate.shape, dtype=np.float32)
+            mean[rows] = model.expected(rate, nxt, background, rows)
+        return engine.register(engine.pixel_sums(mean, slots), sub_box=sub_box)
+
+    out["truth"] = expected_frames(rate, True)
     samples = model.draw(rate, nxt, rng)
-    quiet_sums = engine.pixel_sums(samples)
+    quiet_sums = engine.pixel_sums(samples, slots if len(sources) or not return_movie_sums else None)
     out["quiet"] = engine.register(quiet_sums, sub_box=sub_box)
     per_sample = [float(rate.mean()), 0.0]
     if len(sources):
@@ -187,9 +199,9 @@ def render(engine: FrameEngine, model: PhotonModel, images: np.ndarray, origin: 
             engine.add_source(rate, src.footprint, src.origin, src.course, motion)
         np.maximum(rate, 0.0, out=rate)
         per_sample[1] = float(rate.mean())
-        out["activity"] = engine.frames(model.expected(rate, nxt, background=False).astype(np.float32), sub_box=sub_box)
+        out["activity"] = expected_frames(rate, False)
         samples += model.draw(rate, nxt, rng, background=False)
-        movie_sums = engine.pixel_sums(samples)
+        movie_sums = engine.pixel_sums(samples, None if return_movie_sums else slots)
         out["movie"] = engine.register(movie_sums, sub_box=sub_box)
     else:
         movie_sums = quiet_sums
