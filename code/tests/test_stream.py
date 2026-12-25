@@ -583,3 +583,64 @@ def test_compiled_steps_reuse_fall_back_and_pass_oom(monkeypatch):
     monkeypatch.setattr(torch, "compile", failing_creation)
     assert torch.equal(stream._run_compiled("create", eager, x), x * 2)
     assert stream._COMPILED["create"] is eager
+
+
+@pytest.mark.parametrize("given,where_it_compiles,elsewhere", [
+    ("", (False, False), (False, False)),
+    ("--fast", (True, True), (True, False)),
+    ("--fast --no-compile_ops", (True, False), (True, False)),
+    ("--fast --no-fused_ops", (False, False), (False, False)),
+    ("--engine stream --fused_ops", (True, False), (True, False)),
+    ("--engine stream --compile_ops", (True, True), (True, True)),  # asked for: tried anywhere
+    ("--fast --fused_ops --no-compile_ops", (True, False), (True, False)),
+    ("--fast --stream_layout ncdhw", (False, False), (False, False)),  # its layers have no such steps
+])
+def test_fast_fuses_and_compiles_the_elementwise_steps(monkeypatch, given, where_it_compiles, elsewhere):
+    """--fast fuses the elementwise steps and compiles them where torch.compile can; the options and
+    their --no- forms decide where they are given."""
+    import argparse
+
+    from slap2_f0 import stream
+    from slap2_f0.registered import add_arguments, elementwise_steps
+
+    p = argparse.ArgumentParser()
+    add_arguments(p)
+    args = p.parse_args(["moco", "--ckpt", "c.pt", "--out", "o", *given.split()])
+    for can, want in ((True, where_it_compiles), (False, elsewhere)):
+        monkeypatch.setattr(stream, "can_compile", lambda device, can=can: can)
+        assert elementwise_steps(args, torch.device("cpu")) == want
+    for bad, why in (("--compile_ops --no-fused_ops", "no-fused_ops"),
+                     ("--fast --fused_ops --stream_layout ncdhw", "stream_layout cl"),
+                     ("--fast --compile_ops --stream_layout ncdhw", "stream_layout cl")):
+        with pytest.raises(SystemExit, match=why):
+            elementwise_steps(p.parse_args(["moco", "--ckpt", "c.pt", "--out", "o", *bad.split()]),
+                              torch.device("cpu"))
+
+
+def test_can_compile_needs_cuda_linux_and_triton(monkeypatch):
+    """Without a CUDA device, Linux or Triton --fast leaves the compiled steps out."""
+    from slap2_f0 import stream
+
+    cuda, cpu = torch.device("cuda"), torch.device("cpu")
+    monkeypatch.setattr(stream.sys, "platform", "linux")
+    monkeypatch.setattr(stream.importlib.util, "find_spec", lambda name: object())
+    assert stream.can_compile(cuda) and not stream.can_compile(cpu)
+    monkeypatch.setattr(stream.importlib.util, "find_spec", lambda name: None)
+    assert not stream.can_compile(cuda)
+    monkeypatch.setattr(stream.importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setattr(stream.sys, "platform", "win32")
+    assert not stream.can_compile(cuda)
+
+
+def test_failed_compiled_step_runs_as_the_fused_one(monkeypatch):
+    """A step whose compilation failed is not tried again: it takes the fused path."""
+    from slap2_f0 import stream
+
+    monkeypatch.setattr(stream, "COMPILE", True)
+    monkeypatch.setattr(stream, "_COMPILED", {})
+    with torch.no_grad():
+        assert stream._compiles("gelu_cat", stream._gelu_cat_eager)
+        stream._COMPILED["gelu_cat"] = stream._gelu_cat_eager  # what _run_compiled stores after a failure
+        assert not stream._compiles("gelu_cat", stream._gelu_cat_eager)
+        assert stream._compiles("gelu_residual", stream._gelu_residual_eager)
+    assert not stream._compiles("gelu_residual", stream._gelu_residual_eager)  # with gradients

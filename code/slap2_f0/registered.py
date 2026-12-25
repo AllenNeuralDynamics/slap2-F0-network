@@ -468,6 +468,34 @@ def check_speed_args(args: argparse.Namespace) -> None:
             raise SystemExit(f"--{name} must be at least {least}, not {getattr(args, name)}")
 
 
+def elementwise_steps(args: argparse.Namespace, device: torch.device) -> tuple[bool, bool]:
+    """Whether the stream engine's elementwise steps are fused and compiled: (fused, compiled).
+
+    ``--fused_ops`` and ``--compile_ops`` (or their ``--no-`` forms) decide where they are given. Else
+    ``--fast`` fuses them, and compiles them where torch.compile can (:func:`stream.can_compile`). Only the
+    channels-last layout has such steps: with ``--stream_layout ncdhw`` ``--fast`` leaves them out.
+
+    Raises
+    ------
+    SystemExit
+        For ``--compile_ops`` with ``--no-fused_ops`` (compiled steps are fused ones), and for either option
+        with ``--stream_layout ncdhw``.
+    """
+    from .stream import can_compile
+
+    fused, compiled = getattr(args, "fused_ops", None), getattr(args, "compile_ops", None)
+    if compiled and fused is False:
+        raise SystemExit("--compile_ops needs the fused steps: not with --no-fused_ops")
+    fast = bool(getattr(args, "fast", False))
+    if getattr(args, "stream_layout", "cl") != "cl":
+        if fused or compiled:
+            raise SystemExit("--fused_ops and --compile_ops need --stream_layout cl")
+        return False, False
+    if compiled is None:
+        compiled = fast and fused is not False and can_compile(device)
+    return bool(compiled or (fast if fused is None else fused)), bool(compiled)
+
+
 def run(args: argparse.Namespace) -> None:
     check_speed_args(args)
     discard_rule(args)
@@ -503,11 +531,13 @@ def run(args: argparse.Namespace) -> None:
         cfg = model.cfg
         model = torch.compile(model)
         model.cfg = cfg
+    fused, compiled = elementwise_steps(args, device) if args.engine == "stream" else (False, False)
     print(f"{args.ckpt}: {describe_indicator(ck)}", flush=True)
     print(f"{args.ckpt} (step {ck.get('step')}, box radius {model.cfg.box_radius}, varfac {model.cfg.varfac_norm}) "
           f"on {device}, {dtype}; engine {args.engine}, prefetch {args.prefetch}, async write "
-          f"{bool(args.async_write)}, cuDNN benchmark {bool(args.cudnn_benchmark)}, compile {bool(args.compile)}",
-          flush=True)
+          f"{bool(args.async_write)}, cuDNN benchmark {bool(args.cudnn_benchmark)}, compile {bool(args.compile)}"
+          + (f", elementwise steps {'compiled' if compiled else 'fused' if fused else 'as the model'}"
+             if args.engine == "stream" else ""), flush=True)
     if model.cfg.stats_width:  # the statistics encoder reads each trial's maps
         missing = [m.name for m in movies
                    if not (moco / f"{m.name[: m.name.index('_REGISTERED')]}_REGSTATS-80Hz.h5").exists()]
@@ -565,8 +595,8 @@ def run(args: argparse.Namespace) -> None:
     sp = None
     if args.engine == "stream":
         from .stream import StreamPredictor, set_compiled, set_fused
-        set_fused(args.fused_ops)
-        set_compiled(args.compile_ops)
+        set_fused(fused)
+        set_compiled(compiled)
         sp = StreamPredictor(model, wcfg, device, amp_dtype, chunk=args.stream_frames, max_px=args.stream_px,
                              layout=args.stream_layout)
     try:
@@ -637,6 +667,7 @@ def run(args: argparse.Namespace) -> None:
                 "wait_s": wait_s, "engine": args.engine, "prefetch": args.prefetch,
                 "async_write": bool(args.async_write), "cudnn_benchmark": bool(args.cudnn_benchmark),
                 "valid_stats": bool(args.valid_stats), "fast_read": bool(args.fast_read),
+                "fused_ops": fused, "compile_ops": compiled,
                 "peak_gpu_gb": torch.cuda.max_memory_allocated(device) / 2**30 if cuda else None,
                 "peak_gpu_reserved_gb": torch.cuda.max_memory_reserved(device) / 2**30 if cuda else None,
                 "peak_rss_gb_so_far": _peak_rss_gb(), "device": str(device)}
@@ -648,6 +679,9 @@ def run(args: argparse.Namespace) -> None:
                            entry, msg))
         finish(block=True)
     finally:
+        if sp is not None:  # module-wide switches: later predictions of this process choose their own
+            set_compiled(False)
+            set_fused(False)
         for pool in (loaders, writer):
             if pool is not None:
                 pool.shutdown(wait=True, cancel_futures=True)
@@ -697,12 +731,14 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("--batch", type=int, default=1,
                    help="--engine tiles: tiles per forward pass (split again when the GPU runs out of memory)")
     p.add_argument("--stream_frames", type=int, default=256, help="--engine stream: frames per chunk")
-    p.add_argument("--compile_ops", action="store_true",
+    p.add_argument("--compile_ops", action=argparse.BooleanOptionalAction, default=None,
                    help="--engine stream: GELU joined to the residual add and to the concatenation by torch.compile "
-                        "(Linux with Triton; implies --fused_ops; a step that does not compile runs eagerly)")
-    p.add_argument("--fused_ops", action="store_true",
+                        "(Linux with Triton; implies --fused_ops; a step that does not compile runs as a fused one). "
+                        "Default: with --fast, on a CUDA device where Triton is installed")
+    p.add_argument("--fused_ops", action=argparse.BooleanOptionalAction, default=None,
                    help="--engine stream: fused elementwise steps (GELU in place, one-pass residuals and "
-                        "modulation; the same baselines to float16 rounding)")
+                        "modulation; the same baselines to float16 rounding); only with --stream_layout cl. Default: "
+                        "with --fast; --no-fused_ops leaves the compiled steps out too")
     p.add_argument("--stream_layout", default="cl", choices=["cl", "ncdhw"],
                    help="--engine stream: channels-last frames with 2-D convolutions (cl), or the model's 3-D layers")
     p.add_argument("--stream_px", type=int, default=0,
@@ -717,6 +753,6 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("--cudnn_benchmark", action="store_true", help="let cuDNN time its algorithms once per shape")
     p.add_argument("--fast", action="store_true",
                    help="the speed options that keep the baselines (to float16 rounding): --engine stream, --prefetch "
-                        "1 (unless given), --async_write, --valid_stats, --fast_read (--cudnn_benchmark separately: "
-                        "it was slower on an 8 GB display GPU)")
+                        "1 (unless given), --async_write, --valid_stats, --fast_read, --fused_ops, and --compile_ops "
+                        "where Triton is installed (--cudnn_benchmark separately: slower on an 8 GB display GPU)")
     p.add_argument("--compile", action="store_true", help="torch.compile the model (needs Triton; --engine tiles)")
