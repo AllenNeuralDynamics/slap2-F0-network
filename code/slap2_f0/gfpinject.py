@@ -110,7 +110,7 @@ import torch
 from torch.utils.data import Dataset
 
 from .data import SessionShares, WindowConfig
-from .io import _discard_masked_varfac, subpixel_blur, unpublished
+from .io import _discard_masked_varfac, read_pages_direct, subpixel_blur, unpublished
 from .rawsim import FrameEngine, PhotonModel, read_layout
 from .regmaps import SESSION
 from .trialmaps import (COUNT_MAPS, GEOMETRY, MAPS, SVD_BIN, SVD_BIN_VALID, SVD_MAPS, _regression_weights,
@@ -615,8 +615,6 @@ def _read_box(path: Path, n_ch: int, channel: int, box: Sequence[int], shape: tu
               frames: Optional[tuple] = None) -> np.ndarray:
     """One channel of a registered HDF5 movie at the registered-grid box ``(r0, r1, c0, c1)`` (rows, cols of
     the grid; NaN beyond it), all frames or ``frames`` ``(first, last + 1)``: ``(frames, rows, cols)`` float32."""
-    from .registered import read_pages_direct  # here: registered imports predict, which imports train
-
     r0, r1, c0, c1 = (int(v) for v in box)
     R, C = shape
     a0, a1, b0, b1 = max(r0, 0), min(r1, R), max(c0, 0), min(c1, C)
@@ -671,7 +669,7 @@ def field_summary(fl: Field, nan_thresh: float = 0.33, rule: str = "focus", cach
     ``subpixel`` ``(frames, 2)``, ``hz``, ``n_ch``, ``shape``, and the statistics file's mean image
     ``stats_mean`` (sources are placed on its labeled pixels). Cached in ``cache`` by the files' identity."""
     from .predict import movie_gain  # here: predict imports train, which imports this module
-    from .registered import motion_discards, read_pages_direct
+    from .registered import motion_discards
 
     keyfile = None
     if cache is not None:
@@ -690,9 +688,7 @@ def field_summary(fl: Field, nan_thresh: float = 0.33, rule: str = "focus", cach
         n, C, R = data.shape[0] // n_ch, data.shape[1], data.shape[2]
     discard, _ = motion_discards(adata.parent, fl.stem, n, hz, rne, rule=rule)
     keep = ~discard
-    cnt = np.zeros((R, C), np.float64)
-    s1 = np.zeros((R, C), np.float64)
-    s2 = np.zeros((R, C), np.float64)
+    cnt, s1, s2 = (np.zeros((C, R), np.float64) for _ in range(3))
     with h5py.File(fl.movie, "r") as f:
         data = f[next(iter(f.keys()))]
         for i0 in range(0, n, FIELD_BLOCK):
@@ -700,12 +696,13 @@ def field_summary(fl: Field, nan_thresh: float = 0.33, rule: str = "focus", cach
             pages = read_pages_direct(data, range(i0 * n_ch + fl.channel, i1 * n_ch, n_ch))
             if pages is None:
                 pages = data[i0 * n_ch + fl.channel:i1 * n_ch:n_ch]
-            x = pages.transpose(0, 2, 1).astype(np.float64)[keep[i0:i1]]
-            fin = np.isfinite(x)
-            cnt += fin.sum(0)
-            x0 = np.where(fin, x, 0.0)
-            s1 += x0.sum(0)
-            s2 += (x0 * x0).sum(0)
+            for page in pages[keep[i0:i1]]:  # page by page, in the file's order (col, row)
+                fin = np.isfinite(page)
+                x0 = np.where(fin, page, 0).astype(np.float64)
+                cnt += fin
+                s1 += x0
+                s2 += x0 * x0
+    cnt, s1, s2 = cnt.T, s1.T, s2.T
     valid = (1.0 - cnt / max(n, 1)) < nan_thresh  # discarded frames count as missing (load_registered)
     with np.errstate(invalid="ignore", divide="ignore"):
         mean = np.where(valid & (cnt > 0), s1 / np.maximum(cnt, 1), np.nan)
@@ -868,16 +865,20 @@ def _svd_maps_of_blocks(stats_file, channel: int, blocks: Iterable, shape: Seque
     cnt = np.zeros((nb, h * w), np.uint8)  # at most SVD_BIN frames each
     n, total, i0 = np.zeros((h, w), np.int64), np.zeros((h, w), np.float64), 0
     for block in blocks:
-        fin = np.isfinite(block)
-        x = np.where(fin, block, np.float32(0))
-        n += fin.sum(0)
-        total += x.sum(0, dtype=np.float64)
         b0 = i0 // SVD_BIN  # a block starts at a bin: FIELD_BLOCK is a multiple of SVD_BIN
         k = min(block.shape[0] // SVD_BIN, nb - b0)
-        c = fin[: k * SVD_BIN].reshape(k, SVD_BIN, h * w).sum(1, dtype=np.uint8)
-        s = x[: k * SVD_BIN].reshape(k, SVD_BIN, h * w).sum(1, dtype=np.float64)
-        cnt[b0:b0 + k] = c
-        bins[b0:b0 + k] = np.where(c >= SVD_BIN_VALID, s / np.maximum(c, 1), np.nan)
+        for j in range(-(-block.shape[0] // SVD_BIN)):  # frame by frame: several times faster than reducing the block
+            c, s = np.zeros((h, w), np.uint8), np.zeros((h, w), np.float64)
+            for frame in block[j * SVD_BIN:(j + 1) * SVD_BIN]:
+                fin = np.isfinite(frame)
+                c += fin
+                s += np.where(fin, frame, np.float32(0))
+            n += c
+            total += s
+            if j < k:  # not the frames after the last whole bin
+                cnt[b0 + j] = c.reshape(-1)
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    bins[b0 + j] = np.where(c >= SVD_BIN_VALID, s / c, np.nan).reshape(-1)
         i0 += block.shape[0]
     if i0 != n_t:
         raise ValueError(f"the blocks hold {i0} frames, the movie {n_t}")
@@ -951,14 +952,16 @@ def render_field(fl: Field, layout: dict, box: Sequence[int], inj: Injection, cf
         n_movie = f[next(iter(f.keys()))].shape[0] // n_ch
     raw = np.full((n_movie, r1 - r0, c1 - c0), np.nan, np.float32)
 
+    reached = None if eng is None else eng.reached(sums)  # the events' pixels: a small part of the field
+
     def blocks():
         for i0 in range(0, n_movie, FIELD_BLOCK):
             i1 = min(i0 + FIELD_BLOCK, n_movie)
             x = _read_box(Path(fl.movie), n_ch, fl.channel, (0, R, 0, C), (R, C), (i0, i1))
             raw[i0:i1] = _crop_frames(x, box)
             if eng is not None and i0 < n:  # a layout with fewer frames than the movie: no events in the rest
-                e = eng.register(sums, frame_range=(i0, min(i1, n)))
-                x[: e.shape[0]] += np.nan_to_num(e)  # NaN stays NaN where the movie has no data
+                f1 = min(i1, n)  # NaN stays NaN where the movie has no data
+                eng.add_registered(x[: f1 - i0], sums, reached, (i0, f1))
             yield x
 
     maps = _svd_maps_of_blocks(fl.stats, fl.channel, blocks(), (n_movie, R, C), curves)
@@ -1187,6 +1190,8 @@ class GFPInjectDataset(Dataset):
         sess = [k for k in names if k.startswith("sess_")]
         trial_names = tuple(dict.fromkeys([k for k in names if not k.startswith("sess_")]
                                           + [k[5:] for k in sess if k != "sess_mean"]))
+        if full:  # the shared-mode maps come from the whole field (below)
+            trial_names = tuple(k for k in trial_names if k not in SVD_MAPS)
         maps_inj = injected_maps(fl.stats, fl.channel, box, trial_names, curves,
                                  raw if self.inject.maps == "recompute" else None, events, self.inject.maps)
         if full:

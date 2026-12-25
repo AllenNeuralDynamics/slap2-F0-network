@@ -396,6 +396,8 @@ print(int(host_memory_gb()[0] or 0))' | tail -n 1)
         exit 3
     fi
     export PYTHONPATH="$CODE" PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+    # one thread per loader worker: NumPy's OpenBLAS otherwise starts one per CPU in each of them
+    export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"
     # any failure is ignored; past the time limit the training below does not start (124)
     within_limit nvidia-smi 2>&1 | tee "$RESULTS/logs/nvidia-smi.txt" || true
     # shellcheck disable=SC2086  # train_args is a list of arguments
