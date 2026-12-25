@@ -45,6 +45,8 @@ import traceback
 from pathlib import Path
 from types import SimpleNamespace
 
+import h5py
+
 STAGE_FORMAT = 1
 """Version of the baseline asset's layout (stage_asset.json)."""
 
@@ -159,13 +161,14 @@ def speed_args(extra: str) -> list:
     return out
 
 
-def write_wrapper(folder: Path, report: Path, extra: str = "") -> Path:
+def write_wrapper(folder: Path, report: Path, extra: str = "", through_cuts: bool = False) -> Path:
     """An executable that runs this repository's ``slap2-f0`` with this
     interpreter and adds ``--report`` and the options in ``extra`` (say,
-    ``--engine stream --prefetch 1``; predict_baselines runs it)."""
+    ``--engine stream --prefetch 1``; predict_baselines runs it), and
+    ``--through_cuts`` if asked for."""
     folder.mkdir(parents=True, exist_ok=True)
     code = Path(__file__).resolve().parent
-    words = speed_args(extra)
+    words = speed_args(extra) + (["--through_cuts"] if through_cuts else [])
     if os.name == "nt":
         exe = folder / "slap2-f0.cmd"
         more = "".join(f' "{w}"' for w in words)
@@ -256,6 +259,25 @@ def silo_params(args) -> Preparation:
     return Preparation(**{n: fields[n].default if given[n] is None else given[n] for n in PREPARATION})
 
 
+def open_session(folder: Path, scratch: Path):
+    """The registered session of ``folder``; what opening it writes goes to ``scratch``."""
+    from giant_python.pipeline.silo_session import SiloSession
+
+    return SiloSession.open(folder / "trial_table.h5", moco_dir=folder / "motion_correction", data_dir=folder,
+                            out_dir=scratch, work_dir=scratch / "silo", inputs="collect")
+
+
+def kept_units(session) -> dict:
+    """``{stem (E1T1DMD1): (d, t), zero-based}`` of the session's kept trial-paths (not those set aside)."""
+    out = {}
+    for d in range(session.n_paths):
+        for t in range(session.n_trials):
+            if session.keep[d, t]:
+                name = Path(str(session.fn_adata[d, t]).replace("\\", "/")).name
+                out[name.split("_", 1)[0]] = (d, t)
+    return out
+
+
 def select_units(session, stems: list) -> list:
     """Kept trial-paths ``(d, t)`` (zero-based) of the session, or those of
     the given stems (``E1T1DMD1``); each needs its registered movie.
@@ -266,13 +288,7 @@ def select_units(session, stems: list) -> list:
         For a stem that is not a kept trial-path, or a trial-path without
         its movie (a registration asset made with --keep_registered 0).
     """
-    units, by_stem = [], {}
-    for d in range(session.n_paths):
-        for t in range(session.n_trials):
-            if not session.keep[d, t]:
-                continue
-            name = Path(str(session.fn_adata[d, t]).replace("\\", "/")).name
-            by_stem[name.split("_", 1)[0]] = (d, t)
+    units, by_stem = [], kept_units(session)
     wanted = stems or sorted(by_stem, key=lambda s: by_stem[s])
     missing = [s for s in wanted if s not in by_stem]
     if missing:
@@ -322,6 +338,29 @@ def clear_incomplete(session, out: Path, units: list) -> list:
     return removed
 
 
+def check_cut_context(session, out: Path, units: list, through_cuts: bool) -> None:
+    """Refuse baselines that an earlier run left in ``out`` with the other --through_cuts setting: slap2-f0 would keep
+    them as they are.
+
+    Raises
+    ------
+    ValueError
+        Naming the files.
+    """
+    from giant_python.pipeline.silo_baseline import baseline_path
+
+    other = []
+    for d, t in units:
+        base = baseline_path(out, session.movie(d, t))
+        if base.exists():
+            with h5py.File(base, "r") as f:
+                if bool(f.attrs.get("cut_context", "through_cuts" in f.attrs)) != bool(through_cuts):
+                    other.append(base.name)
+    if other:
+        raise ValueError(f"{out} holds baselines predicted {'without' if through_cuts else 'with'} --through_cuts "
+                         f"({', '.join(other)}): give another output folder, or remove them")
+
+
 def check_records(session, out: Path, units: list) -> None:
     """Every baseline of ``units`` has a complete record that describes it.
 
@@ -346,7 +385,6 @@ def check_records(session, out: Path, units: list) -> None:
 def run_session(name: str, folder: Path, args, env: dict, info: dict) -> None:
     """Predict one session's baselines into OUT/<name>; fills ``info``."""
     from giant_python.pipeline.silo_baseline import predict_baselines, prediction_settings
-    from giant_python.pipeline.silo_session import SiloSession
 
     out = args.out / name
     scratch = args.scratch / name
@@ -355,17 +393,17 @@ def run_session(name: str, folder: Path, args, env: dict, info: dict) -> None:
     mount = mount_of(folder, args.data)
     info["registration"] = {"mount": mount, "asset_id": env["asset_ids"].get(mount, ""),
                             **stage_records(folder, args.data)}
-    session = SiloSession.open(folder / "trial_table.h5", moco_dir=folder / "motion_correction",
-                               data_dir=folder, out_dir=scratch, work_dir=scratch / "silo", inputs="collect")
+    session = open_session(folder, scratch)
     stems = [s.strip() for s in args.trial_paths.split(",") if s.strip()]
     units = select_units(session, stems)
     info["trial_paths"] = [{"path": d + 1, "trial": t + 1, "movie": session.movie(d, t).name} for d, t in units]
     out.mkdir(parents=True, exist_ok=True)
     info["removed_incomplete"] = clear_incomplete(session, out, units)
+    check_cut_context(session, out, units, args.through_cuts)
     report = out / "predict_report.jsonl"
-    if args.f0_command and args.f0_args:
-        raise SystemExit("--f0_args goes with this repository's slap2-f0, not with --f0_command")
-    exe = args.f0_command or str(write_wrapper(scratch / "bin", report, args.f0_args))
+    if args.f0_command and (args.f0_args or args.through_cuts):
+        raise SystemExit("--f0_args and --through_cuts go with this repository's slap2-f0, not with --f0_command")
+    exe = args.f0_command or str(write_wrapper(scratch / "bin", report, args.f0_args, args.through_cuts))
     t0 = time.time()
     rec = predict_baselines(session, params, out, args.ckpt, units=units, device=args.device, command=exe,
                             verbose=True, out_frames=args.out_frames or None, digests=True)
@@ -432,6 +470,10 @@ def main(argv=None) -> int:
     p.add_argument("--f0_command", default="", help="a slap2-f0 executable (default: this repository's)")
     p.add_argument("--f0_args", default="", help="speed options for this repository's slap2-f0 predict-registered "
                                                  "slap2-f0, e.g. '--engine stream --prefetch 1 --async_write'")
+    p.add_argument("--through_cuts", action="store_true",
+                   help="predict-registered's --through_cuts: context across the cuts of continuous recordings. The "
+                        "baseline files record the sides read through (attribute through_cuts); giant silo's records "
+                        "do not name it")
     p.add_argument("--scratch", type=Path, default=None, help="working folder (default OUT/../scratch_predict)")
     args = p.parse_args(argv)
     args.scratch = args.scratch or args.out.parent / "scratch_predict"

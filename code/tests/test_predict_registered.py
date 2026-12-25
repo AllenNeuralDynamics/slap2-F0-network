@@ -297,3 +297,19 @@ def test_released_checkpoint_by_name(tmp_path, ckpt, monkeypatch):
     assert rc == 0
     info = json.loads((out / "s1" / "run_info.json").read_text())
     assert info["checkpoint"]["label"] == "s8_ft"
+
+
+def test_baselines_of_the_other_cut_context_are_refused(tmp_path, ckpt):
+    """slap2-f0 keeps files that are there: a run into a folder of the other --through_cuts setting stops."""
+    data, out = tmp_path / "data", tmp_path / "out"
+    make_registered(data / "a" / "s1", n_trials=1)
+    args = [str(data), str(out), "--ckpt", str(ckpt), "--device", "cpu", "--out_frames", "64", "--trial_paths",
+            "E1T1DMD1", "--scratch", str(tmp_path / "scratch")]
+    assert pr.main(args) == 0
+    base = out / "s1" / "E1T1DMD1_BASELINE-80Hz.h5"
+    assert pr.main([*args, "--through_cuts"]) == 1
+    assert "without --through_cuts" in json.loads((out / "s1" / "run_info.json").read_text())["error"]
+    with h5py.File(base, "a") as f:
+        f.attrs["cut_context"] = True
+    assert pr.main(args) == 1
+    assert "with --through_cuts" in json.loads((out / "s1" / "run_info.json").read_text())["error"]

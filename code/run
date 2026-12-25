@@ -63,7 +63,8 @@
 # (e.g. a training run's results attached as a data asset).
 #   ./run --mode eval --eval_args "--ckpt pre=/root/capsule/data/<run>/train/best.pt
 #         --stats_from /root/capsule/data/<run>/train/stats --windows 192"
-#   eval_args is passed to `slap2-f0 evaluate`, with results in results/eval.
+#   eval_args is passed to `slap2-f0 evaluate`, with results in results/eval
+#   (written as they come: --stop_after_min N keeps what was scored by then).
 #
 # register: GIAnT on the GPU without MATLAB. For every attached SLAP2 session,
 # GIAnT-Python builds the trial table (trimmed to max_duration_s) and
@@ -148,6 +149,18 @@
 #   /root/capsule/scratch is on the 5 GB system disk. datasets must name
 #   the GFP recordings (events go into each one named).
 #
+# injection_eval: score checkpoints on qc_inject sets of GFP recordings: for
+# each checkpoint the baselines of the sets and their originals are predicted
+# (as predict_registered does), then all of them and the reference baselines
+# are scored on the same windows (tools/injection_invariance.py) and over the
+# originals' whole field (see code/injection_eval.py).
+#   ./run --mode injection_eval --trials 1,3,5 --models "a=/root/capsule/data/<run>/best.pt,
+#         c+cuts=<file>;b=<file>" [--reference s8_ft=/root/capsule/data/<baseline asset>]
+#         [--datasets all] [--f0_args "--fast --prefetch 2"] [--giant_python_ref <ref>]
+#         [--asset_ids mount=id,...] [--stop_after_min N]
+#   The sets are scored after each group of models (separated by ";"); +cuts
+#   predicts with --through_cuts. Results in results/injection_eval.
+#
 # qc_inject: the injected ground-truth sets of GIAnT's source-extraction QC
 # (giant-integration-tests-prototype, code/qc_datasets.csv), made from the
 # raw recordings with the scripts that made them locally (code/qc_inject/)
@@ -228,7 +241,10 @@ keep_movie_trials=4,5  # gfp_copies: trials whose registered movies are kept
 gfp_seed=20261130  # gfp_copies: the first copy's seed
 gfp_max_trials=0  # gfp_copies: use only the recording's first trials (0: all)
 qc_recipes=""  # qc_inject: the sets to make (names in code/qc_inject.py)
-stop_after_min=0  # train: end the run after this many minutes, keeping its results (0: no limit)
+models=""  # injection_eval: label=checkpoint,...;...
+reference=""  # injection_eval: label=folder with baselines,...
+trials=""  # injection_eval: the trials to predict and score
+stop_after_min=0  # train, eval, injection_eval: end the run after this many minutes, keeping its results (0: no limit)
 min_cpus=0  # train: do not start on a machine with fewer CPUs
 min_memory_gb=0  # train: do not start on a machine with less memory
 f0_ref=""  # any mode: run slap2-F0-network's code at this commit, branch or tag in place of the capsule's
@@ -241,13 +257,13 @@ while [[ $# -gt 0 ]]; do
         *) shift; continue ;;
     esac
     case $name in
-        mode|giant_ref|max_duration_s|datasets|n_workers|export_workers|channels|keep_giant_outputs|compensate_online|save_tif|peak_method|wmf_peakth|stats|disk_gb|train_args|finetune_args|eval_args|predict_args|giant_python_ref|ckpt|keep_registered|ckpt_label|trial_paths|out_frames|asset_ids|activity_channel|f0_args|layout_jobs|layout_threads|copies|gfp_spec|keep_movie_trials|gfp_seed|gfp_max_trials|qc_recipes|stop_after_min|min_cpus|min_memory_gb|f0_ref|motion_discards) printf -v "$name" '%s' "$value" ;;
+        mode|giant_ref|max_duration_s|datasets|n_workers|export_workers|channels|keep_giant_outputs|compensate_online|save_tif|peak_method|wmf_peakth|stats|disk_gb|train_args|finetune_args|eval_args|predict_args|giant_python_ref|ckpt|keep_registered|ckpt_label|trial_paths|out_frames|asset_ids|activity_channel|f0_args|layout_jobs|layout_threads|copies|gfp_spec|keep_movie_trials|gfp_seed|gfp_max_trials|qc_recipes|stop_after_min|min_cpus|min_memory_gb|f0_ref|motion_discards|models|reference|trials) printf -v "$name" '%s' "$value" ;;
         *) echo "Ignoring unknown parameter --$name" ;;
     esac
 done
 
-# the train mode's limits
-if [[ "$mode" == "train" ]]; then
+# the limits of the train, eval and injection_eval modes
+if [[ "$mode" == "train" || "$mode" == "eval" || "$mode" == "injection_eval" ]]; then
     for v in stop_after_min min_cpus min_memory_gb; do
         if ! [[ "${!v}" =~ ^[0-9]+$ ]]; then
             echo "--$v must be a whole number, not '${!v}'"
@@ -281,6 +297,14 @@ within_limit() {
     return "$code"
 }
 
+# end the run after a step of the setup that failed: 124 past the time limit, else 1
+setup_failed() {
+    if (( stop_after_min > 0 && $(date +%s) >= F0_RUN_START + stop_after_min * 60 )); then
+        exit 124
+    fi
+    exit 1
+}
+
 # the capsule's folders; CAPSULE_ROOT and F0_REPO are for trying this script outside a capsule
 ROOT=${CAPSULE_ROOT:-/root/capsule}
 F0_REPO=${F0_REPO:-https://github.com/AllenNeuralDynamics/slap2-F0-network.git}
@@ -310,7 +334,7 @@ if [[ -n "$f0_ref" && -z "${F0_BOOTSTRAPPED:-}" ]]; then
 fi
 
 if [[ -z "$giant_python_ref" ]]; then
-    if [[ "$mode" == "predict_registered" ]]; then
+    if [[ "$mode" == "predict_registered" || "$mode" == "injection_eval" ]]; then
         giant_python_ref=dev
     elif [[ "$mode" == "layout" ]]; then
         giant_python_ref=a673714  # dev with #82: layout version 4 (online compensation)
@@ -425,9 +449,9 @@ print(int(host_memory_gb()[0] or 0))' | tail -n 1)
     fi
     exit "$status"
 elif [[ "$mode" == "eval" ]]; then
-    nvidia-smi 2>&1 | tee "$RESULTS/logs/nvidia-smi.txt" || true
+    within_limit nvidia-smi 2>&1 | tee "$RESULTS/logs/nvidia-smi.txt" || true
     # shellcheck disable=SC2086  # eval_args is a list of arguments
-    PYTHONPATH="$CODE" python3 -u -m slap2_f0.cli evaluate "$DATA" --out "$RESULTS/eval" $eval_args \
+    PYTHONPATH="$CODE" within_limit python3 -u -m slap2_f0.cli evaluate "$DATA" --out "$RESULTS/eval" $eval_args \
         2>&1 | tee "$RESULTS/logs/eval.log"
     exit "${PIPESTATUS[0]}"
 elif [[ "$mode" == "predict" ]]; then
@@ -468,32 +492,32 @@ elif [[ "$mode" == "disktest" ]]; then
     rmdir "$RESULTS/_disktest"
     df -BG /root/capsule/results | tee -a "$RESULTS/logs/disktest.txt"
     exit 0
-elif [[ "$mode" == "register" || "$mode" == "predict_registered" || "$mode" == "layout" || "$mode" == "gfp_copies" || "$mode" == "qc_inject" ]]; then
-    nvidia-smi 2>&1 | tee "$RESULTS/logs/nvidia-smi.txt" || true
+elif [[ "$mode" == "register" || "$mode" == "predict_registered" || "$mode" == "layout" || "$mode" == "gfp_copies" || "$mode" == "qc_inject" || "$mode" == "injection_eval" ]]; then
+    within_limit nvidia-smi 2>&1 | tee "$RESULTS/logs/nvidia-smi.txt" || true
     work="$WORK_ROOT/${mode}_env"
     rm -rf "$work" && mkdir -p "$work"
-    if ! git clone -q https://github.com/AllenNeuralDynamics/GIAnT-Python.git "$work/GIAnT-Python" \
+    if ! within_limit git clone -q https://github.com/AllenNeuralDynamics/GIAnT-Python.git "$work/GIAnT-Python" \
         || ! checkout_ref "$work/GIAnT-Python" "$giant_python_ref"; then
         echo "Could not check out GIAnT-Python $giant_python_ref"
-        exit 1
+        setup_failed
     fi
-    if ! git clone -q https://github.com/m-xie/SLAP2_Utils.git "$work/SLAP2_Utils" \
-        || ! git -C "$work/SLAP2_Utils" checkout -q d5a7cbc1476c52dd57d7530935776ca9b7bc26d5; then
+    if ! within_limit git clone -q https://github.com/m-xie/SLAP2_Utils.git "$work/SLAP2_Utils" \
+        || ! within_limit git -C "$work/SLAP2_Utils" checkout -q d5a7cbc1476c52dd57d7530935776ca9b7bc26d5; then
         echo "Could not check out SLAP2_Utils"
-        exit 1
+        setup_failed
     fi
     # only SLAP2_Utils' pure-Python header and parse-plan code is used, so it
     # goes on the path (a pip install would build its Cython extension)
-    python3 -m pip install -q --no-deps --target "$work/pydeps" \
-        tifffile==2026.11.16 tqdm==4.70.1 joblib==1.6.0 || exit 1
+    within_limit python3 -m pip install -q --no-deps --target "$work/pydeps" \
+        tifffile==2026.11.16 tqdm==4.70.1 joblib==1.6.0 || setup_failed
     # GIAnT-Python's lazily imported dependencies that the PyTorch environment may lack: giant silo's
     # localization needs bottleneck (qc_inject runs silo-localize and silo-plan on its originals) and its
     # morphology cv2. Wheels that need only numpy, installed without dependencies and only when missing, so
     # the environment's numpy is never shadowed.
     for dep in "bottleneck:bottleneck==1.4.2" "cv2:opencv-python-headless==4.10.0.84"; do
-        if ! python3 -c "import ${dep%%:*}" 2>/dev/null; then
+        if ! within_limit python3 -c "import ${dep%%:*}" 2>/dev/null; then
             echo "installing ${dep#*:} (the environment has no ${dep%%:*})"
-            python3 -m pip install -q --no-deps --target "$work/pydeps" "${dep#*:}" || exit 1
+            within_limit python3 -m pip install -q --no-deps --target "$work/pydeps" "${dep#*:}" || setup_failed
         fi
     done
     GIANT_PYTHON_COMMIT=$(git -C "$work/GIAnT-Python" rev-parse HEAD)
@@ -528,6 +552,14 @@ elif [[ "$mode" == "register" || "$mode" == "predict_registered" || "$mode" == "
         PYTHONPATH="$pypath" python3 -u "$CODE/qc_inject.py" \
             "$DATA" "$RESULTS/qc_inject" --recipes "$qc_recipes" 2>&1 | tee "$RESULTS/logs/qc_inject.log"
         status="${PIPESTATUS[0]}"
+    elif [[ "$mode" == "injection_eval" ]]; then
+        # one thread per scoring process: NumPy's OpenBLAS otherwise starts one per CPU in each of them
+        PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True PYTHONPATH="$pypath" \
+            OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}" within_limit python3 -u "$CODE/injection_eval.py" \
+            "$DATA" "$RESULTS/injection_eval" --models "$models" --reference "$reference" --sets "$datasets" \
+            --trials "$trials" --asset_ids "$asset_ids" --f0_args="$f0_args" \
+            --scratch "$WORK_ROOT/injection_eval" 2>&1 | tee "$RESULTS/logs/injection_eval.log"
+        status="${PIPESTATUS[0]}"
     elif [[ "$mode" == "register" ]]; then
         PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True PYTHONPATH="$pypath" python3 -u "$CODE/register_gpu.py" \
             "$DATA" "$RESULTS/register" --datasets "$datasets" --max_duration_s "$max_duration_s" \
@@ -546,7 +578,7 @@ elif [[ "$mode" == "register" || "$mode" == "predict_registered" || "$mode" == "
     kill "$monitor" 2>/dev/null
     exit "$status"
 elif [[ "$mode" != "export" ]]; then
-    echo "Unknown mode: $mode (use export, register, predict_registered, layout, gfp_copies, qc_inject, train, eval, predict, probe, bench, stats, disktest or selfcheck)"
+    echo "Unknown mode: $mode (use export, register, predict_registered, layout, gfp_copies, qc_inject, injection_eval, train, eval, predict, probe, bench, stats, disktest or selfcheck)"
     exit 2
 fi
 

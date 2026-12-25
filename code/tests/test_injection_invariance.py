@@ -333,3 +333,27 @@ def test_discard_rule_from_the_baseline_files(tmp_path):
     # a rule given is used as given
     out = tool.run([("m", root)], inj_dir, "copy", "orig", dmds=(1,), rule="recnegerr", log=lambda *a: None)
     assert out["discards"]["E1T1DMD1"] == {"rule": "recnegerr"}
+
+
+def test_models_are_scored_on_the_same_frames(tmp_path):
+    """Frames that one model's files lack are left out for every model: a copy of a model with holes, or cut short,
+    has the scores of the model itself."""
+    tool = load_tool()
+    inj_dir, root, _ = make(tmp_path, (0.4, -0.7))
+    quiet = dict(truth=True, dmds=(1,), log=lambda *a: None, keep_sums=True)
+    alone = tool.run([("m", root)], inj_dir, "copy", "orig", **quiet)["models"]["m"]["sums"]["src"]["n"]
+    models = [("m", root)]
+    for name, cut in (("holes", None), ("short", T - 40)):
+        for ds in ("orig", "copy"):
+            (tmp_path / name / ds).mkdir(parents=True)
+            fn = f"{ds}/E1T1DMD1_BASELINE-80Hz.h5"
+            with h5py.File(root / fn, "r") as f, h5py.File(tmp_path / name / fn, "w") as g:
+                base, sd = f["baseline"][:cut], f["sd"][:cut]
+                if name == "holes" and ds == "copy":
+                    base[200:210], sd[250:255] = np.nan, np.nan
+                g["baseline"], g["sd"] = base, sd
+        models.append((name, tmp_path / name))
+    got = tool.run(models, inj_dir, "copy", "orig", **quiet)["models"]
+    assert got["m"]["pooled"] == got["holes"]["pooled"] == got["short"]["pooled"]
+    # 15 frames of the holes and 40 off the end (the 2 s left out there move with it)
+    assert (alone - got["m"]["sums"]["src"]["n"] == 55).all()
