@@ -478,7 +478,7 @@ class FrameEngine:
         they see: per line ``(photon slots, lines, [(step rows, step cols, cycles)], weights)`` with the bilinear
         weights ``(4, cycles)`` of the pixels (0, 0), (0, 1), (1, 0) and (1, 1) from there. All slots of a line
         are sampled at once, so they share the steps and the weights. The last ``motion``'s are kept."""
-        if self._looked is not None and self._looked[0] is motion:
+        if self._looked is not None and np.array_equal(self._looked[0], motion):
             return self._looked[1]
         order = np.argsort(self.photon_line, kind="stable")
         at, start = np.unique(self.photon_line[order], return_index=True)
@@ -495,7 +495,7 @@ class FrameEngine:
             groups = [(int(step[c[0], 0]), int(step[c[0], 1]), c) for c in np.split(by, cuts)]
             looks.append((rows, lines, groups,
                           np.stack([(1 - fy) * (1 - fx), (1 - fy) * fx, fy * (1 - fx), fy * fx])))
-        self._looked = (motion, looks)
+        self._looked = (motion.copy(), looks)  # a copy: the caller may change its array
         return looks
 
     def _show(self, out: np.ndarray, rows: Optional[np.ndarray], images: np.ndarray, origin: Sequence[int], courses,

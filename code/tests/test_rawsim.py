@@ -997,3 +997,16 @@ def test_a_box_without_raster_pixels_has_no_values():
     mu, bins, cnt = eng.register_8bins(sums)
     assert mu.shape == (3, 4) and np.isnan(mu).all() and np.isnan(bins).all() and not cnt.any()
     assert np.isnan(eng.mean_varfac(np.ones((3, 4), bool))).all()
+
+
+def test_samples_follow_a_motion_changed_in_place():
+    """The steps and weights kept from the last motion are not used for an array whose values changed since."""
+    eng = FrameEngine(make_layout(seed=5))
+    r0, r1, c0, c1 = eng.tissue_area()
+    image = np.random.default_rng(1).random((r1 - r0, c1 - c0)).astype(np.float32)
+    motion = eng.line_motion()
+    before = eng.tissue_samples(image, (r0, c0), motion)
+    motion += 0.3
+    after = eng.tissue_samples(image, (r0, c0), motion)
+    np.testing.assert_array_equal(after, FrameEngine(make_layout(seed=5)).tissue_samples(image, (r0, c0), motion))
+    assert not np.array_equal(before, after)
