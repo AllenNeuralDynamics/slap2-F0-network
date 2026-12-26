@@ -19,12 +19,18 @@ and writes DIR/<stem>_BASELINE-80Hz.h5:
                (frames on each side) and frame rate: f0_indicator, f0_tau_s,
                f0_gap, f0_frame_hz (``checkpoints.baseline_attrs``; checkpoints
                without an indicator record give iGluSnFR4f, 0.024, their gap,
-               80), which GIAnT-Python checks against the recording
+               80), which GIAnT-Python checks against the recording;
+               unmix_alpha, the other channel's share taken out of the
+               movie (0: read as recorded)
 
 Frames are discarded as SILo discards them (``--motion_discards``): by the
 loss of in-focus structure, the trial's paths pooled (``focus``, SILo's
 default since GIAnT-Python#151, December 2026; see ``focus.py``), or by
 recNegErr (``recnegerr``, MATLAB's rule and GIAnT-Python's before then).
+
+``--unmix_alpha``: a two-colour recording's activity channel is read without
+the other channel's bleed-through (``redfree``), for an extraction that unmixes
+the channels.
 
 The network sees the trial in the orientation of the training exports
 (MATLAB's rows and columns), so the movie's pages are transposed: TIFF pages,
@@ -42,6 +48,7 @@ from __future__ import annotations
 import argparse
 import json
 import time
+import warnings
 from pathlib import Path
 
 import h5py
@@ -51,6 +58,7 @@ import torch
 from .checkpoints import baseline_attrs, describe_indicator
 from .io import _discard_masked_varfac, read_pages_direct, subpixel_blur
 from .predict import host_memory_gb, load_checkpoint, movie_gain, predict_trial, prepare, tile_frames, valid_index
+from .redfree import clean, deflation
 from .trialmaps import read_maps
 
 LOW_RAM_GB = 20.0
@@ -232,16 +240,27 @@ def registered_movies(moco: Path) -> list[Path]:
 def load_registered(movie_path: Path, adata: Path, channel: int = 0, nan_thresh: float = 0.33,
                     motion_thresh: float = 2.0, discard_initial_s: float = 0.0, fast_read: bool = False,
                     rule: str = "focus", focus_loss_thresh: float = 0.1, focus_z_thresh: float = 4.0,
-                    info: dict | None = None):
+                    info: dict | None = None, unmix_alpha: float = 0.0):
     """The activity channel of a registered movie (TIFF or HDF5) in training
     orientation (frame, MATLAB row, MATLAB col), with SiLo's discards
     (``motion_discards`` by ``rule``) and valid pixels. ``fast_read``: HDF5
     pages read chunk by chunk (identical). ``info``, if given, receives
-    ``focus_sources`` (where each path's loss of in-focus structure came from)."""
+    ``focus_sources`` (where each path's loss of in-focus structure came from).
+    ``unmix_alpha``: the other channel's transients, times this, are taken out
+    of the movie (``redfree.clean``), and ``info`` receives ``added_var``, the
+    noise variance that this adds to each pixel.
+
+    Raises
+    ------
+    ValueError
+        For ``unmix_alpha`` with a movie that does not have two channels.
+    """
     with h5py.File(adata, "r") as f:
         n_ch = int(np.asarray(f["numChannels"]).ravel()[0])
         align_hz = float(np.asarray(f["alignHz"]).ravel()[0])
         rne = np.asarray(f["recNegErr"]).ravel()
+    if unmix_alpha and n_ch != 2:
+        raise ValueError(f"unmix_alpha needs a movie with two channels, {Path(movie_path).name} has {n_ch}")
     movie = _read_channel(Path(movie_path), n_ch, channel, fast=fast_read)
     n = movie.shape[0]
     movie = np.ascontiguousarray(movie.transpose(0, 2, 1))  # pages are (MATLAB col, row)
@@ -251,6 +270,12 @@ def load_registered(movie_path: Path, adata: Path, channel: int = 0, nan_thresh:
                                        focus_z_thresh)
     if info is not None:
         info["focus_sources"] = sources
+    if unmix_alpha:
+        other = _read_channel(Path(movie_path), n_ch, 1 - channel, fast=fast_read).transpose(0, 2, 1)
+        added = clean(movie, other, float(unmix_alpha), discard, align_hz)
+        del other
+        if info is not None:
+            info["added_var"] = added
     with h5py.File(adata, "r") as f:
         vf = _discard_masked_varfac(f["slap2/varFacDS"], discard, n_max=n) if "slap2/varFacDS" in f else None
     movie[discard] = np.nan
@@ -279,18 +304,23 @@ def _report(path: str, entry: dict) -> None:
 def prepare_unit(movie_path: Path, adata: Path, channel: int = 0, nan_thresh: float = 0.33,
                  motion_thresh: float = 2.0, discard_initial_s: float = 0.0, valid_only: bool = False,
                  fast_read: bool = False, frame_varfac: bool = False, rule: str = "focus",
-                 focus_loss_thresh: float = 0.1, focus_z_thresh: float = 4.0, cuts: tuple | None = None) -> dict:
+                 focus_loss_thresh: float = 0.1, focus_z_thresh: float = 4.0, cuts: tuple | None = None,
+                 unmix_alpha: float = 0.0) -> dict:
     """Load and prepare one trial-path (``load_registered``, ``ArrayTrial``,
     ``movie_stats``) with the seconds of each step. Picklable, so that a worker
     process can prepare the next trial-paths while the GPU works (--prefetch).
     ``cuts`` (``--through_cuts``): ``(trial table, frames)``: the movie runs on
     into the neighbouring trials of a continuous recording, ``frames`` of each
-    (``extend_through_cuts``); ``own`` is then the trial's own frames."""
+    (``extend_through_cuts``); ``own`` is then the trial's own frames.
+    ``unmix_alpha``: as in ``load_registered``; ``added_var`` is then the noise
+    it adds."""
+    if cuts is not None and unmix_alpha:
+        raise ValueError("the neighbours' frames are read as recorded: not with unmix_alpha")
     t0 = time.time()
     info: dict = {}
     movie, valid, discard, varfac, hz = load_registered(movie_path, adata, channel, nan_thresh, motion_thresh,
                                                         discard_initial_s, fast_read, rule, focus_loss_thresh,
-                                                        focus_z_thresh, info)
+                                                        focus_z_thresh, info, unmix_alpha)
     n, R, C = movie.shape
     sub = None
     with h5py.File(adata, "r") as f:
@@ -323,7 +353,7 @@ def prepare_unit(movie_path: Path, adata: Path, channel: int = 0, nan_thresh: fl
     t3 = time.time()
     st = movie_stats(movie, valid, discard, valid_only=valid_only)
     out = {"tr": tr, "st": st, "hz": hz, "load_s": (t1 - t0) + (t3 - t2), "stats_s": (t2 - t1) + (time.time() - t3),
-           "focus_sources": info.get("focus_sources", {}), "own": None, "cuts": []}
+           "focus_sources": info.get("focus_sources", {}), "own": None, "cuts": [], "added_var": info.get("added_var")}
     if cuts is not None:
         t4 = time.time()
         thresholds = (dict(focus_loss_thresh=focus_loss_thresh, focus_z_thresh=focus_z_thresh) if rule == "focus"
@@ -460,6 +490,22 @@ def discard_rule(args: argparse.Namespace) -> tuple[str, float, float]:
     return rule, loss_t, z_t
 
 
+def unmix_alpha_of(args: argparse.Namespace) -> float:
+    """``--unmix_alpha`` (0 where a namespace made elsewhere has none).
+
+    Raises
+    ------
+    SystemExit
+        For a value that is not finite, or with ``--through_cuts``.
+    """
+    alpha = float(getattr(args, "unmix_alpha", 0.0) or 0.0)
+    if not np.isfinite(alpha):
+        raise SystemExit(f"--unmix_alpha must be finite, not {alpha}")
+    if alpha and getattr(args, "through_cuts", False):
+        raise SystemExit("--unmix_alpha: not with --through_cuts (the neighbours' frames are read as recorded)")
+    return alpha
+
+
 def check_speed_args(args: argparse.Namespace) -> None:
     """Refuse speed options that would silently do nothing (a batch of 0 tiles
     leaves every value NaN) or fail later."""
@@ -499,6 +545,7 @@ def elementwise_steps(args: argparse.Namespace, device: torch.device) -> tuple[b
 def run(args: argparse.Namespace) -> None:
     check_speed_args(args)
     discard_rule(args)
+    alpha = unmix_alpha_of(args)
     total_ram_gb, _ = host_memory_gb()
     low_ram = total_ram_gb is not None and total_ram_gb <= LOW_RAM_GB
     if args.fast:
@@ -574,7 +621,7 @@ def run(args: argparse.Namespace) -> None:
         return (movie_path, moco / f"{stem}_ALIGNMENTDATA.h5", args.channel - 1, args.nan_thresh,
                 args.motion_thresh, args.discard_initial_s, bool(args.valid_stats), bool(args.fast_read),
                 bool(getattr(model.cfg, "frame_varfac", False)), *discard_rule(args),
-                None if table is None else (str(table), wcfg.t_reach))
+                None if table is None else (str(table), wcfg.t_reach), alpha)
 
     loaders, writer = _pool(args.prefetch), _pool(1 if args.async_write else 0)
     prepared = {}
@@ -632,13 +679,18 @@ def run(args: argparse.Namespace) -> None:
             if own is not None:  # the trial's own frames of a movie that ran on through the cuts
                 mu, var = mu[own[0]:own[1]], var[own[0]:own[1]]
                 movie, discard = movie[own[0]:own[1]], discard[own[0]:own[1]]
+            if prep["added_var"] is not None and args.sd:  # the other channel's noise: SILo adds it itself
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", RuntimeWarning)  # pixels without a value
+                    var *= deflation(np.nanmean(np.maximum(var, 0), axis=0, dtype=np.float64),
+                                     prep["added_var"][rows, cols]) ** 2
             shape = movie.shape
             T, R, C = shape
             del movie
             attrs = {"checkpoint": str(args.ckpt), "step": int(ck.get("step") or 0), **baseline_attrs(ck),
                      "box_radius": int(model.cfg.box_radius), "gain": float(st["gain"]), "scale": tr.scale,
                      "align_hz": hz, "n_frames": T, "n_valid": int(valid.sum()), "n_discarded": int(discard.sum()),
-                     **discard_attrs(args), "source": movie_path.name, "precision": dtype,
+                     **discard_attrs(args), "source": movie_path.name, "precision": dtype, "unmix_alpha": alpha,
                      "seconds_load": prep["load_s"], "seconds_stats": prep["stats_s"], "seconds_network": t3 - t2}
             if prep.get("cuts"):  # the sides read through cuts of a continuous recording
                 attrs["through_cuts"] = ",".join(prep["cuts"])
@@ -660,7 +712,7 @@ def run(args: argparse.Namespace) -> None:
             cuda = device.type == "cuda"
             entry = {
                 "stem": stem, "movie": movie_path.name, "baseline": dest.name, "frames": T, "rows": R, "cols": C,
-                "valid_px": int(valid.sum()), "discarded": int(discard.sum()), **discard_attrs(args),
+                "valid_px": int(valid.sum()), "discarded": int(discard.sum()), **discard_attrs(args), "unmix_alpha": alpha,
                 "focus_computed": computed, "out_frames": int(tile),
                 "batch": args.batch,
                 "load_s": attrs["seconds_load"], "stats_s": attrs["seconds_stats"], "network_s": t3 - t2,
@@ -707,6 +759,11 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
                    help="--motion_discards focus: least loss, in robust SDs of the frame-to-frame noise, of a frame "
                         "that starts a discarded run")
     p.add_argument("--discard_initial_s", type=float, default=0.0)
+    p.add_argument("--unmix_alpha", type=float, default=0.0,
+                   help="two-channel movies: take the other channel's transients, times this bleed-through, out of "
+                        "the activity channel before the network reads it, and their noise out of /sd: for an "
+                        "extraction that unmixes the channels (SILo's unmixing_matrix; giant silo gives it). 0: read "
+                        "the channel as recorded")
     p.add_argument("--out_frames", type=int, default=0)
     p.add_argument("--precision", default="auto", choices=["auto", "fp16", "bf16", "amp", "fp32"])
     p.add_argument("--sd", action=argparse.BooleanOptionalAction, default=True,
