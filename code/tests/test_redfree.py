@@ -173,3 +173,13 @@ def test_the_command_predicts_from_the_cleaned_movie(tmp_path, engine):
     with pytest.raises(SystemExit, match="through_cuts"):
         main(["predict-registered", str(moco), "--out", str(tmp_path / "c"), "--unmix_alpha", "0.2", "--through_cuts",
               *common])
+
+
+def test_a_noiseless_other_channel_adds_no_noise_and_no_warning():
+    """An estimate of zero is an estimate: the warning is for a channel whose noise cannot be measured."""
+    sec = np.full((400, 42), 50.0, np.float32)
+    act = np.full_like(sec, 10.0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        var = redfree.added_variance(act, sec, 0.2, np.ones(400, bool), 80.0)
+    assert np.nanmax(var) == 0.0

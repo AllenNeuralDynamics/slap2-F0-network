@@ -149,7 +149,7 @@ def added_variance(act: np.ndarray, sec: np.ndarray, alpha: float, good: np.ndar
     added = np.where(n > 0, np.where(seen, v0, 0.0).sum(axis=0, dtype=np.float64) / np.maximum(seen.sum(axis=0), 1),
                      np.nan)
     del v, v0, fin, seen
-    per_count = 0.0
+    per_count = None  # variance per unit of level, once measured
     if pairs.size:
         d = sec[pairs + lag] - sec[pairs]
         fin = np.isfinite(d)
@@ -181,10 +181,10 @@ def added_variance(act: np.ndarray, sec: np.ndarray, alpha: float, good: np.ndar
                 m = fin[still].sum(axis=0)[use]
                 # pixels measured less often than half the best one have uncertain ratios
                 per_count = float(np.median(ratio[m >= 0.5 * m.max()]))
-    if per_count == 0.0 and np.any(mean > 0):
+    if per_count is None and np.any(mean > 0):
         warnings.warn(f"no pixel of the other channel is measured in two frames {lag} apart: its noise is not "
                       "estimated", RuntimeWarning, stacklevel=2)
-    return (float(alpha) ** 2 * per_count * np.maximum(added, 0.0)).astype(np.float32)
+    return (float(alpha) ** 2 * (per_count or 0.0) * np.maximum(added, 0.0)).astype(np.float32)
 
 
 def clean(act: np.ndarray, sec: np.ndarray, alpha: float, discard: np.ndarray, hz: float) -> np.ndarray:
