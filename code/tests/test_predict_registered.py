@@ -318,7 +318,8 @@ def test_unmixing_matrix(tmp_path, ckpt, capsys):
     assert alphas == [0.0, pytest.approx(0.2)]
     assert json.loads((out / "free" / "s1" / "run_info.json").read_text())["unmixing_matrix"] == [[1.0, 0.3],
                                                                                                  [0.1, 1.5]]
-    for bad in ("[[1,2],[3]]", "[[0,1],[1,1]]", "1,2,3,4", "[[1,2],[3,NaN]]"):
+    for bad in ("[[1,2],[3]]", "[[0,1],[1,1]]", "1,2,3,4", "[[1,2],[3,NaN]]", '{"12": [9, 9], "34": [9, 9]}',
+                '["12", "34"]'):
         with pytest.raises(ValueError, match="unmixing_matrix"):
             pr.parse_matrix(bad)
     assert pr.parse_matrix("") is None and pr.parse_matrix("auto") is None

@@ -289,7 +289,10 @@ def parse_matrix(text: str) -> tuple | None:
     if text.strip().lower() in ("", "auto"):
         return None
     try:
-        m = tuple(tuple(float(v) for v in row) for row in json.loads(text))
+        rows = json.loads(text)
+        if not isinstance(rows, list) or not all(isinstance(row, list) for row in rows):
+            raise ValueError("not a list of lists")
+        m = tuple(tuple(float(v) for v in row) for row in rows)
     except (TypeError, ValueError) as e:
         raise ValueError(f"--unmixing_matrix must be [[a, b], [c, d]], not {text!r}") from e
     flat = [v for row in m for v in row]
