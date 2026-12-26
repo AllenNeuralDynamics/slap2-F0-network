@@ -12,7 +12,15 @@ discard_initial_s, and the motion discards' rule motion_discards with
 focus_loss_thresh and focus_z_thresh: GIAnT-Python's ``SiloParams``
 defaults unless given; GIAnT-Python#152 or later, which passes the rule to
 slap2-f0 and records it with the trial's other paths).
-Neither GIAnT-MATLAB nor the raw recording is needed. Outputs::
+Neither GIAnT-MATLAB nor the raw recording is needed.
+
+A two-colour session is predicted from the activity channel without the other
+channel's bleed-through, as ``giant silo --f0-ckpt`` does when it unmixes the
+channels: with ``--unmixing_matrix`` (the matrix of the SILo run), else with
+the one GIAnT-Python finds from the session's instrument.json and
+acquisition.json, where the asset has them (registration assets do not).
+Without a matrix the channel is read as recorded, and the log says so.
+Outputs::
 
     OUT/<session>/<stem>_BASELINE-80Hz.h5    slap2-f0's baseline file
     OUT/<session>/<stem>_BASELINE-80Hz.json  giant silo's record of it, with
@@ -36,6 +44,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shlex
 import subprocess
@@ -220,7 +229,18 @@ focal-shift discards)."""
 
 
 class Preparation(SimpleNamespace):
-    """The trial preparation settings, with ``SiloParams.focus_rule``."""
+    """The trial preparation settings, with ``SiloParams``' methods that
+    ``predict_baselines`` uses. ``unmixing_matrix`` (None unless set) decides
+    the bleed-through taken out of the activity channel."""
+
+    f0_unmix = True
+    unmixing_matrix = None
+
+    def bleedthrough_slope(self):
+        """The other channel's bleed-through into the activity channel (0 without a matrix)."""
+        from giant_python.models.params import SiloParams
+
+        return SiloParams.bleedthrough_slope(self)
 
     def focus_rule(self):
         """The focal-shift discards' thresholds, or None for recNegErr's rule."""
@@ -254,6 +274,61 @@ def silo_params(args) -> Preparation:
                          "slap2-f0 or record it (GIAnT-Python#152): slap2-f0 would discard frames by its own default "
                          "whatever the SILo run's rule; give a later giant_python_ref")
     return Preparation(**{n: fields[n].default if given[n] is None else given[n] for n in PREPARATION})
+
+
+def parse_matrix(text: str) -> tuple | None:
+    """``--unmixing_matrix``: ``[[a, b], [c, d]]``, rows the channels (the
+    activity channel first), columns the indicators, as ``giant silo --set
+    unmixing_matrix=...``; None for "" and "auto".
+
+    Raises
+    ------
+    ValueError
+        If it is not a 2 x 2 matrix of finite numbers with positive diagonal.
+    """
+    if text.strip().lower() in ("", "auto"):
+        return None
+    try:
+        rows = json.loads(text)
+        if not isinstance(rows, list) or not all(isinstance(row, list) for row in rows):
+            raise ValueError("not a list of lists")
+        m = tuple(tuple(float(v) for v in row) for row in rows)
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"--unmixing_matrix must be [[a, b], [c, d]], not {text!r}") from e
+    flat = [v for row in m for v in row]
+    if [len(row) for row in m] != [2, 2] or not all(map(math.isfinite, flat)) or min(m[0][0], m[1][1]) <= 0:
+        raise ValueError(f"--unmixing_matrix must be [[a, b], [c, d]] with a and d positive, not {text!r}")
+    return m
+
+
+def session_matrix(args, folder: Path, session) -> tuple | None:
+    """The unmixing matrix of a two-channel session: the one given, else the
+    one GIAnT-Python finds from the session's metadata; None without one
+    (or with one channel), which is printed for two channels.
+
+    Raises
+    ------
+    SystemExit
+        If a matrix applies and GIAnT-Python does not pass the bleed-through
+        to slap2-f0.
+    """
+    if session.num_channels != 2:
+        return None
+    from giant_python.pipeline import silo_baseline
+
+    matrix = parse_matrix(args.unmixing_matrix)
+    passes = hasattr(silo_baseline, "f0_unmix_alpha")
+    if matrix is None and passes:
+        from giant_python.calibration.unmixing import resolve_session_unmixing
+
+        matrix = resolve_session_unmixing(folder, activity_channel=args.channel or 1)
+    if matrix is not None and not passes:
+        raise SystemExit(f"GIAnT-Python {os.environ.get('GIANT_PYTHON_REF', '')} does not take the other channel's "
+                         "bleed-through out of the activity channel (f0_unmix): give a later giant_python_ref")
+    if matrix is None:
+        print(f"{folder.name}: two channels and no unmixing matrix: the activity channel is read as recorded. If "
+              "SILo unmixes this session, give its matrix (--unmixing_matrix)", flush=True)
+    return matrix
 
 
 def select_units(session, stems: list) -> list:
@@ -357,6 +432,8 @@ def run_session(name: str, folder: Path, args, env: dict, info: dict) -> None:
                             **stage_records(folder, args.data)}
     session = SiloSession.open(folder / "trial_table.h5", moco_dir=folder / "motion_correction",
                                data_dir=folder, out_dir=scratch, work_dir=scratch / "silo", inputs="collect")
+    params.unmixing_matrix = session_matrix(args, folder, session)
+    info["unmixing_matrix"] = params.unmixing_matrix
     stems = [s.strip() for s in args.trial_paths.split(",") if s.strip()]
     units = select_units(session, stems)
     info["trial_paths"] = [{"path": d + 1, "trial": t + 1, "movie": session.movie(d, t).name} for d, t in units]
@@ -427,6 +504,10 @@ def main(argv=None) -> int:
                    help="how frames are discarded (default: SiloParams', the loss of in-focus structure)")
     p.add_argument("--focus_loss_thresh", type=float, default=None)
     p.add_argument("--focus_z_thresh", type=float, default=None)
+    p.add_argument("--unmixing_matrix", default="",
+                   help="[[a, b], [c, d]] of the SILo run (rows the channels, the activity channel first): two-channel "
+                        "sessions are predicted without the other channel's bleed-through (default: from the "
+                        "session's metadata where the asset has it, else as recorded; the identity: as recorded)")
     p.add_argument("--device", default="cuda", help="predict-registered's device (cuda, cpu, auto)")
     p.add_argument("--asset_ids", default="", help="mount=id,... of the attached registration assets (recorded)")
     p.add_argument("--f0_command", default="", help="a slap2-f0 executable (default: this repository's)")
@@ -435,6 +516,7 @@ def main(argv=None) -> int:
     p.add_argument("--scratch", type=Path, default=None, help="working folder (default OUT/../scratch_predict)")
     args = p.parse_args(argv)
     args.scratch = args.scratch or args.out.parent / "scratch_predict"
+    parse_matrix(args.unmixing_matrix)  # a wrong one fails before anything runs
 
     import giant_python
 

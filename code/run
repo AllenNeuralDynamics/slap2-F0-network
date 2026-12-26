@@ -102,6 +102,11 @@
 #   motion_discards: how frames are discarded, as in SILo (default
 #   SiloParams': focus, the loss of in-focus structure, since GIAnT-Python
 #   #151; recnegerr for SILo runs with MATLAB's rule).
+#   unmixing_matrix: the SILo run's, e.g. [[1.0,0.224],[0.090,1.0]] (rows the
+#   channels, the activity channel first; no spaces): two-colour sessions are
+#   predicted without the other channel's bleed-through. A registration asset
+#   does not say its matrix, so without it the channel is read as recorded
+#   (the log says so). Needs a giant_python_ref with SiloParams.f0_unmix.
 #   giant_python_ref defaults here to GIAnT-Python dev 346c9dc (#41: the
 #   records' SHA-256 digests); older refs lack the SILo modules it needs.
 #
@@ -218,6 +223,7 @@ trial_paths=""
 out_frames=0
 asset_ids=""
 activity_channel=""  # predict_registered: the activity channel (default: SiloParams')
+unmixing_matrix=""  # predict_registered: [[a,b],[c,d]] of the SILo run (default: from the session's metadata, if any)
 motion_discards=""  # predict_registered: focus or recnegerr (default: SiloParams')
 f0_args=""  # predict_registered: more slap2-f0 predict-registered options, e.g. "--engine stream --prefetch 1"
 layout_jobs=0  # layout: sessions side by side (0: CPUs // layout_threads)
@@ -241,7 +247,7 @@ while [[ $# -gt 0 ]]; do
         *) shift; continue ;;
     esac
     case $name in
-        mode|giant_ref|max_duration_s|datasets|n_workers|export_workers|channels|keep_giant_outputs|compensate_online|save_tif|peak_method|wmf_peakth|stats|disk_gb|train_args|finetune_args|eval_args|predict_args|giant_python_ref|ckpt|keep_registered|ckpt_label|trial_paths|out_frames|asset_ids|activity_channel|f0_args|layout_jobs|layout_threads|copies|gfp_spec|keep_movie_trials|gfp_seed|gfp_max_trials|qc_recipes|stop_after_min|min_cpus|min_memory_gb|f0_ref|motion_discards) printf -v "$name" '%s' "$value" ;;
+        mode|giant_ref|max_duration_s|datasets|n_workers|export_workers|channels|keep_giant_outputs|compensate_online|save_tif|peak_method|wmf_peakth|stats|disk_gb|train_args|finetune_args|eval_args|predict_args|giant_python_ref|ckpt|keep_registered|ckpt_label|trial_paths|out_frames|asset_ids|activity_channel|f0_args|layout_jobs|layout_threads|copies|gfp_spec|keep_movie_trials|gfp_seed|gfp_max_trials|qc_recipes|stop_after_min|min_cpus|min_memory_gb|f0_ref|motion_discards|unmixing_matrix) printf -v "$name" '%s' "$value" ;;
         *) echo "Ignoring unknown parameter --$name" ;;
     esac
 done
@@ -540,6 +546,7 @@ elif [[ "$mode" == "register" || "$mode" == "predict_registered" || "$mode" == "
             --trial_paths "$trial_paths" --out_frames "$out_frames" --asset_ids "$asset_ids" \
             ${activity_channel:+--channel "$activity_channel"} \
             ${motion_discards:+--motion_discards "$motion_discards"} \
+            ${unmixing_matrix:+--unmixing_matrix "$unmixing_matrix"} \
             --f0_args="$f0_args" --scratch "$WORK_ROOT/predict_registered" 2>&1 | tee "$RESULTS/logs/predict_registered.log"
         status="${PIPESTATUS[0]}"
     fi
