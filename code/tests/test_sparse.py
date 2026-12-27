@@ -28,10 +28,10 @@ def _masked_model(kind: str) -> tuple[SlabBlindSpotNet, WindowConfig]:
     base = "stats_all" if kind.startswith("stats") else "edge_motion" if kind == "edge_motion" else "box"
     model, wcfg = _model(base)
     cfg = ModelConfig(**{**asdict(model.cfg), "mask_branch_inputs": True, "pool_to_arms": False})
-    if kind == "s8":  # s8_ft's kind: no normalised channels, no learned pooling weights, no edge or motion features
+    if kind in ("s8", "s8_radius_0"):  # s8_ft's kind: no normalised channels, no learned pooling weights, no edge or motion features
         cfg = ModelConfig(**{**asdict(_model("stats_all")[0].cfg), "pool_to_arms": False, "norm_channels": False,
                              "pool_weights": 0, "edge_features": False, "motion_features": False,
-                             "subpixel_features": True})
+                             "subpixel_features": True, **({"box_radius": 0} if kind == "s8_radius_0" else {})})
     elif kind == "slab":
         cfg = ModelConfig(**{**asdict(_model("slab")[0].cfg), "mask_branch_inputs": True})
     elif kind == "shared":
@@ -45,7 +45,7 @@ def _masked_model(kind: str) -> tuple[SlabBlindSpotNet, WindowConfig]:
     return _active(cfg)
 
 
-KINDS = ["slab", "box", "shared", "wide", "full_resolution", "edge_motion", "stats_all", "s8"]
+KINDS = ["slab", "box", "shared", "wide", "full_resolution", "edge_motion", "stats_all", "s8", "s8_radius_0"]
 
 
 @pytest.fixture

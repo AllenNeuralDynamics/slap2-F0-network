@@ -36,7 +36,7 @@ def test_pooled_loss():
          "weight": torch.ones(2, T, P, P)}  # _ref_var = gain x mean + 1 = mean
     b["target"] = torch.poisson(torch.full((2, T, P, P), mean), generator=rng)
     region, sizes = (slice(0, T), slice(0, P), slice(0, P)), [(1, 24), (8, 3), (1, 1)]
-    use = torch.tensor([True, True])
+    use, first = torch.ones(3, 2, dtype=torch.bool), torch.tensor([[True, False]] * 3)
     flat = torch.full((2, T, P, P), mean)
     for v in tn._pooled_losses(sizes, b, flat, region, use):
         assert abs(float(v) - 1) < 0.2
@@ -44,13 +44,36 @@ def test_pooled_loss():
     for (t, p), v in zip(sizes, got):
         assert float(v) == pytest.approx(1 + t * p * p * 0.3 ** 2 / mean, rel=0.15)
     b["target"][1] += 100
-    assert abs(float(tn._pooled_losses(sizes, b, flat, region, torch.tensor([True, False]))[0]) - 1) < 0.3
+    assert abs(float(tn._pooled_losses(sizes, b, flat, region, first)[0]) - 1) < 0.3
     b["weight"][0, :, :, 12:] = 0  # half the block without data
-    assert abs(float(tn._pooled_losses(sizes, b, flat, region, torch.tensor([True, False]))[0]) - 1) < 0.4
+    assert abs(float(tn._pooled_losses(sizes, b, flat, region, first)[0]) - 1) < 0.4
     assert tn.parse_pooled("1x48=0.02, 8x3=0.2") == [((1, 48), 0.02), ((8, 3), 0.2)] and tn.parse_pooled("") == []
     for bad in ("48=1", "1x48", "0x3=1", "1x3=-1"):
         with pytest.raises(SystemExit):
             tn.parse_pooled(bad)
+
+
+def test_pooled_blocks_with_photon_noise_are_blind_to_each_other():
+    """The blocks that count for targets with photon noise: no output of one reads another voxel of it, nor one within
+    the noise's reach. Larger ones could be cancelled by copying the noise, and count for noise-free targets only."""
+    torch.manual_seed(0)
+    cfg = ModelConfig(width=4, gap=8, temporal_dilations=[1, 2], spatial_dilations=[1, 1], window_reach=4, box_radius=4,
+                      hp_width=3, hp_temporal_dilations=[1, 2], hp_spatial_dilations=[1, 1], hp_full_res_blocks=0,
+                      arm_rate=2, pool_scales=[8, 0])
+    assert tn.pooled_kinds((6, 3), cfg) == ("virtual", "gfpinj", "gfp")
+    for size in ((1, 4), (1, 48), (7, 3), (8, 3)):
+        assert tn.pooled_kinds(size, cfg) == ("virtual",)
+    net = SlabBlindSpotNet(cfg).double()
+    for p in net.parameters():
+        torch.nn.init.normal_(p, std=0.3)
+    x = torch.randn(1, 5, 60, 24, 24, dtype=torch.float64)
+    x[:, 1], x[:, 2] = 1, x[:, 2].abs() + 1
+    x.requires_grad_()
+    mu = net(x)[0]
+    t, c, m, n = 30, 12, tn.NOISE_FRAMES, tn.NOISE_PX  # the block's first voxel: the block and the noise's reach after it
+    g = torch.autograd.grad(mu[0, t, c, c], x)[0][0, 0]
+    assert g[t - 5 - m:t + 6 + m, c - 2 - n:c + 3 + n, c - 2 - n:c + 3 + n].abs().max() == 0
+    assert g[t, c, c + 5:].abs().max() > 0  # but other pixels of its own frame, beyond the box
 
 
 def test_warm_start_without_half_plane_blocks():
@@ -126,10 +149,15 @@ def test_training_with_every_emphasis(tmp_path, capsys):
     capsys.readouterr()
     main(["train", reg, "--out", str(tmp_path / "b"), "--init", str(tmp_path / "a" / "best.pt"), "--init_skip_hp", "2",
           "--hp_temporal_dilations", "1", "--hp_spatial_dilations", "1", "--hp_full_res_blocks", "0", "--arm_rate", "2",
-          "--step_weight", "2", "--pooled_loss", "1x8=0.1,8x4=0.1", "--gfpinj_spots", f"{SESSION}:1=9/10"] + data + size)
+          "--step_weight", "2", "--pooled_loss", "1x1=0.1", "--gfpinj_spots", f"{SESSION}:1=9/10"] + data + size)
     log = capsys.readouterr().out
     assert "first 2 blocks" in log and "pooled gfpinj" in log and "1 spots of 1 session paths" in log
     ck = torch.load(tmp_path / "b" / "last.pt", map_location="cpu", weights_only=True)
     assert ck["config"]["arm_rate"] == 2 and ck["indicator"]["gap"] == 2
+    with pytest.raises(SystemExit, match="within the blind spot"):
+        main(["train", reg, "--out", str(tmp_path / "d"), "--pooled_loss", "1x8=0.1"] + data + size)
+    with pytest.raises(SystemExit, match="no training field"):  # also with sessions by their trials
+        main(["train", reg, "--out", str(tmp_path / "e"), "--gfpinj_spots", "other:1=1/1", "--session_shares", "trials"]
+             + data + size)
     with pytest.raises(SystemExit, match="no training field"):
         main(["train", reg, "--out", str(tmp_path / "c"), "--gfpinj_spots", "other:1=1/1"] + data + size)

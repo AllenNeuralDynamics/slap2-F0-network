@@ -7,9 +7,12 @@ import pytest
 import torch
 
 from slap2_f0 import lowrate
+from slap2_f0.io import TrialFile
 from slap2_f0.model import ModelConfig, SlabBlindSpotNet
+from slap2_f0.predict import predict_trial, valid_index
+from slap2_f0.stats import load_stats
 from test_sparse import _masked_model, _run, trial  # noqa: F401
-from test_stream import _active
+from test_stream import _active, _synth_maps
 
 K = 4
 
@@ -93,3 +96,29 @@ def test_predictors_agree(trial, kind, change, sparse):  # noqa: F811
     assert mu_b.shape == mu_a.shape
     np.testing.assert_allclose(mu_b, mu_a, rtol=3e-5, atol=3e-5)
     np.testing.assert_allclose(var_b, var_a, rtol=3e-5, atol=3e-5)
+
+
+def test_tiles_start_on_the_trials_blocks(trial):  # noqa: F811
+    """The baselines do not depend on the tiles' length, odd ones included, nor on tiles split for memory."""
+    base, wcfg = _masked_model("s8")
+    cfg = ModelConfig(**{**asdict(base.cfg), "arm_rate": K, "window_reach": 5})
+    model, _ = _active(cfg)
+    wcfg = replace(wcfg, t_reach=cfg.window_frames, s_reach=cfg.spatial_reach)
+    st, maps = load_stats([trial])[str(trial)], _synth_maps(40, 58)
+    forward = model.forward
+
+    def short(x, *a, **kw):  # tiles of more than 40 output frames do not fit
+        if x.shape[2] > 40 + 2 * wcfg.t_reach:
+            raise torch.OutOfMemoryError("out of memory")
+        return forward(x, *a, **kw)
+    with TrialFile(trial) as tr:
+        rows, cols = valid_index(tr)
+        run = lambda n: predict_trial(model, wcfg, tr, st, torch.device("cpu"), out_frames=n, rows=rows, cols=cols,  # noqa: E731
+                                      maps=maps)[0]
+        whole = run(80)
+        np.testing.assert_allclose(run(23), whole, rtol=1e-5)
+        model.forward = short
+        np.testing.assert_allclose(run(70), whole, rtol=1e-5)
+        with pytest.raises(ValueError, match="multiple of arm_rate"):
+            predict_trial(model, replace(wcfg, t_reach=wcfg.t_reach + 1), tr, st, torch.device("cpu"), out_frames=40,
+                          rows=rows, cols=cols, maps=maps)

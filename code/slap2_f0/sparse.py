@@ -340,8 +340,8 @@ class PooledSums:
             a, b = torch.maximum(pr - half, r0), torch.minimum(pr + half + 1, r1)
             c, d = torch.maximum(pc - half, c0), torch.minimum(pc + half + 1, c1)
             return [q * (plan.W + 1) + v for q, v in ((b, d), (a, d), (b, c), (a, c))]
-        whole = max(plan.H, plan.W)
-        self.boxes = [corners(h if h > 0 else whole) for h in (radius, *scales)]
+        whole = max(plan.H, plan.W)  # scale 0; a radius of 0 is the pixel itself
+        self.boxes = [corners(h) for h in (radius, *(s if s > 0 else whole for s in scales))]
 
     def frames_per_pass(self, room: float) -> int:
         """Frames at a time for ``room`` bytes: two integral images and the sums at the output pixels."""

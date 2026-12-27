@@ -576,8 +576,23 @@ def _losses(args, b, mu, var, region):
     return args.w_mu * mu_loss + args.w_var * var_loss, mu_loss, var_loss
 
 
-POOL_KINDS = ("gfpinj", "gfp", "virtual")
-"""Kinds of windows whose target is known everywhere: only these enter the pooled loss."""
+POOL_CLEAN, POOL_NOISY = ("virtual",), ("gfpinj", "gfp")
+"""Kinds of windows whose target is known everywhere, for the pooled loss: noise-free, or a movie with its photon
+noise."""
+NOISE_PX, NOISE_FRAMES = 2, 3
+"""How far a photon's noise reaches in a registered movie (interpolation, the frames' kernel): the margin that
+``pooled_kinds`` leaves."""
+
+
+def pooled_kinds(size, cfg: ModelConfig) -> tuple:
+    """The kinds whose blocks of (frames, pixels) can enter the pooled loss. Where the target has photon noise, no
+    prediction in a block may read the noise of another voxel's target in it: it could add that noise to cancel the
+    sum, at almost no cost per voxel, and the baseline would follow the noise that a frame's pixels share. So those
+    blocks have to lie within the blind spot (box and gap) of each of their voxels; a noise-free target can be summed
+    over any block."""
+    t, p = size
+    hidden = t - 1 <= cfg.gap - NOISE_FRAMES and (not cfg.box or p - 1 <= cfg.box_radius - NOISE_PX)
+    return POOL_CLEAN + (POOL_NOISY if hidden or size == (1, 1) else ())
 
 
 def parse_pooled(spec: str) -> list:
@@ -599,13 +614,13 @@ def _pooled_losses(sizes, b, mu, region, use) -> list:
     """The mean loss on sums: for each (frames, pixels) the squared sum of (target - mean) over blocks of so many
     frames and pixels squared, over its photon-noise variance. An error that many pixels share in a frame, or that
     lasts over an event's length at a source-sized spot, is small at every voxel and large in the sum, as it is in
-    an extracted trace. The sums are linear in the target, so the minimum stays the conditional mean. ``use`` (B,)
-    bool: the windows that count."""
+    an extracted trace. The minimum stays the conditional mean as long as no prediction reads the noise of a target in
+    its block (``pooled_kinds``). ``use`` (sizes, B) bool: the windows that count, for each size."""
     sel = (slice(None),) + region
-    w = b["weight"][sel] * use.view(-1, 1, 1, 1)
-    r, v = (w * (b["target"][sel] - mu))[:, None], (w ** 2 * _ref_var(b, region))[:, None]
     out = []
-    for t, p in sizes:
+    for (t, p), u in zip(sizes, use):
+        w = b["weight"][sel] * u.view(-1, 1, 1, 1)
+        r, v = (w * (b["target"][sel] - mu))[:, None], (w ** 2 * _ref_var(b, region))[:, None]
         k = (t, p, p)
         n = t * p * p
         num, den, wt = (F.avg_pool3d(a, k) for a in (r, v, w[:, None]))
@@ -1308,16 +1323,17 @@ def fill_cache(fields, rule: str, cache: Path, found, map_names, workers: int, m
           + (f"; {left} left to the windows that need them" if left else ""), flush=True)
 
 
-def gfpinj_set(fields, cfg, seed, n, flip, args, inject, map_names, out, equal, per_trial=None):
+def gfpinj_set(fields, cfg, seed, n, flip, args, inject, map_names, out, equal, per_trial=None, train=False):
     """The ``gfpinj`` windows of these fields (``gfpinject.GFPInjectDataset``); with ``equal`` every session an
-    equal share."""
+    equal share; ``train``: the training windows, with --gfpinj_spots."""
     groups, spots = None, {}
     if equal:
         groups = defaultdict(list)
         for i, f in enumerate(fields):
             groups[f.session].append(i)
         groups = dict(groups)
-        spots = parse_spots(getattr(args, "gfpinj_spots", ""))  # training windows only
+    if train:
+        spots = parse_spots(getattr(args, "gfpinj_spots", ""))
         missing = [k for k in spots if not any(f.session.startswith(k[0]) and f.path == k[1] for f in fields)]
         if missing:
             raise SystemExit(f"--gfpinj_spots: no training field of {missing}")
@@ -1578,7 +1594,7 @@ def train(args) -> None:
                     events_cfg=ev_cfg if train else EventConfig(**kin_kw))
             if "gfpinj" in shares:
                 parts["gfpinj"] = gfpinj_set(inj_train, cfg, seed + 3, n, flip, args, inj_cfg, map_names, out,
-                                             equal)
+                                             equal, train=train)
             return parts
 
         keys = (ITEM_KEYS + (("subpixel",) if mcfg.subpixel_features else ())
@@ -1695,10 +1711,16 @@ def train(args) -> None:
     if pooled:
         if shares is None:
             raise SystemExit("--pooled_loss needs --shares: it counts the kinds whose target is known everywhere "
-                             f"({', '.join(POOL_KINDS)})")
+                             f"({', '.join(POOL_CLEAN + POOL_NOISY)})")
         if any(t > args.out_frames or p > args.out_px for (t, p), _ in pooled):
             raise SystemExit("--pooled_loss: a block larger than the output region")
-        pool_kinds = torch.tensor([n in POOL_KINDS for n in dl.dataset.names], device=device)
+        by_size = [[n for n in dl.dataset.names if n in pooled_kinds(q, mcfg)] for q, _ in pooled]
+        for (q, w_p), names in zip(pooled, by_size):
+            if not names:
+                raise SystemExit(f"--pooled_loss {q[0]}x{q[1]}: no kind of --shares can count (pooled_kinds: a target "
+                                 f"with photon noise needs blocks within the blind spot)")
+            print(f"pooled loss on {q[0]} frames x {q[1]}^2 px, weight {w_p:g}: {', '.join(names)}", flush=True)
+        pool_kinds = torch.tensor([[n in names for n in dl.dataset.names] for names in by_size], device=device)
     pair_ema = None  # with the paired loss: the running mean of its two terms
     kind_ema: dict[int, float] = {}  # with --shares: the mean loss of each kind's windows
 
@@ -1774,11 +1796,11 @@ def train(args) -> None:
                     pair_ema = ((p_mu.item(), p_var.item()) if pair_ema is None else
                                 (0.98 * pair_ema[0] + 0.02 * p_mu.item(), 0.98 * pair_ema[1] + 0.02 * p_var.item()))
             if pooled:
-                use = pool_kinds[b["kind"].long()]
+                use = pool_kinds[:, b["kind"].long()]
                 if bool(use.any()):
                     terms = _pooled_losses([q for q, _ in pooled], b, mu, region, use)
                     loss = loss + sum(w_p * v for (_, w_p), v in zip(pooled, terms))
-                    key = "+".join(dl.dataset.names[k] for k in b["kind"][use].unique().tolist())
+                    key = "+".join(dl.dataset.names[k] for k in b["kind"][use.any(0)].unique().tolist())
                     now, old = [v.item() for v in terms], pool_ema.get(key)
                     pool_ema[key] = now if old is None else [0.98 * o + 0.02 * v for o, v in zip(old, now)]
             scaler.scale(loss / args.accum).backward()
@@ -2254,9 +2276,10 @@ def add_arguments(p) -> None:
                    help="training windows: extra loss weight of the frames at sharp motion steps (data.frame_emphasis; "
                         "0.7 px between frames gets 1 + this, larger steps up to twice this)")
     p.add_argument("--pooled_loss", default="",
-                   help="the mean loss also on sums over blocks, FRAMESxPIXELS=WEIGHT,...: 1x48=0.02 for errors that "
-                        "a whole window shares in one frame, 8x3=0.2 for source-sized ones that last 0.1 s; windows "
-                        "whose target is known everywhere only")
+                   help="the mean loss also on sums over blocks, FRAMESxPIXELS=WEIGHT,...: 1x48=0.1 for errors that "
+                        "a whole window shares in one frame, 6x3=0.2 for source-sized ones that last; only virtual "
+                        "windows, whose target is free of noise, and injected or plain GFP for blocks within the "
+                        "blind spot (pooled_kinds)")
     p.add_argument("--mask_support", action="store_true",
                    help="with --activity_mask: also zero real-window loss on footprint_support so unmasked "
                         "sub-threshold events at fitted sources do not bias the baseline; GFP and virtual keep all")
