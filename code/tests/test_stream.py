@@ -69,6 +69,12 @@ def _model(kind: str) -> tuple[SlabBlindSpotNet, WindowConfig]:
             "pool_weights": 2, "quiet_pool_weight": True, "pool_to_arms": True, "arm_scales": [2],
             "session_maps": kind == "stats_session",
         })
+    return _active(cfg)
+
+
+def _active(cfg: ModelConfig) -> tuple[SlabBlindSpotNet, WindowConfig]:
+    """A small model of this configuration whose layers all act, and its windows."""
+    torch.manual_seed(5)
     model = SlabBlindSpotNet(cfg).eval()
     _activate_box(model)
     for m in model.modules():  # zero_out / Modulation start at the identity: make them act
@@ -80,7 +86,7 @@ def _model(kind: str) -> tuple[SlabBlindSpotNet, WindowConfig]:
                 torch.nn.init.normal_(layer.bias, std=0.1)
     for head in [model.head_mu, model.head_var, model.head_mix] + ([model.head_edge] if model.head_edge else []):
         torch.nn.init.normal_(head.weight, std=0.3)
-    s_reach = max(cfg.spatial_reach, 14) if kind in ("stats_all", "stats_session") else cfg.spatial_reach
+    s_reach = max(cfg.spatial_reach, 14) if cfg.stats_width else cfg.spatial_reach
     wcfg = WindowConfig(out_frames=16, out_px=8, t_reach=cfg.gap + 1 + cfg.temporal_reach, s_reach=s_reach)
     return model, wcfg
 
