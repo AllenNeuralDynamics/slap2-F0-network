@@ -49,6 +49,21 @@ class Patch:
     subpixel: np.ndarray | None = None
 
 
+def motion_steps(motion_r: np.ndarray, motion_c: np.ndarray, reach: tuple = (1, 2)) -> np.ndarray:
+    """How far the sample moved between frames (px) near each frame, ``(T,)`` float32: the largest step from
+    ``reach[0]`` frames after a frame to ``reach[1]`` frames before it (its own step is into it). 0 where a shift is
+    not finite."""
+    d = np.nan_to_num(np.hypot(np.diff(np.asarray(motion_r, np.float64).ravel()),
+                               np.diff(np.asarray(motion_c, np.float64).ravel())))
+    d = np.concatenate([[0.0], d])
+    out = d.copy()
+    for k in range(1, reach[0] + 1):
+        out[:-k] = np.maximum(out[:-k], d[k:])
+    for k in range(1, reach[1] + 1):
+        out[k:] = np.maximum(out[k:], d[:-k])
+    return out.astype(np.float32)
+
+
 def subpixel_blur(motion_r: np.ndarray, motion_c: np.ndarray,
                   discard: np.ndarray | None = None) -> np.ndarray:
     """Frame-level subpixel bilinear blur ``[4*fr*(1-fr), 4*fc*(1-fc)]``:
@@ -167,8 +182,10 @@ class TrialFile:
         self.varfac = vf / np.float32(self.varfac_ref)
         if "frame/motion_row" in self._f and "frame/motion_col" in self._f:
             self.subpixel = subpixel_blur(self._f["frame/motion_row"][:], self._f["frame/motion_col"][:], self.discard)
+            self.steps = motion_steps(self._f["frame/motion_row"][:], self._f["frame/motion_col"][:])
         else:
             self.subpixel = np.zeros((self.n_frames, 2), np.float32)
+            self.steps = np.zeros(self.n_frames, np.float32)
         good = self.valid & np.isfinite(self.mean_image)
         # one scale per trial, so inputs and outputs are O(1)
         self.scale = float(np.nanmedian(self.mean_image[good])) if good.any() else 1.0

@@ -49,7 +49,6 @@ from __future__ import annotations
 
 import importlib.util
 import sys
-import time
 from dataclasses import dataclass
 
 import numpy as np
@@ -120,9 +119,13 @@ def _causal_reach(cfg) -> int:
     return reach + cfg.spatial_factor - 1
 
 
-def block_reach(cfg, wcfg) -> int:
-    """The window's halo in the frames the network runs on (blocks of ``cfg.rate`` frames)."""
-    return wcfg.t_reach // max(cfg.rate, 1)
+def _at_frames(store: torch.Tensor, t0: int, t1: int, k: int, dev) -> torch.Tensor:
+    """A branch's outputs on blocks of k frames (blocks, C, N; an empty block first and last) at the trial's frames
+    t0..t1-1: (C, frames, N)."""
+    n = store.shape[0]
+    b0, b1 = lowrate.blocks_for(t0 + k, t1 + k, k, n)
+    part = store[b0:b1].to(dev, non_blocking=True)
+    return lowrate.interpolate(part, b0, t0 + k, t1 + k, k, n, dim=0).permute(1, 0, 2)
 
 
 def check_supported(cfg, wcfg) -> None:
@@ -143,11 +146,11 @@ def check_supported(cfg, wcfg) -> None:
         raise ValueError(f"the stream engine supports spatial downsampling by 1 or 2, not {cfg.spatial_factor}")
     if wcfg.out_px % 2:
         raise ValueError(f"the stream engine needs an even tile size, not out_px {wcfg.out_px}")
-    if cfg.gap + cfg.window_reach > block_reach(cfg, wcfg) or wcfg.t_reach < 4:  # window stats and pooled frames
+    if cfg.gap + cfg.window_reach > wcfg.t_reach or wcfg.t_reach < 4:  # window stats and pooled frames
         raise ValueError(f"the stream engine needs the window statistics (gap + window_reach = "
                          f"{cfg.gap + cfg.window_reach}) and the pooled features (4 frames) within t_reach "
                          f"({wcfg.t_reach})")
-    if cfg.box and cfg.hp_temporal_reach > block_reach(cfg, wcfg):
+    if cfg.box and cfg.hp_temporal_reach > wcfg.t_reach:
         raise ValueError(f"the stream engine needs the half-planes' temporal reach ({cfg.hp_temporal_reach}) within "
                          f"the window's ({wcfg.t_reach})")
     if getattr(cfg, "stats_width", 0) and wcfg.s_reach < cfg.spatial_reach:
@@ -843,6 +846,9 @@ class StreamPredictor:
         cfg, w = self.cfg, self.w
         dev = self.device
         check_supported(cfg, w)
+        if cfg.arm_rate > 1 and not self.sparse:
+            raise ValueError("the stream engine runs the branches on blocks of frames (ModelConfig.arm_rate) only with "
+                             "sparse=True (--sparse)")
         if cfg.stats_width and maps is None:
             raise ValueError("this model reads the trial's maps (stats_width): pass maps (regmaps.export_maps)")
         self._valid = np.asarray(tr.valid, bool)
@@ -859,16 +865,6 @@ class StreamPredictor:
         sub_np = getattr(tr, "subpixel", None)
         if sub_np is None:
             sub_np = np.zeros((T, 2), np.float32)
-        T_full, k = T, cfg.rate
-        t_blocks = 0.0
-        if k > 1:  # the whole trial on blocks of k frames; the outputs are interpolated at the end
-            t_blocks = time.time()
-            movie = lowrate.block_movie(movie, k)  # with an empty block at each end, as a training window's halo
-            pad = np.zeros((movie.shape[0] * k, 2), np.float32)
-            pad[k:k + T] = sub_np
-            sub_np = pad.reshape(-1, k, 2).mean(1)
-            T = movie.shape[0]
-            t_blocks = time.time() - t_blocks
         self._sub_t = torch.from_numpy(np.ascontiguousarray(sub_np.T, dtype=np.float32)).to(dev)  # (2, T)
         self._fvf = None
         if getattr(cfg, "frame_varfac", False) and getattr(tr, "has_frame_varfac", False):
@@ -964,10 +960,6 @@ class StreamPredictor:
                 if split_rect and cuda:
                     torch.cuda.empty_cache()
             self.timings = tim
-            if k > 1:
-                t0 = time.time()
-                mu_out, var_out = (lowrate.interpolate_np(a, k, k + T_full, k) for a in (mu_out, var_out))
-                tim["rate"] = t_blocks + time.time() - t0
             return mu_out, var_out
         finally:
             self._fvf = self._sub_t = None
@@ -1033,7 +1025,7 @@ class StreamPredictor:
         cfg, w = self.cfg, self.w
         dev = self.device
         T = movie.shape[0]
-        tR, sR, op = block_reach(cfg, w), w.s_reach, w.out_px
+        tR, sR, op = w.t_reach, w.s_reach, w.out_px
         shift = cfg.gap + 1
         s = float(scale[0])
         half = self.amp or torch.float32  # the dtype the branches compute in (autocast's)
@@ -1058,7 +1050,7 @@ class StreamPredictor:
         rmov = rvf = None
         plan = None
         if self.sparse:
-            from .sparse import SparseCausal, SparseHalfPlane, SparsePlan, chunk_frames
+            from .sparse import SparseCausal, SparseHalfPlane, SparsePlan, chunk_frames, MOST_FRAMES
             plan = SparsePlan(self, rect, prt, pct, movie, (mean_p, vf_p, var_p), pad, scale, gain)
         elif dev.type == "cuda" and (T + 2 * tR) * rect.area * 4 < 0.15 * torch.cuda.mem_get_info()[0]:
             rmov = tt(self._movie_rect(movie, -tR, T + tR, *rc))
@@ -1170,14 +1162,25 @@ class StreamPredictor:
             if plan is None:
                 L = max(16, min(L, int(room / (self.bytes_per_voxel * rect.area))))
             else:
-                L = chunk_frames(room, plan.full.n, plan.px.n, int(self.chunk * self._shrink))
+                L = chunk_frames(room, plan.full.n, plan.px.n, min(MOST_FRAMES, int(self.chunk * self._shrink)))
         # 2. future branch, backwards over trial frames [shift, T + tR): kept at the output pixels
         t0 = time.time()
-        hf_store = self._store((T, cfg.width, N), half, 0.25)
-        with self._autocast():
-            fut = (_CausalStateCL(self.m.future, r_ctx) if plan is None
-                   else SparseCausal(self.m.future, plan, r_ctx, self._autocast))
-        hi = T + tR
+        k_arm, hp_store, hf_store = cfg.arm_rate, None, None
+        if k_arm > 1:  # both branches on blocks of frames (``ModelConfig.arm_rate``)
+            blocks = plan.blocks(k_arm)
+            hf_store = self._arm_blocks(self.m.future, blocks, r_ctx, gs_val, L, N, half, True)
+            tim["future"] += time.time() - t0
+            tp = time.time()
+            hp_store = self._arm_blocks(self.m.past, blocks, r_ctx, gs_val, L, N, half, False)
+            tim["past"] += time.time() - tp
+            t0 = time.time()
+            del blocks
+        else:
+            hf_store = self._store((T, cfg.width, N), half, 0.25)
+            with self._autocast():
+                fut = (_CausalStateCL(self.m.future, r_ctx) if plan is None
+                       else SparseCausal(self.m.future, plan, r_ctx, self._autocast))
+        hi = T + tR if k_arm == 1 else shift
         while hi > shift:
             lo = max(hi - L, shift)
             ti = time.time()
@@ -1193,12 +1196,12 @@ class StreamPredictor:
                 hf_store[a:b] = g[:, a + shift - lo:b + shift - lo].permute(1, 0, 2).to(half).to(hf_store.device)
             del g
             hi = lo
-        del fut
+        fut = None
         tim["future"] += time.time() - t0
         # 3. past branch and half-planes forwards on the same input chunks; fusion as outputs arrive
         R = cfg.hp_temporal_reach if cfg.box else 0
         with self._autocast():
-            past = (_CausalStateCL(self.m.past, r_ctx) if plan is None
+            past = (None if k_arm > 1 else _CausalStateCL(self.m.past, r_ctx) if plan is None
                     else SparseCausal(self.m.past, plan, r_ctx, self._autocast))
         hps = []
         if cfg.box:
@@ -1227,18 +1230,18 @@ class StreamPredictor:
                            for layer in self.m.fuse_mod.layers]
         del r_ctx
         pend_p, pend_h = None, [None] * len(hps)  # outputs from frame out_t on
-        got_p = 0  # past outputs for frames < got_p are in pend_p (or fused)
+        got_p = 0 if past is not None else T  # past outputs for frames < got_p are in pend_p (or fused)
         got_h = [-R] * len(hps)  # half-plane streams start at frame -R
-        f_in = -tR
         out_t = 0
         f_end = T + R  # last input frame + 1 the half-planes need; the past branch needs T - shift
+        f_in = -tR if past is not None else -R if hps else f_end
         n_hp_ch = cfg.branch_inputs
         while out_t < T:
             t0 = time.time()
             if f_in < f_end:
                 fe = min(f_in + L, f_end)
                 ti = time.time()
-                need_arms = f_in < T - shift
+                need_arms = past is not None and f_in < T - shift
                 if plan is None:
                     x = self._branch_in(xin(f_in, fe), gs_val, r_wk_all, arms=need_arms)
                     xc = x[0].permute(1, 2, 3, 0).contiguous()  # (frames, H, W, C_in)
@@ -1247,7 +1250,7 @@ class StreamPredictor:
                     xc = plan.inputs(f_in, fe, gs_val)  # (frames, 1, valid pixels, C_in)
                 tim["inputs"] += time.time() - ti
                 with self._autocast():
-                    if f_in < T - shift:  # past branch: pre-shift frame f -> output f + shift
+                    if past is not None and f_in < T - shift:  # past branch: pre-shift frame f -> output f + shift
                         n_p = min(fe, T - shift) - f_in
                         if plan is None:
                             full, low = past.step(xc[:n_p])
@@ -1287,7 +1290,10 @@ class StreamPredictor:
             if n <= 0:
                 raise RuntimeError("stream engine: no output frames became ready")
             tf = time.time()
-            hp_c, pend_p = pend_p[:, :n], pend_p[:, n:].clone()  # a copy: a view would keep the fused frames
+            if past is not None:
+                hp_c, pend_p = pend_p[:, :n], pend_p[:, n:].clone()  # a copy: a view would keep the fused frames
+            else:
+                hp_c = _at_frames(hp_store, out_t, t1, k_arm, dev)
             extra = []
             if hps:
                 hh = torch.cat([ph[:, :n] for ph in pend_h], 0)  # direction order 0..3, as the reference
@@ -1295,7 +1301,8 @@ class StreamPredictor:
                 extra = [hh, pf[out_t:t1].to(dev, non_blocking=True).permute(1, 0, 2)]
             mus, vars_ = [], []
             # this piece's frames of each store, moved once as contiguous blocks
-            hf_p = hf_store[out_t:t1].to(dev, non_blocking=True).permute(1, 0, 2)  # (C, n, N)
+            hf_p = (hf_store[out_t:t1].to(dev, non_blocking=True).permute(1, 0, 2) if past is not None  # (C, n, N)
+                    else _at_frames(hf_store, out_t, t1, k_arm, dev))
             ws_p = [st_[out_t:t1].to(dev, non_blocking=True) for st_ in wst]
             est_p = None if est is None else est[out_t:t1].to(dev, non_blocking=True).permute(1, 0, 2)
             gst_p = None if gst is None else gst[out_t:t1].to(dev, non_blocking=True).permute(1, 0, 2)
@@ -1338,6 +1345,29 @@ class StreamPredictor:
             tim["active_px"] = tim.get("active_px", []) + [plan.full.n]
         tim["chunks_used"] = tim.get("chunks_used", []) + [L]
 
+    def _arm_blocks(self, branch, blocks, ctx, gs, L, N, half, flip: bool) -> torch.Tensor:
+        """The past or (``flip``: run backwards) future branch on blocks of frames (``SparsePlan.blocks``): its
+        outputs at every block and output pixel, (blocks, C, N)."""
+        from .sparse import SparseCausal
+        cfg = self.cfg
+        n, shift, reach = blocks.T, cfg.arm_gap + 1, cfg.window_frames // cfg.arm_rate
+        store = self._store((n, cfg.width, N), half, 0.25)
+        with self._autocast():
+            state = SparseCausal(branch, blocks, ctx, self._autocast)
+        for i in range(-reach, n - shift, L):  # inputs i..j-1 give the outputs i + shift .. j + shift - 1
+            j = min(i + L, n - shift)
+            x = blocks.inputs(n - j, n - i, gs).flip(0) if flip else blocks.inputs(i, j, gs)
+            with self._autocast():
+                g = state.step(x)  # (j - i, N, C)
+            a = max(i + shift, 0)
+            if j + shift > a:
+                g = g[a - i - shift:].permute(0, 2, 1).to(half).to(store.device)
+                if flip:
+                    store[n - (j + shift):n - a] = g.flip(0)
+                else:
+                    store[a:j + shift] = g
+        return store
+
     def _head_cl(self, hp, hf, extra, edge, gates, ws, x, s, g, tail=(), fuse_gb=None):
         """``SlabBlindSpotNet.head`` on flat pixels, channels last: the same
         features (the model's ``_features``) and layers (its 1 x 1 x 1 weights
@@ -1378,7 +1408,7 @@ class StreamPredictor:
         cfg, w = self.cfg, self.w
         dev = self.device
         T = movie.shape[0]
-        tR = block_reach(cfg, w)
+        tR = w.t_reach
         shift = cfg.gap + 1
         s = float(scale[0])
         gs_val = gain.float() / scale.float()

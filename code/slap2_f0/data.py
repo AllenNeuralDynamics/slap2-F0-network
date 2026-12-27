@@ -155,6 +155,8 @@ class WindowConfig:
     frame_varfac: bool = False
     # include subpixel (nt, 2) blur channels in dataset items
     subpixel_features: bool = False
+    # loss weight of the frames at sharp motion steps, over 1 (``frame_emphasis``; 0: as the other frames)
+    step_weight: float = 0.0
 
 
 class SessionShares:
@@ -365,6 +367,8 @@ class WindowDataset(Dataset):
                     weight *= ~_dilate_time(ev & (rms > 0)[None], c.event_margin)
             if weight[sl].mean() >= c.min_valid_fraction:
                 break
+        if c.step_weight > 0 and not use_sim:
+            weight = weight * frame_emphasis(tr.steps, t0, nt, c.step_weight)[:, None, None]
         maps = {}
         if self.regstats is not None:
             inside = np.isfinite(mean_image)
@@ -403,6 +407,24 @@ class WindowDataset(Dataset):
         if c.subpixel_features:
             out["subpixel"] = torch.from_numpy(subpixel.astype(np.float32))
         return out
+
+
+STEP_PX = (0.3, 0.7)
+"""Motion steps (px between frames) at which ``step_weight`` starts and has its full effect. In GFP session 847983
+half of the steps are below 0.16 px, 1% above 0.7 px and 0.1% above 1 px."""
+
+
+def frame_emphasis(steps: np.ndarray | None, t0: int, nt: int, weight: float) -> np.ndarray:
+    """Loss factor of a window's frames t0..t0+nt-1 of a trial: 1, and 1 + ``weight`` where the sample moved by
+    ``STEP_PX[1]`` px between frames near it (``io.motion_steps``), up to twice that for larger steps. It depends on
+    the motion alone, not on the target, so the weighted loss has the same minimum."""
+    out = np.ones(nt, np.float32)
+    if weight > 0 and steps is not None:
+        a, b = max(t0, 0), min(t0 + nt, len(steps))
+        if a < b:
+            lo, hi = STEP_PX
+            out[a - t0:b - t0] += np.float32(weight) * np.clip((np.asarray(steps[a:b]) - lo) / (hi - lo), 0, 2)
+    return out
 
 
 def _dilate_time(m: np.ndarray, k: int) -> np.ndarray:

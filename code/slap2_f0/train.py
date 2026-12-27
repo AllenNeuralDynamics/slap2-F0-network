@@ -81,6 +81,7 @@ import itertools
 import json
 import math
 import os
+import re
 import shutil
 import time
 import uuid
@@ -100,7 +101,6 @@ from .data import GFP_INJECTED, WindowConfig, WindowDataset, loss_region
 from .io import TrialFile, _scalar, filter_trials, list_trials
 from .losses import gaussian_nll, student_t_nll
 from .mixdata import MixedWindows, parse_shares
-from .lowrate import hidden_frames
 from .model import (ModelConfig, SlabBlindSpotNet, blind_window_stats, config_from_dict, make_inputs,
                     make_stats_from_maps)
 from .regmaps import find_statistics
@@ -108,7 +108,7 @@ from .sessionmaps import siblings
 from .simulate import SimConfig, excess_summary
 from .stats import load_stats
 from .trialmaps import read_maps
-from .gfpinject import GFPInjectDataset, InjectConfig, field_summary, find_fields, held_out, pair_keys, parse_holdout, read_designs
+from .gfpinject import GFPInjectDataset, InjectConfig, field_summary, find_fields, held_out, pair_keys, parse_holdout, parse_spots, read_designs
 from .checkpoints import agreed_indicator, indicator_of, indicator_record
 from .virtual import EventConfig
 from .virtualdata import VirtualWindowDataset, attach_event_stats, find_templates
@@ -576,6 +576,43 @@ def _losses(args, b, mu, var, region):
     return args.w_mu * mu_loss + args.w_var * var_loss, mu_loss, var_loss
 
 
+POOL_KINDS = ("gfpinj", "gfp", "virtual")
+"""Kinds of windows whose target is known everywhere: only these enter the pooled loss."""
+
+
+def parse_pooled(spec: str) -> list:
+    """``--pooled_loss``: FRAMESxPIXELS=WEIGHT,...: [((frames, pixels), weight)]."""
+    out = []
+    for part in filter(None, (v.strip() for v in (spec or "").split(","))):
+        size, _, weight = part.partition("=")
+        try:
+            t, p = (int(v) for v in size.split("x"))
+            out.append(((t, p), float(weight)))
+        except ValueError:
+            raise SystemExit(f"--pooled_loss {part!r}: FRAMESxPIXELS=WEIGHT, e.g. 1x48=0.02") from None
+        if t < 1 or p < 1 or not out[-1][1] >= 0:
+            raise SystemExit(f"--pooled_loss {part!r}: sizes >= 1 and a weight >= 0")
+    return out
+
+
+def _pooled_losses(sizes, b, mu, region, use) -> list:
+    """The mean loss on sums: for each (frames, pixels) the squared sum of (target - mean) over blocks of so many
+    frames and pixels squared, over its photon-noise variance. An error that many pixels share in a frame, or that
+    lasts over an event's length at a source-sized spot, is small at every voxel and large in the sum, as it is in
+    an extracted trace. The sums are linear in the target, so the minimum stays the conditional mean. ``use`` (B,)
+    bool: the windows that count."""
+    sel = (slice(None),) + region
+    w = b["weight"][sel] * use.view(-1, 1, 1, 1)
+    r, v = (w * (b["target"][sel] - mu))[:, None], (w ** 2 * _ref_var(b, region))[:, None]
+    out = []
+    for t, p in sizes:
+        k = (t, p, p)
+        n = t * p * p
+        num, den, wt = (F.avg_pool3d(a, k) for a in (r, v, w[:, None]))
+        out.append((wt * n * num ** 2 / den.clamp_min(1e-9)).sum() / wt.sum().clamp_min(1e-6))
+    return out
+
+
 def pair_batch(b: dict) -> tuple:
     """The original windows of a batch's paired items (``gfpinject`` items with ``pair``): a batch of them with
     the shared fields (variance factor, scale, gain, sub-pixel features, ...) and the original's movie, mean
@@ -748,7 +785,7 @@ def evaluate(model, loader, region, device, amp_dtype, args, per_window: list | 
         oracle = oracle.unsqueeze(1).expand_as(y)
         wv = (b["weight"] > 0).float()
         cfg = getattr(model, "_orig_mod", model).cfg
-        ob, _, ob_n = blind_window_stats(b["noisy"] * wv, wv, hidden_frames(cfg.gap, cfg.rate), cfg.window_reach * cfg.rate)
+        ob, _, ob_n = blind_window_stats(b["noisy"] * wv, wv, cfg.gap, cfg.window_reach)
         ob = torch.where(ob_n[sel] > 0, ob[sel], oracle)
         preds = {"net": m, "mean_image": torch.nan_to_num(mi), "window": aux["window_mean"],
                  "silo": torch.nan_to_num(silo), "oracle": oracle, "oracle_blind": ob}
@@ -933,7 +970,7 @@ def _model_config(args) -> ModelConfig:
     mcfg.quiet_pool_weight = getattr(args, "quiet_pool_weight", False)
     mcfg.frame_varfac = getattr(args, "frame_varfac", False)
     mcfg.subpixel_features = getattr(args, "subpixel_features", False)
-    mcfg.rate = getattr(args, "rate", 1)
+    mcfg.arm_rate = getattr(args, "arm_rate", 1)
     if args.hp_temporal_dilations:
         mcfg.hp_temporal_dilations = [int(d) for d in args.hp_temporal_dilations.split(",")]
     if args.hp_spatial_dilations:
@@ -968,6 +1005,23 @@ def adapt_varfac_input(state: dict, width: int) -> dict:
     wt[:, col] = 0
     state["fuse.0.weight"], state["fuse.0.bias"] = wt, b
     return state
+
+
+def skip_half_plane_blocks(state: dict, cfg: ModelConfig, n: int) -> dict:
+    """A checkpoint's weights without the first ``n`` blocks of its half-plane branches (and their modulation)."""
+    n_full = min(cfg.hp_full_res_blocks, len(cfg.hp_temporal_dilations))
+    if n > n_full:
+        raise SystemExit(f"--init_skip_hp {n}: --init has {n_full} full-resolution half-plane blocks")
+    out = {}
+    for k, v in state.items():
+        m = re.match(r"((?:hp|hp_views\.\d+)\.)(full|mod\.layers)\.(\d+)\.(.*)", k)
+        if m:
+            i = int(m.group(3)) - n
+            if i < 0:
+                continue
+            k = f"{m.group(1)}{m.group(2)}.{i}.{m.group(4)}"
+        out[k] = v
+    return out
 
 
 def part_columns(src: list[tuple[str, int]], dst: list[tuple[str, int]], what: str) -> list[tuple[slice, slice]]:
@@ -1257,19 +1311,29 @@ def fill_cache(fields, rule: str, cache: Path, found, map_names, workers: int, m
 def gfpinj_set(fields, cfg, seed, n, flip, args, inject, map_names, out, equal, per_trial=None):
     """The ``gfpinj`` windows of these fields (``gfpinject.GFPInjectDataset``); with ``equal`` every session an
     equal share."""
-    groups = None
+    groups, spots = None, {}
     if equal:
         groups = defaultdict(list)
         for i, f in enumerate(fields):
             groups[f.session].append(i)
         groups = dict(groups)
+        spots = parse_spots(getattr(args, "gfpinj_spots", ""))  # training windows only
+        missing = [k for k in spots if not any(f.session.startswith(k[0]) and f.path == k[1] for f in fields)]
+        if missing:
+            raise SystemExit(f"--gfpinj_spots: no training field of {missing}")
+        if spots:
+            print(f"gfpinj: {sum(map(len, spots.values()))} spots of {len(spots)} session paths, "
+                  f"{100 * args.gfpinj_spot_frac:g}% of their trials' windows, weight {args.gfpinj_spot_weight:g}",
+                  flush=True)
     cache = str(shared_cache(args, out))
     return GFPInjectDataset(fields, cfg, inject, length=n, seed=seed,
                             per_trial=per_trial or getattr(args, "gfpinj_per_trial", 4), flip=flip,
                             map_names=map_names, pairs=getattr(args, "gfpinj_pairs", False), groups=groups,
                             cache=cache, rule=getattr(args, "gfpinj_discards", "focus"),
                             max_open=getattr(args, "max_open", 32),
-                            through_cuts=getattr(args, "through_cuts", False))
+                            through_cuts=getattr(args, "through_cuts", False), spots=spots,
+                            spot_frac=getattr(args, "gfpinj_spot_frac", 0.0),
+                            spot_weight=getattr(args, "gfpinj_spot_weight", 1.0))
 
 
 def _save_whole(obj, path: Path) -> None:
@@ -1294,8 +1358,7 @@ def train(args) -> None:
         raise SystemExit(f"--virtual_rise_s ({rise}{' by default' if vr is None else ''}) must be shorter than "
                          f"--virtual_tau_s ({vt})")
     try:  # the indicator record every checkpoint is saved with: refused before any work
-        indicator_record(getattr(args, "indicator", "iGluSnFR4f"), getattr(args, "indicator_tau_s", 0.024),
-                         hidden_frames(args.gap, getattr(args, "rate", 1)))
+        indicator_record(getattr(args, "indicator", "iGluSnFR4f"), getattr(args, "indicator_tau_s", 0.024), args.gap)
     except ValueError as e:
         raise SystemExit(f"--indicator/--indicator_tau_s: {e}") from e
     if not (math.isfinite(args.ema) and 0 <= args.ema < 1):
@@ -1361,7 +1424,7 @@ def train(args) -> None:
     print(f"training data: {sum(secs.values()):.0f} s of path-time from {len(secs)} sessions ("
           + ", ".join(f"{s} {v:.0f} s" for s, v in sorted(secs.items())) + ")", flush=True)
     mcfg = _model_config(args)
-    if mcfg.gap + mcfg.window_reach > mcfg.gap + 1 + mcfg.temporal_reach:
+    if mcfg.gap + mcfg.window_reach > mcfg.window_frames:
         raise SystemExit("window_reach must not exceed the temporal reach + 1 (the window would run out)")
     wcfg = WindowConfig(out_frames=args.out_frames, out_px=args.out_px,
                         t_reach=mcfg.window_frames, s_reach=mcfg.spatial_reach,
@@ -1373,6 +1436,7 @@ def train(args) -> None:
                          sim_event_weight=args.sim_event_weight, edge_frac=args.edge_frac,
                          activity_mask=act_mask,
                          mask_widen_tau=getattr(args, "mask_widen_tau", 0.0) if act_mask else 0.0,
+                         step_weight=getattr(args, "step_weight", 0.0),
                          mask_support=getattr(args, "mask_support", False) and act_mask)
     device = torch.device(args.device if args.device != "auto" else ("cuda" if torch.cuda.is_available() else "cpu"))
     amp_dtype = None
@@ -1427,6 +1491,11 @@ def train(args) -> None:
         if config_from_dict(ck["config"]).varfac_norm == "window" and mcfg.varfac_norm == "trial":
             state = adapt_varfac_input(state, mcfg.width)
             print("variance-factor weights folded from the window-median input to the trial-median input")
+        n_skip = min(getattr(args, "init_skip_hp", 0),
+                     len(ck["config"]["hp_temporal_dilations"]) - len(mcfg.hp_temporal_dilations))
+        if n_skip > 0:
+            state = skip_half_plane_blocks(state, config_from_dict(ck["config"]), n_skip)
+            print(f"--init_skip_hp: the first {n_skip} blocks of its half-plane branches left out")
         print(f"initialized from {args.init} (step {ck.get('step')}): {load_compatible(model, state, ck['config'])}")
         src_ind = indicator_of(ck)
         run_ind = (getattr(args, "indicator", "iGluSnFR4f"), float(getattr(args, "indicator_tau_s", 0.024)))
@@ -1593,7 +1662,7 @@ def train(args) -> None:
     sel_key = "+".join(sel_kinds) + f"_{args.select}"
 
     indicator = indicator_record(getattr(args, "indicator", "iGluSnFR4f"), getattr(args, "indicator_tau_s", 0.024),
-                                 hidden_frames(mcfg.gap, mcfg.rate))  # saved with every checkpoint
+                                 mcfg.gap)  # saved with every checkpoint
     (out / "config.json").write_text(json.dumps({
         "model": asdict(mcfg), "window": asdict(wcfg), "args": vars(args), "n_params": n_params,
         "indicator": indicator,
@@ -1621,6 +1690,15 @@ def train(args) -> None:
     fields = None
     best = math.inf
     ema = None
+    pooled = parse_pooled(getattr(args, "pooled_loss", ""))
+    pool_ema: dict[str, list] = {}  # with --pooled_loss: the running means of its terms, by kind of windows
+    if pooled:
+        if shares is None:
+            raise SystemExit("--pooled_loss needs --shares: it counts the kinds whose target is known everywhere "
+                             f"({', '.join(POOL_KINDS)})")
+        if any(t > args.out_frames or p > args.out_px for (t, p), _ in pooled):
+            raise SystemExit("--pooled_loss: a block larger than the output region")
+        pool_kinds = torch.tensor([n in POOL_KINDS for n in dl.dataset.names], device=device)
     pair_ema = None  # with the paired loss: the running mean of its two terms
     kind_ema: dict[int, float] = {}  # with --shares: the mean loss of each kind's windows
 
@@ -1695,6 +1773,14 @@ def train(args) -> None:
                     loss = loss + args.pair_w_mu * p_mu + args.pair_w_var * p_var
                     pair_ema = ((p_mu.item(), p_var.item()) if pair_ema is None else
                                 (0.98 * pair_ema[0] + 0.02 * p_mu.item(), 0.98 * pair_ema[1] + 0.02 * p_var.item()))
+            if pooled:
+                use = pool_kinds[b["kind"].long()]
+                if bool(use.any()):
+                    terms = _pooled_losses([q for q, _ in pooled], b, mu, region, use)
+                    loss = loss + sum(w_p * v for (_, w_p), v in zip(pooled, terms))
+                    key = "+".join(dl.dataset.names[k] for k in b["kind"][use].unique().tolist())
+                    now, old = [v.item() for v in terms], pool_ema.get(key)
+                    pool_ema[key] = now if old is None else [0.98 * o + 0.02 * v for o, v in zip(old, now)]
             scaler.scale(loss / args.accum).backward()
             if micro % args.accum:
                 waits.idle()
@@ -1728,6 +1814,7 @@ def train(args) -> None:
                       f"lr {sched.get_last_lr()[0]:.2e} {time.time() - t0:.0f} s{mem}; data wait {wait:.1f} of "
                       f"{interval:.1f} s"
                       + (f"; pair mu {pair_ema[0]:.4g} var {pair_ema[1]:.4g}" if pair_ema is not None else "")
+                      + "".join(f"; pooled {n} " + " ".join(f"{v:.3g}" for v in q) for n, q in sorted(pool_ema.items()))
                       + ("; " + " ".join(f"{dl.dataset.names[k]} {v:.4f}" for k, v in sorted(kind_ema.items()))
                          if kind_ema else ""), flush=True)
             last_step = step == args.steps or (args.max_hours and time.time() - t0 > 3600 * args.max_hours)
@@ -2039,7 +2126,7 @@ def probe(args) -> None:
                            quiet_pool_weight=getattr(args, "quiet_pool_weight", False),
                            frame_varfac=getattr(args, "frame_varfac", False),
                            subpixel_features=getattr(args, "subpixel_features", False))
-        T = args.out_frames + 2 * (mcfg.gap + 1 + mcfg.temporal_reach)
+        T = args.out_frames + 2 * mcfg.window_frames
         S = args.out_px + 2 * mcfg.spatial_reach
         region = (slice(T // 2 - args.out_frames // 2, T // 2 + args.out_frames // 2),
                   slice(mcfg.spatial_reach, mcfg.spatial_reach + args.out_px),
@@ -2129,10 +2216,10 @@ def add_arguments(p) -> None:
     p.add_argument("--indicator_tau_s", type=float, default=0.024,
                    help="the indicator's decay time constant, s, saved with the checkpoint (iGluSnFR4s 0.153)")
     p.add_argument("--width", type=int, default=32)
-    p.add_argument("--rate", type=int, default=1,
-                   help="run the network on the means of blocks of this many frames and interpolate its outputs "
-                        "(slap2_f0.lowrate); --gap, --window_reach and the temporal dilations then count blocks")
     p.add_argument("--spatial_kernel", type=int, default=3, help="1 = each pixel's own trace only (v0)")
+    p.add_argument("--arm_rate", type=int, default=1,
+                   help="run the past and future branches on the means of blocks of this many frames and interpolate "
+                        "their outputs (slap2_f0.lowrate); --temporal_dilations then count blocks")
     p.add_argument("--temporal_dilations", default="", help="comma-separated, default 1,2,4,...,64")
     p.add_argument("--spatial_dilations", default="", help="comma-separated, default 1,1,2,2,4,4,8")
     p.add_argument("--downsample", type=int, default=2, help="spatial downsampling after the full-resolution blocks")
@@ -2163,6 +2250,13 @@ def add_arguments(p) -> None:
                         "(GIAnT-Python giant export-f0 --activity-mask: samples a source may be active in), instead of "
                         "movie - activity; validation is unchanged")
     add_mask_widen_argument(p)
+    p.add_argument("--step_weight", type=float, default=0.0,
+                   help="training windows: extra loss weight of the frames at sharp motion steps (data.frame_emphasis; "
+                        "0.7 px between frames gets 1 + this, larger steps up to twice this)")
+    p.add_argument("--pooled_loss", default="",
+                   help="the mean loss also on sums over blocks, FRAMESxPIXELS=WEIGHT,...: 1x48=0.02 for errors that "
+                        "a whole window shares in one frame, 8x3=0.2 for source-sized ones that last 0.1 s; windows "
+                        "whose target is known everywhere only")
     p.add_argument("--mask_support", action="store_true",
                    help="with --activity_mask: also zero real-window loss on footprint_support so unmasked "
                         "sub-threshold events at fitted sources do not bias the baseline; GFP and virtual keep all")
@@ -2243,6 +2337,13 @@ def add_arguments(p) -> None:
     p.add_argument("--gfpinj_maps", choices=["recompute", "cumulant"], default="recompute",
                    help="gfpinj kind: the injected trial's maps recomputed from the movie (recompute) or the events' "
                         "moments added to the statistics file's (cumulant)")
+    p.add_argument("--gfpinj_spots", default="",
+                   help="gfpinj kind: places to emphasize, e.g. of false sources, on the grid of each session's first "
+                        "trial: SESSION:PATH=ROW/COL,ROW/COL,...;SESSION:PATH=...")
+    p.add_argument("--gfpinj_spot_frac", type=float, default=0.25,
+                   help="gfpinj kind: share of the rendered trials of fields with spots that are centred near one")
+    p.add_argument("--gfpinj_spot_weight", type=float, default=5.0,
+                   help="gfpinj kind: loss weight within 4 px of a spot")
     p.add_argument("--gfpinj_svd", choices=["full", "fixed"], default="full",
                    help="gfpinj kind: the shared-mode maps with the modes estimated again on the whole injected field "
                         "(full: as registration would, parity with the stored copies; a whole-field render per "
@@ -2336,6 +2437,9 @@ def add_arguments(p) -> None:
     p.add_argument("--val_free", action="store_true",
                    help="also validate on held-out windows simulated without activity (free_*)")
     p.add_argument("--init", default="", help="start from this checkpoint (e.g. a simulation-pretrained best.pt)")
+    p.add_argument("--init_skip_hp", type=int, default=0, metavar="N",
+                   help="leave out the first N blocks of --init's half-plane branches (this network has only the later "
+                        "ones; no effect where --init has as few already)")
     p.add_argument("--ema", type=float, default=0.0,
                    help="validate, select and save an exponential moving average of the weights, this decay per "
                         "optimizer step (0.995: a 200-step horizon), starting at the initial weights; the raw "

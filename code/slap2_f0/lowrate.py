@@ -1,15 +1,13 @@
-"""The network at a lower frame rate (``ModelConfig.rate``).
+"""Past and future branches at a lower frame rate (``ModelConfig.arm_rate``).
 
-The movie changes at 80 Hz, the baseline far more slowly: sampled at 20 Hz and interpolated, it changed nothing
-measurable on GFP ground truth (docs/plan.md, "What the decimation test says"). With ``rate`` k the network therefore
-runs on the means of blocks of k frames, and its baseline and noise variance are interpolated linearly between the
-blocks' centres. Every layer then has 1/k of the frames. ``gap``, ``window_reach`` and all temporal dilations count
-blocks; everything outside the network (windows, targets, losses, files) stays at the full rate, and the noise variance
-is that of one full-rate frame.
+The branches that read the past and the future cannot see the frames around an output (the blind spot), so what they
+tell about it changes slowly from frame to frame. With ``arm_rate`` k they run on the means of blocks of k frames, a
+k-th of the frames, and their outputs are interpolated linearly between the blocks' centres. Everything that sees the
+current frame (window statistics, half-planes, pooled surround), the fusion and the outputs stay at the full rate: at a
+sharp motion step the baseline has to change from one frame to the next (docs/plan.md).
 
-**Blind spot.** Output frame t reads the outputs of the two blocks whose centres enclose it, and each of them is blind to
-its own block and ``gap`` blocks on both sides. The nearest frame that t can see is then ``k * gap - k // 2 + 1`` frames
-away or more (:func:`hidden_frames`; ``tests/test_lowrate.py`` checks it with gradients).
+**Blind spot.** Output frame t reads the branches at the two blocks whose centres enclose it, and each of them is blind
+to its own block and ``hidden_blocks`` blocks on both sides (``tests/test_lowrate.py`` checks it with gradients).
 """
 
 from __future__ import annotations
@@ -24,18 +22,10 @@ def n_blocks(T: int, k: int) -> int:
     return -(-T // k)
 
 
-def hidden_frames(gap: int, k: int) -> int:
-    """Frames hidden on each side of every output frame, at the full rate."""
-    if k <= 1:
-        return gap
-    return min(_nearest(t, gap, k) for t in range(4 * k * (gap + 2), 4 * k * (gap + 2) + k)) - 1
-
-
-def _nearest(t: int, gap: int, k: int) -> int:
-    """Distance from frame t to the nearest frame that its output depends on."""
-    j, f = _place(np.array([t]), k, 10 ** 9)
-    used = [int(j[0])] + ([int(j[0]) + 1] if f[0] > 0 else [])
-    return min(min(t - ((b - gap - 1) * k + k - 1), (b + gap + 1) * k - t) for b in used)
+def hidden_blocks(gap: int, k: int) -> int:
+    """Blocks to hide on each side so that no output frame's branches read a frame within ``gap`` frames of it. The
+    nearest frame that output t depends on is ``k * blocks - k // 2 + 1`` frames away or more."""
+    return -(-(gap + k // 2) // k)
 
 
 def _place(t: np.ndarray, k: int, n: int) -> tuple[np.ndarray, np.ndarray]:
@@ -72,35 +62,3 @@ def block_inputs(x: torch.Tensor, k: int) -> torch.Tensor:
     count = mv[:, 1].sum(2)
     mean = (mv[:, 0] * mv[:, 1]).sum(2) / count.clamp_min(1)
     return torch.cat([torch.stack([mean, (count > 0).to(x.dtype)], 1), x[:, 2:, ::k]], 1)
-
-
-def block_means(a: torch.Tensor, k: int) -> torch.Tensor:
-    """Means of blocks of k frames of (B, T, C), zeros after the last frame."""
-    B, T, C = a.shape
-    n = n_blocks(T, k)
-    return F.pad(a, (0, 0, 0, n * k - T)).view(B, n, k, C).mean(2)
-
-
-def block_movie(movie: np.ndarray, k: int) -> np.ndarray:
-    """A movie (frame, row, col), NaN without data, on blocks of k frames: the means over the frames with data, with an
-    empty block before the first and after the last."""
-    T, R, C = movie.shape
-    n = n_blocks(T, k)
-    out = np.full((n + 2, R, C), np.nan, np.float32)
-    for i in range(n):
-        part = movie[i * k:(i + 1) * k]
-        ok = np.isfinite(part)
-        count = ok.sum(0)
-        with np.errstate(invalid="ignore"):
-            out[i + 1] = np.where(ok, part, 0).sum(0, dtype=np.float32) / np.where(count > 0, count, np.nan)
-    return out
-
-
-def interpolate_np(a: np.ndarray, t0: int, t1: int, k: int) -> np.ndarray:
-    """Blocks (n, N) -> frames t0..t1-1 (frames, N)."""
-    out = np.empty((t1 - t0, a.shape[1]), a.dtype)
-    j, f = _place(np.arange(t0, t1), k, a.shape[0])
-    for i in range(0, t1 - t0, 256):
-        lo, hi = a[j[i:i + 256]], a[np.minimum(j[i:i + 256] + 1, a.shape[0] - 1)]
-        out[i:i + 256] = lo + f[i:i + 256, None] * (hi - lo)
-    return out

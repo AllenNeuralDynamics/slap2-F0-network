@@ -23,12 +23,14 @@ rectangles' to rounding (``tests/test_sparse.py``: float32 on the CPU).
 
 from __future__ import annotations
 
+import copy
 import math
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 
+from . import lowrate
 from .model import _pooled_ctx, make_inputs
 from .stream import (_apply_mod_cl, _causal_block_from, _gelu_cat, _lin, _mod_pair_cl, _ModPair, _sym_block_from,
                      _SymBlockCL)
@@ -206,6 +208,9 @@ def _mod_at(gb, px: PixelList):
     return None if gb is None else _ModPair(q[:, px.r, px.c][:, None] for q in gb)
 
 
+MOST_FRAMES = 32  # longer chunks only took more memory: 256 against 32 frames, 88.1 against 87.3 s on a T4 (1.5 GB more)
+
+
 def chunk_frames(room: float, active: int, valid: int, most: int) -> int:
     """Frames per chunk (16 to ``most``) for ``room`` bytes of GPU memory: what the states kept between chunks and
     the gathered neighbours leave, over the chunk's own activations."""
@@ -247,6 +252,20 @@ class SparsePlan:
         self.full, self.low = PixelList(full), None if low is None else PixelList(low)
         self.at_full = self.full.index[pr, pc]
         self.at_low = None if low is None else self.low.index[pr // self.f, pc // self.f]
+
+    def blocks(self, k: int) -> "SparsePlan":
+        """The same pixels with the movie on blocks of k frames, an empty block before the first and after the last
+        (``lowrate.block_inputs`` of a window with its halo)."""
+        p = copy.copy(self)
+        n = lowrate.n_blocks(self.T, k)
+        p.T, p._windows = n + 2, {}
+        p.movie = torch.full((n + 2, self.px.n), float("nan"), device=self.movie.device)
+        for a in range(0, n, 256):
+            b = min(a + 256, n)
+            mv = self.movie[a * k:b * k]
+            mv = F.pad(mv, (0, 0, 0, (b - a) * k - mv.shape[0]), value=float("nan"))
+            p.movie[a + 1:b + 1] = mv.view(b - a, k, -1).nanmean(1)
+        return p
 
     def _pixels(self, a: np.ndarray, rr, cc) -> torch.Tensor:
         """a (frame, row, col) at the pixels, float32, on the GPU where it fits."""
