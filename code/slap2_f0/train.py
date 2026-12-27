@@ -1507,10 +1507,12 @@ def train(args) -> None:
         if config_from_dict(ck["config"]).varfac_norm == "window" and mcfg.varfac_norm == "trial":
             state = adapt_varfac_input(state, mcfg.width)
             print("variance-factor weights folded from the window-median input to the trial-median input")
-        n_skip = min(getattr(args, "init_skip_hp", 0),
-                     len(ck["config"]["hp_temporal_dilations"]) - len(mcfg.hp_temporal_dilations))
+        n_skip = getattr(args, "init_skip_hp", 0)
         if n_skip > 0:
-            state = skip_half_plane_blocks(state, config_from_dict(ck["config"]), n_skip)
+            icfg = config_from_dict(ck["config"])  # with the defaults of what an older checkpoint does not name
+            n_skip = min(n_skip, len(icfg.hp_temporal_dilations) - len(mcfg.hp_temporal_dilations))
+        if n_skip > 0:
+            state = skip_half_plane_blocks(state, icfg, n_skip)
             print(f"--init_skip_hp: the first {n_skip} blocks of its half-plane branches left out")
         print(f"initialized from {args.init} (step {ck.get('step')}): {load_compatible(model, state, ck['config'])}")
         src_ind = indicator_of(ck)

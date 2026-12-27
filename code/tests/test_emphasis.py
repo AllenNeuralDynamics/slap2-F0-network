@@ -154,6 +154,11 @@ def test_training_with_every_emphasis(tmp_path, capsys):
     assert "first 2 blocks" in log and "pooled gfpinj" in log and "1 spots of 1 session paths" in log
     ck = torch.load(tmp_path / "b" / "last.pt", map_location="cpu", weights_only=True)
     assert ck["config"]["arm_rate"] == 2 and ck["indicator"]["gap"] == 2
+    old = torch.load(tmp_path / "a" / "best.pt", map_location="cpu", weights_only=True)
+    del old["config"]["hp_temporal_dilations"]  # as checkpoints from before the half-plane branches
+    torch.save(old, tmp_path / "old.pt")
+    main(["train", reg, "--out", str(tmp_path / "f"), "--init", str(tmp_path / "old.pt"), "--hp_temporal_dilations",
+          "1,1,1", "--hp_spatial_dilations", "1,1,1"] + data + size)
     with pytest.raises(SystemExit, match="within the blind spot"):
         main(["train", reg, "--out", str(tmp_path / "d"), "--pooled_loss", "1x8=0.1"] + data + size)
     with pytest.raises(SystemExit, match="no training field"):  # also with sessions by their trials
