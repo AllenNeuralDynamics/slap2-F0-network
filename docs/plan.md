@@ -3793,6 +3793,6 @@ Same command (`--fast`) with and without it, `s8_ft`, 80 Hz, seconds in the netw
   | fusion, with the tiles' windows | 114 | 20 |
 
   The past and same-frame branches are slower there on lists, though they compute 7 times fewer pixels; on the 4060 Ti they take 0.4 to 1.3 times as long as before. The cause is not known. The gathering of neighbours (nine copies of each pixel) and the shorter chunks (86 and 118 frames instead of 256, for memory) have not been timed on a T4 yet.
-- **Outputs.** Missing values are the same, and the mean ratio is within 1e-5 of 1 in all eight. Values differ by a float16 step (0.1%). More than 0.2% occurs only in a few values in a hundred million, the largest where the baseline is close to zero (0.0015 against 0.0018 photons).
+- **Outputs.** Missing values are the same, and the mean ratio is within 1e-5 of 1 for the baselines of all eight (2e-5 for the SDs). The T4 runs used commit dc01aac; after the review's fixes the 4060 Ti gave the same times (25.0, 13.8, 40.1 and 34.6 s). Values differ by a float16 step (0.1%). More than 0.2% occurs only in a few values in a hundred million, the largest where the baseline is close to zero (0.0015 against 0.0018 photons).
 - **Memory.** The lists hold a chunk of the whole field at once, so the peak is higher: 10.5 GB on the T4 (4.7 before), 3.7-5.2 GB on the 4060 Ti (1.9-3.4 before). The chunk's length follows from the free memory.
 - **Not faster:** checkpoints whose inputs are not masked at missing pixels (`s7_ft`, `s6_ft`) stay on the rectangles.
