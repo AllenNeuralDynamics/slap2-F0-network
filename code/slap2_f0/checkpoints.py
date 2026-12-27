@@ -30,6 +30,8 @@ import time
 import urllib.request
 from pathlib import Path
 
+from .lowrate import hidden_frames
+
 RELEASE_URL = "https://github.com/AllenNeuralDynamics/slap2-F0-network/releases/download"
 # torch.load(weights_only=True) keeps crafted files from running code only from torch 2.6 on
 # (CVE-2025-32434); the Code Ocean images still have 2.4, so older versions are allowed, with a warning
@@ -71,7 +73,7 @@ def indicator_of(ck: dict) -> dict:
     The gap is always the model's (``config["gap"]``), which is what the network hides."""
     rec = ck.get("indicator") or {}
     cfg = ck.get("config") or {}
-    gap = cfg.get("gap", rec.get("gap", DEFAULT_GAP))
+    gap = hidden_frames(cfg.get("gap", rec.get("gap", DEFAULT_GAP)), cfg.get("rate", 1))
     return indicator_record(rec.get("name", INDICATOR), rec.get("tau_s", INDICATOR_TAU_S), int(gap),
                             rec.get("frame_hz", FRAME_HZ))
 

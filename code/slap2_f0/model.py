@@ -130,6 +130,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torch.utils.checkpoint
 
+from . import lowrate
 from .trialmaps import COUNT_MAPS, MAPS, SVD_MAPS
 
 N_INPUTS = 5  # movie, valid flag, mean image, variance factor, log variance ratio
@@ -258,6 +259,9 @@ class ModelConfig:
     # path, counts summed); a part of its input of its own, whose weights start at 0 when a checkpoint without it
     # is loaded, so the warm start is exact
     session_maps: bool = False
+    # the network on the means of blocks of ``rate`` frames, its outputs interpolated (``lowrate``): gap,
+    # window_reach and the temporal dilations then count blocks
+    rate: int = 1
 
     def stats_input_parts(self) -> list[tuple[str, int]]:
         """Input parts of ``StatsEncoder.inp`` in channel order: ``(name, count)``; the session parts
@@ -322,8 +326,14 @@ class ModelConfig:
 
     @property
     def temporal_reach(self) -> int:
-        """Frames of context on each side beyond the blind spot."""
+        """Frames (blocks, with ``rate``) of context on each side beyond the blind spot."""
         return 2 * sum(self.temporal_dilations)
+
+    @property
+    def window_frames(self) -> int:
+        """Full-rate frames of context that a window needs on each side of its output frames."""
+        blocks = self.gap + 1 + self.temporal_reach
+        return blocks if self.rate <= 1 else self.rate * (blocks + 1)  # + 1: the interpolation's other block
 
     @property
     def box(self) -> bool:
@@ -878,6 +888,8 @@ class SlabBlindSpotNet(nn.Module):
     def __init__(self, cfg: ModelConfig | None = None):
         super().__init__()
         self.cfg = cfg or ModelConfig()
+        if self.cfg.rate > 1 and self.cfg.frame_varfac:
+            raise ValueError("rate > 1 takes maps that are constant in time, not frame_varfac")
         w = self.cfg.width
         self.past = CausalBranch(self.cfg)
         self.future = CausalBranch(self.cfg)
@@ -966,7 +978,20 @@ class SlabBlindSpotNet(nn.Module):
         pointwise layers then run only there). Returns mu and var, each (B, T',
         H', W'), in units of the trial scale, and with aux=True a dict with the
         window mean, the base and the mix."""
-        return self.head(self.parts(x, scale, gain, region, stats, subpixel), aux)
+        k = self.cfg.rate
+        if k <= 1:
+            return self.head(self.parts(x, scale, gain, region, stats, subpixel), aux)
+        T = x.shape[2]
+        t0, t1, _ = (slice(None) if region is None else region[0]).indices(T)
+        n = lowrate.n_blocks(T, k)
+        b0, b1 = lowrate.blocks_for(t0, t1, k, n)
+        space = (slice(None), slice(None)) if region is None else tuple(region[1:])
+        sub = None if subpixel is None else lowrate.block_means(subpixel.to(x.dtype), k)
+        out = self.head(self.parts(lowrate.block_inputs(x, k), scale, gain, (slice(b0, b1),) + space, stats, sub), aux)
+        up = lambda a: lowrate.interpolate(a, b0, t0, t1, k, n)  # noqa: E731
+        if aux:
+            return up(out[0]), up(out[1]), {q: up(a) for q, a in out[2].items()}
+        return up(out[0]), up(out[1])
 
     def parts(self, x: torch.Tensor, scale: torch.Tensor | None = None, gain: torch.Tensor | None = None,
               region: tuple[slice, slice, slice] | None = None, stats: torch.Tensor | None = None,

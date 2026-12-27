@@ -100,6 +100,7 @@ from .data import GFP_INJECTED, WindowConfig, WindowDataset, loss_region
 from .io import TrialFile, _scalar, filter_trials, list_trials
 from .losses import gaussian_nll, student_t_nll
 from .mixdata import MixedWindows, parse_shares
+from .lowrate import hidden_frames
 from .model import (ModelConfig, SlabBlindSpotNet, blind_window_stats, config_from_dict, make_inputs,
                     make_stats_from_maps)
 from .regmaps import find_statistics
@@ -747,7 +748,7 @@ def evaluate(model, loader, region, device, amp_dtype, args, per_window: list | 
         oracle = oracle.unsqueeze(1).expand_as(y)
         wv = (b["weight"] > 0).float()
         cfg = getattr(model, "_orig_mod", model).cfg
-        ob, _, ob_n = blind_window_stats(b["noisy"] * wv, wv, cfg.gap, cfg.window_reach)
+        ob, _, ob_n = blind_window_stats(b["noisy"] * wv, wv, hidden_frames(cfg.gap, cfg.rate), cfg.window_reach * cfg.rate)
         ob = torch.where(ob_n[sel] > 0, ob[sel], oracle)
         preds = {"net": m, "mean_image": torch.nan_to_num(mi), "window": aux["window_mean"],
                  "silo": torch.nan_to_num(silo), "oracle": oracle, "oracle_blind": ob}
@@ -932,6 +933,7 @@ def _model_config(args) -> ModelConfig:
     mcfg.quiet_pool_weight = getattr(args, "quiet_pool_weight", False)
     mcfg.frame_varfac = getattr(args, "frame_varfac", False)
     mcfg.subpixel_features = getattr(args, "subpixel_features", False)
+    mcfg.rate = getattr(args, "rate", 1)
     if args.hp_temporal_dilations:
         mcfg.hp_temporal_dilations = [int(d) for d in args.hp_temporal_dilations.split(",")]
     if args.hp_spatial_dilations:
@@ -1292,7 +1294,8 @@ def train(args) -> None:
         raise SystemExit(f"--virtual_rise_s ({rise}{' by default' if vr is None else ''}) must be shorter than "
                          f"--virtual_tau_s ({vt})")
     try:  # the indicator record every checkpoint is saved with: refused before any work
-        indicator_record(getattr(args, "indicator", "iGluSnFR4f"), getattr(args, "indicator_tau_s", 0.024), args.gap)
+        indicator_record(getattr(args, "indicator", "iGluSnFR4f"), getattr(args, "indicator_tau_s", 0.024),
+                         hidden_frames(args.gap, getattr(args, "rate", 1)))
     except ValueError as e:
         raise SystemExit(f"--indicator/--indicator_tau_s: {e}") from e
     if not (math.isfinite(args.ema) and 0 <= args.ema < 1):
@@ -1361,7 +1364,7 @@ def train(args) -> None:
     if mcfg.gap + mcfg.window_reach > mcfg.gap + 1 + mcfg.temporal_reach:
         raise SystemExit("window_reach must not exceed the temporal reach + 1 (the window would run out)")
     wcfg = WindowConfig(out_frames=args.out_frames, out_px=args.out_px,
-                        t_reach=mcfg.gap + 1 + mcfg.temporal_reach, s_reach=mcfg.spatial_reach,
+                        t_reach=mcfg.window_frames, s_reach=mcfg.spatial_reach,
                         w_unfitted=args.w_unfitted, real_edge_s=args.real_edge_s,
                         frame_varfac=mcfg.frame_varfac, subpixel_features=mcfg.subpixel_features)
     # event masking only in training windows, so validation metrics stay comparable across runs
@@ -1590,7 +1593,7 @@ def train(args) -> None:
     sel_key = "+".join(sel_kinds) + f"_{args.select}"
 
     indicator = indicator_record(getattr(args, "indicator", "iGluSnFR4f"), getattr(args, "indicator_tau_s", 0.024),
-                                 mcfg.gap)  # saved with every checkpoint
+                                 hidden_frames(mcfg.gap, mcfg.rate))  # saved with every checkpoint
     (out / "config.json").write_text(json.dumps({
         "model": asdict(mcfg), "window": asdict(wcfg), "args": vars(args), "n_params": n_params,
         "indicator": indicator,
@@ -2126,6 +2129,9 @@ def add_arguments(p) -> None:
     p.add_argument("--indicator_tau_s", type=float, default=0.024,
                    help="the indicator's decay time constant, s, saved with the checkpoint (iGluSnFR4s 0.153)")
     p.add_argument("--width", type=int, default=32)
+    p.add_argument("--rate", type=int, default=1,
+                   help="run the network on the means of blocks of this many frames and interpolate its outputs "
+                        "(slap2_f0.lowrate); --gap, --window_reach and the temporal dilations then count blocks")
     p.add_argument("--spatial_kernel", type=int, default=3, help="1 = each pixel's own trace only (v0)")
     p.add_argument("--temporal_dilations", default="", help="comma-separated, default 1,2,4,...,64")
     p.add_argument("--spatial_dilations", default="", help="comma-separated, default 1,1,2,2,4,4,8")

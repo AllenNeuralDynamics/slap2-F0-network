@@ -49,12 +49,14 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+import time
 from dataclasses import dataclass
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 
+from . import lowrate
 from .model import (SOFTPLUS_ONE, STATS_REACH, SlabBlindSpotNet, _pooled_ctx, _residual, blind_window_stats,
                     edge_features, make_inputs, make_stats_from_maps, motion_features, normalised_channels,
                     pooled_features, pooled_frames, quiet_pool_weights, soft_cap)
@@ -118,6 +120,11 @@ def _causal_reach(cfg) -> int:
     return reach + cfg.spatial_factor - 1
 
 
+def block_reach(cfg, wcfg) -> int:
+    """The window's halo in the frames the network runs on (blocks of ``cfg.rate`` frames)."""
+    return wcfg.t_reach // max(cfg.rate, 1)
+
+
 def check_supported(cfg, wcfg) -> None:
     """Raise ValueError for checkpoints whose tiles the engine cannot reproduce:
     - the variance-factor input relative to the window's median (v6 and older);
@@ -136,11 +143,11 @@ def check_supported(cfg, wcfg) -> None:
         raise ValueError(f"the stream engine supports spatial downsampling by 1 or 2, not {cfg.spatial_factor}")
     if wcfg.out_px % 2:
         raise ValueError(f"the stream engine needs an even tile size, not out_px {wcfg.out_px}")
-    if cfg.gap + cfg.window_reach > wcfg.t_reach or wcfg.t_reach < 4:  # window stats and pooled frames
+    if cfg.gap + cfg.window_reach > block_reach(cfg, wcfg) or wcfg.t_reach < 4:  # window stats and pooled frames
         raise ValueError(f"the stream engine needs the window statistics (gap + window_reach = "
                          f"{cfg.gap + cfg.window_reach}) and the pooled features (4 frames) within t_reach "
                          f"({wcfg.t_reach})")
-    if cfg.box and cfg.hp_temporal_reach > wcfg.t_reach:
+    if cfg.box and cfg.hp_temporal_reach > block_reach(cfg, wcfg):
         raise ValueError(f"the stream engine needs the half-planes' temporal reach ({cfg.hp_temporal_reach}) within "
                          f"the window's ({wcfg.t_reach})")
     if getattr(cfg, "stats_width", 0) and wcfg.s_reach < cfg.spatial_reach:
@@ -852,6 +859,16 @@ class StreamPredictor:
         sub_np = getattr(tr, "subpixel", None)
         if sub_np is None:
             sub_np = np.zeros((T, 2), np.float32)
+        T_full, k = T, cfg.rate
+        t_blocks = 0.0
+        if k > 1:  # the whole trial on blocks of k frames; the outputs are interpolated at the end
+            t_blocks = time.time()
+            movie = lowrate.block_movie(movie, k)  # with an empty block at each end, as a training window's halo
+            pad = np.zeros((movie.shape[0] * k, 2), np.float32)
+            pad[k:k + T] = sub_np
+            sub_np = pad.reshape(-1, k, 2).mean(1)
+            T = movie.shape[0]
+            t_blocks = time.time() - t_blocks
         self._sub_t = torch.from_numpy(np.ascontiguousarray(sub_np.T, dtype=np.float32)).to(dev)  # (2, T)
         self._fvf = None
         if getattr(cfg, "frame_varfac", False) and getattr(tr, "has_frame_varfac", False):
@@ -947,6 +964,10 @@ class StreamPredictor:
                 if split_rect and cuda:
                     torch.cuda.empty_cache()
             self.timings = tim
+            if k > 1:
+                t0 = time.time()
+                mu_out, var_out = (lowrate.interpolate_np(a, k, k + T_full, k) for a in (mu_out, var_out))
+                tim["rate"] = t_blocks + time.time() - t0
             return mu_out, var_out
         finally:
             self._fvf = self._sub_t = None
@@ -1012,7 +1033,7 @@ class StreamPredictor:
         cfg, w = self.cfg, self.w
         dev = self.device
         T = movie.shape[0]
-        tR, sR, op = w.t_reach, w.s_reach, w.out_px
+        tR, sR, op = block_reach(cfg, w), w.s_reach, w.out_px
         shift = cfg.gap + 1
         s = float(scale[0])
         half = self.amp or torch.float32  # the dtype the branches compute in (autocast's)
@@ -1357,7 +1378,7 @@ class StreamPredictor:
         cfg, w = self.cfg, self.w
         dev = self.device
         T = movie.shape[0]
-        tR = w.t_reach
+        tR = block_reach(cfg, w)
         shift = cfg.gap + 1
         s = float(scale[0])
         gs_val = gain.float() / scale.float()
