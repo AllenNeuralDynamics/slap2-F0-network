@@ -60,8 +60,8 @@ def test_pooled_blocks_with_photon_noise_are_blind_to_each_other():
     cfg = ModelConfig(width=4, gap=8, temporal_dilations=[1, 2], spatial_dilations=[1, 1], window_reach=4, box_radius=4,
                       hp_width=3, hp_temporal_dilations=[1, 2], hp_spatial_dilations=[1, 1], hp_full_res_blocks=0,
                       arm_rate=2, pool_scales=[8, 0])
-    assert tn.pooled_kinds((6, 3), cfg) == ("virtual", "gfpinj", "gfp")
-    for size in ((1, 4), (1, 48), (7, 3), (8, 3)):
+    assert tn.pooled_kinds((4, 3), cfg) == ("virtual", "gfpinj", "gfp")
+    for size in ((1, 4), (1, 48), (5, 3), (8, 3)):
         assert tn.pooled_kinds(size, cfg) == ("virtual",)
     net = SlabBlindSpotNet(cfg).double()
     for p in net.parameters():
@@ -72,7 +72,7 @@ def test_pooled_blocks_with_photon_noise_are_blind_to_each_other():
     mu = net(x)[0]
     t, c, m, n = 30, 12, tn.NOISE_FRAMES, tn.NOISE_PX  # the block's first voxel: the block and the noise's reach after it
     g = torch.autograd.grad(mu[0, t, c, c], x)[0][0, 0]
-    assert g[t - 5 - m:t + 6 + m, c - 2 - n:c + 3 + n, c - 2 - n:c + 3 + n].abs().max() == 0
+    assert g[t - 3 - m:t + 4 + m, c - 2 - n:c + 3 + n, c - 2 - n:c + 3 + n].abs().max() == 0
     assert g[t, c, c + 5:].abs().max() > 0  # but other pixels of its own frame, beyond the box
 
 

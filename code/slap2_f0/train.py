@@ -579,9 +579,10 @@ def _losses(args, b, mu, var, region):
 POOL_CLEAN, POOL_NOISY = ("virtual",), ("gfpinj", "gfp")
 """Kinds of windows whose target is known everywhere, for the pooled loss: noise-free, or a movie with its photon
 noise."""
-NOISE_PX, NOISE_FRAMES = 2, 3
-"""How far a photon's noise reaches in a registered movie (interpolation, the frames' kernel): the margin that
-``pooled_kinds`` leaves."""
+NOISE_PX, NOISE_FRAMES = 2, 5
+"""How far a photon's noise reaches in a registered movie: the margin that ``pooled_kinds`` leaves. Frames weigh the
+samples by exp(-|dt| / frame period), so the noise of frames 4 apart still correlates by 0.10, of frames 6 apart by
+0.02, at any raster rate from 29 to 160 Hz; pixels 3 apart by 0.01 or less on GFP (docs/plan.md)."""
 
 
 def pooled_kinds(size, cfg: ModelConfig) -> tuple:
@@ -2279,7 +2280,7 @@ def add_arguments(p) -> None:
                         "0.7 px between frames gets 1 + this, larger steps up to twice this)")
     p.add_argument("--pooled_loss", default="",
                    help="the mean loss also on sums over blocks, FRAMESxPIXELS=WEIGHT,...: 1x48=0.1 for errors that "
-                        "a whole window shares in one frame, 6x3=0.2 for source-sized ones that last; only virtual "
+                        "a whole window shares in one frame, 4x3=0.2 for source-sized ones that last; only virtual "
                         "windows, whose target is free of noise, and injected or plain GFP for blocks within the "
                         "blind spot (pooled_kinds)")
     p.add_argument("--mask_support", action="store_true",
