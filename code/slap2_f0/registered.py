@@ -512,6 +512,8 @@ def check_speed_args(args: argparse.Namespace) -> None:
     for name, least in (("batch", 1), ("stream_frames", 1), ("prefetch", 0), ("stream_px", 0), ("out_frames", 0)):
         if getattr(args, name, least) < least:
             raise SystemExit(f"--{name} must be at least {least}, not {getattr(args, name)}")
+    if getattr(args, "sparse", None) and not args.fast and args.engine != "stream":
+        raise SystemExit("--sparse needs --engine stream (or --fast)")
 
 
 def elementwise_steps(args: argparse.Namespace, device: torch.device) -> tuple[bool, bool]:

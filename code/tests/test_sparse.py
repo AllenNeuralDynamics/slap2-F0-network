@@ -15,7 +15,7 @@ from slap2_f0.data import WindowConfig
 from slap2_f0.io import TrialFile
 from slap2_f0.model import ModelConfig, SlabBlindSpotNet
 from slap2_f0.predict import predict_trial, valid_index
-from slap2_f0.registered import sparse_branches
+from slap2_f0.registered import check_speed_args, sparse_branches
 from slap2_f0.stats import load_stats
 from slap2_f0.stream import StreamPredictor
 from test_stream import _active, _model, _synth_maps, _trial
@@ -159,6 +159,43 @@ def test_rectangles_split_by_valid_pixels(trial, monkeypatch):
     split = sp._split_by_valid(rects)
     assert len(split) > len(rects)
     assert sorted(t for r in split for t in r.tiles) == sorted(t for r in rects for t in r.tiles)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="float16 products run on a GPU")
+def test_large_parts_that_cancel_do_not_overflow():
+    """The part of a convolution that varies in time may be beyond float16 where its sum with the constant part is
+    not: the two are added before rounding, as the dense convolution does."""
+    conv = torch.nn.Conv3d(1, 1, (1, 1, 3), padding=(0, 0, 1)).cuda().half().requires_grad_(False)
+    conv.weight.copy_(torch.tensor([200.0, 200.0, -200.0]))
+    conv.bias.zero_()
+    here = torch.zeros((1, 3), dtype=torch.bool, device="cuda")
+    here[0, 1:] = True  # the pixel on the left is constant
+    px = sparse.PixelList(here)
+    const = torch.full((1, 3, 1), 200.0, device="cuda")
+    f = sparse._ListConv(conv, px, px, sparse._offsets(conv), const, sparse._const_conv(conv), 4)
+    x = torch.tensor([-200.0, 200.0], device="cuda").half().view(1, 1, 2, 1).repeat(5, 1, 1, 1)
+    dense = torch.tensor([200.0, -200.0, 200.0], device="cuda").half().view(1, 1, 1, 1, 3)
+    want = conv(dense)[0, 0, 0, 0, 1:]
+    assert want[0] == -40000 and torch.equal(f(x), want.view(1, 1, 2, 1).expand(5, -1, -1, -1))
+
+
+def test_stored_frames_at_some_pixels():
+    """Frames are read at the pixels asked for, with the fill outside the trial."""
+    plan = object.__new__(sparse.SparsePlan)
+    plan.engine, plan.T = argparse.Namespace(device=CPU), 6
+    a = torch.arange(24.0).view(6, 4)
+    got = plan._frames(a, -1, 3, -5.0, torch.tensor([3, 0]))
+    assert got.tolist() == [[-5, -5], [3, 0], [7, 4], [11, 8]]
+    assert torch.equal(plan._frames(a, 4, 6, 0.0), a[4:])
+
+
+def test_sparse_needs_the_stream_engine():
+    def ns(**k):
+        return argparse.Namespace(**{"fast": False, "engine": "tiles", "sparse": True, **k})
+    with pytest.raises(SystemExit, match="--sparse needs --engine stream"):
+        check_speed_args(ns())
+    for ok in (ns(fast=True), ns(engine="stream"), ns(sparse=None), ns(sparse=False)):
+        check_speed_args(ok)
 
 
 def test_checkpoints_that_do_not_allow_it():

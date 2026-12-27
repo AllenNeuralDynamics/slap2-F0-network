@@ -128,7 +128,7 @@ class _ListConv:
                  rows: int):
         """``const``: the input where it is constant in time, (H, W, C) float32; ``const_out(x)``: the
         convolution of such a map without its bias. ``rows``: output pixels x frames computed at a time."""
-        self.w = conv.weight[:, :, 0].permute(0, 2, 3, 1).flatten(1).contiguous()  # (C', offsets * C)
+        self.w = conv.weight[:, :, 0].permute(0, 2, 3, 1).flatten(1).t().contiguous()  # (offsets * C, C')
         step = conv.stride[1]
         self.near = torch.stack([src.at(dst.r * step + dr, dst.c * step + dc) for dr, dc in offsets], 1).flatten()
         still = const_out(const * ~src.mask[..., None])[dst.r, dst.c]  # what the constant neighbours add
@@ -146,13 +146,16 @@ class _ListConv:
             padded[:, :P] = xa
             padded[:, P] = 0
             g = padded.index_select(1, self.near).reshape(-1, self.k * C)
-            h = F.linear(g, self.w).view(xa.shape[0], 1, self.n_out, -1).add_(self.offset)
+            del padded
+            # one product with the constant part added inside it: in float16 the active part alone could overflow
+            h = torch.addmm(self.offset.repeat(xa.shape[0], 1), g, self.w).view(xa.shape[0], 1, self.n_out, -1)
+            del g  # before the next one is gathered
             if xa.shape[0] == T:
                 return h
             if out is None:
                 out = h.new_empty((T,) + h.shape[1:])
             out[a:a + step] = h
-        return x.new_empty((0, 1, self.n_out, self.w.shape[0])) if out is None else out
+        return x.new_empty((0, 1, self.n_out, self.w.shape[1])) if out is None else out
 
 
 def _const_conv(conv, half_plane: bool = False):
@@ -245,9 +248,10 @@ class SparsePlan:
         """Frames f0..f1-1 of a ``_pixels`` array (at some of its pixels) on the device, ``fill`` outside the trial."""
         dev = self.engine.device
         i, j = max(f0, 0), min(f1, self.T)
-        part = a[i:max(i, j)].to(dev, non_blocking=True)
-        if px is not None:
-            part = part[:, px]
+        part = a[i:max(i, j)]
+        if px is not None:  # where the array is stored: only these pixels go to the device
+            part = part.index_select(1, px.to(part.device))
+        part = part.to(dev, non_blocking=True)
         if i == f0 and j == f1:
             return part
         out = torch.full((f1 - f0, part.shape[1]), fill, device=dev)
@@ -288,9 +292,8 @@ class _ListInput:
     def __init__(self, conv, src: torch.Tensor, dst: torch.Tensor, px: PixelList):
         """``src``: valid pixels that the list ``px`` holds, ``dst``: their places in it."""
         self.conv, self.src, self.dst, self.n = conv, src, dst, px.n
-        shape = px.mask.shape + (conv.weight.shape[1],)
-        self.const = _const_lin(torch.zeros(shape, device=px.mask.device), conv)
-        self.fill = self.const[0, 0]  # no input: the bias, the same at every pixel
+        self.fill = conv.bias.float()  # no input: the bias, the same at every pixel
+        self.const = self.fill.expand(px.mask.shape + (-1,))
 
     def __call__(self, x):
         h = _lin(x.index_select(2, self.src), self.conv)
@@ -329,7 +332,7 @@ class SparseCausal:
                 const = _const_block(blk, const, conv, gb[i])
 
     def _block(self, i: int, blk, x: torch.Tensor) -> torch.Tensor:
-        out, self.cache[i] = _causal_block_from(blk, x, self.convs[i](x), self.cache[i])
+        out, self.cache[i] = _causal_block_from(blk, x, self.convs[i], self.cache[i])
         return _apply_mod_cl(out, self.mods[i])
 
     def step(self, x: torch.Tensor) -> torch.Tensor:
@@ -356,7 +359,7 @@ class _SymBlock(_SymBlockCL):
         self.conv = conv
 
     def step(self, x):
-        return x if x.shape[0] == 0 else _sym_block_from(self, x, self.conv(x))
+        return x if x.shape[0] == 0 else _sym_block_from(self, x, self.conv)
 
 
 class _ListRead:

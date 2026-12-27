@@ -514,10 +514,10 @@ def _apply_mod_cl(h: torch.Tensor, gb: tuple[torch.Tensor, torch.Tensor] | None)
     return h * (1 + g.to(h.dtype)) + b.to(h.dtype)
 
 
-def _causal_block_from(blk, x, h, cache):
-    """A CausalBlock on channels-last frames after its spatial convolution: x its input, h that convolution
-    of it. Returns its output and the frames of h that the next chunk needs."""
-    d2 = blk.t_pad
+def _causal_block_from(blk, x, conv, cache):
+    """A CausalBlock on channels-last frames: x its input, conv its spatial convolution (called here, so that
+    no caller holds its output). Returns the block's output and the convolved frames that the next chunk needs."""
+    h, d2 = conv(x), blk.t_pad
     if cache is None:
         cache = h.new_zeros((d2,) + h.shape[1:])
     hh = _gelu_cat(cache, h)
@@ -544,10 +544,8 @@ class _CausalStateCL(_CausalState):
     def _block(blk, x, cache):
         if blk.spatial.kernel_size[1] > 1:
             pad = (blk.spatial.padding[1], blk.spatial.padding[2])
-            h = _conv_sp(x, blk.spatial, padding=pad)
-        else:
-            h = _lin(x, blk.spatial)
-        return _causal_block_from(blk, x, h, cache)
+            return _causal_block_from(blk, x, lambda q: _conv_sp(q, blk.spatial, padding=pad), cache)
+        return _causal_block_from(blk, x, lambda q: _lin(q, blk.spatial), cache)
 
     def step(self, x):
         """x (L, H, W, n_inputs) -> (full (L, H, W, C), low (L, H/f, W/f, C) or None)."""
@@ -587,13 +585,15 @@ class _SymBlockCL:
         blk = self.blk
         if x.shape[0] == 0:
             return x
-        H = x.shape[1]
-        return _sym_block_from(self, x, _conv_sp(x, blk.spatial, padding=(blk.s_dil, blk.s_dil))[:, :H])  # rows r - d, r
+        pad, H = (blk.s_dil, blk.s_dil), x.shape[1]
+        return _sym_block_from(self, x, lambda q: _conv_sp(q, blk.spatial, padding=pad)[:, :H])  # rows r - d and r
 
 
-def _sym_block_from(state, x, h):
-    """``_SymBlockCL.step`` after its spatial convolution: x the block's input, h that convolution of it."""
+def _sym_block_from(state, x, conv):
+    """``_SymBlockCL.step``: x the block's input, conv its spatial convolution (called here, so that no caller
+    holds its output)."""
     blk, d = state.blk, state.d
+    h = conv(x)
     if state.hbuf is None:
         state.hbuf, state.xbuf = h.new_zeros((d,) + h.shape[1:]), x[:0]
     hh = _gelu_cat(state.hbuf, h)
