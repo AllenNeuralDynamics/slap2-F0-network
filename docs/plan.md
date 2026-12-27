@@ -3765,3 +3765,67 @@ Peak memory of the larger one: 7.5 GB before, 6.6 GB after. (The 15-23 times in 
 - **Gain curves** go 64 slots at a time, which fit in the processor's cache.
 - **Noise scale of the shared-mode maps.** Virtual trials worked out the photon SD of an 8-frame mean from the raster (`svd_geometry_from_engine`). They now take it from the statistics file's `sigma8_ph` (`stored_svd_geometry`), as injected windows do. **This changes the maps' scale:** the two differ by a factor that is nearly constant over a field (quartiles within 0.5%): the file's variance was 1.11 times the raster's on a compensated GFP trial with matching files, 0.94 on 885235 with an uncompensated layout. The files are version 1 of the statistics, whose frame pairs ignore the change of reference (GIAnT-Python#162), and `svd_geometry_from_engine` leaves such pairs out. Real and injected windows are divided by the file's value, so virtual ones now are too.
 - **Check.** Against the code before, same seeds: movies, variance factors and the other maps equal, noise-free frames to rounding; on 780125, 4 in a million movie values differ (a photon draw that rounding tips over).
+
+## Branches at the pixels that carry data only (`--sparse`, 2026-12-26)
+
+Prediction is the longest step of the pipeline, and the network takes 86-97% of it on the T4. The stream engine computed its branches on rectangles that hold 7 to 10 pixels per valid one. `--sparse` (`code/slap2_f0/sparse.py`) computes them on lists of the pixels that carry data, about 1.2 per valid pixel, and gives the fusion the same inputs.
+
+Same command (`--fast`) with and without it, `s8_ft`, 80 Hz, seconds in the network:
+
+| GPU | trial-path | frames | valid px | rectangles | `--sparse` | ratio |
+|---|---|---|---|---|---|---|
+| T4 (Code Ocean) | 776270 E1T20DMD1 | 1933 | 49416 | 197 | 102 | 1.9 |
+| T4 (Code Ocean) | 776270 E1T20DMD2 | 1933 | 40467 | 165 | 78 | 2.1 |
+| 4060 Ti 8 GB | 889332 E1T1DMD1 | 1385 | 25607 | 76 | 25 | 3.1 |
+| 4060 Ti 8 GB | 889332 E1T1DMD2 | 1385 | 16079 | 61 | 14 | 4.5 |
+| 4060 Ti 8 GB | 776266 E1T2DMD1 | 1932 | 31995 | 95 | 39 | 2.4 |
+| 4060 Ti 8 GB | 776266 E1T2DMD2 | 1932 | 30237 | 145 | 34 | 4.3 |
+| 4060 Ti 8 GB | 847983 (GFP) E1T1DMD1 | 2242 | 13288 | 72 | 20 | 3.7 |
+| 4060 Ti 8 GB | 847983 (GFP) E1T1DMD2 | 2242 | 13476 | 80 | 18 | 4.5 |
+
+- **By part.** The first version of this section said that the past and same-frame branches were slower on lists on the T4. That came from timers that did not wait for the GPU. With synchronized timers on 600 frames of E1T20DMD1, lists take 28.8 s and rectangles 69.0 s; the shares are in the next section.
+- **Outputs.** Missing values are the same, and the mean ratio is within 1e-5 of 1 for the baselines of all eight (2e-5 for the SDs). The T4 runs used commit dc01aac; after the review's fixes the 4060 Ti gave the same times (25.0, 13.8, 40.1 and 34.6 s). Values differ by a float16 step (0.1%). More than 0.2% occurs only in a few values in a hundred million, the largest where the baseline is close to zero (0.0015 against 0.0018 photons).
+- **Memory.** The lists keep every imaged pixel's state and stored branch outputs on the GPU at once, where the rectangles did about one of 23 at a time, so the peak is higher: 10.5 GB on the T4 (4.7 before), 3.7-5.2 GB on the 4060 Ti (1.9-3.4 before). Part of it was the chunk length, which grew into the free memory without a gain in speed: 256 frames took 88.1 s and 10.7 GB, 32 frames 87.3 s and 9.1 GB. Chunks are now at most 32 frames (`sparse.MOST_FRAMES`).
+- **Not faster:** checkpoints whose inputs are not masked at missing pixels (`s7_ft`, `s6_ft`) stay on the rectangles.
+
+## A cheaper network at 80 Hz, and training on motion steps and false-source places (2026-12-27)
+
+**Where the time goes.** T4, `--sparse`, `s8_ft`, 600 frames of 776270 E1T20DMD1 (49416 pixels), 27 s in layers:
+
+| part | s |
+|---|---|
+| half-planes (same frame) | 8.5 |
+| past branch | 5.8 |
+| future branch | 5.8 |
+| pooled box sums | 3.3 |
+| fusion | 2.8 |
+| set-up | 0.7 |
+
+About half of the half-planes' time is in their two full-resolution blocks. Reading (31 s) and writing (33 s) a whole trial of 1933 frames run beside the network, so about 35 s a trial is the floor for a faster network.
+
+**What can go.** `s8_ft` with parts removed and no retraining, on a held-out GFP trial (847983, trial 4, path 1). Shown: change of F0 (RMS, %), and the error that the whole field shares in the frames 0 to 2 after the 20 sharpest motion steps (0.5-1.2 px; %, constant offset removed; photon noise alone gives 0.9%):
+
+| network | F0 change | shared error after steps |
+|---|---|---|
+| `s8_ft` | - | 1.39 |
+| whole network at 40 Hz | 0.85 | 1.46 |
+| whole network at 20 Hz | 2.40 | 1.55 |
+| past and future branches at 40 Hz | 0.43 | 1.38 |
+| past and future branches at 20 Hz | 0.88 | 1.40 |
+| half-planes without full-resolution blocks | 0.13 | 1.41 |
+| no half-planes | 0.44 | 1.50 |
+| no pooled surround | 0.68 | 1.68 |
+| no past branch | 1.04 | 1.39 |
+| no future branch | 1.50 | - |
+
+A baseline at a lower rate cannot follow a sharp motion step, and the error is shared by all pixels, so it would appear as synchronized activity. The parts that read the same frame (half-planes, pooled surround) carry the steps; the past and future branches do not. So:
+
+- **`arm_rate` 2** (`slap2_f0.lowrate`): only the past and future branches run on means of two frames, and their outputs are interpolated. Everything that reads the same frame, the fusion and the baseline stay at 80 Hz. No frame inside the blind gap is read.
+- **Half-planes without their two full-resolution blocks** (`--hp_full_res_blocks 0`, `--init_skip_hp 2` to start from a network that has them).
+- **Pooled sums from one integral image per frame** instead of one per tile (`sparse.PooledSums`): the same values (RMS difference 1e-6).
+
+**Training emphasis**, all for the next networks (iGluSnFR4f and iGluSnFR4s):
+
+- `--step_weight`: frames at sharp motion steps weigh more. The weight depends on the motion only, not on the movie's values, so it does not bias the baseline.
+- `--pooled_loss`: the squared sum of the residual over a window in one frame (`1x48`), or over a source-sized block for some frames (`4x3`), over its photon variance. An error that many pixels share is small at every voxel and large in the sum, as it is in an extracted trace. Large blocks count only for virtual trials, whose target is free of noise. With a movie as the target, a prediction that reads other pixels of the same frame could add their photon noise to cancel the sum (for a 48 x 48 window that costs 1/2304 of the noise variance per voxel), and the baseline would follow the noise that a frame's pixels share. So for GFP and injected GFP a block has to lie within the blind spot of each of its voxels, with a margin for the reach of the noise: at most 4 frames and 3 pixels for `s8_ft`'s gap and box (`train.pooled_kinds`). That reach: a frame weighs the samples by exp(-|dt| / frame period), which gives noise correlations of 0.74-0.85, 0.41-0.54, 0.20-0.26, 0.09-0.11, 0.04-0.06 and 0.02 between frames 1 to 6 apart, for raster rates of 29 to 160 Hz; measured on GFP 847983 (movie minus its local mean, two trial-paths): 0.71-0.73, 0.33-0.36, 0.11-0.13, 0.03. Between pixels 1, 2 and 3 apart: 0.3-0.4, up to 0.07, about 0.01.
+- `--gfpinj_spots`: places on the GFP recordings where extraction found a false source, or came close to it (the largest maxima of its activity map). They count at every time of every trial: choosing the frames in which something was detected would choose bright noise and pull the baseline up. The places come from the two training sessions only (895958_2026-12-16 and 890919_2026-12-15), not from the held-out ones.

@@ -277,6 +277,7 @@ def test_f0_args_take_speed_options_only(tmp_path):
     want = ["--fast", "--prefetch", "2", "--stream_frames=128"]
     assert pr.speed_args("--fast --prefetch 2 --stream_frames=128") == want
     assert pr.speed_args("") == []
+    assert pr.speed_args("--fast --no-compile_ops --no-fused_ops") == ["--fast", "--no-compile_ops", "--no-fused_ops"]
     for bad in ("--channel 2", "--motion_thresh 1.5", "--motion_discards recnegerr", "--ckpt other.pt", "--fast=1",
                 "--prefetch"):
         with pytest.raises(SystemExit):
@@ -313,3 +314,28 @@ def test_baselines_of_the_other_cut_context_are_refused(tmp_path, ckpt):
         f.attrs["cut_context"] = True
     assert pr.main(args) == 1
     assert "with --through_cuts" in json.loads((out / "s1" / "run_info.json").read_text())["error"]
+
+
+def test_unmixing_matrix(tmp_path, ckpt, capsys):
+    """A two-colour session is predicted without the other channel's bleed-through with the SILo run's matrix;
+    without one the log says that the channel is read as recorded."""
+    data, out = tmp_path / "data", tmp_path / "out"
+    make_registered(data / "a" / "s1", n_trials=1)
+    common = ["--ckpt", str(ckpt), "--device", "cpu", "--out_frames", "64", "--scratch", str(tmp_path / "scratch"),
+              "--trial_paths", "E1T1DMD1"]
+    assert pr.main([str(data), str(out / "rec"), *common]) == 0
+    assert "read as recorded" in capsys.readouterr().out
+    assert pr.main([str(data), str(out / "free"), *common, "--unmixing_matrix", "[[1.0,0.3],[0.1,1.5]]"]) == 0
+    assert "read as recorded" not in capsys.readouterr().out
+    alphas = []
+    for name in ("rec", "free"):
+        with h5py.File(out / name / "s1" / "E1T1DMD1_BASELINE-80Hz.h5", "r") as f:
+            alphas.append(float(f.attrs["unmix_alpha"]))
+    assert alphas == [0.0, pytest.approx(0.2)]
+    assert json.loads((out / "free" / "s1" / "run_info.json").read_text())["unmixing_matrix"] == [[1.0, 0.3],
+                                                                                                 [0.1, 1.5]]
+    for bad in ("[[1,2],[3]]", "[[0,1],[1,1]]", "1,2,3,4", "[[1,2],[3,NaN]]", '{"12": [9, 9], "34": [9, 9]}',
+                '["12", "34"]'):
+        with pytest.raises(ValueError, match="unmixing_matrix"):
+            pr.parse_matrix(bad)
+    assert pr.parse_matrix("") is None and pr.parse_matrix("auto") is None

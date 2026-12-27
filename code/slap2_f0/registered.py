@@ -19,12 +19,18 @@ and writes DIR/<stem>_BASELINE-80Hz.h5:
                (frames on each side) and frame rate: f0_indicator, f0_tau_s,
                f0_gap, f0_frame_hz (``checkpoints.baseline_attrs``; checkpoints
                without an indicator record give iGluSnFR4f, 0.024, their gap,
-               80), which GIAnT-Python checks against the recording
+               80), which GIAnT-Python checks against the recording;
+               unmix_alpha, the other channel's share taken out of the
+               movie (0: read as recorded)
 
 Frames are discarded as SILo discards them (``--motion_discards``): by the
 loss of in-focus structure, the trial's paths pooled (``focus``, SILo's
 default since GIAnT-Python#151, December 2026; see ``focus.py``), or by
 recNegErr (``recnegerr``, MATLAB's rule and GIAnT-Python's before then).
+
+``--unmix_alpha``: a two-colour recording's activity channel is read without
+the other channel's bleed-through (``redfree``), for an extraction that unmixes
+the channels.
 
 The network sees the trial in the orientation of the training exports
 (MATLAB's rows and columns), so the movie's pages are transposed: TIFF pages,
@@ -42,6 +48,7 @@ from __future__ import annotations
 import argparse
 import json
 import time
+import warnings
 from pathlib import Path
 
 import h5py
@@ -51,6 +58,7 @@ import torch
 from .checkpoints import baseline_attrs, describe_indicator
 from .io import _discard_masked_varfac, read_pages_direct, subpixel_blur
 from .predict import host_memory_gb, load_checkpoint, movie_gain, predict_trial, prepare, tile_frames, valid_index
+from .redfree import clean, deflation
 from .trialmaps import read_maps
 
 LOW_RAM_GB = 20.0
@@ -232,16 +240,27 @@ def registered_movies(moco: Path) -> list[Path]:
 def load_registered(movie_path: Path, adata: Path, channel: int = 0, nan_thresh: float = 0.33,
                     motion_thresh: float = 2.0, discard_initial_s: float = 0.0, fast_read: bool = False,
                     rule: str = "focus", focus_loss_thresh: float = 0.1, focus_z_thresh: float = 4.0,
-                    info: dict | None = None):
+                    info: dict | None = None, unmix_alpha: float = 0.0):
     """The activity channel of a registered movie (TIFF or HDF5) in training
     orientation (frame, MATLAB row, MATLAB col), with SiLo's discards
     (``motion_discards`` by ``rule``) and valid pixels. ``fast_read``: HDF5
     pages read chunk by chunk (identical). ``info``, if given, receives
-    ``focus_sources`` (where each path's loss of in-focus structure came from)."""
+    ``focus_sources`` (where each path's loss of in-focus structure came from).
+    ``unmix_alpha``: the other channel's transients, times this, are taken out
+    of the movie (``redfree.clean``), and ``info`` receives ``added_var``, the
+    noise variance that this adds to each pixel.
+
+    Raises
+    ------
+    ValueError
+        For ``unmix_alpha`` with a movie that does not have two channels.
+    """
     with h5py.File(adata, "r") as f:
         n_ch = int(np.asarray(f["numChannels"]).ravel()[0])
         align_hz = float(np.asarray(f["alignHz"]).ravel()[0])
         rne = np.asarray(f["recNegErr"]).ravel()
+    if unmix_alpha and n_ch != 2:
+        raise ValueError(f"unmix_alpha needs a movie with two channels, {Path(movie_path).name} has {n_ch}")
     movie = _read_channel(Path(movie_path), n_ch, channel, fast=fast_read)
     n = movie.shape[0]
     movie = np.ascontiguousarray(movie.transpose(0, 2, 1))  # pages are (MATLAB col, row)
@@ -251,6 +270,12 @@ def load_registered(movie_path: Path, adata: Path, channel: int = 0, nan_thresh:
                                        focus_z_thresh)
     if info is not None:
         info["focus_sources"] = sources
+    if unmix_alpha:
+        other = _read_channel(Path(movie_path), n_ch, 1 - channel, fast=fast_read).transpose(0, 2, 1)
+        added = clean(movie, other, float(unmix_alpha), discard, align_hz)
+        del other
+        if info is not None:
+            info["added_var"] = added
     with h5py.File(adata, "r") as f:
         vf = _discard_masked_varfac(f["slap2/varFacDS"], discard, n_max=n) if "slap2/varFacDS" in f else None
     movie[discard] = np.nan
@@ -279,18 +304,23 @@ def _report(path: str, entry: dict) -> None:
 def prepare_unit(movie_path: Path, adata: Path, channel: int = 0, nan_thresh: float = 0.33,
                  motion_thresh: float = 2.0, discard_initial_s: float = 0.0, valid_only: bool = False,
                  fast_read: bool = False, frame_varfac: bool = False, rule: str = "focus",
-                 focus_loss_thresh: float = 0.1, focus_z_thresh: float = 4.0, cuts: tuple | None = None) -> dict:
+                 focus_loss_thresh: float = 0.1, focus_z_thresh: float = 4.0, cuts: tuple | None = None,
+                 unmix_alpha: float = 0.0) -> dict:
     """Load and prepare one trial-path (``load_registered``, ``ArrayTrial``,
     ``movie_stats``) with the seconds of each step. Picklable, so that a worker
     process can prepare the next trial-paths while the GPU works (--prefetch).
     ``cuts`` (``--through_cuts``): ``(trial table, frames)``: the movie runs on
     into the neighbouring trials of a continuous recording, ``frames`` of each
-    (``extend_through_cuts``); ``own`` is then the trial's own frames."""
+    (``extend_through_cuts``); ``own`` is then the trial's own frames.
+    ``unmix_alpha``: as in ``load_registered``; ``added_var`` is then the noise
+    it adds."""
+    if cuts is not None and unmix_alpha:
+        raise ValueError("the neighbours' frames are read as recorded: not with unmix_alpha")
     t0 = time.time()
     info: dict = {}
     movie, valid, discard, varfac, hz = load_registered(movie_path, adata, channel, nan_thresh, motion_thresh,
                                                         discard_initial_s, fast_read, rule, focus_loss_thresh,
-                                                        focus_z_thresh, info)
+                                                        focus_z_thresh, info, unmix_alpha)
     n, R, C = movie.shape
     sub = None
     with h5py.File(adata, "r") as f:
@@ -323,7 +353,7 @@ def prepare_unit(movie_path: Path, adata: Path, channel: int = 0, nan_thresh: fl
     t3 = time.time()
     st = movie_stats(movie, valid, discard, valid_only=valid_only)
     out = {"tr": tr, "st": st, "hz": hz, "load_s": (t1 - t0) + (t3 - t2), "stats_s": (t2 - t1) + (time.time() - t3),
-           "focus_sources": info.get("focus_sources", {}), "own": None, "cuts": []}
+           "focus_sources": info.get("focus_sources", {}), "own": None, "cuts": [], "added_var": info.get("added_var")}
     if cuts is not None:
         t4 = time.time()
         thresholds = (dict(focus_loss_thresh=focus_loss_thresh, focus_z_thresh=focus_z_thresh) if rule == "focus"
@@ -460,17 +490,88 @@ def discard_rule(args: argparse.Namespace) -> tuple[str, float, float]:
     return rule, loss_t, z_t
 
 
+def unmix_alpha_of(args: argparse.Namespace) -> float:
+    """``--unmix_alpha`` (0 where a namespace made elsewhere has none).
+
+    Raises
+    ------
+    SystemExit
+        For a value that is not finite, or with ``--through_cuts``.
+    """
+    alpha = float(getattr(args, "unmix_alpha", 0.0) or 0.0)
+    if not np.isfinite(alpha):
+        raise SystemExit(f"--unmix_alpha must be finite, not {alpha}")
+    if alpha and getattr(args, "through_cuts", False):
+        raise SystemExit("--unmix_alpha: not with --through_cuts (the neighbours' frames are read as recorded)")
+    return alpha
+
+
 def check_speed_args(args: argparse.Namespace) -> None:
     """Refuse speed options that would silently do nothing (a batch of 0 tiles
     leaves every value NaN) or fail later."""
     for name, least in (("batch", 1), ("stream_frames", 1), ("prefetch", 0), ("stream_px", 0), ("out_frames", 0)):
         if getattr(args, name, least) < least:
             raise SystemExit(f"--{name} must be at least {least}, not {getattr(args, name)}")
+    if getattr(args, "sparse", None) and not args.fast and args.engine != "stream":
+        raise SystemExit("--sparse needs --engine stream (or --fast)")
+
+
+def elementwise_steps(args: argparse.Namespace, device: torch.device) -> tuple[bool, bool]:
+    """Whether the stream engine's elementwise steps are fused and compiled: (fused, compiled).
+
+    ``--fused_ops`` and ``--compile_ops`` (or their ``--no-`` forms) decide where they are given. Else
+    ``--fast`` fuses them, and compiles them where torch.compile can (:func:`stream.can_compile`). Only the
+    channels-last layout has such steps: with ``--stream_layout ncdhw`` ``--fast`` leaves them out.
+
+    Raises
+    ------
+    SystemExit
+        For ``--compile_ops`` with ``--no-fused_ops`` (compiled steps are fused ones), and for either option
+        with ``--stream_layout ncdhw``.
+    """
+    from .stream import can_compile
+
+    fused, compiled = getattr(args, "fused_ops", None), getattr(args, "compile_ops", None)
+    if compiled and fused is False:
+        raise SystemExit("--compile_ops needs the fused steps: not with --no-fused_ops")
+    fast = bool(getattr(args, "fast", False))
+    if getattr(args, "stream_layout", "cl") != "cl":
+        if fused or compiled:
+            raise SystemExit("--fused_ops and --compile_ops need --stream_layout cl")
+        return False, False
+    if compiled is None:
+        compiled = fast and fused is not False and can_compile(device)
+    return bool(compiled or (fast if fused is None else fused)), bool(compiled)
+
+
+def sparse_branches(args: argparse.Namespace, cfg) -> bool:
+    """Whether the stream engine computes its branches only at the pixels that carry data (``sparse``).
+
+    ``--sparse`` or ``--no-sparse`` decides where it is given. Else ``--fast`` does it for checkpoints that
+    allow it (:func:`sparse.supported`: s8_ft does, s7_ft and s6_ft do not) with ``--stream_layout cl``.
+
+    Raises
+    ------
+    SystemExit
+        For ``--sparse`` with a checkpoint or layout that does not allow it.
+    """
+    from .sparse import supported
+
+    given, cl = getattr(args, "sparse", None), getattr(args, "stream_layout", "cl") == "cl"
+    if given:
+        if not cl:
+            raise SystemExit("--sparse needs --stream_layout cl")
+        if not supported(cfg):
+            raise SystemExit("--sparse needs a checkpoint whose branches read nothing at pixels that are not valid "
+                             "(mask_branch_inputs without pool_to_arms, such as s8_ft)")
+        return True
+    return given is None and bool(getattr(args, "fast", False)) and cl and supported(cfg)
 
 
 def run(args: argparse.Namespace) -> None:
     check_speed_args(args)
     discard_rule(args)
+    alpha = unmix_alpha_of(args)
     total_ram_gb, _ = host_memory_gb()
     low_ram = total_ram_gb is not None and total_ram_gb <= LOW_RAM_GB
     if args.fast:
@@ -503,11 +604,15 @@ def run(args: argparse.Namespace) -> None:
         cfg = model.cfg
         model = torch.compile(model)
         model.cfg = cfg
+    fused, compiled = elementwise_steps(args, device) if args.engine == "stream" else (False, False)
+    sparse = args.engine == "stream" and sparse_branches(args, model.cfg)
     print(f"{args.ckpt}: {describe_indicator(ck)}", flush=True)
     print(f"{args.ckpt} (step {ck.get('step')}, box radius {model.cfg.box_radius}, varfac {model.cfg.varfac_norm}) "
           f"on {device}, {dtype}; engine {args.engine}, prefetch {args.prefetch}, async write "
-          f"{bool(args.async_write)}, cuDNN benchmark {bool(args.cudnn_benchmark)}, compile {bool(args.compile)}",
-          flush=True)
+          f"{bool(args.async_write)}, cuDNN benchmark {bool(args.cudnn_benchmark)}, compile {bool(args.compile)}"
+          + (f", elementwise steps {'compiled' if compiled else 'fused' if fused else 'as the model'}, branches at "
+             f"{'the pixels that carry data' if sparse else 'every pixel of the rectangles'}"
+             if args.engine == "stream" else ""), flush=True)
     if model.cfg.stats_width:  # the statistics encoder reads each trial's maps
         missing = [m.name for m in movies
                    if not (moco / f"{m.name[: m.name.index('_REGISTERED')]}_REGSTATS-80Hz.h5").exists()]
@@ -544,7 +649,7 @@ def run(args: argparse.Namespace) -> None:
         return (movie_path, moco / f"{stem}_ALIGNMENTDATA.h5", args.channel - 1, args.nan_thresh,
                 args.motion_thresh, args.discard_initial_s, bool(args.valid_stats), bool(args.fast_read),
                 bool(getattr(model.cfg, "frame_varfac", False)), *discard_rule(args),
-                None if table is None else (str(table), wcfg.t_reach))
+                None if table is None else (str(table), wcfg.t_reach), alpha)
 
     loaders, writer = _pool(args.prefetch), _pool(1 if args.async_write else 0)
     prepared = {}
@@ -565,10 +670,10 @@ def run(args: argparse.Namespace) -> None:
     sp = None
     if args.engine == "stream":
         from .stream import StreamPredictor, set_compiled, set_fused
-        set_fused(args.fused_ops)
-        set_compiled(args.compile_ops)
+        set_fused(fused)
+        set_compiled(compiled)
         sp = StreamPredictor(model, wcfg, device, amp_dtype, chunk=args.stream_frames, max_px=args.stream_px,
-                             layout=args.stream_layout)
+                             layout=args.stream_layout, sparse=sparse)
     try:
         for i in range(args.prefetch):
             ahead(i)
@@ -602,13 +707,18 @@ def run(args: argparse.Namespace) -> None:
             if own is not None:  # the trial's own frames of a movie that ran on through the cuts
                 mu, var = mu[own[0]:own[1]], var[own[0]:own[1]]
                 movie, discard = movie[own[0]:own[1]], discard[own[0]:own[1]]
+            if prep["added_var"] is not None and args.sd:  # the other channel's noise: SILo adds it itself
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", RuntimeWarning)  # pixels without a value
+                    var *= deflation(np.nanmean(np.maximum(var, 0), axis=0, dtype=np.float64),
+                                     prep["added_var"][rows, cols]) ** 2
             shape = movie.shape
             T, R, C = shape
             del movie
             attrs = {"checkpoint": str(args.ckpt), "step": int(ck.get("step") or 0), **baseline_attrs(ck),
                      "box_radius": int(model.cfg.box_radius), "gain": float(st["gain"]), "scale": tr.scale,
                      "align_hz": hz, "n_frames": T, "n_valid": int(valid.sum()), "n_discarded": int(discard.sum()),
-                     **discard_attrs(args), "source": movie_path.name, "precision": dtype,
+                     **discard_attrs(args), "source": movie_path.name, "precision": dtype, "unmix_alpha": alpha,
                      "seconds_load": prep["load_s"], "seconds_stats": prep["stats_s"], "seconds_network": t3 - t2}
             if table is not None:  # asked for, whether or not this trial ends at a cut
                 attrs["cut_context"] = True
@@ -632,13 +742,14 @@ def run(args: argparse.Namespace) -> None:
             cuda = device.type == "cuda"
             entry = {
                 "stem": stem, "movie": movie_path.name, "baseline": dest.name, "frames": T, "rows": R, "cols": C,
-                "valid_px": int(valid.sum()), "discarded": int(discard.sum()), **discard_attrs(args),
+                "valid_px": int(valid.sum()), "discarded": int(discard.sum()), **discard_attrs(args), "unmix_alpha": alpha,
                 "focus_computed": computed, "out_frames": int(tile),
                 "batch": args.batch,
                 "load_s": attrs["seconds_load"], "stats_s": attrs["seconds_stats"], "network_s": t3 - t2,
                 "wait_s": wait_s, "engine": args.engine, "prefetch": args.prefetch,
                 "async_write": bool(args.async_write), "cudnn_benchmark": bool(args.cudnn_benchmark),
                 "valid_stats": bool(args.valid_stats), "fast_read": bool(args.fast_read),
+                "fused_ops": fused, "compile_ops": compiled, "sparse": sparse,
                 "peak_gpu_gb": torch.cuda.max_memory_allocated(device) / 2**30 if cuda else None,
                 "peak_gpu_reserved_gb": torch.cuda.max_memory_reserved(device) / 2**30 if cuda else None,
                 "peak_rss_gb_so_far": _peak_rss_gb(), "device": str(device)}
@@ -650,6 +761,9 @@ def run(args: argparse.Namespace) -> None:
                            entry, msg))
         finish(block=True)
     finally:
+        if sp is not None:  # module-wide switches: later predictions of this process choose their own
+            set_compiled(False)
+            set_fused(False)
         for pool in (loaders, writer):
             if pool is not None:
                 pool.shutdown(wait=True, cancel_futures=True)
@@ -675,6 +789,11 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
                    help="--motion_discards focus: least loss, in robust SDs of the frame-to-frame noise, of a frame "
                         "that starts a discarded run")
     p.add_argument("--discard_initial_s", type=float, default=0.0)
+    p.add_argument("--unmix_alpha", type=float, default=0.0,
+                   help="two-channel movies: take the other channel's transients, times this bleed-through, out of "
+                        "the activity channel before the network reads it, and their noise out of /sd: for an "
+                        "extraction that unmixes the channels (SILo's unmixing_matrix; giant silo gives it). 0: read "
+                        "the channel as recorded")
     p.add_argument("--out_frames", type=int, default=0)
     p.add_argument("--precision", default="auto", choices=["auto", "fp16", "bf16", "amp", "fp32"])
     p.add_argument("--sd", action=argparse.BooleanOptionalAction, default=True,
@@ -698,13 +817,20 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
                         "over the trial in chunks, the same baselines to float16 rounding (stream.py)")
     p.add_argument("--batch", type=int, default=1,
                    help="--engine tiles: tiles per forward pass (split again when the GPU runs out of memory)")
-    p.add_argument("--stream_frames", type=int, default=256, help="--engine stream: frames per chunk")
-    p.add_argument("--compile_ops", action="store_true",
+    p.add_argument("--stream_frames", type=int, default=256, help="--engine stream: frames per chunk (at most 32 with --sparse)")
+    p.add_argument("--compile_ops", action=argparse.BooleanOptionalAction, default=None,
                    help="--engine stream: GELU joined to the residual add and to the concatenation by torch.compile "
-                        "(Linux with Triton; implies --fused_ops; a step that does not compile runs eagerly)")
-    p.add_argument("--fused_ops", action="store_true",
+                        "(Linux with Triton; implies --fused_ops; a step that does not compile runs as a fused one). "
+                        "Default: with --fast, on a CUDA device where Triton is installed")
+    p.add_argument("--fused_ops", action=argparse.BooleanOptionalAction, default=None,
                    help="--engine stream: fused elementwise steps (GELU in place, one-pass residuals and "
-                        "modulation; the same baselines to float16 rounding)")
+                        "modulation; the same baselines to float16 rounding); only with --stream_layout cl. Default: "
+                        "with --fast; --no-fused_ops leaves the compiled steps out too")
+    p.add_argument("--sparse", action=argparse.BooleanOptionalAction, default=None,
+                   help="--engine stream: compute the branches only at the pixels that carry data, instead of on whole "
+                        "rectangles around them (the same baselines to float16 rounding); for checkpoints whose inputs "
+                        "are zero at pixels that are not valid (s8_ft), only with --stream_layout cl. Default: with "
+                        "--fast, where the checkpoint allows it")
     p.add_argument("--stream_layout", default="cl", choices=["cl", "ncdhw"],
                    help="--engine stream: channels-last frames with 2-D convolutions (cl), or the model's 3-D layers")
     p.add_argument("--stream_px", type=int, default=0,
@@ -719,6 +845,6 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("--cudnn_benchmark", action="store_true", help="let cuDNN time its algorithms once per shape")
     p.add_argument("--fast", action="store_true",
                    help="the speed options that keep the baselines (to float16 rounding): --engine stream, --prefetch "
-                        "1 (unless given), --async_write, --valid_stats, --fast_read (--cudnn_benchmark separately: "
-                        "it was slower on an 8 GB display GPU)")
+                        "1 (unless given), --async_write, --valid_stats, --fast_read, --fused_ops, --sparse where the "
+                        "checkpoint allows it, and --compile_ops where Triton is installed (--cudnn_benchmark separately: slower on an 8 GB display GPU)")
     p.add_argument("--compile", action="store_true", help="torch.compile the model (needs Triton; --engine tiles)")

@@ -33,6 +33,10 @@ quantity once:
   features are per pixel in time and computed at the output pixels only.
 * **Fusion at the output pixels only**, as a flat list of pixels (the
   fusion layers are pointwise), in blocks of pixels.
+* **Only the pixels that carry data** (``sparse=True``; ``sparse`` module):
+  for checkpoints whose inputs are zero at pixels that are not valid, the
+  branches run on lists of the pixels that change in time and that an output
+  needs, instead of on the rectangles.
 
 Numerics: the same operations in the same precision (the model cast to
 float16 and float16 autocast, as ``predict.prepare``), but other shapes, so
@@ -43,12 +47,15 @@ outputs agree with the reference to float16 rounding, not bit for bit.
 
 from __future__ import annotations
 
+import importlib.util
+import sys
 from dataclasses import dataclass
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 
+from . import lowrate
 from .model import (SOFTPLUS_ONE, STATS_REACH, SlabBlindSpotNet, _pooled_ctx, _residual, blind_window_stats,
                     edge_features, make_inputs, make_stats_from_maps, motion_features, normalised_channels,
                     pooled_features, pooled_frames, quiet_pool_weights, soft_cap)
@@ -110,6 +117,15 @@ def _causal_reach(cfg) -> int:
     for i in range(len(cfg.temporal_dilations)):
         reach += k * s[min(i, len(s) - 1)] * (1 if i < cfg.full_res_blocks else cfg.spatial_factor)
     return reach + cfg.spatial_factor - 1
+
+
+def _at_frames(store: torch.Tensor, t0: int, t1: int, k: int, dev) -> torch.Tensor:
+    """A branch's outputs on blocks of k frames (blocks, C, N; an empty block first and last) at the trial's frames
+    t0..t1-1: (C, frames, N)."""
+    n = store.shape[0]
+    b0, b1 = lowrate.blocks_for(t0 + k, t1 + k, k, n)
+    part = store[b0:b1].to(dev, non_blocking=True)
+    return lowrate.interpolate(part, b0, t0 + k, t1 + k, k, n, dim=0).permute(1, 0, 2)
 
 
 def check_supported(cfg, wcfg) -> None:
@@ -351,7 +367,7 @@ def _lin(x, conv):
     return out.reshape(*x.shape[:-1], out.shape[-1])
 
 
-# Fused elementwise steps (opt-in, ``--fused_ops``; :func:`set_fused`). The engine's GPU time goes mostly
+# Fused elementwise steps (``--fused_ops``, on with ``--fast``; :func:`set_fused`). The engine's GPU time goes mostly
 # to elementwise passes over the frames (GELU, residual scaling and adding, modulation; 2026-12-20, s8_ft
 # on the 4060 Ti: matrix products and convolutions ~21% of the CUDA time). Fused: GELU in place on a
 # fresh tensor, x + alpha * h in one pass (alpha read once per parameter), and the modulation
@@ -366,12 +382,18 @@ def set_fused(on: bool) -> None:
     FUSED = bool(on)
 
 
-# Compiled elementwise steps (opt-in, ``--compile_ops``; Linux with Triton; implies the fused steps):
+# Compiled elementwise steps (``--compile_ops``, on with ``--fast`` where :func:`can_compile`; implies the
+# fused steps):
 # GELU joined to the residual add (x + alpha * GELU(t): one kernel) and to the concatenation after the
 # block's spatial layer (cat([cache, GELU(h)]): one kernel), by torch.compile with dynamic shapes. A step
-# whose compilation fails runs eagerly from then on.
+# whose compilation fails runs as the fused step from then on.
 COMPILE = False
 _COMPILED: dict = {}
+
+
+def can_compile(device: torch.device) -> bool:
+    """Whether torch.compile's kernels can be built for the device: CUDA, on Linux, with Triton installed."""
+    return device.type == "cuda" and sys.platform == "linux" and importlib.util.find_spec("triton") is not None
 
 
 def set_compiled(on: bool) -> None:
@@ -423,16 +445,21 @@ def _run_compiled(name: str, eager, *args):
         return eager(*args)
 
 
+def _compiles(name: str, eager) -> bool:
+    """Whether a step runs through its compiled form: compiled steps are on and this one did not fail."""
+    return COMPILE and not torch.is_grad_enabled() and _COMPILED.get(name) is not eager
+
+
 def _gelu_residual(x: torch.Tensor, alpha: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
     """x + alpha * GELU(t) (``_residual(x, alpha, GELU(t))``): one kernel when compiled."""
-    if COMPILE and not torch.is_grad_enabled() and x.dtype == t.dtype == alpha.dtype and x.is_cuda:
+    if _compiles("gelu_residual", _gelu_residual_eager) and x.dtype == t.dtype == alpha.dtype and x.is_cuda:
         return _run_compiled("gelu_residual", _gelu_residual_eager, x, t, alpha)
     return _residual_cl(x, alpha, _gelu_fresh(t))
 
 
 def _gelu_cat(cache: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
     """cat([cache, GELU(h)], 0): one kernel when compiled."""
-    if COMPILE and not torch.is_grad_enabled() and cache.dtype == h.dtype and h.is_cuda:
+    if _compiles("gelu_cat", _gelu_cat_eager) and cache.dtype == h.dtype and h.is_cuda:
         return _run_compiled("gelu_cat", _gelu_cat_eager, cache, h)
     return torch.cat([cache, _gelu_fresh(h)], 0)
 
@@ -497,6 +524,20 @@ def _apply_mod_cl(h: torch.Tensor, gb: tuple[torch.Tensor, torch.Tensor] | None)
     return h * (1 + g.to(h.dtype)) + b.to(h.dtype)
 
 
+def _causal_block_from(blk, x, conv, cache):
+    """A CausalBlock on channels-last frames: x its input, conv its spatial convolution (called here, so that
+    no caller holds its output). Returns the block's output and the convolved frames that the next chunk needs."""
+    h, d2 = conv(x), blk.t_pad
+    if cache is None:
+        cache = h.new_zeros((d2,) + h.shape[1:])
+    hh = _gelu_cat(cache, h)
+    del h
+    new = hh[hh.shape[0] - d2:].clone()
+    t = _conv_t(hh, blk.temporal)
+    del hh
+    return _pointwise_cl(blk.mlp, _gelu_residual(x, blk.alpha, t)), new
+
+
 class _CausalStateCL(_CausalState):
     """``_CausalState`` on channels-last frames (T, H, W, C); ``step`` returns
     the full-resolution part and the half-resolution part, which the caller
@@ -513,19 +554,8 @@ class _CausalStateCL(_CausalState):
     def _block(blk, x, cache):
         if blk.spatial.kernel_size[1] > 1:
             pad = (blk.spatial.padding[1], blk.spatial.padding[2])
-            h = _conv_sp(x, blk.spatial, padding=pad)
-        else:
-            h = _lin(x, blk.spatial)
-        d2 = blk.t_pad
-        if cache is None:
-            cache = h.new_zeros((d2,) + h.shape[1:])
-        hh = _gelu_cat(cache, h)
-        del h
-        new = hh[hh.shape[0] - d2:].clone()
-        t = _conv_t(hh, blk.temporal)
-        del hh
-        out = _gelu_residual(x, blk.alpha, t)
-        return _pointwise_cl(blk.mlp, out), new
+            return _causal_block_from(blk, x, lambda q: _conv_sp(q, blk.spatial, padding=pad), cache)
+        return _causal_block_from(blk, x, lambda q: _lin(q, blk.spatial), cache)
 
     def step(self, x):
         """x (L, H, W, n_inputs) -> (full (L, H, W, C), low (L, H/f, W/f, C) or None)."""
@@ -562,25 +592,31 @@ class _SymBlockCL:
 
     def step(self, x):
         """x (L, H, W, C) -> outputs (n, H, W, C) for the next n frames (n may be 0)."""
-        blk, d = self.blk, self.d
+        blk = self.blk
         if x.shape[0] == 0:
             return x
-        H = x.shape[1]
-        h = _conv_sp(x, blk.spatial, padding=(blk.s_dil, blk.s_dil))[:, :H]  # rows r - d and r
-        if self.hbuf is None:
-            self.hbuf, self.xbuf = h.new_zeros((d,) + h.shape[1:]), x[:0]
-        hh = _gelu_cat(self.hbuf, h)
-        del h
-        xx = torch.cat([self.xbuf, x], 0)
-        n = hh.shape[0] - 2 * d
-        if n <= 0:
-            self.hbuf, self.xbuf = hh, xx
-            return x[:0]
-        t = _conv_t(hh, blk.temporal)  # valid: frames p .. p + n - 1
-        self.hbuf, self.xbuf = hh[n:].clone(), xx[n:].clone()
-        del hh
-        out = _gelu_residual(xx[:n], blk.alpha, t)
-        return _pointwise_cl(blk.mlp, out)
+        pad, H = (blk.s_dil, blk.s_dil), x.shape[1]
+        return _sym_block_from(self, x, lambda q: _conv_sp(q, blk.spatial, padding=pad)[:, :H])  # rows r - d and r
+
+
+def _sym_block_from(state, x, conv):
+    """``_SymBlockCL.step``: x the block's input, conv its spatial convolution (called here, so that no caller
+    holds its output)."""
+    blk, d = state.blk, state.d
+    h = conv(x)
+    if state.hbuf is None:
+        state.hbuf, state.xbuf = h.new_zeros((d,) + h.shape[1:]), x[:0]
+    hh = _gelu_cat(state.hbuf, h)
+    del h
+    xx = torch.cat([state.xbuf, x], 0)
+    n = hh.shape[0] - 2 * d
+    if n <= 0:
+        state.hbuf, state.xbuf = hh, xx
+        return x[:0]
+    t = _conv_t(hh, blk.temporal)  # valid: frames p .. p + n - 1
+    state.hbuf, state.xbuf = hh[n:].clone(), xx[n:].clone()
+    del hh
+    return _pointwise_cl(blk.mlp, _gelu_residual(xx[:n], blk.alpha, t))
 
 
 class _HalfPlaneStreamCL:
@@ -666,10 +702,19 @@ class StreamPredictor:
 
     def __init__(self, model: SlabBlindSpotNet, wcfg, device: torch.device, amp_dtype=None,
                  chunk: int = 256, max_px: int = 0, pixel_block: int = 8192, keep_future_on_gpu: bool | None = None,
-                 layout: str = "ncdhw", mem_fraction: float = 0.6, bytes_per_voxel: int = 0):
+                 layout: str = "ncdhw", mem_fraction: float = 0.6, bytes_per_voxel: int = 0, sparse: bool = False):
         if layout not in ("ncdhw", "cl"):
             raise ValueError(f"layout must be ncdhw or cl, not {layout!r}")
         self.cl = layout == "cl"
+        # the branches at the pixels that carry data only (``sparse``): the same baselines, less work
+        self.sparse = bool(sparse)
+        if self.sparse:
+            from . import sparse as _sparse
+            if not self.cl:
+                raise ValueError("sparse needs layout 'cl'")
+            if not _sparse.supported(model.cfg):
+                raise ValueError("sparse needs a checkpoint whose branches read nothing at pixels that are not "
+                                 "valid: mask_branch_inputs without pool_to_arms")
         # GPU memory planning: a rectangle of A pixels in chunks of L frames needs about
         # bytes_per_voxel * A * L; rectangles are split and chunks shortened to stay within
         # mem_fraction of the free memory (and halved on running out)
@@ -801,6 +846,9 @@ class StreamPredictor:
         cfg, w = self.cfg, self.w
         dev = self.device
         check_supported(cfg, w)
+        if cfg.arm_rate > 1 and not self.sparse:
+            raise ValueError("the stream engine runs the branches on blocks of frames (ModelConfig.arm_rate) only with "
+                             "sparse=True (--sparse)")
         if cfg.stats_width and maps is None:
             raise ValueError("this model reads the trial's maps (stats_width): pass maps (regmaps.export_maps)")
         self._valid = np.asarray(tr.valid, bool)
@@ -838,7 +886,11 @@ class StreamPredictor:
             max_px = int(self.mem_fraction * torch.cuda.mem_get_info()[0] / (self.bytes_per_voxel * L))
             if torch.cuda.get_device_properties(dev).total_memory <= 17 * 2**30:
                 max_px = min(max_px, 24_576)
+        if self.sparse and self.max_px <= 0:  # empty area costs next to nothing, seams do: as few parts as fit
+            max_px = 0
         rects = plan_rects(index >= 0, op, sR, max_px)
+        if self.sparse and cuda:
+            rects = self._split_by_valid(rects)
         pad = sR + op + 2  # maps padded so every rectangle is a plain slice
         padded_maps = self._maps(tr, st, pad, reg_maps=maps)
         s = float(tr.scale)
@@ -914,6 +966,24 @@ class StreamPredictor:
             self._rect_ram_tot = self._rect_host_budget = None
             self._rect_host_used = 0
 
+    def _split_by_valid(self, rects: list[Rect]) -> list[Rect]:
+        """Halve rectangles until each one's states between chunks, and the maps worked out for all of its area,
+        fit a quarter of the free GPU memory each."""
+        from .sparse import AREA_BYTES, STATE_BYTES
+        op, sR = self.w.out_px, self.w.s_reach
+        torch.cuda.empty_cache()  # what an earlier trial-path left cached is free
+        room = 0.25 * torch.cuda.mem_get_info()[0]
+        R, C = self._valid.shape
+        queue, out = list(rects), []
+        while queue:
+            r = queue.pop(0)
+            n = int(self._valid[max(r.r0, 0):min(r.r1, R), max(r.c0, 0):min(r.c1, C)].sum())
+            if (n * STATE_BYTES <= room and r.area * AREA_BYTES <= room) or len(r.tiles) <= 1:
+                out.append(r)
+            else:
+                queue[0:0] = [Rect(*_bbox(t, op, sR), tiles=t) for t in _split_tiles_axis(r.tiles, op, sR)]
+        return out
+
     def _store(self, shape, dtype, budget: float):
         """An empty store on the GPU if it takes less than `budget` of the free
         memory, else in host memory (cumulatively budgeted; pinned only when RAM is ample)."""
@@ -978,7 +1048,11 @@ class StreamPredictor:
         tim["stats_block"] = Bs
         # the rectangle's movie on the GPU once when it fits; inputs are then sliced there
         rmov = rvf = None
-        if dev.type == "cuda" and (T + 2 * tR) * rect.area * 4 < 0.15 * torch.cuda.mem_get_info()[0]:
+        plan = None
+        if self.sparse:
+            from .sparse import MOST_FRAMES, PooledSums, SparseCausal, SparseHalfPlane, SparsePlan, chunk_frames
+            plan = SparsePlan(self, rect, prt, pct, movie, (mean_p, vf_p, var_p), pad, scale, gain)
+        elif dev.type == "cuda" and (T + 2 * tR) * rect.area * 4 < 0.15 * torch.cuda.mem_get_info()[0]:
             rmov = tt(self._movie_rect(movie, -tR, T + tR, *rc))
             if self._fvf is not None:
                 rvf = tt(self._vf_rect(self._fvf, -tR, T + tR, *rc))
@@ -1047,7 +1121,28 @@ class StreamPredictor:
                 Lp = min(Lp, int(0.1 * torch.cuda.mem_get_info()[0] / (ns * ns * 64)))
             Lp = max(16, int(Lp * self._shrink))  # smaller on retries
             tim["pooled_frames"] = Lp
-            for r0, c0 in rect.tiles:
+            tiles = rect.tiles
+            if plan is not None and self.m.pool_w is None and not cfg.motion_features:  # all tiles at once
+                win = torch.zeros((4, N), dtype=torch.long)
+                for r0, c0 in tiles:
+                    sub = index[r0:r0 + op, c0:c0 + op]
+                    lo = r0 - sR - rect.r0, c0 - sR - rect.c0
+                    win[:, torch.from_numpy(pos[sub[sub >= 0]])] = torch.tensor(
+                        [lo[0], lo[0] + ns, lo[1], lo[1] + ns])[:, None]
+                sums = PooledSums(plan, prt, pct, win.to(dev), cfg.box_radius, cfg.pool_scales,
+                                  () if r_wq is None else (r_wq[0, 0],))
+                room = 0.2 * torch.cuda.mem_get_info()[0] if dev.type == "cuda" else 1e9
+                Lp = max(16, int(sums.frames_per_pass(room) * self._shrink))
+                tim["pooled_frames"] = Lp
+                for a in range(0, T, Lp):
+                    b = min(a + Lp, T)
+                    fe = sums(a, b).to(half)
+                    pf[a:b] = fe[:, :cfg.n_pool].to(pf.device)
+                    if tail_pf is not None:
+                        tail_pf[a:b] = fe[:, cfg.n_pool:].to(tail_pf.device)
+                del sums, fe
+                tiles = ()
+            for r0, c0 in tiles:
                 sub = index[r0:r0 + op, c0:c0 + op]
                 ok = sub >= 0
                 if not ok.any():
@@ -1059,7 +1154,7 @@ class StreamPredictor:
                 wk_tile, wq_tile = self._tile_pool_weights(r_stats, r_wq, r0 - sR - rect.r0, c0 - sR - rect.c0, ns)
                 for a in range(0, T, Lp):
                     b = min(a + Lp, T)
-                    x = xin(a - 3, b + 4, wrc)
+                    x = xin(a - 3, b + 4, wrc) if plan is None else plan.window(a - 3, b + 4, wrc, rmaps)
                     region = torch.arange(sR, sR + op, device=dev)
                     feats = [pooled_features_at(x, 3, 3 + b - a, cfg.box_radius, cfg.pool_scales, region, region)]
                     if cfg.motion_features:
@@ -1082,34 +1177,53 @@ class StreamPredictor:
         del r_stats, r_wq
         tim["same_frame"] += time.time() - t0
         if dev.type == "cuda":  # the chunk again, now that the stores and the movie hold their memory
-            L = max(16, min(L, int(self.mem_fraction * torch.cuda.mem_get_info()[0] * self._shrink
-                                   / (self.bytes_per_voxel * rect.area))))
-        tim["chunks_used"] = tim.get("chunks_used", []) + [L]
+            if plan is not None:
+                torch.cuda.empty_cache()
+            room = self.mem_fraction * torch.cuda.mem_get_info()[0] * self._shrink
+            if plan is None:
+                L = max(16, min(L, int(room / (self.bytes_per_voxel * rect.area))))
+            else:
+                L = chunk_frames(room, plan.full.n, plan.px.n, min(MOST_FRAMES, int(self.chunk * self._shrink)))
         # 2. future branch, backwards over trial frames [shift, T + tR): kept at the output pixels
         t0 = time.time()
-        hf_store = self._store((T, cfg.width, N), half, 0.25)
-        with self._autocast():
-            fut = _CausalStateCL(self.m.future, r_ctx)
-        hi = T + tR
+        k_arm, hp_store, hf_store = cfg.arm_rate, None, None
+        if k_arm > 1:  # both branches on blocks of frames (``ModelConfig.arm_rate``)
+            blocks = plan.blocks(k_arm)
+            hf_store = self._arm_blocks(self.m.future, blocks, r_ctx, gs_val, L, N, half, True)
+            tim["future"] += time.time() - t0
+            tp = time.time()
+            hp_store = self._arm_blocks(self.m.past, blocks, r_ctx, gs_val, L, N, half, False)
+            tim["past"] += time.time() - tp
+            t0 = time.time()
+            del blocks
+        else:
+            hf_store = self._store((T, cfg.width, N), half, 0.25)
+            with self._autocast():
+                fut = (_CausalStateCL(self.m.future, r_ctx) if plan is None
+                       else SparseCausal(self.m.future, plan, r_ctx, self._autocast))
+        hi = T + tR if k_arm == 1 else shift
         while hi > shift:
             lo = max(hi - L, shift)
             ti = time.time()
-            x = self._branch_in(xin(lo, hi), gs_val, r_wk_all, arms=True)
+            x = (self._branch_in(xin(lo, hi), gs_val, r_wk_all, arms=True) if plan is None
+                 else plan.inputs(lo, hi, gs_val))
             tim["inputs"] += time.time() - ti
             with self._autocast():
-                g = self._branch(fut, x, pr, pc, flip=True)
+                g = (self._branch(fut, x, pr, pc, flip=True) if plan is None
+                     else fut.step(x.flip(0)).flip(0).permute(2, 0, 1))
             del x
             a, b = max(lo - shift, 0), min(hi - shift, T)
             if a < b:
                 hf_store[a:b] = g[:, a + shift - lo:b + shift - lo].permute(1, 0, 2).to(half).to(hf_store.device)
             del g
             hi = lo
-        del fut
+        fut = None
         tim["future"] += time.time() - t0
         # 3. past branch and half-planes forwards on the same input chunks; fusion as outputs arrive
         R = cfg.hp_temporal_reach if cfg.box else 0
         with self._autocast():
-            past = _CausalStateCL(self.m.past, r_ctx)
+            past = (None if k_arm > 1 else _CausalStateCL(self.m.past, r_ctx) if plan is None
+                    else SparseCausal(self.m.past, plan, r_ctx, self._autocast))
         hps = []
         if cfg.box:
             H, W = rect.r1 - rect.r0, rect.c1 - rect.c0
@@ -1123,9 +1237,10 @@ class StreamPredictor:
                 inv[ridx.flatten()] = torch.arange(H * W)
                 p = inv[torch.from_numpy(pr * W + pc)]
                 ctx_k = None if r_ctx is None else torch.rot90(r_ctx, k, (2, 3))
+                i, j = (p // ridx.shape[1]).to(dev) - (cfg.box_radius + 1), (p % ridx.shape[1]).to(dev)
                 with self._autocast():
-                    hp_st = _HalfPlaneStreamCL(
-                        br, (p // ridx.shape[1]).to(dev) - (cfg.box_radius + 1), (p % ridx.shape[1]).to(dev), ctx_k)
+                    hp_st = (_HalfPlaneStreamCL(br, i, j, ctx_k) if plan is None
+                             else SparseHalfPlane(br, plan, k, i, j, ctx_k, self._autocast))
                 hps.append((k, hp_st))
         ctx_px = None if r_ctx is None else r_ctx[0, :, prt, pct]  # (sw, N)
         fuse_gb = None
@@ -1136,31 +1251,37 @@ class StreamPredictor:
                            for layer in self.m.fuse_mod.layers]
         del r_ctx
         pend_p, pend_h = None, [None] * len(hps)  # outputs from frame out_t on
-        got_p = 0  # past outputs for frames < got_p are in pend_p (or fused)
+        got_p = 0 if past is not None else T  # past outputs for frames < got_p are in pend_p (or fused)
         got_h = [-R] * len(hps)  # half-plane streams start at frame -R
-        f_in = -tR
         out_t = 0
         f_end = T + R  # last input frame + 1 the half-planes need; the past branch needs T - shift
+        f_in = -tR if past is not None else -R if hps else f_end
         n_hp_ch = cfg.branch_inputs
         while out_t < T:
             t0 = time.time()
             if f_in < f_end:
                 fe = min(f_in + L, f_end)
                 ti = time.time()
-                need_arms = f_in < T - shift
-                x = self._branch_in(xin(f_in, fe), gs_val, r_wk_all, arms=need_arms)
-                xc = x[0].permute(1, 2, 3, 0).contiguous()  # (frames, H, W, C_in)
-                del x
+                need_arms = past is not None and f_in < T - shift
+                if plan is None:
+                    x = self._branch_in(xin(f_in, fe), gs_val, r_wk_all, arms=need_arms)
+                    xc = x[0].permute(1, 2, 3, 0).contiguous()  # (frames, H, W, C_in)
+                    del x
+                else:
+                    xc = plan.inputs(f_in, fe, gs_val)  # (frames, 1, valid pixels, C_in)
                 tim["inputs"] += time.time() - ti
                 with self._autocast():
-                    if f_in < T - shift:  # past branch: pre-shift frame f -> output f + shift
+                    if past is not None and f_in < T - shift:  # past branch: pre-shift frame f -> output f + shift
                         n_p = min(fe, T - shift) - f_in
-                        full, low = past.step(xc[:n_p])
-                        g = full[:, prt, pct]
-                        if low is not None:
-                            f = past.b.cfg.spatial_factor
-                            g = g + low[:, prt // f, pct // f]
-                        del full, low
+                        if plan is None:
+                            full, low = past.step(xc[:n_p])
+                            g = full[:, prt, pct]
+                            if low is not None:
+                                f = past.b.cfg.spatial_factor
+                                g = g + low[:, prt // f, pct // f]
+                            del full, low
+                        else:
+                            g = past.step(xc[:n_p])
                         first = f_in + shift
                         g = g.permute(2, 0, 1)[:, max(out_t - first, 0):]
                         if first + n_p > out_t:
@@ -1171,7 +1292,7 @@ class StreamPredictor:
                     if hps and fe > a:
                         xhp = xc[a - f_in:, :, :, :n_hp_ch]
                         for n_k, (k, hs) in enumerate(hps):
-                            g = hs.step(torch.rot90(xhp, k, (1, 2)).contiguous())  # (n, N, C)
+                            g = hs.step(torch.rot90(xhp, k, (1, 2)).contiguous() if plan is None else xhp)  # (n, N, C)
                             first = got_h[n_k]
                             got_h[n_k] += g.shape[0]
                             g = g.permute(2, 0, 1)[:, max(out_t - first, 0):]
@@ -1190,15 +1311,19 @@ class StreamPredictor:
             if n <= 0:
                 raise RuntimeError("stream engine: no output frames became ready")
             tf = time.time()
-            hp_c, pend_p = pend_p[:, :n], pend_p[:, n:]
+            if past is not None:
+                hp_c, pend_p = pend_p[:, :n], pend_p[:, n:].clone()  # a copy: a view would keep the fused frames
+            else:
+                hp_c = _at_frames(hp_store, out_t, t1, k_arm, dev)
             extra = []
             if hps:
                 hh = torch.cat([ph[:, :n] for ph in pend_h], 0)  # direction order 0..3, as the reference
-                pend_h = [ph[:, n:] for ph in pend_h]
+                pend_h = [ph[:, n:].clone() for ph in pend_h]
                 extra = [hh, pf[out_t:t1].to(dev, non_blocking=True).permute(1, 0, 2)]
             mus, vars_ = [], []
             # this piece's frames of each store, moved once as contiguous blocks
-            hf_p = hf_store[out_t:t1].to(dev, non_blocking=True).permute(1, 0, 2)  # (C, n, N)
+            hf_p = (hf_store[out_t:t1].to(dev, non_blocking=True).permute(1, 0, 2) if past is not None  # (C, n, N)
+                    else _at_frames(hf_store, out_t, t1, k_arm, dev))
             ws_p = [st_[out_t:t1].to(dev, non_blocking=True) for st_ in wst]
             est_p = None if est is None else est[out_t:t1].to(dev, non_blocking=True).permute(1, 0, 2)
             gst_p = None if gst is None else gst[out_t:t1].to(dev, non_blocking=True).permute(1, 0, 2)
@@ -1233,8 +1358,36 @@ class StreamPredictor:
                 vars_.append(var.float().cpu().numpy())
             mu_out[out_t:t1, px] = np.concatenate(mus, 1) * s
             var_out[out_t:t1, px] = np.concatenate(vars_, 1) * s * s
+            # the fusion's inputs are not needed while the branches run on (2 GB for 25,000 pixels)
+            hh = hp_c = extra = hf_p = ws_p = est_p = gst_p = tpf_p = x_piece = tail = mu = var = None
             tim["fusion"] += time.time() - tf
             out_t = t1
+        if plan is not None:  # noted once done: a pass that runs out of memory starts again
+            tim["active_px"] = tim.get("active_px", []) + [plan.full.n]
+        tim["chunks_used"] = tim.get("chunks_used", []) + [L]
+
+    def _arm_blocks(self, branch, blocks, ctx, gs, L, N, half, flip: bool) -> torch.Tensor:
+        """The past or (``flip``: run backwards) future branch on blocks of frames (``SparsePlan.blocks``): its
+        outputs at every block and output pixel, (blocks, C, N)."""
+        from .sparse import SparseCausal
+        cfg = self.cfg
+        n, shift, reach = blocks.T, cfg.arm_gap + 1, cfg.window_frames // cfg.arm_rate
+        store = self._store((n, cfg.width, N), half, 0.25)
+        with self._autocast():
+            state = SparseCausal(branch, blocks, ctx, self._autocast)
+        for i in range(-reach, n - shift, L):  # inputs i..j-1 give the outputs i + shift .. j + shift - 1
+            j = min(i + L, n - shift)
+            x = blocks.inputs(n - j, n - i, gs).flip(0) if flip else blocks.inputs(i, j, gs)
+            with self._autocast():
+                g = state.step(x)  # (j - i, N, C)
+            a = max(i + shift, 0)
+            if j + shift > a:
+                g = g[a - i - shift:].permute(0, 2, 1).to(half).to(store.device)
+                if flip:
+                    store[n - (j + shift):n - a] = g.flip(0)
+                else:
+                    store[a:j + shift] = g
+        return store
 
     def _head_cl(self, hp, hf, extra, edge, gates, ws, x, s, g, tail=(), fuse_gb=None):
         """``SlabBlindSpotNet.head`` on flat pixels, channels last: the same

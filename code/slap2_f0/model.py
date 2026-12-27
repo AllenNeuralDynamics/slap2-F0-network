@@ -130,6 +130,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torch.utils.checkpoint
 
+from . import lowrate
 from .trialmaps import COUNT_MAPS, MAPS, SVD_MAPS
 
 N_INPUTS = 5  # movie, valid flag, mean image, variance factor, log variance ratio
@@ -258,6 +259,10 @@ class ModelConfig:
     # path, counts summed); a part of its input of its own, whose weights start at 0 when a checkpoint without it
     # is loaded, so the warm start is exact
     session_maps: bool = False
+    # the past and future branches on the means of blocks of ``arm_rate`` frames, their outputs interpolated
+    # (``lowrate``); the parts that see the current frame, the fusion and the outputs stay at the full rate.
+    # ``temporal_dilations`` then count blocks
+    arm_rate: int = 1
 
     def stats_input_parts(self) -> list[tuple[str, int]]:
         """Input parts of ``StatsEncoder.inp`` in channel order: ``(name, count)``; the session parts
@@ -322,8 +327,19 @@ class ModelConfig:
 
     @property
     def temporal_reach(self) -> int:
-        """Frames of context on each side beyond the blind spot."""
+        """Frames (blocks, with ``arm_rate``) of context of the past and future branches beyond the blind spot."""
         return 2 * sum(self.temporal_dilations)
+
+    @property
+    def window_frames(self) -> int:
+        """Frames of context that a window needs on each side of its output frames."""
+        blocks = self.arm_gap + 1 + self.temporal_reach
+        return blocks if self.arm_rate <= 1 else self.arm_rate * (blocks + 1)  # + 1: the interpolation's other block
+
+    @property
+    def arm_gap(self) -> int:
+        """Blocks hidden from the past and future branches on each side: at least ``gap`` frames at every output."""
+        return self.gap if self.arm_rate <= 1 else lowrate.hidden_blocks(self.gap, self.arm_rate)
 
     @property
     def box(self) -> bool:
@@ -553,7 +569,7 @@ class CausalBranch(nn.Module):
         self.full = nn.ModuleList(blocks[:n_full])
         self.low = nn.ModuleList(blocks[n_full:])
         self.down = nn.Conv3d(w, w, (1, f, f), stride=(1, f, f)) if len(self.low) else None
-        self.shift = cfg.gap + 1
+        self.shift = cfg.arm_gap + 1
         self.mod = Modulation(cfg.stats_width, w, len(blocks)) if cfg.stats_width else None
 
     def _run(self, block: nn.Module, h: torch.Tensor, i: int = 0, ctx=None) -> torch.Tensor:
@@ -878,6 +894,9 @@ class SlabBlindSpotNet(nn.Module):
     def __init__(self, cfg: ModelConfig | None = None):
         super().__init__()
         self.cfg = cfg or ModelConfig()
+        if self.cfg.arm_rate > 1 and (self.cfg.frame_varfac or self.cfg.pool_to_arms):
+            raise ValueError("arm_rate > 1 takes maps that are constant in time and the movie alone, not frame_varfac "
+                             "or pool_to_arms")
         w = self.cfg.width
         self.past = CausalBranch(self.cfg)
         self.future = CausalBranch(self.cfg)
@@ -1001,15 +1020,28 @@ class SlabBlindSpotNet(nn.Module):
             with torch.no_grad():  # the weightings as they are: they learn through the fusion's features
                 pooled = pooled_frames(x, self.cfg.box_radius, self.cfg.arm_scales, wk_all)
             xa = torch.cat([xb, pooled.to(x.dtype)], 1)
+        k, up, sel_a, T_a = self.cfg.arm_rate, None, sel, T
+        if k > 1:  # these two branches on blocks of frames, their outputs interpolated to the region's frames
+            xa = lowrate.block_inputs(x, k)
+            xa = xa * xa[:, 1:2] if self.cfg.mask_branch_inputs else xa
+            if self.cfg.norm_channels:
+                xa = torch.cat([xa, normalised_channels(lowrate.block_inputs(x, k), g / s).to(x.dtype)], 1)
+            T_a = xa.shape[2]
+            t0, t1, _ = (slice(None) if region is None else region[0]).indices(T)
+            b0, b1 = lowrate.blocks_for(t0, t1, k, T_a)
+            sel_a = (slice(None), slice(None), slice(b0, b1)) + (() if region is None else tuple(region[1:]))
+            up = lambda a: lowrate.interpolate(a, b0, t0, t1, k, T_a, dim=2)  # noqa: E731
         hp = self.past(xa, ctx)
-        if sel is not None:  # crop each branch as soon as it is done (memory)
-            hp = hp[sel]
+        if sel_a is not None:  # crop each branch as soon as it is done (memory)
+            hp = hp[sel_a]
         hf = self.future(xa.flip(2), ctx)
         del xa
-        if sel is not None:  # crop in flipped time, then flip only the cropped part
-            ta, tb, _ = region[0].indices(T)
-            hf = hf[(slice(None), slice(None), slice(T - tb, T - ta)) + tuple(region[1:])]
+        if sel_a is not None:  # crop in flipped time, then flip only the cropped part
+            ta, tb, _ = sel_a[2].indices(T_a)
+            hf = hf[(slice(None), slice(None), slice(T_a - tb, T_a - ta)) + tuple(sel_a[3:])]
         hf = hf.flip(2)
+        if up is not None:
+            hp, hf = up(hp), up(hf)
         wm, wv, n = blind_window_stats(x[:, 0], x[:, 1], self.cfg.gap, self.cfg.window_reach)
         extra, pooled_w, pooled_q = [], None, None
         if self.cfg.box:  # box blind spot: same-frame context outside the box

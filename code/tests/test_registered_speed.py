@@ -2,6 +2,7 @@
 baselines: identical inputs (direct HDF5 reads, valid-pixel stats) and the
 same files with prefetching, background writes and the streaming engine."""
 
+import json
 from dataclasses import asdict
 
 import h5py
@@ -9,6 +10,7 @@ import numpy as np
 import pytest
 import torch
 
+from slap2_f0 import stream
 from slap2_f0.cli import main
 from slap2_f0.registered import ArrayTrial, load_registered, movie_stats, read_pages_direct
 from test_predict import _model
@@ -89,7 +91,12 @@ def test_speed_options_write_the_same_baselines(tmp_path):
     torch.save({"model": model.state_dict(), "config": asdict(model.cfg), "window": asdict(wcfg), "step": 7}, ck)
     common = ["predict-registered", str(moco), "--ckpt", str(ck), "--device", "cpu"]
     main(common + ["--out", str(tmp_path / "a"), "--out_frames", "64", "--sd"])
-    main(common + ["--out", str(tmp_path / "b"), "--fast", "--prefetch", "2", "--stream_frames", "50", "--sd"])
+    report = tmp_path / "report.jsonl"
+    main(common + ["--out", str(tmp_path / "b"), "--fast", "--prefetch", "2", "--stream_frames", "50", "--sd",
+                   "--report", str(report)])
+    steps = [(e["fused_ops"], e["compile_ops"]) for e in map(json.loads, report.read_text().splitlines())]
+    assert steps == [(True, False)] * 3  # fused with --fast, not compiled on the CPU
+    assert not stream.FUSED and not stream.COMPILE  # left off for the process's next prediction
     for stem in ("E1T1DMD1", "E1T2DMD1", "E1T1DMD2"):
         fa, fb = (tmp_path / d / f"{stem}_BASELINE-80Hz.h5" for d in ("a", "b"))
         with h5py.File(fa, "r") as a, h5py.File(fb, "r") as b:

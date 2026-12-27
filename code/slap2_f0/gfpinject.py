@@ -109,8 +109,8 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from .data import SessionShares, WindowConfig
-from .io import _discard_masked_varfac, read_pages_direct, subpixel_blur, unpublished
+from .data import SessionShares, WindowConfig, frame_emphasis
+from .io import _discard_masked_varfac, motion_steps, read_pages_direct, subpixel_blur, unpublished
 from .rawsim import FrameEngine, PhotonModel, read_layout
 from .regmaps import SESSION
 from .trialmaps import (COUNT_MAPS, GEOMETRY, MAPS, SVD_BIN, SVD_BIN_VALID, SVD_MAPS, _regression_weights,
@@ -607,6 +607,25 @@ def parse_holdout(spec: str) -> dict:
     return out
 
 
+def parse_spots(spec: str) -> dict:
+    """``--gfpinj_spots``: places to emphasize, per session prefix and path, on the grid of the session's first trial
+    (``895958_2026-12-16:1=281/259,404/480;895958_2026-12-16:2=...``): (prefix, path) -> (n, 2) rows and columns."""
+    out = {}
+    for part in (spec or "").split(";"):
+        if part.strip():
+            where, _, places = part.partition("=")
+            prefix, _, path = where.strip().rpartition(":")
+            try:
+                pos = np.array([[float(v) for v in p.split("/")] for p in places.split(",") if p.strip()])
+                key = (prefix, int(path))
+            except ValueError:
+                raise ValueError(f"--gfpinj_spots {part!r}: SESSION:PATH=ROW/COL,ROW/COL,...") from None
+            if not prefix or pos.ndim != 2 or pos.shape[1] != 2:
+                raise ValueError(f"--gfpinj_spots {part!r}: SESSION:PATH=ROW/COL,ROW/COL,...")
+            out[key] = pos
+    return out
+
+
 def held_out(f: Field, holdout: dict) -> bool:
     return any(f.session.startswith(p) and f.trial in t for p, t in holdout.items())
 
@@ -1042,6 +1061,10 @@ def support_mask(inj: Injection, box: Sequence[int]) -> np.ndarray:
     return out
 
 
+SPOT_JITTER, SPOT_RADIUS = 16, 4.0
+"""``GFPInjectDataset``'s spots (px): how far off a spot its windows are centred, and the reach of its loss weight."""
+
+
 class GFPInjectDataset(Dataset):
     """Windows of GFP fields with events injected by the loader (module docstring); ``per_trial`` consecutive
     items share one rendered trial (``mixdata.MixedWindows`` hands a group to one worker).
@@ -1063,13 +1086,18 @@ class GFPInjectDataset(Dataset):
     cache : folder for the fields' summaries (default: none, computed in each worker).
     nan_thresh, rule : the trial's preparation (``registered.load_registered``).
     max_open : fields whose summaries and layouts a worker keeps.
+    spots : ``parse_spots``' places, where extraction found false sources or came close to it. ``spot_frac`` of the
+        rendered trials of a field with spots are centred near one of them (within ``SPOT_JITTER`` px), and the loss
+        within ``SPOT_RADIUS`` px of every spot weighs ``spot_weight`` times as much. A spot counts at every time of
+        every trial, not when something was detected there, which would select the frames with bright noise.
     """
 
     def __init__(self, fields: Sequence[Field], cfg: WindowConfig, inject: Optional[InjectConfig] = None,
                  length: int = 10000, seed: int = 0, per_trial: int = 4, flip: str = "rows",
                  map_names: Sequence[str] = MAPS, pairs: bool = True, groups: Optional[dict] = None,
                  group_weights: Optional[dict] = None, cache: Optional[str] = None, nan_thresh: float = 0.33,
-                 rule: str = "focus", max_open: int = 8, through_cuts: bool = False):
+                 rule: str = "focus", max_open: int = 8, through_cuts: bool = False, spots: Optional[dict] = None,
+                 spot_frac: float = 0.0, spot_weight: float = 1.0):
         self.fields = list(fields)
         if not self.fields:
             raise ValueError("no GFP fields")
@@ -1081,6 +1109,7 @@ class GFPInjectDataset(Dataset):
         self.cache = None if cache is None else Path(cache)
         self.nan_thresh, self.rule, self.max_open = float(nan_thresh), rule, int(max_open)
         self.through_cuts = bool(through_cuts)
+        self.spots, self.spot_frac, self.spot_weight = dict(spots or {}), float(spot_frac), float(spot_weight)
         self._own = {(f.session, f.stem) for f in self.fields}  # neighbours across cuts only from these
         names = list(self.inject.designs)
         w = np.array([1.0 if self.inject.design_weights is None else float(self.inject.design_weights.get(k, 0.0))
@@ -1151,6 +1180,14 @@ class GFPInjectDataset(Dataset):
                                             .max(initial=0.0))) if len(pos) else 0.0
         reach = self.inject.radius + m + 2
         return inj.select(near_box(inj, box, reach))
+
+    def _spots_of(self, i: int) -> np.ndarray:
+        """The field's spots on its own grid, (n, 2)."""
+        fl = self.fields[i]
+        pos = [p for (prefix, path), p in self.spots.items() if fl.session.startswith(prefix) and fl.path == path]
+        if not pos:
+            return np.zeros((0, 2))
+        return np.concatenate(pos) + self._session_candidates(fl)[1]
 
     def _full_svd(self) -> bool:
         """Whether the shared modes are estimated again on the whole injected field: ``svd`` full and a shared-mode
@@ -1348,10 +1385,21 @@ class GFPInjectDataset(Dataset):
             raise ValueError(f"no GFP field with valid pixels in {MAX_FIELD_TRIES} draws (e.g. {self.fields[i].movie})")
         ns = c.out_px + 2 * c.s_reach
         k = int(rng.integers(rows.size))
-        r0, c0 = int(rows[k]) - ns // 2, int(cols[k]) - ns // 2
+        r, col = int(rows[k]), int(cols[k])
+        spots = self._spots_of(i) if self.spots else np.zeros((0, 2))
+        if len(spots) and rng.random() < self.spot_frac:
+            r, col = (int(round(v)) for v in spots[int(rng.integers(len(spots)))]
+                      + rng.uniform(-SPOT_JITTER, SPOT_JITTER, 2))
+        r0, c0 = r - ns // 2, col - ns // 2
         box = (r0, r0 + ns, c0, c0 + ns)
         inj = self.draw_injection(summ, layout, rng, box, self.fields[i], keep_all=self._full_svd())
         trial = self.render_trial(i, box, inj, rng)
+        mot = np.asarray(layout["frames/motion"], np.float64)
+        trial["steps"] = motion_steps(mot[:, 0], mot[:, 1])[:trial["n"]]
+        if len(spots) and self.spot_weight != 1:
+            dr, dc = np.arange(ns)[:, None, None] + r0 - spots[:, 0], np.arange(ns)[None, :, None] + c0 - spots[:, 1]
+            near = (dr ** 2 + dc ** 2 <= SPOT_RADIUS ** 2).any(2)
+            trial["spot_weight"] = np.where(near, np.float32(self.spot_weight), np.float32(1))
         self._last = (group, trial)
         return trial
 
@@ -1391,6 +1439,10 @@ class GFPInjectDataset(Dataset):
             weight = (np.isfinite(cut["inj"]) & np.isfinite(cut["orig"])).astype(np.float32)
             if weight[sl].mean() >= c.min_valid_fraction:
                 break
+        if c.step_weight > 0:
+            weight *= frame_emphasis(tr["steps"], t0, nt, c.step_weight)[:, None, None]
+        if "spot_weight" in tr:
+            weight *= tr["spot_weight"][None]
         subpixel = np.zeros((nt, 2), np.float32)
         if ts < te:
             subpixel[ts - t0:te - t0] = tr["subpixel"][ts:te]
