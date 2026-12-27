@@ -815,7 +815,7 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
                         "over the trial in chunks, the same baselines to float16 rounding (stream.py)")
     p.add_argument("--batch", type=int, default=1,
                    help="--engine tiles: tiles per forward pass (split again when the GPU runs out of memory)")
-    p.add_argument("--stream_frames", type=int, default=256, help="--engine stream: frames per chunk")
+    p.add_argument("--stream_frames", type=int, default=256, help="--engine stream: frames per chunk (at most 32 with --sparse)")
     p.add_argument("--compile_ops", action=argparse.BooleanOptionalAction, default=None,
                    help="--engine stream: GELU joined to the residual add and to the concatenation by torch.compile "
                         "(Linux with Triton; implies --fused_ops; a step that does not compile runs as a fused one). "

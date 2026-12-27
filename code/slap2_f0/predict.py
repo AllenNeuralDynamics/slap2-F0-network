@@ -372,6 +372,10 @@ def predict_trial(model: SlabBlindSpotNet, wcfg: WindowConfig, tr: TrialFile, st
     op = out_px or wcfg.out_px
     if out_frames <= 0:
         out_frames = tile_frames(model, wcfg, T, device, amp_dtype, op)
+    k_arm = model.cfg.arm_rate  # tiles start on the trial's blocks of frames, so that the result is the same for all
+    if tR % k_arm:
+        raise ValueError(f"t_reach {tR} is not a multiple of arm_rate {k_arm}")
+    out_frames += -out_frames % k_arm
     ns = op + 2 * sR
     index = np.full((R, C), -1, np.int64)
     index[rows, cols] = np.arange(len(rows))
@@ -466,7 +470,7 @@ def predict_trial(model: SlabBlindSpotNet, wcfg: WindowConfig, tr: TrialFile, st
                 return np.concatenate([m1, m2]), np.concatenate([v1, v2])
             if nf < 64:
                 raise SystemExit("out of GPU memory with a 32-frame tile")
-            (t0, _, c0), h = chunk[0], nf // 2
+            (t0, _, c0), h = chunk[0], nf // 2 // k_arm * k_arm
             (m1, v1), (m2, v2) = infer([(t0, h, c0)]), infer([(t0 + h, nf - h, c0)])
             return np.concatenate([m1, m2], 1), np.concatenate([v1, v2], 1)
 

@@ -56,8 +56,8 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from .data import SessionShares, WindowConfig, _dilate_time
-from .io import _path_id, _scalar, subpixel_blur, unpublished
+from .data import SessionShares, WindowConfig, _dilate_time, frame_emphasis
+from .io import _path_id, _scalar, motion_steps, subpixel_blur, unpublished
 from .rawsim import FrameEngine, PhotonModel, read_layout
 from .regmaps import SESSION, STATS_NAME
 from .sessionmaps import SQUARED, base_name, is_session
@@ -645,6 +645,9 @@ class VirtualWindowDataset(Dataset):
                 weight *= np.where(ev, np.float32(c.sim_event_weight), np.float32(1.0))
             if weight[sl].mean() >= c.min_valid_fraction:
                 break
+        if c.step_weight > 0:
+            mot = np.asarray(tp.layout["frames/motion"], np.float64)
+            weight *= frame_emphasis(motion_steps(mot[:, 0], mot[:, 1])[:n], t0, nt, c.step_weight)[:, None, None]
         mean_act = np.where(np.isfinite(mean_image), trial["mean_act"], np.nan)
         planes = {"mean_image": mean_image, "var_map": maps["var"], "mean_act": mean_act,
                   "support": trial["support"], "labeled": trial["labeled"] & trial["valid"]}

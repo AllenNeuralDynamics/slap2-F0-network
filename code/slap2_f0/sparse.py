@@ -23,12 +23,14 @@ rectangles' to rounding (``tests/test_sparse.py``: float32 on the CPU).
 
 from __future__ import annotations
 
+import copy
 import math
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 
+from . import lowrate
 from .model import _pooled_ctx, make_inputs
 from .stream import (_apply_mod_cl, _causal_block_from, _gelu_cat, _lin, _mod_pair_cl, _ModPair, _sym_block_from,
                      _SymBlockCL)
@@ -206,6 +208,9 @@ def _mod_at(gb, px: PixelList):
     return None if gb is None else _ModPair(q[:, px.r, px.c][:, None] for q in gb)
 
 
+MOST_FRAMES = 32  # longer chunks only took more memory: 256 against 32 frames, 88.1 against 87.3 s on a T4 (1.5 GB more)
+
+
 def chunk_frames(room: float, active: int, valid: int, most: int) -> int:
     """Frames per chunk (16 to ``most``) for ``room`` bytes of GPU memory: what the states kept between chunks and
     the gathered neighbours leave, over the chunk's own activations."""
@@ -247,6 +252,20 @@ class SparsePlan:
         self.full, self.low = PixelList(full), None if low is None else PixelList(low)
         self.at_full = self.full.index[pr, pc]
         self.at_low = None if low is None else self.low.index[pr // self.f, pc // self.f]
+
+    def blocks(self, k: int) -> "SparsePlan":
+        """The same pixels with the movie on blocks of k frames, an empty block before the first and after the last
+        (``lowrate.block_inputs`` of a window with its halo)."""
+        p = copy.copy(self)
+        n = lowrate.n_blocks(self.T, k)
+        p.T, p._windows = n + 2, {}
+        p.movie = torch.full((n + 2, self.px.n), float("nan"), device=self.movie.device)
+        for a in range(0, n, 256):
+            b = min(a + 256, n)
+            mv = self.movie[a * k:b * k]
+            mv = F.pad(mv, (0, 0, 0, (b - a) * k - mv.shape[0]), value=float("nan"))
+            p.movie[a + 1:b + 1] = mv.view(b - a, k, -1).nanmean(1)
+        return p
 
     def _pixels(self, a: np.ndarray, rr, cc) -> torch.Tensor:
         """a (frame, row, col) at the pixels, float32, on the GPU where it fits."""
@@ -300,6 +319,60 @@ class SparsePlan:
         mean, varfac, var = (q[a0:a1, b0:b1][None] for q in maps)
         return self._make(dense(self.movie, float("nan")), mean,
                           varfac if self.varfac is None else dense(self.varfac, 0.0), var)
+
+
+class PooledSums:
+    """``stream.pooled_features_at`` at the output pixels, each with the window of its own tile, from one integral
+    image of the whole rectangle per frame: the tiles' windows overlap several times over. In float64, as sums over
+    a box are differences of sums over the rectangle."""
+
+    def __init__(self, plan: SparsePlan, pr: torch.Tensor, pc: torch.Tensor, window: torch.Tensor, radius: int,
+                 scales, weights=()):
+        """``window`` (4, pixels): rows r0, r1 and columns c0, c1 of each output pixel's tile window in the
+        rectangle; ``weights``: further weightings (rows, columns) of the surround, after the plain one."""
+        self.plan, px = plan, plan.px
+        self.size, self.n_out = (plan.H + 1) * (plan.W + 1), len(pr)
+        self.to = (px.r + 1) * (plan.W + 1) + px.c + 1
+        self.weights = [None] + [w[px.r, px.c].double() for w in weights]
+        r0, r1, c0, c1 = window
+
+        def corners(half):
+            a, b = torch.maximum(pr - half, r0), torch.minimum(pr + half + 1, r1)
+            c, d = torch.maximum(pc - half, c0), torch.minimum(pc + half + 1, c1)
+            return [q * (plan.W + 1) + v for q, v in ((b, d), (a, d), (b, c), (a, c))]
+        whole = max(plan.H, plan.W)  # scale 0; a radius of 0 is the pixel itself
+        self.boxes = [corners(h) for h in (radius, *(s if s > 0 else whole for s in scales))]
+
+    def frames_per_pass(self, room: float) -> int:
+        """Frames at a time for ``room`` bytes: two integral images and the sums at the output pixels."""
+        return max(16, min(256, int(room / (8 * (3 * self.size + 4 * len(self.boxes) * self.n_out)))))
+
+    def _sums(self, a: torch.Tensor) -> list:
+        """Sums of ``a`` (frames, valid pixels) over the boxes: for each, (frames, output pixels)."""
+        im = torch.zeros((a.shape[0], self.size), dtype=torch.float64, device=a.device).index_copy_(1, self.to, a)
+        im = im.view(a.shape[0], self.plan.H + 1, self.plan.W + 1).cumsum(1).cumsum(2).view(a.shape[0], -1)
+        return [im.index_select(1, k[0]) - im.index_select(1, k[1]) - im.index_select(1, k[2])
+                + im.index_select(1, k[3]) for k in self.boxes]
+
+    def __call__(self, f0: int, f1: int) -> torch.Tensor:
+        """Frames f0..f1-1: (frames, weightings * 2 * scales, output pixels), as ``pooled_features`` orders them."""
+        plan = self.plan
+        mean, varfac, var = plan.maps
+        if plan.varfac is not None:
+            varfac = plan._frames(plan.varfac, f0 - 3, f1 + 4, 0.0)[None, :, :, None]
+        x = plan._make(plan._frames(plan.movie, f0 - 3, f1 + 4, float("nan"))[None, :, :, None], mean, varfac, var)
+        m, v, mi = (x[0, i, :, :, 0].double() for i in range(3))
+        num, den = v * (m - mi), v * mi.clamp_min(0)
+        out = []
+        for w in self.weights:
+            (bn, *sn), (bd, *sd) = (self._sums(q if w is None else q * w) for q in (num, den))
+            for n, d in zip(sn, sd):
+                n, d = n - bn, d - bd
+                n8, d8 = (F.pad(q.cumsum(0), (0, 0, 1, 0)) for q in (n, d))
+                n8, d8 = n8[8:] - n8[:-8], d8[8:] - d8[:-8]  # frames t-3..t+4
+                out += [torch.where(b > 1e-6, a / b.clamp_min(1e-6), 0.0).clamp(-1, 1).float()
+                        for a, b in ((n[3:-4], d[3:-4]), (n8, d8))]
+        return torch.stack(out, 1)
 
 
 class _ListInput:
