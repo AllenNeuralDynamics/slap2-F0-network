@@ -294,7 +294,7 @@ class _ListInput:
 
     def __call__(self, x):
         h = _lin(x.index_select(2, self.src), self.conv)
-        out = self.fill.to(h.dtype).expand(h.shape[:2] + (self.n, -1)).contiguous()
+        out = self.fill.to(h.dtype).expand(h.shape[:2] + (self.n, -1)).clone(memory_format=torch.contiguous_format)
         out[:, :, self.dst] = h
         return out
 
