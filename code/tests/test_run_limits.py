@@ -147,3 +147,18 @@ def test_time_limit_keeps_the_log_and_skips_the_second_stage(tmp_path):
 def test_a_limit_that_is_no_whole_number_is_refused(tmp_path, value):
     res, _, calls, _ = _train(tmp_path, "--stop_after_min", value)
     assert res.returncode == 2 and not calls
+
+
+def test_the_sensor_evaluation_ends_at_the_limit(tmp_path):
+    """--mode eval keeps what was scored by then (eval.csv is written as the scores come)."""
+    res, secs, calls, root = _train(tmp_path, "--mode", "eval", "--eval_args", "--windows 8", "--stop_after_min", "2",
+                                    sleep=100, F0_RUN_START=str(int(time.time()) - 105))
+    assert res.returncode == 124 and len(calls) == 1 and "evaluate" in calls[0] and secs < 60, res.stdout + res.stderr
+    assert "Time limit" in (root / "results/logs/eval.log").read_text()
+
+
+@pytest.mark.parametrize("mode", ["eval", "injection_eval"])
+def test_a_stuck_setup_of_the_evaluations_ends_at_the_limit(tmp_path, mode):
+    res, secs, calls, _ = _train(tmp_path, "--mode", mode, "--stop_after_min", "1", STUB_SMI_SLEEP="60",
+                                 F0_RUN_START=str(int(time.time()) - 50))
+    assert res.returncode == 124 and not calls and secs < 45, res.stdout + res.stderr

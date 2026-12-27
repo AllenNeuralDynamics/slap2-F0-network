@@ -1984,10 +1984,11 @@ def evaluate_checkpoints(args) -> None:
                     wr.writerow({"checkpoint": c["name"], "step": c["step"], "session": sess, "kind": kind,
                                  "window": i, **q})
         fields = list(dict.fromkeys(k for row in rows for k in row))
-        with open(out / "eval.csv", "w", newline="") as fh:
+        with open(out / "eval.csv.tmp", "w", newline="") as fh:  # replaced whole: a run that is stopped keeps the rows before
             wr = csv.DictWriter(fh, fieldnames=fields, restval=float("nan"))
             wr.writeheader()
             wr.writerows(rows)
+        os.replace(out / "eval.csv.tmp", out / "eval.csv")
 
         def rel(cl, pn):
             a, b = r.get(f"{cl}mse8_{pn}", math.nan), r.get(f"{cl}mse8_mean_image", math.nan)
