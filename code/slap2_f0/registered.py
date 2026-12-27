@@ -694,6 +694,9 @@ def run(args: argparse.Namespace) -> None:
                 found = read_maps(moco / f"{stem}_REGSTATS-80Hz.h5", model.cfg.needed_maps(), args.channel - 1)
                 maps = {k: v.astype(np.float32) for k, v in found.items()}
             own = prep.get("own")
+            if i == 0 and sp is not None:  # this branch only: profile the first trial-path
+                from .netprof import profile_unit
+                profile_unit(sp, tr, st, rows, cols, movie, maps)
             if sp is not None:
                 mu, var = sp.predict(tr, st, rows, cols, movie=movie, masked=True, maps=maps)
                 tile = sp.chunk
