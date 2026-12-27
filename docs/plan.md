@@ -3855,3 +3855,19 @@ Around the 200 sharpest motion steps of each recording (10 trial-paths; median 1
 - **The emphasis does not help.** `fast` takes up less of the injected activity (below zero at `g895`: its F0 falls where there is activity), but its F0 error and the error the field shares are larger, at motion steps too. One training run each, and the parts of the emphasis were not tried one by one, so which part does it is not known. The next networks are trained without it.
 - **Source extraction** (`giant silo`, GIAnT-Python 3640b01) with the baselines of `s8_ft`, A2 and `fast0`: 3 false sources each on the two recordings, all injected sources found. The same injected events (2600-5400 per size and set) come out smaller with `fast0` by 3.1 / 1.3% of the true size at size 0.25, 1.2 / 0.6% at 0.5, 0.7 / 0.3% at 1 and 0.1-0.3% above, which is towards the truth (small events come out too large on average). Events found: 1 point fewer at sizes 0.25 to 1, and as many fewer by chance.
 - **Speed.** T4, 776270_2025-01-07 E1T20 (1933 frames, both paths), same code (886321a) and options (`--fast --prefetch 2`): network 166 s for `s8_ft`, 108 s for `fast0` (97 -> 67 s and 69 -> 42 s); 362 s with the rectangles before `--sparse`. The whole prediction took 247 and 186 s. Reading (17-35 s a path) and writing (19-34 s) run beside the network and are now of the same order. Peak GPU memory 9.1 and 8.8 GB. On the local 4060 Ti (847983, one path): 31 -> 19 s.
+
+**Real iGluSnFR4f recordings** (`slap2-f0 evaluate`, kinds `real`, `free` and `freedim`, 96 windows per session and kind; the four held-out mice 776270, 810196, 829704, 876767 and the four validation mice 878030, 794237, 834788, 804730, one session each; `tools/trusted_scores.py`, mean over the 8 mice). Errors are 8-frame errors against the mean image's (lower is better); a positive bias means that F0 is below the target.
+
+| | `s8_ft` | A2 | `fast0` |
+|---|---|---|---|
+| real labeled pixels outside footprints, error (%) | -2.80 | -3.69 | -3.45 |
+| the same, held-out mice / validation mice | -1.54 / -4.06 | -2.60 / -4.78 | -2.37 / -4.52 |
+| real background pixels, error (%) | -0.65 | -0.88 | -0.83 |
+| bias (%): real labeled / real background | -0.62 / -2.13 | +0.42 / -1.51 | +0.12 / -1.67 |
+| activity-free simulations, error (%): footprints / labeled / background | -34 / -34 / -27 | -30 / -29 / -8 | -31 / -30 / -8 |
+| dim activity-free simulations, error (%): footprints / background | -27 / -23 | -12 / +3 | -16 / +3 |
+| bias (%): activity-free / dim activity-free | -0.02 / +0.20 | +0.76 / +1.83 | +0.59 / +1.41 |
+
+- **Real pixels:** `fast0` has a lower error than `s8_ft` in 7 of 8 mice at labeled pixels (mean 0.65 points; 776270 is 0.35 points worse) and in all 8 at background pixels. It gives up 0.24 points of A2's gain at labeled pixels (A2 better in 7 of 8). At footprint support, where the target rests on GIAnT's activity fit, the error is -3.96% against -2.94% for `s8_ft`, better in 7 of 8 mice.
+- **Simulations without activity:** `fast0` is worse than `s8_ft` at background pixels and in dim footprints, as A2 is. These simulations carry no registration-statistics maps. Real pixels do not show the loss: in the dim half of the held-out GFP recordings `fast0`'s error is lower than `s8_ft`'s (99.87 against 100.05% in `g890`, 99.79 against 99.96% in `g895`), and so it is at the background pixels of the 8 sensor recordings. Whether the missing maps are the reason was not tested.
+- The simulated windows of `fast0` have another noise draw than those of `s8_ft` and A2 (scored in a separate group); between the draws the mean image's error differs by about 1% in most mice and by 5% in one, against 24-38% higher errors of `fast0` than of `s8_ft` at background pixels. The real windows are the same for all three.
