@@ -14,6 +14,15 @@ sys.path[:0] = [str(CODE), str(CODE.parent / "tools")]
 import injection_eval as ie  # noqa: E402
 
 
+INJECTED_CHANNEL = ie.injected_channel
+
+
+@pytest.fixture(autouse=True)
+def _first_channel(monkeypatch):
+    """The made-up sets of these tests have no truth file to read."""
+    monkeypatch.setattr(ie, "injected_channel", lambda folder: 1)
+
+
 def test_models_in_groups():
     assert ie.parse_models("a=/x/a.pt, c+cuts = /x/c.pt; b=/x/b.pt;") == [
         [("a", "/x/a.pt", False), ("c", "/x/c.pt", True)], [("b", "/x/b.pt", False)]]
@@ -151,6 +160,23 @@ def test_a_write_that_stops_leaves_the_file_before(tmp_path, monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         ie.write(tmp_path / "s.json", "second")
     assert (tmp_path / "s.json").read_text() == "first"
+
+
+def test_sets_with_events_in_another_channel_are_refused(tmp_path, monkeypatch, capsys):
+    """The baselines are predicted in channel 1: a set injected into channel 2 stops the run before any prediction."""
+    asked = []
+    for name, settings in (("one", None), ("first", {"channel": 0}), ("second", {"channel": 1})):
+        (tmp_path / name).mkdir()
+        with h5py.File(tmp_path / name / "injection_truth.h5", "w") as f:
+            if settings is not None:
+                f.attrs["settings"] = json.dumps(settings)
+    monkeypatch.setattr(ie, "injected_channel", INJECTED_CHANNEL)
+    assert [ie.injected_channel(tmp_path / n) for n in ("one", "first", "second")] == [1, 1, 2]
+    monkeypatch.setattr(ie, "find_sets", lambda data: {n: (tmp_path, "orig") for n in ("first", "second")})
+    monkeypatch.setattr(ie, "predict", lambda *a: asked.append(a) or 0)
+    with pytest.raises(SystemExit):
+        ie.main([str(tmp_path), str(tmp_path / "out"), "--models", "a=x.pt", "--trials", "1", "--sets", "first,second"])
+    assert "second (channel 2)" in capsys.readouterr().err and not asked
 
 
 class _Serial:

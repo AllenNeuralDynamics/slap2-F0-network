@@ -91,6 +91,15 @@ def find_sets(data: Path) -> dict:
     return out
 
 
+def injected_channel(folder: Path) -> int:
+    """The channel (one-based) that a set's events were injected into; 1 where its truth file does not say."""
+    import h5py
+
+    with h5py.File(folder / "injection_truth.h5", "r") as f:
+        settings = json.loads(f.attrs["settings"]) if "settings" in f.attrs else {}
+    return int(settings.get("channel", 0) or 0) + 1
+
+
 def kept_stems(folders: list, stems: list, scratch: Path) -> list:
     """Those of ``stems`` (E1T1DMD1) that every session of ``folders`` keeps: a trial-path that one of them set aside
     has no baselines and cannot be compared."""
@@ -361,6 +370,10 @@ def main(argv=None) -> int:
     if not sets:
         print("No injected sets with their originals found under", args.data)
         return 1
+    # the baselines are predicted, and the original's field scored, in channel 1
+    elsewhere = [f"{k} (channel {c})" for k, (p_, _) in sets.items() if (c := injected_channel(p_ / k)) != 1]
+    if elsewhere:
+        p.error(f"events injected into another channel than the one predicted, 1: {', '.join(elsewhere)}")
     absent = [f"{m} for {s}" for m, root in refs for s in {*sets, *(o for _, o in sets.values())}
               if not (Path(root) / s).is_dir()]
     if absent:  # before hours of prediction, not after
