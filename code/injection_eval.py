@@ -13,7 +13,8 @@ Outputs::
 
     OUT/baselines/<label>/<session>/...   predict_registered.py's (one baseline asset per checkpoint)
     OUT/scores/<set>.json                 the scores, per checkpoint: pooled, intervals, per trial-path
-    OUT/scores/<set>_sums.npz             the per-window sums (<label>/<src|ctl>/<name>), for paired comparisons
+    OUT/scores/<set>_sums_<k>.npz         the per-window sums (<label>/<src|ctl>/<name>), for paired comparisons;
+                                          <set>.json names its file (sums)
     OUT/scores/field_<original>.json      the whole-field scores per checkpoint, trial-path and class
     OUT/summary.json                      what was predicted and scored, with times and exit codes
 
@@ -290,11 +291,15 @@ def score(sets: dict, models: list, units: list, out: Path, cache: Path, workers
                       "trials": {k: u[m]["pooled"] for k, u in units.items()}}
             sums.update({f"{m}/{kind_}/{k}": (v.astype("U") if v.dtype == object else v)
                          for kind_, s in (("src", src), ("ctl", ctl)) for k, v in s.items()})
-        tmp = dest / f"{name}_sums.tmp.npz"  # replaced whole: the group before's stay if this run is stopped
-        np.savez_compressed(tmp, **sums)
-        tmp.replace(dest / f"{name}_sums.npz")
-        full = {"copy": name, "orig": sets[name][1], "models": rec}
+        # The scores name their sums, and the group before's sums go last: a run that is stopped has scores and sums
+        # of the same group. (A new label can change the samples that all labels are scored on.)
+        old = sorted(dest.glob(f"{name}_sums_*.npz"))
+        k = 1 + max((int(p.stem.rsplit("_", 1)[1]) for p in old), default=0)
+        np.savez_compressed(dest / f"{name}_sums_{k}.npz", **sums)
+        full = {"copy": name, "orig": sets[name][1], "sums": f"{name}_sums_{k}.npz", "models": rec}
         write(dest / f"{name}.json", json.dumps(full, indent=1))
+        for p in old:
+            p.unlink()
         ii.report(full, log=lambda s: print(s, flush=True))
     return failed
 

@@ -153,6 +153,57 @@ def test_a_write_that_stops_leaves_the_file_before(tmp_path, monkeypatch):
     assert (tmp_path / "s.json").read_text() == "first"
 
 
+class _Serial:
+    """A process pool's map, in this process."""
+
+    def __init__(self, *a):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def map(self, f, jobs):
+        return map(f, jobs)
+
+
+def test_scores_name_the_sums_they_were_made_from(tmp_path, monkeypatch):
+    """Two groups of checkpoints, scored with the real tool: when the run stops while the second group is written, the
+    scores and the sums of the first are both there; after a whole second group only its own are."""
+    from test_injection_invariance import make
+
+    inj_dir, root, _ = make(tmp_path / "data", (0.4, -0.7))
+    movie, base, sd = _field(P=20)
+    whole = ie.field_sums(movie, base, sd, np.ones(len(movie), bool))
+    monkeypatch.setattr(ie, "ProcessPoolExecutor", _Serial)
+    monkeypatch.setattr(ie, "score_field", lambda folder, stem, models: {m: whole for m, _ in models})
+    out, sets = tmp_path / "out", {"copy": (inj_dir, "orig")}
+
+    def scored(*labels):
+        return ie.score(sets, [(m, root) for m in labels], [(1, 1)], out, tmp_path / "cache", 1)
+
+    def files():
+        rec = json.loads((out / "scores" / "copy.json").read_text())
+        with np.load(out / "scores" / rec["sums"]) as z:
+            return set(rec["models"]), {k.split("/")[0] for k in z.files}, z["a/src/inj"]
+
+    assert scored("a") == []
+    labels, in_sums, inj = files()
+    assert labels == in_sums == {"a"} and inj.size
+    write = ie.write
+    monkeypatch.setattr(ie, "write", lambda path, text: (_ for _ in ()).throw(KeyboardInterrupt())
+                        if path.name == "copy.json" else write(path, text))
+    with pytest.raises(KeyboardInterrupt):
+        scored("a", "b")
+    assert files()[:2] == ({"a"}, {"a"})
+    monkeypatch.setattr(ie, "write", write)
+    assert scored("a", "b") == []
+    assert files()[:2] == ({"a", "b"}, {"a", "b"})
+    assert len(list((out / "scores").glob("*.npz"))) == 1
+
+
 def test_a_trial_path_set_aside_in_one_set_is_left_out_of_all(tmp_path, monkeypatch):
     """890919_2026-12-16 registers without trials 1 and 2 of path 2: the other trial-paths are predicted and scored."""
     import predict_registered as pr
