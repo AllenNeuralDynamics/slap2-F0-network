@@ -3765,3 +3765,34 @@ Peak memory of the larger one: 7.5 GB before, 6.6 GB after. (The 15-23 times in 
 - **Gain curves** go 64 slots at a time, which fit in the processor's cache.
 - **Noise scale of the shared-mode maps.** Virtual trials worked out the photon SD of an 8-frame mean from the raster (`svd_geometry_from_engine`). They now take it from the statistics file's `sigma8_ph` (`stored_svd_geometry`), as injected windows do. **This changes the maps' scale:** the two differ by a factor that is nearly constant over a field (quartiles within 0.5%): the file's variance was 1.11 times the raster's on a compensated GFP trial with matching files, 0.94 on 885235 with an uncompensated layout. The files are version 1 of the statistics, whose frame pairs ignore the change of reference (GIAnT-Python#162), and `svd_geometry_from_engine` leaves such pairs out. Real and injected windows are divided by the file's value, so virtual ones now are too.
 - **Check.** Against the code before, same seeds: movies, variance factors and the other maps equal, noise-free frames to rounding; on 780125, 4 in a million movie values differ (a photon draw that rounding tips over).
+
+## Branches at the pixels that carry data only (`--sparse`, 2026-12-26)
+
+Prediction is the longest step of the pipeline, and the network takes 86-97% of it on the T4. The stream engine computed its branches on rectangles that hold 7 to 10 pixels per valid one. `--sparse` (`code/slap2_f0/sparse.py`) computes them on lists of the pixels that carry data, about 1.2 per valid pixel, and gives the fusion the same inputs.
+
+Same command (`--fast`) with and without it, `s8_ft`, 80 Hz, seconds in the network:
+
+| GPU | trial-path | frames | valid px | rectangles | `--sparse` | ratio |
+|---|---|---|---|---|---|---|
+| T4 (Code Ocean) | 776270 E1T20DMD1 | 1933 | 49416 | 197 | 102 | 1.9 |
+| T4 (Code Ocean) | 776270 E1T20DMD2 | 1933 | 40467 | 165 | 78 | 2.1 |
+| 4060 Ti 8 GB | 889332 E1T1DMD1 | 1385 | 25607 | 76 | 25 | 3.1 |
+| 4060 Ti 8 GB | 889332 E1T1DMD2 | 1385 | 16079 | 61 | 14 | 4.5 |
+| 4060 Ti 8 GB | 776266 E1T2DMD1 | 1932 | 31995 | 95 | 39 | 2.4 |
+| 4060 Ti 8 GB | 776266 E1T2DMD2 | 1932 | 30237 | 145 | 34 | 4.3 |
+| 4060 Ti 8 GB | 847983 (GFP) E1T1DMD1 | 2242 | 13288 | 72 | 20 | 3.7 |
+| 4060 Ti 8 GB | 847983 (GFP) E1T1DMD2 | 2242 | 13476 | 80 | 18 | 4.5 |
+
+- **The T4 gains less, and not for want of pixels.** Seconds by part, E1T20DMD1:
+
+  | part | rectangles | `--sparse` |
+  |---|---|---|
+  | future branch | 43 | 31 |
+  | past branch | 23 | 36 |
+  | same-frame branches | 30 | 42 |
+  | fusion, with the tiles' windows | 114 | 20 |
+
+  The past and same-frame branches are slower there on lists, though they compute 7 times fewer pixels; on the 4060 Ti they take 0.4 to 1.3 times as long as before. The cause is not known. The gathering of neighbours (nine copies of each pixel) and the shorter chunks (86 and 118 frames instead of 256, for memory) have not been timed on a T4 yet.
+- **Outputs.** Missing values are the same, and the mean ratio is within 1e-5 of 1 for the baselines of all eight (2e-5 for the SDs). The T4 runs used commit dc01aac; after the review's fixes the 4060 Ti gave the same times (25.0, 13.8, 40.1 and 34.6 s). Values differ by a float16 step (0.1%). More than 0.2% occurs only in a few values in a hundred million, the largest where the baseline is close to zero (0.0015 against 0.0018 photons).
+- **Memory.** The lists hold a chunk of the whole field at once, so the peak is higher: 10.5 GB on the T4 (4.7 before), 3.7-5.2 GB on the 4060 Ti (1.9-3.4 before). The chunk's length follows from the free memory.
+- **Not faster:** checkpoints whose inputs are not masked at missing pixels (`s7_ft`, `s6_ft`) stay on the rectangles.

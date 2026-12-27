@@ -512,6 +512,8 @@ def check_speed_args(args: argparse.Namespace) -> None:
     for name, least in (("batch", 1), ("stream_frames", 1), ("prefetch", 0), ("stream_px", 0), ("out_frames", 0)):
         if getattr(args, name, least) < least:
             raise SystemExit(f"--{name} must be at least {least}, not {getattr(args, name)}")
+    if getattr(args, "sparse", None) and not args.fast and args.engine != "stream":
+        raise SystemExit("--sparse needs --engine stream (or --fast)")
 
 
 def elementwise_steps(args: argparse.Namespace, device: torch.device) -> tuple[bool, bool]:
@@ -540,6 +542,30 @@ def elementwise_steps(args: argparse.Namespace, device: torch.device) -> tuple[b
     if compiled is None:
         compiled = fast and fused is not False and can_compile(device)
     return bool(compiled or (fast if fused is None else fused)), bool(compiled)
+
+
+def sparse_branches(args: argparse.Namespace, cfg) -> bool:
+    """Whether the stream engine computes its branches only at the pixels that carry data (``sparse``).
+
+    ``--sparse`` or ``--no-sparse`` decides where it is given. Else ``--fast`` does it for checkpoints that
+    allow it (:func:`sparse.supported`: s8_ft does, s7_ft and s6_ft do not) with ``--stream_layout cl``.
+
+    Raises
+    ------
+    SystemExit
+        For ``--sparse`` with a checkpoint or layout that does not allow it.
+    """
+    from .sparse import supported
+
+    given, cl = getattr(args, "sparse", None), getattr(args, "stream_layout", "cl") == "cl"
+    if given:
+        if not cl:
+            raise SystemExit("--sparse needs --stream_layout cl")
+        if not supported(cfg):
+            raise SystemExit("--sparse needs a checkpoint whose branches read nothing at pixels that are not valid "
+                             "(mask_branch_inputs without pool_to_arms, such as s8_ft)")
+        return True
+    return given is None and bool(getattr(args, "fast", False)) and cl and supported(cfg)
 
 
 def run(args: argparse.Namespace) -> None:
@@ -579,11 +605,13 @@ def run(args: argparse.Namespace) -> None:
         model = torch.compile(model)
         model.cfg = cfg
     fused, compiled = elementwise_steps(args, device) if args.engine == "stream" else (False, False)
+    sparse = args.engine == "stream" and sparse_branches(args, model.cfg)
     print(f"{args.ckpt}: {describe_indicator(ck)}", flush=True)
     print(f"{args.ckpt} (step {ck.get('step')}, box radius {model.cfg.box_radius}, varfac {model.cfg.varfac_norm}) "
           f"on {device}, {dtype}; engine {args.engine}, prefetch {args.prefetch}, async write "
           f"{bool(args.async_write)}, cuDNN benchmark {bool(args.cudnn_benchmark)}, compile {bool(args.compile)}"
-          + (f", elementwise steps {'compiled' if compiled else 'fused' if fused else 'as the model'}"
+          + (f", elementwise steps {'compiled' if compiled else 'fused' if fused else 'as the model'}, branches at "
+             f"{'the pixels that carry data' if sparse else 'every pixel of the rectangles'}"
              if args.engine == "stream" else ""), flush=True)
     if model.cfg.stats_width:  # the statistics encoder reads each trial's maps
         missing = [m.name for m in movies
@@ -645,7 +673,7 @@ def run(args: argparse.Namespace) -> None:
         set_fused(fused)
         set_compiled(compiled)
         sp = StreamPredictor(model, wcfg, device, amp_dtype, chunk=args.stream_frames, max_px=args.stream_px,
-                             layout=args.stream_layout)
+                             layout=args.stream_layout, sparse=sparse)
     try:
         for i in range(args.prefetch):
             ahead(i)
@@ -719,7 +747,7 @@ def run(args: argparse.Namespace) -> None:
                 "wait_s": wait_s, "engine": args.engine, "prefetch": args.prefetch,
                 "async_write": bool(args.async_write), "cudnn_benchmark": bool(args.cudnn_benchmark),
                 "valid_stats": bool(args.valid_stats), "fast_read": bool(args.fast_read),
-                "fused_ops": fused, "compile_ops": compiled,
+                "fused_ops": fused, "compile_ops": compiled, "sparse": sparse,
                 "peak_gpu_gb": torch.cuda.max_memory_allocated(device) / 2**30 if cuda else None,
                 "peak_gpu_reserved_gb": torch.cuda.max_memory_reserved(device) / 2**30 if cuda else None,
                 "peak_rss_gb_so_far": _peak_rss_gb(), "device": str(device)}
@@ -796,6 +824,11 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
                    help="--engine stream: fused elementwise steps (GELU in place, one-pass residuals and "
                         "modulation; the same baselines to float16 rounding); only with --stream_layout cl. Default: "
                         "with --fast; --no-fused_ops leaves the compiled steps out too")
+    p.add_argument("--sparse", action=argparse.BooleanOptionalAction, default=None,
+                   help="--engine stream: compute the branches only at the pixels that carry data, instead of on whole "
+                        "rectangles around them (the same baselines to float16 rounding); for checkpoints whose inputs "
+                        "are zero at pixels that are not valid (s8_ft), only with --stream_layout cl. Default: with "
+                        "--fast, where the checkpoint allows it")
     p.add_argument("--stream_layout", default="cl", choices=["cl", "ncdhw"],
                    help="--engine stream: channels-last frames with 2-D convolutions (cl), or the model's 3-D layers")
     p.add_argument("--stream_px", type=int, default=0,
@@ -810,6 +843,6 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("--cudnn_benchmark", action="store_true", help="let cuDNN time its algorithms once per shape")
     p.add_argument("--fast", action="store_true",
                    help="the speed options that keep the baselines (to float16 rounding): --engine stream, --prefetch "
-                        "1 (unless given), --async_write, --valid_stats, --fast_read, --fused_ops, and --compile_ops "
-                        "where Triton is installed (--cudnn_benchmark separately: slower on an 8 GB display GPU)")
+                        "1 (unless given), --async_write, --valid_stats, --fast_read, --fused_ops, --sparse where the "
+                        "checkpoint allows it, and --compile_ops where Triton is installed (--cudnn_benchmark separately: slower on an 8 GB display GPU)")
     p.add_argument("--compile", action="store_true", help="torch.compile the model (needs Triton; --engine tiles)")
