@@ -23,6 +23,8 @@ rectangles' to rounding (``tests/test_sparse.py``: float32 on the CPU).
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -39,6 +41,9 @@ GATHER_BYTES = 1200
 # (measured with s8_ft: tests and docs/plan.md)
 CHUNK_BYTES = 1000
 STATE_BYTES = 25_000
+# GPU bytes per pixel of the rectangle, empty ones included, while the maps constant in time are worked out
+# (s8_ft: at most 1600 at a time, and 1000 kept)
+AREA_BYTES = 2500
 
 
 def supported(cfg) -> bool:
@@ -132,7 +137,11 @@ class _ListConv:
         step = conv.stride[1]
         self.near = torch.stack([src.at(dst.r * step + dr, dst.c * step + dc) for dr, dc in offsets], 1).flatten()
         still = const_out(const * ~src.mask[..., None])[dst.r, dst.c]  # what the constant neighbours add
-        self.offset = (still + conv.bias.float()).to(self.w.dtype)
+        still = still + conv.bias.float()
+        # stored over a power of two that float16 can hold, and multiplied back inside the product
+        big = float(still.abs().max()) if still.numel() else 0.0
+        self.scale = 2.0 ** max(0, math.ceil(math.log2(max(big, 1.0) / 32768)))
+        self.offset = (still / self.scale).to(self.w.dtype)
         self.k, self.n_out, self.rows = len(offsets), dst.n, rows
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
@@ -147,8 +156,9 @@ class _ListConv:
             padded[:, P] = 0
             g = padded.index_select(1, self.near).reshape(-1, self.k * C)
             del padded
-            # one product with the constant part added inside it: in float16 the active part alone could overflow
-            h = torch.addmm(self.offset.repeat(xa.shape[0], 1), g, self.w).view(xa.shape[0], 1, self.n_out, -1)
+            # one product with the constant part added inside it: in float16 either part alone could overflow
+            h = torch.addmm(self.offset.repeat(xa.shape[0], 1), g, self.w, beta=self.scale)
+            h = h.view(xa.shape[0], 1, self.n_out, -1)
             del g  # before the next one is gathered
             if xa.shape[0] == T:
                 return h
@@ -225,6 +235,7 @@ class SparsePlan:
         self.maps = [torch.from_numpy(np.ascontiguousarray(q[rr + pad, cc + pad])).to(dev)[None, :, None]
                      for q in maps]
         self.rows = max(1, int(GATHER_ROWS * engine._shrink))
+        self._windows = {}
         cfg = self.cfg
         past = engine.m.past  # both causal branches have the same layers
         out = torch.zeros_like(self.px.mask)
@@ -245,12 +256,13 @@ class SparsePlan:
         return out
 
     def _frames(self, a: torch.Tensor, f0: int, f1: int, fill: float, px=None) -> torch.Tensor:
-        """Frames f0..f1-1 of a ``_pixels`` array (at some of its pixels) on the device, ``fill`` outside the trial."""
+        """Frames f0..f1-1 of a ``_pixels`` array (at some of its pixels) on the device, ``fill`` outside the trial.
+        ``px``: those pixels, by the type of the device that stores the array."""
         dev = self.engine.device
         i, j = max(f0, 0), min(f1, self.T)
         part = a[i:max(i, j)]
         if px is not None:  # where the array is stored: only these pixels go to the device
-            part = part.index_select(1, px.to(part.device))
+            part = part.index_select(1, px[part.device.type])
         part = part.to(dev, non_blocking=True)
         if i == f0 and j == f1:
             return part
@@ -274,8 +286,12 @@ class SparsePlan:
         """``make_inputs`` of a tile's window (r0, r1, c0, c1) of the trial's grid; ``maps``: the rectangle's."""
         a0, a1, b0, b1 = (win[0] - self.rect.r0, win[1] - self.rect.r0, win[2] - self.rect.c0, win[3] - self.rect.c0)
         px = self.px
-        k = torch.nonzero((px.r >= a0) & (px.r < a1) & (px.c >= b0) & (px.c < b1))[:, 0]
-        to = (px.r[k] - a0) * (b1 - b0) + px.c[k] - b0
+        if win not in self._windows:  # the same for every chunk of frames
+            k = torch.nonzero((px.r >= a0) & (px.r < a1) & (px.c >= b0) & (px.c < b1))[:, 0]
+            to = (px.r[k] - a0) * (b1 - b0) + px.c[k] - b0
+            stores = {q.device for q in (self.movie, self.varfac) if q is not None}
+            self._windows[win] = {d.type: k.to(d) for d in stores}, to
+        k, to = self._windows[win]
         shape = (1, f1 - f0, a1 - a0, b1 - b0)
 
         def dense(a, fill):

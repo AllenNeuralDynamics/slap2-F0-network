@@ -145,17 +145,22 @@ def test_out_of_memory_retries_give_the_same_output(trial, monkeypatch):
     monkeypatch.setattr(sparse.SparseCausal, "step", failing)
     mu, _, sp = _run(trial, model, wcfg, chunk=64)
     assert sp.timings["oom_retries"] >= 1 and max(calls[-3:]) <= 32
+    for k in ("active_px", "chunks_used"):  # the pass that ran out of memory is not in the report
+        assert len(sp.timings[k]) == len(sp.timings["chunks"])
     np.testing.assert_allclose(mu, ref, rtol=3e-5, atol=3e-5)
 
 
-def test_rectangles_split_by_valid_pixels(trial, monkeypatch):
-    """Where the states of a rectangle's valid pixels would not fit, it is halved; the tiles stay the same."""
+@pytest.mark.parametrize("room, big", [(4 * 200 * sparse.STATE_BYTES, 1), (10 ** 12, 10 ** 9)])
+def test_rectangles_split_to_fit(trial, monkeypatch, room, big):
+    """Where the states of a rectangle's valid pixels, or the maps of all of its area, would not fit, it is halved;
+    the tiles stay the same."""
     model, wcfg = _masked_model("box")
     sp = StreamPredictor(model, wcfg, CPU, None, layout="cl", sparse=True)
     with TrialFile(trial) as tr:
         sp._valid = np.asarray(tr.valid, bool)
     rects = stream.plan_rects(sp._valid, wcfg.out_px, wcfg.s_reach)
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *a: (4 * 200 * sparse.STATE_BYTES, 0))
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *a: (room, 0))
+    monkeypatch.setattr(sparse, "AREA_BYTES", big)
     split = sp._split_by_valid(rects)
     assert len(split) > len(rects)
     assert sorted(t for r in split for t in r.tiles) == sorted(t for r in rects for t in r.tiles)
@@ -166,17 +171,19 @@ def test_large_parts_that_cancel_do_not_overflow():
     """The part of a convolution that varies in time may be beyond float16 where its sum with the constant part is
     not: the two are added before rounding, as the dense convolution does."""
     conv = torch.nn.Conv3d(1, 1, (1, 1, 3), padding=(0, 0, 1)).cuda().half().requires_grad_(False)
-    conv.weight.copy_(torch.tensor([200.0, 200.0, -200.0]))
     conv.bias.zero_()
     here = torch.zeros((1, 3), dtype=torch.bool, device="cuda")
     here[0, 1:] = True  # the pixel on the left is constant
     px = sparse.PixelList(here)
-    const = torch.full((1, 3, 1), 200.0, device="cuda")
-    f = sparse._ListConv(conv, px, px, sparse._offsets(conv), const, sparse._const_conv(conv), 4)
-    x = torch.tensor([-200.0, 200.0], device="cuda").half().view(1, 1, 2, 1).repeat(5, 1, 1, 1)
-    dense = torch.tensor([200.0, -200.0, 200.0], device="cuda").half().view(1, 1, 1, 1, 3)
-    want = conv(dense)[0, 0, 0, 0, 1:]
-    assert want[0] == -40000 and torch.equal(f(x), want.view(1, 1, 2, 1).expand(5, -1, -1, -1))
+    # weights, constant pixel, the two others: active -80000 + constant 40000; active -40000 + constant 80000
+    for w, still, (a, b), total in (([200, 200, -200], 200, (-200, 200), -40000),
+                                    ([400, 200, 0], 200, (-200, 0), 40000)):
+        conv.weight.copy_(torch.tensor(w, dtype=torch.float32).view(1, 1, 1, 1, 3))
+        const = torch.full((1, 3, 1), float(still), device="cuda")
+        f = sparse._ListConv(conv, px, px, sparse._offsets(conv), const, sparse._const_conv(conv), 4)
+        x = torch.tensor([a, b], device="cuda").half().view(1, 1, 2, 1).repeat(5, 1, 1, 1)
+        want = conv(torch.tensor([still, a, b], device="cuda").half().view(1, 1, 1, 1, 3))[0, 0, 0, 0, 1:]
+        assert want[0] == total and torch.equal(f(x)[:, 0, 0, 0], want[:1].expand(5))
 
 
 def test_stored_frames_at_some_pixels():
@@ -184,7 +191,7 @@ def test_stored_frames_at_some_pixels():
     plan = object.__new__(sparse.SparsePlan)
     plan.engine, plan.T = argparse.Namespace(device=CPU), 6
     a = torch.arange(24.0).view(6, 4)
-    got = plan._frames(a, -1, 3, -5.0, torch.tensor([3, 0]))
+    got = plan._frames(a, -1, 3, -5.0, {"cpu": torch.tensor([3, 0])})
     assert got.tolist() == [[-5, -5], [3, 0], [7, 4], [11, 8]]
     assert torch.equal(plan._frames(a, 4, 6, 0.0), a[4:])
 

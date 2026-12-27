@@ -954,17 +954,18 @@ class StreamPredictor:
             self._rect_host_used = 0
 
     def _split_by_valid(self, rects: list[Rect]) -> list[Rect]:
-        """Halve rectangles until each one's states between chunks fit a quarter of the free GPU memory."""
-        from .sparse import STATE_BYTES
+        """Halve rectangles until each one's states between chunks, and the maps worked out for all of its area,
+        fit a quarter of the free GPU memory each."""
+        from .sparse import AREA_BYTES, STATE_BYTES
         op, sR = self.w.out_px, self.w.s_reach
         torch.cuda.empty_cache()  # what an earlier trial-path left cached is free
-        most = 0.25 * torch.cuda.mem_get_info()[0] / STATE_BYTES
+        room = 0.25 * torch.cuda.mem_get_info()[0]
         R, C = self._valid.shape
         queue, out = list(rects), []
         while queue:
             r = queue.pop(0)
             n = int(self._valid[max(r.r0, 0):min(r.r1, R), max(r.c0, 0):min(r.c1, C)].sum())
-            if n <= most or len(r.tiles) <= 1:
+            if (n * STATE_BYTES <= room and r.area * AREA_BYTES <= room) or len(r.tiles) <= 1:
                 out.append(r)
             else:
                 queue[0:0] = [Rect(*_bbox(t, op, sR), tiles=t) for t in _split_tiles_axis(r.tiles, op, sR)]
@@ -1149,9 +1150,6 @@ class StreamPredictor:
                 L = max(16, min(L, int(room / (self.bytes_per_voxel * rect.area))))
             else:
                 L = chunk_frames(room, plan.full.n, plan.px.n, int(self.chunk * self._shrink))
-        if plan is not None:
-            tim["active_px"] = tim.get("active_px", []) + [plan.full.n]
-        tim["chunks_used"] = tim.get("chunks_used", []) + [L]
         # 2. future branch, backwards over trial frames [shift, T + tR): kept at the output pixels
         t0 = time.time()
         hf_store = self._store((T, cfg.width, N), half, 0.25)
@@ -1315,6 +1313,9 @@ class StreamPredictor:
             hh = hp_c = extra = hf_p = ws_p = est_p = gst_p = tpf_p = x_piece = tail = mu = var = None
             tim["fusion"] += time.time() - tf
             out_t = t1
+        if plan is not None:  # noted once done: a pass that runs out of memory starts again
+            tim["active_px"] = tim.get("active_px", []) + [plan.full.n]
+        tim["chunks_used"] = tim.get("chunks_used", []) + [L]
 
     def _head_cl(self, hp, hf, extra, edge, gates, ws, x, s, g, tail=(), fuse_gb=None):
         """``SlabBlindSpotNet.head`` on flat pixels, channels last: the same
