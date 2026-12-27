@@ -3829,3 +3829,29 @@ A baseline at a lower rate cannot follow a sharp motion step, and the error is s
 - `--step_weight`: frames at sharp motion steps weigh more. The weight depends on the motion only, not on the movie's values, so it does not bias the baseline.
 - `--pooled_loss`: the squared sum of the residual over a window in one frame (`1x48`), or over a source-sized block for some frames (`4x3`), over its photon variance. An error that many pixels share is small at every voxel and large in the sum, as it is in an extracted trace. Large blocks count only for virtual trials, whose target is free of noise. With a movie as the target, a prediction that reads other pixels of the same frame could add their photon noise to cancel the sum (for a 48 x 48 window that costs 1/2304 of the noise variance per voxel), and the baseline would follow the noise that a frame's pixels share. So for GFP and injected GFP a block has to lie within the blind spot of each of its voxels, with a margin for the reach of the noise: at most 4 frames and 3 pixels for `s8_ft`'s gap and box (`train.pooled_kinds`). That reach: a frame weighs the samples by exp(-|dt| / frame period), which gives noise correlations of 0.74-0.85, 0.41-0.54, 0.20-0.26, 0.09-0.11, 0.04-0.06 and 0.02 between frames 1 to 6 apart, for raster rates of 29 to 160 Hz; measured on GFP 847983 (movie minus its local mean, two trial-paths): 0.71-0.73, 0.33-0.36, 0.11-0.13, 0.03. Between pixels 1, 2 and 3 apart: 0.3-0.4, up to 0.07, about 0.01.
 - `--gfpinj_spots`: places on the GFP recordings where extraction found a false source, or came close to it (the largest maxima of its activity map). They count at every time of every trial: choosing the frames in which something was detected would choose bright noise and pull the baseline up. The places come from the two training sessions only (895958_2026-12-16 and 890919_2026-12-15), not from the held-out ones.
+
+### Results: the cheaper network is as good as the full one, the emphasis does not help (2026-12-27)
+
+Two networks of the new design, trained on the same data from the weights of `s8_ft` (stage 1: 1800 steps of injected GFP and virtual trials; stage 2: 1400 steps with real recordings; 4.6-4.7 h each on an L40S): `fast0` without the emphasis (commit c5739b4), `fast` with `--step_weight 2 --pooled_loss 1x48=0.1,1x12=0.2,4x3=0.2,8x3=0.1` and a quarter of two GFP sessions' windows at 66 places (`--gfpinj_spots`, weight 5; commit 0e9a330). Last checkpoint of stage 2 (step 1400) of each. A2 is the full design on the same data (S9, step 1380). Stage 1's best checkpoint of `fast0` had the best selection score but is 0.5-0.7% low and worse at motion steps, so the selection score was not followed.
+
+Held-out GFP recordings of two mice (890919_2026-12-16, `g890`; 895958_2026-12-15, `g895`; the same mice's other days were in the training), 20 trial-paths each, `injection_eval`. Each cell: g890 / g895.
+
+| | `s8_ft` | A2 | `fast0` | `fast` |
+|---|---|---|---|---|
+| 8-frame F0 error, % of the mean image's | 99.96 / 99.31 | 99.74 / 99.07 | 99.75 / 99.10 | 100.03 / 99.46 |
+| movie minus F0, % of the movie | -0.05 / -0.08 | +0.28 / +0.44 | +0.20 / +0.33 | +0.25 / +0.45 |
+| injected mean that F0 takes up, all sources | 0.24 / -0.03 | 0.19 / -0.05 | 0.20 / -0.04 | 0.01 / -0.24 |
+| the same, sources with 2-4% injected | 0.42 / 0.28 | 0.34 / 0.19 | 0.36 / 0.19 | 0.20 / -0.03 |
+| the same, small frequent events (`small_busy`) | 0.95 / 0.92 | 0.93 / 0.90 | 0.93 / 0.91 | 0.93 / 0.89 |
+
+Around the 200 sharpest motion steps of each recording (10 trial-paths; median 1.3 px, largest 3.1 px), frames 0 to 2 after the step:
+
+| | `s8_ft` | `fast0` | `fast` |
+|---|---|---|---|
+| excess variance of 5 x 5 pixel sums, % of the photon noise, minus `s8_ft`'s (95% interval over trials) | - | -0.05 [-0.14, 0.02] / -0.03 [-0.24, 0.12] | +0.17 [0.05, 0.32] / +0.64 [0.25, 1.13] |
+| RMS of the error that the whole field shares, % (photon noise alone: 0.87 / 1.09) | 1.27 / 1.71 | 1.21 / 1.65 | 1.42 / 1.93 |
+
+- **`fast0` keeps the quality:** lower F0 error than `s8_ft`, weak injected sources taken up less at about 80% of them, motion steps equal within the noise and the shared error a little smaller.
+- **The emphasis does not help.** `fast` takes up less of the injected activity (below zero at `g895`: its F0 falls where there is activity), but its F0 error and the error the field shares are larger, at motion steps too. One training run each, and the parts of the emphasis were not tried one by one, so which part does it is not known. The next networks are trained without it.
+- **Source extraction** (`giant silo`, GIAnT-Python 3640b01) with the baselines of `s8_ft`, A2 and `fast0`: 3 false sources each on the two recordings, all injected sources found. The same injected events (2600-5400 per size and set) come out smaller with `fast0` by 3.1 / 1.3% of the true size at size 0.25, 1.2 / 0.6% at 0.5, 0.7 / 0.3% at 1 and 0.1-0.3% above, which is towards the truth (small events come out too large on average). Events found: 1 point fewer at sizes 0.25 to 1, and as many fewer by chance.
+- **Speed.** T4, 776270_2025-01-07 E1T20 (1933 frames, both paths), same code (886321a) and options (`--fast --prefetch 2`): network 166 s for `s8_ft`, 108 s for `fast0` (97 -> 67 s and 69 -> 42 s); 362 s with the rectangles before `--sparse`. The whole prediction took 247 and 186 s. Reading (17-35 s a path) and writing (19-34 s) run beside the network and are now of the same order. Peak GPU memory 9.1 and 8.8 GB. On the local 4060 Ti (847983, one path): 31 -> 19 s.
