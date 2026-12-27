@@ -3783,16 +3783,49 @@ Same command (`--fast`) with and without it, `s8_ft`, 80 Hz, seconds in the netw
 | 4060 Ti 8 GB | 847983 (GFP) E1T1DMD1 | 2242 | 13288 | 72 | 20 | 3.7 |
 | 4060 Ti 8 GB | 847983 (GFP) E1T1DMD2 | 2242 | 13476 | 80 | 18 | 4.5 |
 
-- **The T4 gains less, and not for want of pixels.** Seconds by part, E1T20DMD1:
-
-  | part | rectangles | `--sparse` |
-  |---|---|---|
-  | future branch | 43 | 31 |
-  | past branch | 23 | 36 |
-  | same-frame branches | 30 | 42 |
-  | fusion, with the tiles' windows | 114 | 20 |
-
-  The past and same-frame branches are slower there on lists, though they compute 7 times fewer pixels; on the 4060 Ti they take 0.4 to 1.3 times as long as before. The cause is not known. The gathering of neighbours (nine copies of each pixel) and the shorter chunks (86 and 118 frames instead of 256, for memory) have not been timed on a T4 yet.
+- **By part.** The first version of this section said that the past and same-frame branches were slower on lists on the T4. That came from timers that did not wait for the GPU. With synchronized timers on 600 frames of E1T20DMD1, lists take 28.8 s and rectangles 69.0 s; the shares are in the next section.
 - **Outputs.** Missing values are the same, and the mean ratio is within 1e-5 of 1 for the baselines of all eight (2e-5 for the SDs). The T4 runs used commit dc01aac; after the review's fixes the 4060 Ti gave the same times (25.0, 13.8, 40.1 and 34.6 s). Values differ by a float16 step (0.1%). More than 0.2% occurs only in a few values in a hundred million, the largest where the baseline is close to zero (0.0015 against 0.0018 photons).
-- **Memory.** The lists hold a chunk of the whole field at once, so the peak is higher: 10.5 GB on the T4 (4.7 before), 3.7-5.2 GB on the 4060 Ti (1.9-3.4 before). The chunk's length follows from the free memory.
+- **Memory.** The lists keep every imaged pixel's state and stored branch outputs on the GPU at once, where the rectangles did about one of 23 at a time, so the peak is higher: 10.5 GB on the T4 (4.7 before), 3.7-5.2 GB on the 4060 Ti (1.9-3.4 before). Part of it was the chunk length, which grew into the free memory without a gain in speed: 256 frames took 88.1 s and 10.7 GB, 32 frames 87.3 s and 9.1 GB. Chunks are now at most 32 frames (`sparse.MOST_FRAMES`).
 - **Not faster:** checkpoints whose inputs are not masked at missing pixels (`s7_ft`, `s6_ft`) stay on the rectangles.
+
+## A cheaper network at 80 Hz, and training on motion steps and false-source places (2026-12-27)
+
+**Where the time goes.** T4, `--sparse`, `s8_ft`, 600 frames of 776270 E1T20DMD1 (49416 pixels), 27 s in layers:
+
+| part | s |
+|---|---|
+| half-planes (same frame) | 8.5 |
+| past branch | 5.8 |
+| future branch | 5.8 |
+| pooled box sums | 3.3 |
+| fusion | 2.8 |
+| set-up | 0.7 |
+
+About half of the half-planes' time is in their two full-resolution blocks. Reading (31 s) and writing (33 s) a whole trial of 1933 frames run beside the network, so about 35 s a trial is the floor for a faster network.
+
+**What can go.** `s8_ft` with parts removed and no retraining, on a held-out GFP trial (847983, trial 4, path 1). Shown: change of F0 (RMS, %), and the error that the whole field shares in the frames 0 to 2 after the 20 sharpest motion steps (0.5-1.2 px; %, constant offset removed; photon noise alone gives 0.9%):
+
+| network | F0 change | shared error after steps |
+|---|---|---|
+| `s8_ft` | - | 1.39 |
+| whole network at 40 Hz | 0.85 | 1.46 |
+| whole network at 20 Hz | 2.40 | 1.55 |
+| past and future branches at 40 Hz | 0.43 | 1.38 |
+| past and future branches at 20 Hz | 0.88 | 1.40 |
+| half-planes without full-resolution blocks | 0.13 | 1.41 |
+| no half-planes | 0.44 | 1.50 |
+| no pooled surround | 0.68 | 1.68 |
+| no past branch | 1.04 | 1.39 |
+| no future branch | 1.50 | - |
+
+A baseline at a lower rate cannot follow a sharp motion step, and the error is shared by all pixels, so it would appear as synchronized activity. The parts that read the same frame (half-planes, pooled surround) carry the steps; the past and future branches do not. So:
+
+- **`arm_rate` 2** (`slap2_f0.lowrate`): only the past and future branches run on means of two frames, and their outputs are interpolated. Everything that reads the same frame, the fusion and the baseline stay at 80 Hz. No frame inside the blind gap is read.
+- **Half-planes without their two full-resolution blocks** (`--hp_full_res_blocks 0`, `--init_skip_hp 2` to start from a network that has them).
+- **Pooled sums from one integral image per frame** instead of one per tile (`sparse.PooledSums`): the same values (RMS difference 1e-6).
+
+**Training emphasis**, all for the next networks (iGluSnFR4f and iGluSnFR4s):
+
+- `--step_weight`: frames at sharp motion steps weigh more. The weight depends on the motion only, not on the movie's values, so it does not bias the baseline.
+- `--pooled_loss`: the squared sum of the residual over a window in one frame, or over a source-sized block for 0.1 s, over its photon variance. An error that many pixels share is small at every voxel and large in the sum, as it is in an extracted trace. Only windows whose target is known everywhere count (injected GFP, GFP, virtual).
+- `--gfpinj_spots`: places on the GFP recordings where extraction found a false source, or came close to it (the largest maxima of its activity map). They count at every time of every trial: choosing the frames in which something was detected would choose bright noise and pull the baseline up. The places come from the two training sessions only (895958_2026-12-16 and 890919_2026-12-15), not from the held-out ones.

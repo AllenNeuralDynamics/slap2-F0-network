@@ -1050,7 +1050,7 @@ class StreamPredictor:
         rmov = rvf = None
         plan = None
         if self.sparse:
-            from .sparse import SparseCausal, SparseHalfPlane, SparsePlan, chunk_frames, MOST_FRAMES
+            from .sparse import MOST_FRAMES, PooledSums, SparseCausal, SparseHalfPlane, SparsePlan, chunk_frames
             plan = SparsePlan(self, rect, prt, pct, movie, (mean_p, vf_p, var_p), pad, scale, gain)
         elif dev.type == "cuda" and (T + 2 * tR) * rect.area * 4 < 0.15 * torch.cuda.mem_get_info()[0]:
             rmov = tt(self._movie_rect(movie, -tR, T + tR, *rc))
@@ -1121,7 +1121,28 @@ class StreamPredictor:
                 Lp = min(Lp, int(0.1 * torch.cuda.mem_get_info()[0] / (ns * ns * 64)))
             Lp = max(16, int(Lp * self._shrink))  # smaller on retries
             tim["pooled_frames"] = Lp
-            for r0, c0 in rect.tiles:
+            tiles = rect.tiles
+            if plan is not None and self.m.pool_w is None and not cfg.motion_features:  # all tiles at once
+                win = torch.zeros((4, N), dtype=torch.long)
+                for r0, c0 in tiles:
+                    sub = index[r0:r0 + op, c0:c0 + op]
+                    lo = r0 - sR - rect.r0, c0 - sR - rect.c0
+                    win[:, torch.from_numpy(pos[sub[sub >= 0]])] = torch.tensor(
+                        [lo[0], lo[0] + ns, lo[1], lo[1] + ns])[:, None]
+                sums = PooledSums(plan, prt, pct, win.to(dev), cfg.box_radius, cfg.pool_scales,
+                                  () if r_wq is None else (r_wq[0, 0],))
+                room = 0.2 * torch.cuda.mem_get_info()[0] if dev.type == "cuda" else 1e9
+                Lp = max(16, int(sums.frames_per_pass(room) * self._shrink))
+                tim["pooled_frames"] = Lp
+                for a in range(0, T, Lp):
+                    b = min(a + Lp, T)
+                    fe = sums(a, b).to(half)
+                    pf[a:b] = fe[:, :cfg.n_pool].to(pf.device)
+                    if tail_pf is not None:
+                        tail_pf[a:b] = fe[:, cfg.n_pool:].to(tail_pf.device)
+                del sums, fe
+                tiles = ()
+            for r0, c0 in tiles:
                 sub = index[r0:r0 + op, c0:c0 + op]
                 ok = sub >= 0
                 if not ok.any():

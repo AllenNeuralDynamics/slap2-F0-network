@@ -321,6 +321,60 @@ class SparsePlan:
                           varfac if self.varfac is None else dense(self.varfac, 0.0), var)
 
 
+class PooledSums:
+    """``stream.pooled_features_at`` at the output pixels, each with the window of its own tile, from one integral
+    image of the whole rectangle per frame: the tiles' windows overlap several times over. In float64, as sums over
+    a box are differences of sums over the rectangle."""
+
+    def __init__(self, plan: SparsePlan, pr: torch.Tensor, pc: torch.Tensor, window: torch.Tensor, radius: int,
+                 scales, weights=()):
+        """``window`` (4, pixels): rows r0, r1 and columns c0, c1 of each output pixel's tile window in the
+        rectangle; ``weights``: further weightings (rows, columns) of the surround, after the plain one."""
+        self.plan, px = plan, plan.px
+        self.size, self.n_out = (plan.H + 1) * (plan.W + 1), len(pr)
+        self.to = (px.r + 1) * (plan.W + 1) + px.c + 1
+        self.weights = [None] + [w[px.r, px.c].double() for w in weights]
+        r0, r1, c0, c1 = window
+
+        def corners(half):
+            a, b = torch.maximum(pr - half, r0), torch.minimum(pr + half + 1, r1)
+            c, d = torch.maximum(pc - half, c0), torch.minimum(pc + half + 1, c1)
+            return [q * (plan.W + 1) + v for q, v in ((b, d), (a, d), (b, c), (a, c))]
+        whole = max(plan.H, plan.W)
+        self.boxes = [corners(h if h > 0 else whole) for h in (radius, *scales)]
+
+    def frames_per_pass(self, room: float) -> int:
+        """Frames at a time for ``room`` bytes: two integral images and the sums at the output pixels."""
+        return max(16, min(256, int(room / (8 * (3 * self.size + 4 * len(self.boxes) * self.n_out)))))
+
+    def _sums(self, a: torch.Tensor) -> list:
+        """Sums of ``a`` (frames, valid pixels) over the boxes: for each, (frames, output pixels)."""
+        im = torch.zeros((a.shape[0], self.size), dtype=torch.float64, device=a.device).index_copy_(1, self.to, a)
+        im = im.view(a.shape[0], self.plan.H + 1, self.plan.W + 1).cumsum(1).cumsum(2).view(a.shape[0], -1)
+        return [im.index_select(1, k[0]) - im.index_select(1, k[1]) - im.index_select(1, k[2])
+                + im.index_select(1, k[3]) for k in self.boxes]
+
+    def __call__(self, f0: int, f1: int) -> torch.Tensor:
+        """Frames f0..f1-1: (frames, weightings * 2 * scales, output pixels), as ``pooled_features`` orders them."""
+        plan = self.plan
+        mean, varfac, var = plan.maps
+        if plan.varfac is not None:
+            varfac = plan._frames(plan.varfac, f0 - 3, f1 + 4, 0.0)[None, :, :, None]
+        x = plan._make(plan._frames(plan.movie, f0 - 3, f1 + 4, float("nan"))[None, :, :, None], mean, varfac, var)
+        m, v, mi = (x[0, i, :, :, 0].double() for i in range(3))
+        num, den = v * (m - mi), v * mi.clamp_min(0)
+        out = []
+        for w in self.weights:
+            (bn, *sn), (bd, *sd) = (self._sums(q if w is None else q * w) for q in (num, den))
+            for n, d in zip(sn, sd):
+                n, d = n - bn, d - bd
+                n8, d8 = (F.pad(q.cumsum(0), (0, 0, 1, 0)) for q in (n, d))
+                n8, d8 = n8[8:] - n8[:-8], d8[8:] - d8[:-8]  # frames t-3..t+4
+                out += [torch.where(b > 1e-6, a / b.clamp_min(1e-6), 0.0).clamp(-1, 1).float()
+                        for a, b in ((n[3:-4], d[3:-4]), (n8, d8))]
+        return torch.stack(out, 1)
+
+
 class _ListInput:
     """A branch's first layer: computed at the valid pixels, constant at the other pixels of its list."""
 
