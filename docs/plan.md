@@ -3988,4 +3988,19 @@ Two runs with `fast0`'s network, features and recipe: `nosim` has no virtual tri
 - **A larger scale repairs it without training.** Predicted with 2 or 4 times the scale, the error above 100x goes from between -4 and +17% to between -8 and +1% (3 networks, 2 checkpoints each; 8 windows of 2 recordings, the ones it was found on). At 4 times the scale dim pixels (up to 3x) lose 0.05-0.2 points, so it should be used only around bright objects. Not built in, not tested on other recordings.
 - **In training,** a random scale per window would show the network such values. Not tried.
 
+**Source extraction** with `simfix`'s baselines (`giant silo`, GIAnT-Python 3640b01, as for `fast0` above; not run for `nosim`):
+
+| | `s8_ft` | A2 | `fast0` | `simfix` |
+|---|---|---|---|---|
+| false sources without injections: g890 / g895 | 3 / 0 | 2 / 1 | 2 / 1 | 2 / 0 |
+| false sources with injections: g890 / g895 | 2 / 0 | 2 / 0 | 2 / 0 | 2 / 0 |
+| injected sources found: g890 / g895 | all / all | all / all | all / all | all / all |
+| size of the same injected events minus `s8_ft`'s, % of the true size, at size 0.25: g890 / g895 | - | -1.2 / -0.2 | -3.1 / -1.3 | -3.3 / -1.4 |
+| the same at size 1 | - | -0.3 / -0.1 | -0.7 / -0.3 | -0.8 / -0.4 |
+| the same at size 8 | - | -0.1 / -0.1 | -0.1 / -0.1 | -0.2 / -0.1 |
+
+`simfix` and `fast0` are the same here: the same events differ by at most 0.25% of their size on average. Both are smaller than `s8_ft`'s, which is towards the truth (small events come out too large on average). Two or three false sources are too few to rank the networks.
+
 **Simulations without activity** (the old simulator, not trained on; without statistics maps): `nosim` is far worse than the others there, +24% at background pixels against -8% for `fast0` and -9% for `simfix`. Why is not known: none of the three saw windows without maps in training. Real background pixels show the opposite order. Until it is understood, a recording without `REGSTATS` files is another reason not to use `nosim`.
+
+**Recommendation:** `simfix` for iGluSnFR4f. In these tests it is never clearly worse than `fast0`, and better than `s8_ft` except for a slightly lower F0 on GFP (0.2-0.4% too low, against 0.1% too high). The iGluSnFR4s network trains with the repaired simulations, now the default. Before the next training: a random scale per window, for the bright objects.
