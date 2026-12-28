@@ -3871,3 +3871,53 @@ Around the 200 sharpest motion steps of each recording (10 trial-paths; median 1
 - **Real pixels:** `fast0` has a lower error than `s8_ft` in 7 of 8 mice at labeled pixels (mean 0.65 points; 776270 is 0.35 points worse) and in all 8 at background pixels. It gives up 0.24 points of A2's gain at labeled pixels (A2 better in 7 of 8). At footprint support, where the target rests on GIAnT's activity fit, the error is -3.96% against -2.94% for `s8_ft`, better in 7 of 8 mice.
 - **Simulations without activity:** `fast0` is worse than `s8_ft` at background pixels and in dim footprints, as A2 is. These simulations carry no registration-statistics maps. Real pixels do not show the loss: in the dim half of the held-out GFP recordings `fast0`'s error is lower than `s8_ft`'s (99.87 against 100.05% in `g890`, 99.79 against 99.96% in `g895`), and so it is at the background pixels of the 8 sensor recordings. Whether the missing maps are the reason was not tested.
 - The simulated windows of `fast0` have another noise draw than those of `s8_ft` and A2 (scored in a separate group); between the draws the mean image's error differs by about 1% in most mice and by 5% in one, against 24-38% higher errors of `fast0` than of `s8_ft` at background pixels. The real windows are the same for all three.
+
+### Do the virtual trials match real recordings, and what else can go? (2026-12-27)
+
+**Which simulations are trained on.** Virtual trials (`virtual.py`) are half of the windows of stage 1 and a quarter of those of stage 2. The activity-free simulations in the tables above come from the older template simulator (`simulate.py`), which the S9 networks were not trained on.
+
+**The match, again.** The settings of the virtual trials were fitted to one GFP mouse (847983, 2026-11-29). Compared now, with S9's training settings, on 14 trial-paths of 7 recordings (2 other GFP mice, 5 sensor mice), two 96 x 96 px windows each: one real window against one virtual trial drawn from the same trial-path's layout, mean image and statistics.
+
+| | real | virtual |
+|---|---|---|
+| GFP, area of the classifier (0.5: not distinguishable; 847983 in November: 0.55) | 0.76 | |
+| sensor, the same, labeled pixels outside footprints / background | 0.65 / 0.56 | |
+| GFP, labeled pixels: `slow_rel` / share of the shared modes (medians) | 0.32 / 0.062 | 0.16 / 0.026 |
+| fast variance over photon noise, one pixel: GFP / sensor | 0.96 / 0.98 | 0.96 / 0.96 |
+| the same, sum of 5 x 5 px | 2.5 / 2.7 | 2.3 / 2.3 |
+| the same, sum of the window's labeled pixels | 7.5 / 5.5 | 2.6 / 2.7 |
+
+- **Single pixels match; what neighbours share does not.** Real windows fluctuate together by 1-2% of their brightness within 0.8 s (mostly at 2-10 Hz) beyond the photon noise, in all 7 recordings, GFP included, so it is not only activity. Left and right halves of a field are hardly correlated (-0.09 to 0.48), and the measured lateral motion explains under 10% of it. Virtual trials have none.
+- **Why.** `--fast_global_sd 0.06 --fast_field_sd 0.04` were set in S9's training, but only the old simulator reads them. `SceneConfig` has drifts of 0.5-8 s and no fast part, and the training passes no other scene.
+- **It can be repaired.** With drifts of 0.02-0.25 s in `SceneConfig` (global SD up to 3%, four fields up to 5%; not tuned) the area on GFP falls from 0.76 to 0.62, and the median ratio of the window's fluctuation, real over virtual, from 2.9 to about 1.5.
+- **It may explain why the emphasis failed.** The large blocks of `--pooled_loss` count only on virtual trials. There the right answer for a shared change within a frame is "photon noise, do not follow it", which on real GFP is wrong; `fast` has the larger shared error there. Not tested.
+- **Activity:** the 99th percentile of `fast_rel` agrees within a factor of about 2 in 4 of the 5 sensor recordings; in 780125 the virtual events are too strong (2.2 against 0.5).
+- **Through the training** the errors on real and on virtual windows do not move together: in stage 2 of `fast0` real windows improve (-1.70 to -2.86%) while virtual ones get worse (-19.1 to -10.5%).
+
+Whether the virtual trials help or harm on real recordings takes a training run without them, and one with the repaired scene.
+
+**What can go.** `fast0` with inputs or parts removed and no retraining: trial 5 of the two held-out GFP recordings (4 trial-paths) and their injected copies. Network time: 847983, one path, 600 frames, 4060 Ti.
+
+| removed | network time (s) | F0 change (%, RMS) | 8-frame error (% of the mean image's) | error the field shares (%) | after motion steps (%) | injected mean taken up (g890 / g895) |
+|---|---|---|---|---|---|---|
+| nothing (`fast0`) | 5.1 | 0.00 | 99.68 | 1.28 | 1.26 | +0.20 / -0.02 |
+| `s8_ft`, for comparison | 9.1 | 1.39 | 99.85 | 1.34 | 1.34 | +0.25 / -0.02 |
+| slow statistics map (`slow_rel`) set to its median | 0 | 1.17 | 99.84 | 1.37 | 1.35 | +0.45 / +0.24 |
+| fast maps (`fast_rel`, `fast_skew_rel`) set to their medians | 0 | 0.53 | 99.70 | 1.26 | 1.24 | +0.54 / +0.41 |
+| shared-mode (SVD) maps set to their medians | 0 | 0.19 | 99.69 | 1.31 | 1.29 | +0.22 / -0.01 |
+| sample counts set to their medians | 0 | 0.08 | 99.68 | 1.28 | 1.26 | +0.21 / -0.02 |
+| all of these maps | 0 | 1.29 | 99.87 | 1.37 | 1.35 | +0.74 / +0.62 |
+| pooled same-frame surround | 0.44 | 0.81 | 99.75 | 1.72 | 1.70 | +0.20 / -0.03 |
+| its part from quiet pixels only | (in the above) | 0.15 | 99.69 | 1.35 | 1.33 | +0.20 / -0.02 |
+| half-plane branches | 1.17 | 0.42 | 99.69 | 1.40 | 1.38 | +0.22 / -0.01 |
+| past branch | 1.12 | 1.06 | 99.79 | 1.34 | 1.32 | +0.29 / +0.10 |
+| future branch | 1.13 | 1.18 | 99.79 | 1.33 | 1.33 | +0.37 / +0.16 |
+| window statistics | 0.04 | 1.36 | 99.75 | 1.26 | 1.25 | +0.44 / +0.23 |
+| sub-pixel position | < 0.1 | 0.05 | 99.68 | 1.28 | 1.26 | +0.20 / -0.02 |
+| half-planes, SVD maps, counts and sub-pixel position together | 1.2 | 0.47 | 99.71 | 1.42 | 1.39 | +0.23 / +0.01 |
+
+- **The slow and fast statistics maps are needed.** Without `slow_rel` half of the gain over the mean image is gone (0.32 to 0.16 points); without either, F0 takes up more of the injected activity (+0.25 to +0.43 points).
+- **The SVD maps and the counts do next to nothing** here, and nothing for the speed: the statistics encoder takes 0.002 s, and in the registration the SVD takes under 1 s of the 29 s of the statistics alone (780125, one trial-path, 4060 Ti; half of it is reading raw samples and frames).
+- **The cost of the statistics is in the registration**: 28.7 -> 44.5 s per trial-path (801381, 4060 Ti).
+- **The past and future branches and the window statistics** hold the bias and the uptake of activity; they stay.
+- **The pooled surround is the part that carries what the field shares**, at 9% of the network's time. The half-planes take 23% and lower the shared error by a tenth; they are the next part to try to train without. With the SVD maps, the counts and the sub-pixel position they can go together at little loss even without retraining; the error stays below `s8_ft`'s, the shared error rises a little above it.
