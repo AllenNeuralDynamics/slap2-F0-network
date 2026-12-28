@@ -173,7 +173,7 @@ def test_draw_scene_and_tissue_rate():
     np.testing.assert_allclose(tissue, (40.0 - 0.6) / 100.0)
     assert tissue_rate(np.zeros((2, 2)), model).max() == 0
     rng = np.random.default_rng(5)
-    cfg = SceneConfig(motion_sd_px=(0.2, 0.4), slow_motion_sd_px=(0.0, 0.0))
+    cfg = SceneConfig(motion_sd_px=(0.2, 0.4), slow_motion_sd_px=(0.0, 0.0), fast_global_sd=0.0, fast_field_sd=0.0)
     scene = draw_scene(eng, tissue, cfg, 80.0, rng)
     n = layout["frames/lines"].size
     assert scene["images"].shape == (3, r1 - r0, c1 - c0) and len(scene["courses"]) == 3
@@ -209,7 +209,8 @@ def test_fast_brightness():
     tissue = np.full((r1 - r0, c1 - c0), 0.4, np.float32)
     n = layout["frames/lines"].size
     one, two = np.random.default_rng(3), np.random.default_rng(3)
-    off = draw_scene(eng, tissue, SceneConfig(), 80.0, one)
+    none = {"fast_global_sd": 0.0, "fast_field_sd": 0.0}
+    off = draw_scene(eng, tissue, SceneConfig(**none), 80.0, one)
     cfg = SceneConfig(fast_global_sd=0.05, fast_field_sd=0.08, n_fast_fields=2, fast_tau_s=(0.02, 0.05))
     on = draw_scene(eng, tissue, cfg, 80.0, two)
     assert one.random() == two.random()  # the sources' draws, which follow, stay those without it
@@ -226,10 +227,13 @@ def test_fast_brightness():
         x = x - x.mean()
         assert abs((x[20:] * x[:-20]).mean()) < 0.35 * x.var()
     # only a global part, and none with sizes of 0
-    alone = draw_scene(eng, tissue, SceneConfig(fast_global_sd=0.05), 80.0, np.random.default_rng(3))
+    alone = draw_scene(eng, tissue, SceneConfig(**none | {"fast_global_sd": 0.05}), 80.0, np.random.default_rng(3))
     assert alone["images"].shape[0] == 3 and np.abs(alone["drift"][0] - off["drift"][0]).max() > 0
-    again = draw_scene(eng, tissue, SceneConfig(fast_field_sd=0.05, n_fast_fields=0), 80.0, np.random.default_rng(3))
+    again = draw_scene(eng, tissue, SceneConfig(fast_global_sd=0.0, n_fast_fields=0), 80.0, np.random.default_rng(3))
     np.testing.assert_array_equal(again["drift"], off["drift"])
+    # on by default, at the sizes that match recordings
+    usual = draw_scene(eng, tissue, SceneConfig(), 80.0, np.random.default_rng(3))
+    assert usual["images"].shape[0] == 6 and (SceneConfig().fast_global_sd, SceneConfig().fast_field_sd) == (0.03, 0.05)
 
 
 def stats_record(n=40, seed=0):

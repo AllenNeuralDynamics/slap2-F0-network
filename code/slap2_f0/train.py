@@ -75,6 +75,7 @@ checkpoint-to-checkpoint noise; ``--l2sp`` pulls the weights back toward the
 
 from __future__ import annotations
 
+import argparse
 import copy
 import csv
 import itertools
@@ -110,7 +111,7 @@ from .stats import load_stats
 from .trialmaps import read_maps
 from .gfpinject import GFPInjectDataset, InjectConfig, field_summary, find_fields, held_out, pair_keys, parse_holdout, parse_spots, read_designs
 from .checkpoints import agreed_indicator, indicator_of, indicator_record
-from .virtual import FAST_BRIGHTNESS, EventConfig, SceneConfig
+from .virtual import EventConfig, SceneConfig
 from .virtualdata import VirtualWindowDataset, attach_event_stats, find_templates
 
 KINDS = ("real", "virtual", "gfp", "gfpinj")
@@ -1235,6 +1236,12 @@ def sim_config(args, free: bool = False) -> SimConfig:
                      focus_sd_px2=pair(args.focus_sd), local_sd_px=pair(args.local_sd))
 
 
+def scene_config(args) -> SceneConfig:
+    """The virtual trials' scene from the arguments: with the fast brightness changes that pixels share, or without
+    (--no-virtual_fast)."""
+    return SceneConfig() if getattr(args, "virtual_fast", True) else SceneConfig(fast_global_sd=0.0, fast_field_sd=0.0)
+
+
 def gfpinj_fields(args) -> tuple:
     """The GFP fields of the ``gfpinj`` kind (``--gfpinj_root``, ``--gfpinj_layouts``) split by
     ``--gfpinj_holdout`` into training and validation fields, and the injection's settings."""
@@ -1570,8 +1577,7 @@ def train(args) -> None:
         kin_kw = {k: float(v) for k, v in (("decay_s", getattr(args, "virtual_tau_s", None)),
                                            ("rise_s", getattr(args, "virtual_rise_s", None))) if v is not None}
         ev_cfg = EventConfig(**ev_kw, **kin_kw)
-        # fast brightness changes that pixels share (--virtual_fast), in the training and the validation windows alike
-        scene_cfg = SceneConfig(**(FAST_BRIGHTNESS if getattr(args, "virtual_fast", False) else {}))
+        scene_cfg = scene_config(args)  # of the training and the validation windows alike
 
         def virtual_set(fl, cfg, seed, n, per_trial, flip, events_cfg=ev_cfg):
             """Windows of virtual trials rendered from these trials' templates (None without any)."""
@@ -2298,9 +2304,10 @@ def add_arguments(p) -> None:
                         "(EventConfig.sub_size_scale)")
     p.add_argument("--sync_prob", type=float, default=0.0,
                    help="virtual kind probability of shared synchronous onsets across sources (EventConfig.sync_prob)")
-    p.add_argument("--virtual_fast", action="store_true",
+    p.add_argument("--virtual_fast", action=argparse.BooleanOptionalAction, default=True,
                    help="virtual kind: also the fast brightness changes that neighbouring pixels of a recording share "
-                        f"({', '.join(f'{k} {v:g}' for k, v in FAST_BRIGHTNESS.items())}; SceneConfig). "
+                        "(SceneConfig.fast_global_sd, fast_field_sd). "
+                        "--no-virtual_fast: without them, as S8 and S9 were trained. "
                         "--fast_global_sd and --fast_field_sd set those of the template simulator (kinds sim, free) only")
     p.add_argument("--virtual_tau_s", type=float, default=None,
                    help="virtual kind: the events' decay time constant, s, in place of the recording's (SILo's tau_s "

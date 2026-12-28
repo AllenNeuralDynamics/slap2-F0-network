@@ -252,18 +252,14 @@ class SceneConfig:
     # fast brightness changes that neighbouring pixels share, on top of the slow drift: a global one and
     # n_fast_fields smooth spatial ones, with SDs uniform up to the values given and time constants log-uniform in
     # fast_tau_s. Recordings have them, GFP too, mostly at 2-10 Hz (their cause is not established): a window's labeled
-    # pixels fluctuate together by 1-2% of their brightness beyond the photon noise. 0 = none (the trials that S8
-    # and S9 trained on); FAST_BRIGHTNESS holds the sizes that match recordings
-    fast_global_sd: float = 0.0
-    fast_field_sd: float = 0.0
+    # pixels fluctuate together by 1-2% of their brightness beyond the photon noise. The sizes match recordings
+    # (docs/plan.md, "Do the virtual trials match real recordings"); 0 = none, as in the trials that S8 and S9
+    # trained on
+    fast_global_sd: float = 0.03
+    fast_field_sd: float = 0.05
     n_fast_fields: int = 3
     fast_field_px: tuple = (15.0, 100.0)
     fast_tau_s: tuple = (0.02, 0.25)
-
-
-FAST_BRIGHTNESS = {"fast_global_sd": 0.03, "fast_field_sd": 0.05}
-"""``SceneConfig``'s fast brightness changes that match recordings (docs/plan.md, "Do the virtual trials match real
-recordings"; ``--virtual_fast``)."""
 
 
 def draw_scene(engine: FrameEngine, tissue: np.ndarray, cfg: SceneConfig, frame_hz: float,

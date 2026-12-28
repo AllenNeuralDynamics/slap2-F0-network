@@ -1,6 +1,7 @@
 """Kinds of training windows in fixed shares: the layout of the batches, sessions with equal shares, the
 templates of exported trials, and a training run on all three kinds."""
 
+import argparse
 import csv
 import json
 
@@ -34,6 +35,16 @@ class Part:
         if self.extra:
             item["more"] = torch.tensor(1.0)
         return item
+
+
+def test_fast_brightness_option():
+    """The virtual trials' fast shared brightness: on unless --no-virtual_fast."""
+    from slap2_f0 import train as train_mod
+    parser = argparse.ArgumentParser()
+    train_mod.add_arguments(parser)
+    sizes = lambda *a: (lambda c: (c.fast_global_sd, c.fast_field_sd))(  # noqa: E731
+        train_mod.scene_config(parser.parse_args(["data", "--out", "x", *a])))
+    assert sizes() == sizes("--virtual_fast") == (0.03, 0.05) and sizes("--no-virtual_fast") == (0.0, 0.0)
 
 
 def test_shares_and_batches():
@@ -533,12 +544,12 @@ def test_pairing_cache_reuses_stage1_pairing(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(train_mod, "VirtualWindowDataset",
                         lambda *a, **kw: (made_v.append(kw), orig_vds(*a, **kw))[1])
     main(["train", str(data), "--out", str(tmp_path / "s7"), "--shares", "virtual=1",
-          "--sub_rate_factor", "0.5,0.5", "--sync_prob", "0.2", "--virtual_fast",
+          "--sub_rate_factor", "0.5,0.5", "--sync_prob", "0.2",
           "--regstats", str(reg), "--layouts", str(lays), "--val_sessions", SESSIONS[3],
           "--steps", "1", "--val_every", "1", "--pairing_cache", str(p_cache2),
           "--stats_cache", str(tmp_path / "s1" / "stats")] + MODEL)
     capsys.readouterr()
     assert made_v[0]["events"].sub_rate_factor == (0.5, 0.5) and made_v[0]["events"].sync_prob == 0.2
     assert all(kv["events"].sub_rate_factor == (0.0, 0.0) and kv["events"].sync_prob == 0.0 for kv in made_v[1:])
-    # the fast brightness changes are part of what a recording looks like: in the validation windows too
+    # the fast brightness changes are part of what a recording looks like: on by default, in the validation windows too
     assert len(made_v) > 1 and all((kv["scene"].fast_global_sd, kv["scene"].fast_field_sd) == (0.03, 0.05) for kv in made_v)
