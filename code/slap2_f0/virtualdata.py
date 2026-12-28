@@ -58,7 +58,7 @@ from torch.utils.data import Dataset
 
 from .data import SessionShares, WindowConfig, _dilate_time, drop_others, frame_emphasis
 from .io import _path_id, _scalar, motion_steps, subpixel_blur, unpublished
-from .othertrials import MODES, is_others, quiet, recording_modes, top_modes
+from .othertrials import MODES, SVD as OTHERS_SVD, is_others, quiet, recording_modes, top_modes
 from .rawsim import FrameEngine, PhotonModel, read_layout
 from .regmaps import SESSION, STATS_NAME
 from .sessionmaps import SQUARED, base_name, is_session
@@ -461,7 +461,8 @@ def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, e
         out["labeled"] = _crop(tp.labeled | lit, box, False)
     svd_needed = any(k in SVD_MAPS for k in map_tuple)
     from_others = tuple(k for k in map_tuple if is_others(k))
-    whole = svd_needed or shared
+    # modes are a property of the whole field: from a part of it the network would see other ones than in prediction
+    whole = svd_needed or shared or any(k in MODES or k in OTHERS_SVD for k in from_others)
     render_box = (0, shape[0], 0, shape[1]) if whole else inner
     eng = probe_eng if render_box == inner else FrameEngine(tp.layout, render_box, upstream=tp.model.reach)
     area = eng.tissue_area()

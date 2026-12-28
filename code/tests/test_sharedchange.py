@@ -299,6 +299,8 @@ def test_what_the_configuration_needs():
     small = dict(gap=0, temporal_dilations=[], window_reach=1, box_radius=1)
     assert ModelConfig(**small).window_frames == 1 and ModelConfig(**small, shared_change=True).window_frames == 4
     assert both.window_frames == plain.window_frames
+    with pytest.raises(ValueError, match="session_maps"):
+        ModelConfig(**KW, others_maps=True, session_maps=True)
     assert "others_slow_rel" in both.needed_maps() and "slow_rel" not in both.needed_maps()
     assert both.n_fuse_inputs == plain.n_fuse_inputs + N_SHARED if hasattr(plain, "n_fuse_inputs") else True
     with pytest.raises(ValueError, match="box"):
@@ -337,6 +339,27 @@ def test_training_windows_hold_the_fields(tmp_path):
                 assert (w["shared_gram"][5:28, 0, 0] > 0).any()
     with pytest.raises(ValueError, match="statistics files"):
         WindowDataset([fn], cfg, load_stats([fn]), length=4, seed=0)
+
+
+def test_a_virtual_trials_modes_are_the_whole_fields(tmp_path):
+    """What the other trials of a virtual trial would hold does not depend on the window, with and without the fit."""
+    from slap2_f0.virtual import EventConfig, SceneConfig
+    from slap2_f0.virtualdata import VirtualTemplate, virtual_trial
+    from test_gfpinject import SESSION, write_field
+
+    root = tmp_path / "reg" / SESSION / "motion_correction"
+    f = [write_field(root, stem=f"E1T{k}DMD1", seed=k)[0] for k in (4, 5)][0]
+    tp, names = VirtualTemplate.load(f.layout, f.stats), ("others_svd_var_share", "others_svd_w1", "others_n")
+    a, b = ((0, 12, 0, 12), (2, 14, 4, 16))
+
+    def maps(box, **kw):
+        return virtual_trial(tp, box, SceneConfig(mode_prob=1.0), EventConfig(), np.random.default_rng(3), names, **kw)["maps"]
+
+    first, moved, fitted = maps(a), maps(b), maps(b, shared=True)
+    for k in names:
+        assert np.isfinite(first[k][2:12, 4:12]).any()
+        np.testing.assert_allclose(first[k][2:12, 4:12], moved[k][:10, :8], equal_nan=True, err_msg=k)
+        np.testing.assert_allclose(moved[k], fitted[k], equal_nan=True, err_msg=k)
 
 
 def test_train_with_every_option(tmp_path):

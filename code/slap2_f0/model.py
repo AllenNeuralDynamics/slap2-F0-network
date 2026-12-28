@@ -284,6 +284,11 @@ class ModelConfig:
     # (``othertrials``) instead of the trial's own, which hold the noise of the frames to predict
     others_maps: bool = False
 
+    def __post_init__(self):
+        if self.others_maps and self.session_maps:
+            raise ValueError("others_maps leaves the trial's own noise out of the slow variance and the shared modes; "
+                             "session_maps would bring it back: the session's means hold the trial itself")
+
     def stats_input_parts(self) -> list[tuple[str, int]]:
         """Input parts of ``StatsEncoder.inp`` in channel order: ``(name, count)``; the session parts
         (``session_<group>``) are the trial groups' channels made from the session maps."""
