@@ -3922,12 +3922,14 @@ Whether the virtual trials help or harm on real recordings takes a training run 
 - **The past and future branches and the window statistics** hold the bias and the uptake of activity; they stay.
 - **The pooled surround is the part that carries what the field shares**, at 9% of the network's time. The half-planes take 23% and lower the shared error by a tenth; they are the next part to try to train without.
 
-### Why the network does not use the shared modes and the sub-pixel position (2026-12-27)
+### Why the network may not use the shared modes and the sub-pixel position (2026-12-27)
 
 The user: the features cost nothing and could help; maybe the network is not built so that they can.
 
-- **SVD maps.** The network gets each pixel's weights on three shared modes, not what the modes do in time. The useful quantity is their product, weight x value in the frame. The pooled surround averages with positive weights, so it cannot form a mode's value either, and the weights' signs are arbitrary from trial to trial.
-- **Sub-pixel position.** The network gets how much interpolation blurs a frame, the same number for every pixel. What the blur does to a pixel's mean is that number times the curvature of the mean image there, which is not an input.
+Both would act through a product that is not an input. The network can form each one, but only indirectly, and the ablation shows that it hardly does. That the missing products are the reason is a possible explanation, not tested.
+
+- **SVD maps.** The network gets each pixel's weights on three shared modes, not what the modes do in time. The useful quantity is weight x value in the frame. In `fast0` the pooled surrounds cannot use these maps (their weights are uniform or from the fast statistics; `pool_weights` is 0). The half-plane branches can: they multiply every frame by functions of the maps (`hp_mod_in`) and sum with signed weights, but over a surround of at most 27 px, not the field, and these are the branches that contribute little. The maps then modulate the fusion, which gives the product. The signs of the weights are arbitrary from trial to trial, so this has to be learned for both.
+- **Sub-pixel position.** The network gets how much interpolation blurs a frame, the same number for every pixel. What the blur does to a pixel's mean is that number times the curvature of the mean image there. The statistics encoder reads the (log) mean image with 3 x 3 layers and could compute the curvature, and its modulation of the fusion could multiply the two.
 - **Counts** say how well the slow and fast maps are known. Only the statistics encoder reads them, which is where they are needed; whether it uses them would show between recordings of different length (not tested).
 
 What the products could add, on the 4 trial-paths of the held-out GFP recordings above: the part of what `fast0` leaves (movie - F0, 8-frame means, photon-weighted) that a linear prediction from other pixels of the same frame, outside the 9 x 9 box, explains. Coefficients fitted on half of the trial and scored on the other. For scale: `fast0` gains 0.32% over the mean image.
