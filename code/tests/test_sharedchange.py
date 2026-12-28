@@ -1,5 +1,6 @@
 """The changes that the whole field shares (``sharedchange``, ``model.shared_features``)."""
 
+import h5py
 import numpy as np
 import pytest
 import torch
@@ -188,7 +189,24 @@ def test_injected_trials_other_trials(tmp_path, monkeypatch):
     noise = new["others_svd_var_share"] / old["others_svd_var_share"]
     assert np.nanmin(noise[at]) < 0.9 and np.nanmax(noise) < 1.02 and np.nanmedian(np.abs(noise[~at] - 1)) < 0.02
     np.testing.assert_allclose(noise[at], (got["mean_orig"] / got["mean_inj"])[at], rtol=0.1)
+    curves = ds._field(0)[4]
+    sigma = [gi._sigma8(fields[0][0].stats, 0, box, m, curves)
+             for m in (read_maps(fields[0][0].stats, ("mean",), 0, box)["mean"], new["mean"])]
+    ok = np.isfinite(noise)
+    np.testing.assert_allclose(noise[ok], ((sigma[0] / sigma[1]) ** 2)[ok], rtol=1e-4)  # of 8-frame means, not of the slow filter
     np.testing.assert_allclose(sum(new[f"others_svd_w{k}"] ** 2 for k in (1, 2, 3)), new["others_svd_var_share"], rtol=1e-4)
+    # also where the gain depends on the brightness, which weighs in the two filters differently
+    fl = fields[0][0]
+    with h5py.File(fl.stats, "r+") as f:
+        f["maps/slow_qa"][...] = 0.0
+        f["maps/var_qa"][...] = 0.4 * f["maps/var_q"][...]
+    monkeypatch.setattr(gi, "gains_at", lambda c, m: {"g2": np.ones_like(m), "c2": 0.05 * np.asarray(m)})
+    svd = {k: old[k] for k in names if "svd" in k}
+    bent = ds._others(fl, box, svd, new, curves, None)["others_svd_var_share"] / old["others_svd_var_share"]
+    m0, m1 = read_maps(fl.stats, ("mean",), 0, box)["mean"], new["mean"]
+    np.testing.assert_allclose(bent[ok], (m0 * (1 + 0.04 * m0) / (m1 * (1 + 0.04 * m1)))[ok], rtol=1e-4)
+    monkeypatch.undo()
+    monkeypatch.setattr(gi, "KNOWN_SOURCES", 0.0)
     movie = fields[0][1]
     assert set(got["shared"]) == {"", "pair_"}
     sf, rhs, gram = got["shared"]["pair_"]

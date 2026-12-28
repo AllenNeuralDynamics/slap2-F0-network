@@ -1242,14 +1242,14 @@ class GFPInjectDataset(Dataset):
         before = own["mean"] * (g["g2"] * own["slow_q"] + 2 * g["c2"] * own["slow_qa"])
         with np.errstate(invalid="ignore", divide="ignore"):
             after = np.where(maps_inj["slow_var_ph"] > 0, maps_inj["slow_var_ph"], np.nan)
-            share = before / after
             out = dict(orig)
             if "others_slow_rel" in orig:
                 events = np.nan_to_num(moments(expected)["slow_var"])
-                out["others_slow_rel"] = (orig["others_slow_rel"] + 1) * share + events / after - 1
-            for k in OTHERS_SVD:
-                if k in orig:
-                    out[k] = orig[k] * (share if k == "others_svd_var_share" else np.sqrt(share))
+                out["others_slow_rel"] = (orig["others_slow_rel"] + 1) * before / after + events / after - 1
+            if any(k in orig for k in OTHERS_SVD):  # the noise of an 8-frame mean, whose filter is another one
+                less = (_sigma8(fl.stats, fl.channel, box, own["mean"], curves)
+                        / _sigma8(fl.stats, fl.channel, box, maps_inj["mean"], curves))
+                out.update({k: orig[k] * (less ** 2 if k == "others_svd_var_share" else less) for k in OTHERS_SVD if k in orig})
             return out
 
     def render_trial(self, i: int, box: Sequence[int], inj: Injection, rng: np.random.Generator) -> dict:
