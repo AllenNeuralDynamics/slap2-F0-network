@@ -998,7 +998,7 @@ class _Bursts:
                 many = np.flatnonzero(n >= self.FEW)
                 if many.size:
                     b = examples.astype(np.float64)
-                    w, v = np.linalg.eigh(np.atleast_2d(np.cov(b, rowvar=False, bias=True)))
+                    w, v = np.linalg.eigh((b - b.mean(0)).T @ (b - b.mean(0)) / b.shape[0])
                     k = n[many][:, None].astype(np.float64)
                     z = rng.standard_normal((many.size, w.size)) @ (v * np.sqrt(np.maximum(w, 0.0))).T
                     self._add(k * b.mean(0) + np.sqrt(k) * z, at[many], n_cycles, nxt, out)

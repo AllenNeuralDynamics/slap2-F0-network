@@ -1032,6 +1032,9 @@ def test_many_events_in_a_sample_keep_poisson_statistics():
         mean, square = 0.01 * 30.0, 0.01 * (50.0 ** 2 + 10.0 ** 2) / 2  # of what one event leaves there
         assert x.min() >= 0 and abs(x[1].mean() / (rate[0, 0] * mean) - 1) < 0.02
         assert abs(x[1].var() / (rate[0, 0] * square) - 1) < 0.03
+    fixed = PhotonModel([np.zeros((0, 1)), np.array([[50.0, 30.0]])], [0.0, 1.0])  # one example: no spread of its own
+    x = fixed.draw(np.array([[200.0] * 1000, [0.0] * 1000]), np.array([1, -1]), np.random.default_rng(5))
+    np.testing.assert_allclose(x[1], x[0] * 0.6, rtol=1e-5)
     dim = np.full((4, 500), 2.0)
     before = model.draw(dim, nxt, np.random.default_rng(1))
     bright = np.vstack([dim, np.full((1, 500), 300.0)])  # another slot is bright: the same model, no error
