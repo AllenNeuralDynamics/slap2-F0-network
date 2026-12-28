@@ -3968,7 +3968,7 @@ Released network `iGluSnFR4f_80Hz_v1`, no retraining. Test: how much of what it 
 | + 3 modes (9 trials), shift, focus and blur | 0.52 | 0.31 | 0.56 | 0.06 | 0.36 |
 | 3 modes (9 trials) on the mean image, without the network | 0.67 | 0.40 | 1.46 | 0.16 | 0.67 |
 
-- Three modes and their time courses, used linearly, explain more than the whole network does (0.67 against 0.45%), and most of that is still missing from the network's F0.
+- Three modes and their time courses, used linearly, explain more than the whole network does (0.67 against 0.45%), and almost half of that (0.31) is still missing from the network's F0.
 - The previous section found only 0.05%, because its weights came from half a trial (9 s). The modes saved per trial (3 weights and time courses in each `*_REGSTATS-80Hz.h5`) are enough to make a recording's modes, so nothing has to be registered again.
 - More than 3 modes, or more than about 4 trials, add little. Averaging the time courses over up to 9 frames changes little.
 - One pair of coefficients (brightness, modes) taken from the other mouse gives 0.29% on average instead of 0.31%: a network can learn this once.
