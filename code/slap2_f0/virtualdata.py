@@ -63,8 +63,8 @@ from .regmaps import SESSION, STATS_NAME
 from .sessionmaps import SQUARED, base_name, is_session
 from .trialmaps import (GEOMETRY, MAPS, SVD_MAPS, gain_curves, gains_at, read_maps,
                         shared_modes_from_bins, stored_svd_geometry, svd_geometry_from_engine, trial_maps)
-from .virtual import (EventConfig, EventStats, SceneConfig, draw_scene, draw_sources, labeled_pixels, labeled_threshold,
-                      render, tissue_rate)
+from .virtual import (EventConfig, EventStats, SceneConfig, bright_object, draw_scene, draw_sources, labeled_pixels,
+                      labeled_threshold, render, tissue_rate)
 
 LAYOUT_NAME = re.compile(r"^(?P<stem>.+)_F0LAYOUT\.h5$")
 
@@ -321,6 +321,7 @@ class VirtualTemplate:
     svd_geometry: dict = field(default_factory=dict)
     varfac_ref: float = 1.0
     frame_varfac_ref: float = 0.0
+    labeled_limit: float = float("nan")  # the brightness (raw units) above which ``labeled`` starts
 
     def ensure_frame_varfac_ref(self, eng: Optional[FrameEngine] = None) -> float:
         """Median over ``valid`` of the retained-frame mean reciprocal summed weight ``1 / D_t`` (computed once and
@@ -367,14 +368,19 @@ class VirtualTemplate:
                    labeled=labeled_pixels(np.where(valid, mean, np.nan), threshold=limit), geometry=geometry,
                    varfac=(geometry["var_q"] / ref).astype(np.float32), scale=float(np.median(mean[valid])), gain=gain,
                    frame_hz=float(at.get("align_hz", 80.0)), line_period_s=float(at["line_period_s"]), events=events,
-                   name=Path(str(layout_file)).name, n_frames=n_frames, svd_geometry=svd_geo, varfac_ref=ref)
+                   name=Path(str(layout_file)).name, n_frames=n_frames, svd_geometry=svd_geo, varfac_ref=ref,
+                   labeled_limit=float(limit))
 
 
 def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, events: EventConfig,
                   rng: np.random.Generator, map_names: Sequence[str] = MAPS,
-                  frame_varfac: bool = False) -> dict:
+                  frame_varfac: bool = False, added: Optional[np.ndarray] = None) -> dict:
     """One virtual trial at the pixels of ``box`` (rows ``r0:r1`` and columns
     ``c0:c1`` of the registered grid; it may reach beyond the grid).
+    ``added``: photon events per sample on the registered grid to add to the
+    template's tissue (``bright_object``). It counts as labeled where the sum
+    is as bright as labeled pixels are; the sources sit where they would
+    without it, and those inside it have events of the same dF/F.
 
     Returns
     -------
@@ -414,19 +420,30 @@ def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, e
     probe_eng = FrameEngine(tp.layout, inner, upstream=tp.model.reach)
     if probe_eng.slots.size == 0:  # on the grid, but no raster pixel shows there
         return nothing()
+    field = tp.tissue
+    if added is not None:
+        field = tp.tissue + added
+        lit = tp.valid & (added > 0) & (np.nan_to_num(tp.mean) + added * (tp.model.own + tp.model.spill)
+                                        > tp.labeled_limit)
+        out["labeled"] = _crop(tp.labeled | lit, box, False)
     svd_needed = any(k in SVD_MAPS for k in map_tuple)
     render_box = (0, shape[0], 0, shape[1]) if svd_needed else inner
     eng = probe_eng if render_box == inner else FrameEngine(tp.layout, render_box, upstream=tp.model.reach)
     area = eng.tissue_area()
     pad = max(0, -area[0], -area[2], area[1] - shape[0], area[3] - shape[1])
-    grid = np.pad(tp.tissue, pad, mode="edge")  # motion can show tissue just beyond the grid: its edge, held
-    tissue = grid[area[0] + pad:area[1] + pad, area[2] + pad:area[3] + pad]
+
+    def on_area(image):
+        """The image on the tissue's area: motion can show tissue just beyond the grid, its edge, held."""
+        return np.pad(image, pad, mode="edge")[area[0] + pad:area[1] + pad, area[2] + pad:area[3] + pad]
+
+    tissue = on_area(field)
     origin = (area[0], area[2])
     made = draw_scene(eng, tissue, scene, tp.frame_hz, rng)
     sources = []
     if tp.events is not None:
         act = draw_sources(eng, tissue, origin, tp.events, events, tp.line_period_s, rng,
-                           labeled=_crop(tp.labeled, area, False))
+                           labeled=_crop(tp.labeled, area, False),
+                           place_by=None if added is None else on_area(tp.tissue))
         sources = act["sources"]
         support = np.zeros(shape, dtype=bool)
         for src in sources:  # the pixels inside a footprint: above a tenth of its peak
@@ -601,10 +618,27 @@ class VirtualWindowDataset(Dataset):
         rows, cols = np.nonzero(tp.valid)  # centred on a valid pixel, where the data are
         k = int(rng.integers(rows.size))
         r0, c0 = int(rows[k]) - ns // 2, int(cols[k]) - ns // 2
+        added = self._bright(tp, group, (r0 + c.s_reach, r0 + c.s_reach + c.out_px,
+                                         c0 + c.s_reach, c0 + c.s_reach + c.out_px))
         trial = virtual_trial(tp, (r0, r0 + ns, c0, c0 + ns), self.scene, self.events, rng, map_names=self._trial_names,
-                              frame_varfac=c.frame_varfac)
+                              frame_varfac=c.frame_varfac, added=added)
+        trial["bright"] = added is not None
         self._last = (group, (tp, trial))
         return self._last[1]
+
+    def _bright(self, tp: VirtualTemplate, group: int, core: Sequence[int]) -> Optional[np.ndarray]:
+        """The very bright object of the virtual trial ``group`` (``SceneConfig.bright_prob``), or None: at a valid
+        pixel of the box ``core``, where the loss is. Its draws are its own, so the other trials stay as they are
+        without the option, and a trial with an object keeps its template, window and motion."""
+        rng = np.random.default_rng((self.seed, group, 2))
+        if not rng.random() < self.scene.bright_prob:
+            return None
+        rows, cols = np.nonzero(_crop(tp.valid, core, False))
+        level = float(tissue_rate(np.array([tp.scale]), tp.model)[0])
+        if rows.size == 0 or level <= 0:
+            return None
+        k = int(rng.integers(rows.size))
+        return bright_object(tp.mean.shape, (core[0] + int(rows[k]), core[2] + int(cols[k])), level, self.scene, rng)
 
     def __getitem__(self, idx: int) -> dict:
         c = self.cfg
@@ -648,6 +682,9 @@ class VirtualWindowDataset(Dataset):
         if c.step_weight > 0:
             mot = np.asarray(tp.layout["frames/motion"], np.float64)
             weight *= frame_emphasis(motion_steps(mot[:, 0], mot[:, 1])[:n], t0, nt, c.step_weight)[:, None, None]
+        if trial["bright"]:  # a relative error costs no more on the object than at bright_loss_cap x the scale
+            weight *= np.minimum(1.0, np.float32(self.scene.bright_loss_cap * tp.scale)
+                                 / np.maximum(np.nan_to_num(mean_image), 1e-6))[None]
         mean_act = np.where(np.isfinite(mean_image), trial["mean_act"], np.nan)
         planes = {"mean_image": mean_image, "var_map": maps["var"], "mean_act": mean_act,
                   "support": trial["support"], "labeled": trial["labeled"] & trial["valid"]}

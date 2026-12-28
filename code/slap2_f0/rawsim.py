@@ -975,6 +975,22 @@ class _Bursts:
                 what.append(parts[ok, k])
                 slot = np.where(ok, nxt[np.maximum(slot, 0)], -1)
 
+    def deposit_many(self, idx, n_events, n_cycles, slot_next, rng, where, what) -> None:
+        """As ``deposit``, for samples in which many events start: ``n_events`` in the sample ``idx``. What the
+        events of one sample leave in it and in each sample after it is one normal draw, with the mean and the
+        covariance that the sum of so many bursts has."""
+        w, v = np.linalg.eigh(self.moments - np.outer(self.mean_parts, self.mean_parts))
+        factor = v * np.sqrt(np.maximum(w, 0.0))
+        n = np.asarray(n_events, dtype=np.float64)[:, None]
+        parts = n * self.mean_parts + np.sqrt(n) * (rng.standard_normal((n.size, w.size)) @ factor.T)
+        nxt = np.asarray(slot_next, dtype=np.int64)
+        slot, cyc = idx // n_cycles, idx % n_cycles
+        for k in range(w.size):
+            ok = slot >= 0
+            where.append(slot[ok] * n_cycles + cyc[ok])
+            what.append(parts[ok, k])
+            slot = np.where(ok, nxt[np.maximum(slot, 0)], -1)
+
 
 _ONE_SAMPLE_CELLS = 41  # the cells of one-sample bursts come first (GIAnT-Python's burst_cells)
 
@@ -1300,6 +1316,9 @@ class PhotonModel:
             cur = cur[cur >= 0]
         return rate
 
+    MANY = 32
+    """Events that start in one sample from which their bursts are drawn as one sum (``_Bursts.deposit_many``)."""
+
     def draw(self, rate: np.ndarray, slot_next: np.ndarray, rng: np.random.Generator,
              background: bool = True) -> np.ndarray:
         """Samples ``(slots, cycles)`` float32 of Poisson photon events at
@@ -1316,14 +1335,24 @@ class PhotonModel:
         loses those parts in the same way; give the model the engine's
         ``photon_slots`` and ``photon_next``, which include the slots before
         the window's (``reach`` of them are needed), so that nothing is
-        missing on the way in."""
+        missing on the way in.
+
+        The number of events in a sample is a Poisson draw at any rate. Where
+        it reaches ``MANY`` (tissue hundreds of times brighter than a
+        dendrite's surroundings), the sum of their bursts is drawn, not each
+        burst: a bright object has 1e7 to 1e8 events in a trial."""
         rate = np.asarray(rate)
         n_slots, n_cycles = rate.shape
         counts = rng.poisson(rate)
+        many = np.flatnonzero(counts >= self.MANY)
+        n_many = counts.ravel()[many]
+        counts.ravel()[many] = 0
         flat = np.flatnonzero(counts)
         idx = np.repeat(flat, counts.ravel()[flat])  # one entry per event
         where, what = [np.zeros(0, dtype=np.int64)], [np.zeros(0, dtype=np.float32)]
         self.photon.deposit(idx, n_cycles, slot_next, rng, where, what)
+        if many.size:
+            self.photon.deposit_many(many, n_many, n_cycles, slot_next, rng, where, what)
         if background and self.background is not None:
             n_back = rng.poisson(self.background_rate * rate.size)
             self.background.deposit(rng.integers(0, rate.size, n_back), n_cycles, slot_next, rng, where, what)

@@ -260,6 +260,53 @@ class SceneConfig:
     n_fast_fields: int = 3
     fast_field_px: tuple = (15.0, 100.0)
     fast_tau_s: tuple = (0.02, 0.25)
+    # a very bright object (``bright_object``), like the strip that many recordings scan across the cell body: 100 to
+    # 500 times as bright as the trial's median pixel, where dendrites are at 5-30 times. bright_prob: the share of the
+    # trials with one more than the recording has; its peak over the trial's scale and its half-axis (px), both
+    # log-uniform. Without them few training windows hold such pixels, and F0 there changed by up to 30% between
+    # checkpoints (docs/plan.md, "Extremely bright objects")
+    bright_prob: float = 0.0
+    bright_peak: tuple = (30.0, 1000.0)
+    bright_px: tuple = (6.0, 30.0)
+    # the loss weighs squared errors by 1 / photon noise, so a relative error costs in proportion to the brightness;
+    # in trials with such an object the weight of brighter pixels is held at that of this many times the scale
+    bright_loss_cap: float = 30.0
+
+
+def bright_object(shape: Sequence[int], at: Sequence[float], level: float, cfg: SceneConfig,
+                  rng: np.random.Generator) -> np.ndarray:
+    """A very bright object in the plane of the tissue, like a cell body: an ellipse with a bright rim (the membrane)
+    around a dimmer inside, blurred by 1.5 px or more, with some texture.
+
+    Parameters
+    ----------
+    shape : (rows, cols)
+        The registered grid.
+    at : (row, col)
+        A point inside the object or on its rim; where it lies in it is random.
+    level : float
+        Photon events per sample of a pixel at the trial's scale: ``cfg.bright_peak`` is in units of it.
+    cfg : SceneConfig
+    rng : numpy.random.Generator
+
+    Returns
+    -------
+    ndarray of float32
+        ``(rows, cols)`` photon events per sample, to add to the tissue; 0 where it is below 1e-4 of its peak.
+    """
+    peak = level * np.exp(rng.uniform(*np.log(cfg.bright_peak)))
+    a = float(np.exp(rng.uniform(*np.log(cfg.bright_px))))
+    b, turn = a * rng.uniform(0.6, 1.0), rng.uniform(0, np.pi)
+    rim, inside = rng.uniform(1.5, 5.0), rng.uniform(0.1, 1.0)
+    radius, angle = np.sqrt(rng.uniform()), rng.uniform(0, 2 * np.pi)
+    u0, v0 = a * radius * np.cos(angle), b * radius * np.sin(angle)
+    y, x = np.arange(shape[0])[:, None] - at[0], np.arange(shape[1])[None, :] - at[1]
+    u, v = x * np.cos(turn) + y * np.sin(turn) + u0, y * np.cos(turn) - x * np.sin(turn) + v0
+    beyond = (np.hypot(u / a, v / b) - 1.0) * np.sqrt(a * b)  # px outside the rim, about
+    image = np.maximum(np.exp(-0.5 * (beyond / rim) ** 2), inside * (beyond < 0))
+    image = image * np.exp(0.15 * _field(shape[0], shape[1], rng.uniform(3.0, 10.0), rng))
+    image /= image.max()
+    return np.where(image > 1e-4, peak * image, 0.0).astype(np.float32)
 
 
 def draw_scene(engine: FrameEngine, tissue: np.ndarray, cfg: SceneConfig, frame_hz: float,
@@ -512,7 +559,8 @@ def _at(image: np.ndarray, y: float, x: float) -> float:
 
 
 def draw_sources(engine: FrameEngine, tissue: np.ndarray, origin: Sequence[int], stats: EventStats, cfg: EventConfig,
-                 line_period_s: float, rng: np.random.Generator, labeled: Optional[np.ndarray] = None) -> dict:
+                 line_period_s: float, rng: np.random.Generator, labeled: Optional[np.ndarray] = None,
+                 place_by: Optional[np.ndarray] = None) -> dict:
     """The activity of one virtual trial.
 
     Parameters
@@ -535,6 +583,11 @@ def draw_sources(engine: FrameEngine, tissue: np.ndarray, origin: Sequence[int],
         ``tissue`` itself, which is right only if it is the whole field: a
         window inside bright tissue has no pixel above three times its own
         25th percentile, and would get no sources.
+    place_by : ndarray, optional
+        ``(rows, cols)`` the brightness that decides where the sources sit
+        (``cfg.brightness_power``), default ``tissue``: with a very bright
+        object added to the tissue, the one without it, or every source
+        would sit on the object. The events are sized by ``tissue``.
 
     Returns
     -------
@@ -571,7 +624,7 @@ def draw_sources(engine: FrameEngine, tissue: np.ndarray, origin: Sequence[int],
     n = int(rng.poisson(density * rng.uniform(*cfg.density_factor) * rows.size))
     if n == 0:
         return out
-    smooth = _box3(tissue)
+    smooth = _box3(tissue if place_by is None else np.asarray(place_by, dtype=np.float64))
     weight = np.maximum(smooth[rows, cols], 0.0) ** cfg.brightness_power
     if not np.isfinite(weight).all() or weight.sum() <= 0:
         weight = np.ones(rows.size)

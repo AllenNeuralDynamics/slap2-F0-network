@@ -1010,3 +1010,24 @@ def test_samples_follow_a_motion_changed_in_place():
     after = eng.tissue_samples(image, (r0, c0), motion)
     np.testing.assert_array_equal(after, FrameEngine(make_layout(seed=5)).tissue_samples(image, (r0, c0), motion))
     assert not np.array_equal(before, after)
+
+
+def test_many_events_in_a_sample_keep_poisson_statistics():
+    """Where many events start in a sample their bursts are drawn as one sum: mean, variance and the covariance with
+    the next sample are those of single bursts, below and above the switch, and dim samples are drawn as before."""
+    model = PhotonModel([np.array([[80.0], [140.0]]), np.array([[60.0, 50.0], [90.0, 20.0]])], [3.0, 1.0])
+    nxt = np.array([1, 2, 3, -1])
+    for rate in (10.0, model.MANY - 1.0, 60.0, 400.0):  # all, half and none of the samples below the switch
+        x = model.draw(np.full((4, 200_000), rate), nxt, np.random.default_rng(3)).astype(np.float64)
+        want = model.expected(np.full((4, 1), rate), nxt, True)[:, 0]
+        np.testing.assert_allclose(x.mean(1), want, rtol=2e-3)
+        inner = x[1:3]  # they have a sample before and one after
+        np.testing.assert_allclose(inner.var(1), rate * (model.var_own + model.var_spill), rtol=0.02)
+        assert abs(np.cov(inner)[0, 1] / (rate * model.cov_next) - 1) < 0.12
+    dim = np.full((4, 500), 2.0)
+    before = model.draw(dim, nxt, np.random.default_rng(1))
+    bright = np.vstack([dim, np.full((1, 500), 300.0)])  # another slot is bright: the same model, no error
+    assert model.draw(bright, np.append(nxt, -1), np.random.default_rng(1)).shape == (5, 500)
+    many, model.MANY = model.MANY, 10 ** 9
+    np.testing.assert_array_equal(before, model.draw(dim, nxt, np.random.default_rng(1)))
+    model.MANY = many

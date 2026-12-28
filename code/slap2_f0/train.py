@@ -1238,8 +1238,20 @@ def sim_config(args, free: bool = False) -> SimConfig:
 
 def scene_config(args) -> SceneConfig:
     """The virtual trials' scene from the arguments: with the fast brightness changes that pixels share, or without
-    (--no-virtual_fast)."""
-    return SceneConfig() if getattr(args, "virtual_fast", True) else SceneConfig(fast_global_sd=0.0, fast_field_sd=0.0)
+    (--no-virtual_fast), and with very bright objects in a share of the trials (--virtual_bright)."""
+    kw = {} if getattr(args, "virtual_fast", True) else {"fast_global_sd": 0.0, "fast_field_sd": 0.0}
+    share = float(getattr(args, "virtual_bright", 0.0))
+    if not 0 <= share <= 1:
+        raise SystemExit(f"--virtual_bright {share}: a share, 0 to 1")
+    if share > 0:
+        try:
+            lo, hi = (float(v) for v in str(getattr(args, "virtual_bright_peak", "30,1000")).split(","))
+        except ValueError:
+            lo = hi = math.nan
+        if not 0 < lo <= hi < math.inf:
+            raise SystemExit(f"--virtual_bright_peak {args.virtual_bright_peak!r}: lo,hi with 0 < lo <= hi")
+        kw.update(bright_prob=share, bright_peak=(lo, hi))
+    return SceneConfig(**kw)
 
 
 def gfpinj_fields(args) -> tuple:
@@ -2309,6 +2321,11 @@ def add_arguments(p) -> None:
                         "(SceneConfig.fast_global_sd, fast_field_sd). "
                         "--no-virtual_fast: without them, as S8 and S9 were trained. "
                         "--fast_global_sd and --fast_field_sd set those of the template simulator (kinds sim, free) only")
+    p.add_argument("--virtual_bright", type=float, default=0.0,
+                   help="virtual kind: share of the trials with a very bright object more, like a strip across the cell "
+                        "body (virtual.bright_object; 0 = off)")
+    p.add_argument("--virtual_bright_peak", default="30,1000",
+                   help="lo,hi: that object's peak brightness, in units of the trial's median pixel (log-uniform)")
     p.add_argument("--virtual_tau_s", type=float, default=None,
                    help="virtual kind: the events' decay time constant, s, in place of the recording's (SILo's tau_s "
                         "in event_statistics.json, else 0.024), e.g. 0.153 for iGluSnFR4s events on 4f templates")
