@@ -77,9 +77,8 @@ def quiet(skews: Sequence[np.ndarray], ok: np.ndarray, sd: float = QUIET_SD, act
         v = s[has]
         med = float(np.median(v))
         low = v[v < med]
-        width = 1.4826 * float(np.median(med - low)) if low.size else 0.0
-        if width <= 0:
-            continue
+        # a flat map (no recording has one) has no width: then any skew above the median counts, but not rounding
+        width = max(1.4826 * float(np.median(med - low)) if low.size else 0.0, 1e-6 * max(1.0, abs(med)))
         out &= ~(has & (s > med + sd * width))
         loud |= has & (s > med + active_sd * width)
     if loud.any() and active_px > 0:

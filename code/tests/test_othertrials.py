@@ -130,6 +130,11 @@ def test_quiet_pixels(tmp_path):
     ok[:, :3] = False
     q = ot.quiet((skew, None, np.full((R, C), np.nan)), ok)
     assert not q[16:28, 16:28].any() and not q[:, :3].any() and q[30:, 5:].mean() > 0.6
+    flat = np.zeros((R, C))  # a map without any noise still shows its active pixels
+    assert ot.quiet((flat,), ok).sum() == ok.sum()
+    flat[20:24, 20:24] = 3.0
+    q = ot.quiet((flat + 0.1,), ok)
+    assert not q[16:28, 16:28].any() and q[30:, 5:].all()
     files = trials(tmp_path, skew=skew)
     clean = ot.others_maps(files[0], ot.MODES)
     ot._CACHE.clear(), ot._MAPS.clear(), sm._CACHE.clear()

@@ -112,7 +112,7 @@ from torch.utils.data import Dataset
 from .data import SessionShares, WindowConfig, drop_others, frame_emphasis
 from .io import _discard_masked_varfac, motion_steps, read_pages_direct, subpixel_blur, unpublished
 from .rawsim import FrameEngine, PhotonModel, read_layout
-from .othertrials import is_others
+from .othertrials import SVD as OTHERS_SVD, is_others
 from .regmaps import SESSION
 from .sharedchange import FIELDS as SHARED_FIELDS
 from .sharedchange import MAPS as SHARED_MAPS
@@ -1230,18 +1230,27 @@ class GFPInjectDataset(Dataset):
         return SharedField(read_maps(fl.stats, SHARED_MAPS, fl.channel), mean, float(summ["scale"]),
                            support_mask(known, (0, shape[0], 0, shape[1])))
 
-    def _others_slow(self, fl: Field, box: Sequence[int], orig: np.ndarray, maps_inj: dict, curves: dict,
-                     expected: np.ndarray) -> np.ndarray:
-        """``others_slow_rel`` of an injected trial: the other trials' slow variance ``orig`` and that of the events
-        without noise (``expected``), over the photon noise of the injected mean. Not the change of the trial's own
-        map, which holds the products of its noise with the events."""
+    def _others(self, fl: Field, box: Sequence[int], orig: dict, maps_inj: dict, curves: dict,
+                expected: np.ndarray) -> dict:
+        """The other trials' maps (``orig``) for an injected trial, as if they had such events too: over the photon noise
+        of the injected mean. ``others_slow_rel``: their slow variance and that of the events without noise
+        (``expected``), not the change of the trial's own map, which holds the products of its noise with the events.
+        The modes themselves come from pixels without sources (``othertrials``) and stay; the maps that give them in
+        units of the noise get smaller where the events add noise."""
         own = read_maps(fl.stats, ("mean", "slow_q", "slow_qa"), fl.channel, box)
         g = gains_at(curves, np.nan_to_num(own["mean"]))
         before = own["mean"] * (g["g2"] * own["slow_q"] + 2 * g["c2"] * own["slow_qa"])
         with np.errstate(invalid="ignore", divide="ignore"):
             after = np.where(maps_inj["slow_var_ph"] > 0, maps_inj["slow_var_ph"], np.nan)
-            events = np.nan_to_num(moments(expected)["slow_var"])
-            return (orig + 1) * before / after + events / after - 1
+            out = dict(orig)
+            if "others_slow_rel" in orig:
+                events = np.nan_to_num(moments(expected)["slow_var"])
+                out["others_slow_rel"] = (orig["others_slow_rel"] + 1) * before / after + events / after - 1
+            if any(k in orig for k in OTHERS_SVD):  # the noise of an 8-frame mean, whose filter is another one
+                less = (_sigma8(fl.stats, fl.channel, box, own["mean"], curves)
+                        / _sigma8(fl.stats, fl.channel, box, maps_inj["mean"], curves))
+                out.update({k: orig[k] * (less ** 2 if k == "others_svd_var_share" else less) for k in OTHERS_SVD if k in orig})
+            return out
 
     def render_trial(self, i: int, box: Sequence[int], inj: Injection, rng: np.random.Generator) -> dict:
         """The original and the injected trial of field ``i`` at ``box`` (whole trial): prepared movies, maps,
@@ -1277,12 +1286,9 @@ class GFPInjectDataset(Dataset):
         if full:
             maps_inj.update({k: _crop_frames(svd_full[k][None], box)[0] for k in SVD_MAPS})
         maps_orig = read_maps(fl.stats, names, fl.channel, box) if names else {}
-        # the other trials of the recording have sources in the same places; their modes come from pixels without
-        # sources (``othertrials``)
-        maps_inj.update({k: maps_orig[k] for k in names if is_others(k)})
-        if "others_slow_rel" in names:
-            maps_inj["others_slow_rel"] = self._others_slow(fl, box, maps_orig["others_slow_rel"], maps_inj, curves,
-                                                            np.where(np.isfinite(raw), np.nan_to_num(expected), np.nan))
+        if any(is_others(k) for k in names):  # the other trials of the recording have sources in the same places
+            maps_inj.update(self._others(fl, box, {k: maps_orig[k] for k in names if is_others(k)}, maps_inj, curves,
+                                         np.where(np.isfinite(raw), np.nan_to_num(expected), np.nan)))
         if sess:
             maps_inj.update(self.session_change(fl, box, sess, maps_inj, maps_orig))
 
