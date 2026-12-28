@@ -1451,6 +1451,8 @@ def train(args) -> None:
         unknown = [k for k in shares if k not in KINDS]
         if unknown:
             raise SystemExit(f"--shares: no such kind {', '.join(unknown)} (the kinds are {', '.join(KINDS)})")
+    if getattr(args, "real_share", "") and ("real" not in (shares or {}) or getattr(args, "session_shares", "equal") != "equal"):
+        raise SystemExit("--real_share needs the kind real in --shares, and --session_shares equal")
     if getattr(args, "stats_width", 0) and not getattr(args, "regstats", ""):
         raise SystemExit("--stats_width: the statistics encoder reads the trials' maps; give --regstats")
     if getattr(args, "regstats", "") and args.subtract_frac > 0:
@@ -1651,8 +1653,6 @@ def train(args) -> None:
 
         weights = None
         if getattr(args, "real_share", ""):
-            if not equal or "real" not in shares:
-                raise SystemExit("--real_share needs the kind real in --shares and --session_shares equal")
             weights = real_weights(args.real_share, by_session([str(f) for f in train_files], train_files))
             print("real training windows by session: " + ", ".join(f"{n} {100 * v:.1f}%" for n, v in weights.items()), flush=True)
 

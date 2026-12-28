@@ -158,7 +158,7 @@ def registered(folder, stem, seed=0, mean=40.0):
     return lay, stats, np.nan_to_num(image)
 
 
-def test_real_share():
+def test_real_share(tmp_path):
     """--real_share: the named sessions' share of the real windows, the rest shared by the others."""
     from slap2_f0.train import real_weights
 
@@ -173,6 +173,10 @@ def test_real_share():
     for bad in ("837963", "837963=1", "=0.5", "837963=x", "999=0.5", "7,8=0.5"):
         with pytest.raises(SystemExit, match="real_share"):
             real_weights(bad, names)
+    # not ignored where it could have no effect: without --shares, without the kind real, with sessions by their trials
+    for more in ([], ["--shares", "virtual=1"], ["--shares", "real=1", "--session_shares", "trials"]):
+        with pytest.raises(SystemExit, match="--real_share needs"):
+            main(["train", str(tmp_path), "--out", str(tmp_path / "out"), "--real_share", "837963=0.5"] + more)
 
 
 def test_window_datasets_by_session(tmp_path):
