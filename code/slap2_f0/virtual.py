@@ -307,7 +307,7 @@ def draw_scene(engine: FrameEngine, tissue: np.ndarray, cfg: SceneConfig, frame_
     lines = engine.line_course(drift)
     courses = [(1.0 + lines[0]).astype(np.float32)] + [lines[i].astype(np.float32) for i in range(1, k + 1)]
     if cfg.fast_global_sd > 0 or (cfg.fast_field_sd > 0 and cfg.n_fast_fields > 0):
-        own = rng.spawn(1)[0]  # leaves rng where it was: the rest of the trial is the one without these changes
+        own = rng.spawn(1)[0]  # leaves rng where it was: the slow drift, motion and sources stay (not the photons)
         kf = int(cfg.n_fast_fields) if cfg.fast_field_sd > 0 else 0
         sds = np.concatenate([[own.uniform(0, cfg.fast_global_sd)], own.uniform(0, cfg.fast_field_sd, kf)])
         fast = _ou(n, np.exp(own.uniform(*np.log(cfg.fast_tau_s), 1 + kf)) * frame_hz, sds, own)

@@ -200,7 +200,7 @@ def test_draw_scene_and_tissue_rate():
 
 
 def test_fast_brightness():
-    """SceneConfig's fast brightness changes: shared by neighbours, fast, and nothing else of the trial changes."""
+    """SceneConfig's fast brightness changes: shared by neighbours, fast; the rest of the scene stays."""
     layout = moving_layout(n_frames=400)
     layout["attrs"]["n_cycles"] = 480
     layout["attrs"]["total_lines"] = (2 + 480) * 7
@@ -212,7 +212,7 @@ def test_fast_brightness():
     off = draw_scene(eng, tissue, SceneConfig(), 80.0, one)
     cfg = SceneConfig(fast_global_sd=0.05, fast_field_sd=0.08, n_fast_fields=2, fast_tau_s=(0.02, 0.05))
     on = draw_scene(eng, tissue, cfg, 80.0, two)
-    assert one.random() == two.random()  # the draws after the scene (sources, photons) stay those without it
+    assert one.random() == two.random()  # the sources' draws, which follow, stay those without it
     assert off["images"].shape[0] == 3 and on["images"].shape[0] == len(on["courses"]) == 5
     np.testing.assert_array_equal(on["images"][:3], off["images"])
     np.testing.assert_array_equal(on["residual"], off["residual"])
