@@ -3896,7 +3896,7 @@ Around the 200 sharpest motion steps of each recording (10 trial-paths; median 1
 
 Whether the virtual trials help or harm on real recordings takes a training run without them, and one with the repaired scene.
 
-**What can go.** `fast0` with inputs or parts removed and no retraining: trial 5 of the two held-out GFP recordings (4 trial-paths) and their injected copies. Network time: 847983, one path, 600 frames, 4060 Ti.
+**What can go.** `fast0` with inputs or parts removed and no retraining: trial 5 of the two held-out GFP recordings (4 trial-paths) and their injected copies. Network time: 889332_2026-12-23, one path, 25,607 pixels with data, 600 frames, 4060 Ti.
 
 | removed | network time (s) | F0 change (%, RMS) | 8-frame error (% of the mean image's) | error the field shares (%) | after motion steps (%) | injected mean taken up (g890 / g895) |
 |---|---|---|---|---|---|---|
