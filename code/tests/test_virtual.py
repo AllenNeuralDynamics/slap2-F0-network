@@ -173,7 +173,7 @@ def test_draw_scene_and_tissue_rate():
     np.testing.assert_allclose(tissue, (40.0 - 0.6) / 100.0)
     assert tissue_rate(np.zeros((2, 2)), model).max() == 0
     rng = np.random.default_rng(5)
-    cfg = SceneConfig(motion_sd_px=(0.2, 0.4), slow_motion_sd_px=(0.0, 0.0))
+    cfg = SceneConfig(motion_sd_px=(0.2, 0.4), slow_motion_sd_px=(0.0, 0.0), fast_global_sd=0.0, fast_field_sd=0.0)
     scene = draw_scene(eng, tissue, cfg, 80.0, rng)
     n = layout["frames/lines"].size
     assert scene["images"].shape == (3, r1 - r0, c1 - c0) and len(scene["courses"]) == 3
@@ -197,6 +197,43 @@ def test_draw_scene_and_tissue_rate():
     assert step < 0.3 * np.abs(np.diff(fast["residual"], axis=0)).mean()  # it changes far less from frame to frame
     both = draw_scene(eng, tissue, SceneConfig(motion_sd_px=(0.3, 0.3), slow_motion_sd_px=(0.3, 0.3)), 80.0, rng)
     assert both["residual"].shape == (n, 2)
+
+
+def test_fast_brightness():
+    """SceneConfig's fast brightness changes: shared by neighbours, fast; the rest of the scene stays."""
+    layout = moving_layout(n_frames=400)
+    layout["attrs"]["n_cycles"] = 480
+    layout["attrs"]["total_lines"] = (2 + 480) * 7
+    eng = FrameEngine(layout, (6, 13, 7, 16))
+    r0, r1, c0, c1 = eng.tissue_area()
+    tissue = np.full((r1 - r0, c1 - c0), 0.4, np.float32)
+    n = layout["frames/lines"].size
+    one, two = np.random.default_rng(3), np.random.default_rng(3)
+    none = {"fast_global_sd": 0.0, "fast_field_sd": 0.0}
+    off = draw_scene(eng, tissue, SceneConfig(**none), 80.0, one)
+    cfg = SceneConfig(fast_global_sd=0.05, fast_field_sd=0.08, n_fast_fields=2, fast_tau_s=(0.02, 0.05))
+    on = draw_scene(eng, tissue, cfg, 80.0, two)
+    assert one.random() == two.random()  # the sources' draws, which follow, stay those without it
+    assert off["images"].shape[0] == 3 and on["images"].shape[0] == len(on["courses"]) == 5
+    np.testing.assert_array_equal(on["images"][:3], off["images"])
+    np.testing.assert_array_equal(on["residual"], off["residual"])
+    np.testing.assert_array_equal(on["courses"][1], off["courses"][1])
+    assert on["drift"].shape == (5, n) and off["drift"].shape == (3, n)
+    np.testing.assert_array_equal(on["drift"][1:3], off["drift"][1:])
+    extra = on["drift"][0] - off["drift"][0]  # the global part: in the first image's course too
+    assert 0 < extra.std() < 0.08
+    np.testing.assert_allclose(on["courses"][0] - off["courses"][0], eng.line_course(extra), atol=1e-6)
+    for x in (extra, *on["drift"][3:]):  # fast: hardly correlated 0.25 s apart
+        x = x - x.mean()
+        assert abs((x[20:] * x[:-20]).mean()) < 0.35 * x.var()
+    # only a global part, and none with sizes of 0
+    alone = draw_scene(eng, tissue, SceneConfig(**none | {"fast_global_sd": 0.05}), 80.0, np.random.default_rng(3))
+    assert alone["images"].shape[0] == 3 and np.abs(alone["drift"][0] - off["drift"][0]).max() > 0
+    again = draw_scene(eng, tissue, SceneConfig(fast_global_sd=0.0, n_fast_fields=0), 80.0, np.random.default_rng(3))
+    np.testing.assert_array_equal(again["drift"], off["drift"])
+    # on by default, at the sizes that match recordings
+    usual = draw_scene(eng, tissue, SceneConfig(), 80.0, np.random.default_rng(3))
+    assert usual["images"].shape[0] == 6 and (SceneConfig().fast_global_sd, SceneConfig().fast_field_sd) == (0.03, 0.05)
 
 
 def stats_record(n=40, seed=0):

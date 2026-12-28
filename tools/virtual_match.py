@@ -220,7 +220,7 @@ def main(argv=None):
                     help="residual motion SD per axis, lowest,highest (pixels; default: SceneConfig's)")
     ap.add_argument("--slow_motion", default=None,
                     help="the same for residual motion with time constants of 1-10 s")
-    ap.add_argument("--no_drift", action="store_true", help="no bleaching, global or regional drift")
+    ap.add_argument("--no_drift", action="store_true", help="no bleaching, no global or regional drift, slow or fast")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", default="")
     args = ap.parse_args(argv)
@@ -231,7 +231,8 @@ def main(argv=None):
     slow = cfg.slow_motion_sd_px if args.slow_motion is None else tuple(float(v) for v in args.slow_motion.split(","))
     cfg = SceneConfig(motion_sd_px=motion, slow_motion_sd_px=slow)
     if args.no_drift:
-        cfg = SceneConfig(bleach=0.0, global_sd=0.0, n_fields=0, motion_sd_px=motion, slow_motion_sd_px=slow)
+        cfg = SceneConfig(bleach=0.0, global_sd=0.0, n_fields=0, fast_global_sd=0.0, fast_field_sd=0.0,
+                          motion_sd_px=motion, slow_motion_sd_px=slow)
     rng = np.random.default_rng(args.seed)
     parts, used = [], []
     t0 = time.perf_counter()

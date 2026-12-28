@@ -249,6 +249,17 @@ class SceneConfig:
     motion_tau_s: tuple = (0.02, 0.25)
     slow_motion_sd_px: tuple = (0.08, 0.16)
     slow_motion_tau_s: tuple = (1.0, 10.0)
+    # fast brightness changes that neighbouring pixels share, on top of the slow drift: a global one and
+    # n_fast_fields smooth spatial ones, with SDs uniform up to the values given and time constants log-uniform in
+    # fast_tau_s. Recordings have them, GFP too, mostly at 2-10 Hz (their cause is not established): a window's labeled
+    # pixels fluctuate together by 1-2% of their brightness beyond the photon noise. The sizes match recordings
+    # (docs/plan.md, "Do the virtual trials match real recordings"); 0 = none, as in the trials that S8 and S9
+    # trained on
+    fast_global_sd: float = 0.03
+    fast_field_sd: float = 0.05
+    n_fast_fields: int = 3
+    fast_field_px: tuple = (15.0, 100.0)
+    fast_tau_s: tuple = (0.02, 0.25)
 
 
 def draw_scene(engine: FrameEngine, tissue: np.ndarray, cfg: SceneConfig, frame_hz: float,
@@ -269,7 +280,8 @@ def draw_scene(engine: FrameEngine, tissue: np.ndarray, cfg: SceneConfig, frame_
     Returns
     -------
     dict
-        ``images`` ``(1 + n_fields, rows, cols)``, ``courses`` (one per
+        ``images`` ``(1 + n_fields, rows, cols)`` (with fast brightness changes also ``n_fast_fields`` more, last),
+        ``courses`` (one per
         image, at every line) and ``residual`` (``(frames of the trial,
         2)``, or None without residual motion); ``drift`` ``(1 + n_fields,
         frames of the trial)``: the global factor less 1 and each field's
@@ -290,6 +302,18 @@ def draw_scene(engine: FrameEngine, tissue: np.ndarray, cfg: SceneConfig, frame_
         images.append(tissue * _field(tissue.shape[0], tissue.shape[1], rng.uniform(*cfg.field_px), rng))
     lines = engine.line_course(drift)
     courses = [(1.0 + lines[0]).astype(np.float32)] + [lines[i].astype(np.float32) for i in range(1, k + 1)]
+    if cfg.fast_global_sd > 0 or (cfg.fast_field_sd > 0 and cfg.n_fast_fields > 0):
+        own = rng.spawn(1)[0]  # leaves rng where it was: the slow drift, motion and sources stay (not the photons)
+        kf = int(cfg.n_fast_fields) if cfg.fast_field_sd > 0 else 0
+        sds = np.concatenate([[own.uniform(0, cfg.fast_global_sd)], own.uniform(0, cfg.fast_field_sd, kf)])
+        fast = _ou(n, np.exp(own.uniform(*np.log(cfg.fast_tau_s), 1 + kf)) * frame_hz, sds, own)
+        lines = engine.line_course(fast)
+        courses[0] = (courses[0] + lines[0]).astype(np.float32)
+        for i in range(kf):
+            px = float(np.exp(own.uniform(*np.log(cfg.fast_field_px))))
+            images.append(tissue * _field(tissue.shape[0], tissue.shape[1], px, own))
+            courses.append(lines[1 + i].astype(np.float32))
+        drift = np.vstack([drift[:1] + fast[:1], drift[1:], fast[1:]])
     residual = None
     for sd, tau in ((cfg.motion_sd_px, cfg.motion_tau_s), (cfg.slow_motion_sd_px, cfg.slow_motion_tau_s)):
         if sd[1] > 0:
