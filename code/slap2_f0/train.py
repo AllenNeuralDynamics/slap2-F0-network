@@ -110,7 +110,7 @@ from .stats import load_stats
 from .trialmaps import read_maps
 from .gfpinject import GFPInjectDataset, InjectConfig, field_summary, find_fields, held_out, pair_keys, parse_holdout, parse_spots, read_designs
 from .checkpoints import agreed_indicator, indicator_of, indicator_record
-from .virtual import EventConfig
+from .virtual import FAST_BRIGHTNESS, EventConfig, SceneConfig
 from .virtualdata import VirtualWindowDataset, attach_event_stats, find_templates
 
 KINDS = ("real", "virtual", "gfp", "gfpinj")
@@ -1570,6 +1570,8 @@ def train(args) -> None:
         kin_kw = {k: float(v) for k, v in (("decay_s", getattr(args, "virtual_tau_s", None)),
                                            ("rise_s", getattr(args, "virtual_rise_s", None))) if v is not None}
         ev_cfg = EventConfig(**ev_kw, **kin_kw)
+        # fast brightness changes that pixels share (--virtual_fast), in the training and the validation windows alike
+        scene_cfg = SceneConfig(**(FAST_BRIGHTNESS if getattr(args, "virtual_fast", False) else {}))
 
         def virtual_set(fl, cfg, seed, n, per_trial, flip, events_cfg=ev_cfg):
             """Windows of virtual trials rendered from these trials' templates (None without any)."""
@@ -1577,7 +1579,8 @@ def train(args) -> None:
             if not have:
                 return None
             return VirtualWindowDataset([kd["templates"][str(f)] for f in have], cfg, length=n, seed=seed,
-                                        events=events_cfg, per_trial=per_trial, flip=flip, map_names=map_names,
+                                        scene=scene_cfg, events=events_cfg, per_trial=per_trial, flip=flip,
+                                        map_names=map_names,
                                         groups=by_session(range(len(have)), have) if equal else None)
 
         def kind_parts(fl, gfp, cfg, seed, n, flip, train):
@@ -2295,6 +2298,10 @@ def add_arguments(p) -> None:
                         "(EventConfig.sub_size_scale)")
     p.add_argument("--sync_prob", type=float, default=0.0,
                    help="virtual kind probability of shared synchronous onsets across sources (EventConfig.sync_prob)")
+    p.add_argument("--virtual_fast", action="store_true",
+                   help="virtual kind: also the fast brightness changes that neighbouring pixels of a recording share "
+                        f"({', '.join(f'{k} {v:g}' for k, v in FAST_BRIGHTNESS.items())}; SceneConfig). "
+                        "--fast_global_sd and --fast_field_sd set those of the template simulator (kinds sim, free) only")
     p.add_argument("--virtual_tau_s", type=float, default=None,
                    help="virtual kind: the events' decay time constant, s, in place of the recording's (SILo's tau_s "
                         "in event_statistics.json, else 0.024), e.g. 0.153 for iGluSnFR4s events on 4f templates")
