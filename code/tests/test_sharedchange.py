@@ -174,7 +174,7 @@ def test_injected_trials_other_trials(tmp_path, monkeypatch):
 
     fields = [write_field(tmp_path / SESSION / "motion_correction", stem=f"E1T{k}DMD1", seed=k) for k in (4, 5, 6)]
     cfg = WindowConfig(out_frames=32, out_px=8, t_reach=20, s_reach=4, shared_change=True)
-    names = ("slow_rel", "others_slow_rel")
+    names = ("slow_rel", "others_slow_rel", "others_svd_var_share", "others_svd_w1", "others_svd_w2", "others_svd_w3")
     ds = gi.GFPInjectDataset([f for f, _ in fields], cfg, gi.InjectConfig(), length=2, rule="recnegerr", map_names=names,
                              pairs=True)
     box, inj = (2, 18, 3, 19), injection(size=20.0)
@@ -183,6 +183,12 @@ def test_injected_trials_other_trials(tmp_path, monkeypatch):
     at = got["support"]
     change = got["maps_inj"]["others_slow_rel"] - got["maps_orig"]["others_slow_rel"]
     assert np.nanmax(change[at]) > 0.5 and np.nanmedian(np.abs(change[~at])) < 0.05
+    # the modes in units of a noise that the events have made larger: as much as the mean at the sources, about
+    old, new = got["maps_orig"], got["maps_inj"]
+    noise = new["others_svd_var_share"] / old["others_svd_var_share"]
+    assert np.nanmin(noise[at]) < 0.9 and np.nanmax(noise) < 1.02 and np.nanmedian(np.abs(noise[~at] - 1)) < 0.02
+    np.testing.assert_allclose(noise[at], (got["mean_orig"] / got["mean_inj"])[at], rtol=0.1)
+    np.testing.assert_allclose(sum(new[f"others_svd_w{k}"] ** 2 for k in (1, 2, 3)), new["others_svd_var_share"], rtol=1e-4)
     movie = fields[0][1]
     assert set(got["shared"]) == {"", "pair_"}
     sf, rhs, gram = got["shared"]["pair_"]
