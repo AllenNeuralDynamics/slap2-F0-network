@@ -3916,7 +3916,7 @@ Whether the virtual trials help or harm on real recordings takes a training run 
 | sub-pixel position | < 0.1 | 0.05 | 99.68 | 1.28 | 1.26 | +0.20 / -0.02 |
 | half-planes, SVD maps, counts and sub-pixel position together | 1.2 | 0.47 | 99.71 | 1.42 | 1.39 | +0.23 / +0.01 |
 
-- **The slow and fast statistics maps are needed.** Without `slow_rel` half of the gain over the mean image is gone (0.32 to 0.16 points); without either, F0 takes up more of the injected activity (+0.25 to +0.43 points).
+- **The slow and fast statistics maps are needed** (partly corrected on 2026-12-28, see "Are the inputs in a form that the network can use?"). Without `slow_rel` half of the gain over the mean image is gone (0.32 to 0.16 points); without either, F0 takes up more of the injected activity (+0.25 to +0.43 points).
 - **This network makes next to no use of the SVD maps, the counts and the sub-pixel position.** They cost nothing (the statistics encoder takes 0.002 s; in the registration the SVD takes under 1 s of the 29 s of the statistics alone; 780125, one trial-path, 4060 Ti; half of it is reading raw samples and frames), so they stay; the next section asks why. The test says little about the counts: setting a map to its median keeps the trial's level, and the trials here are alike in length and rate.
 - **The cost of the statistics is in the registration**: 28.7 -> 44.5 s per trial-path (801381, 4060 Ti).
 - **The past and future branches and the window statistics** hold the bias and the uptake of activity; they stay.
@@ -3949,6 +3949,73 @@ What the products could add, on the 4 trial-paths of the held-out GFP recordings
 - `--motion_features` (shift and blur fitted per pixel's surround) did not help v10b in November, on another network and with simulated motion that did not match.
 
 **Next design to try:** the products as inputs of the fusion: the shift, focus and blur templates fitted over the field without the pixel's box, and the modes' values with weights from other parts of the trial.
+
+### Are the inputs in a form that the network can use? The modes' time courses, Z motion, and the statistics maps (2026-12-28)
+
+The user: the shared modes may not help because their time courses are not given; is the other information fed in optimally? Then: are the simulations made from 3D reference stacks, and how much Z motion do they have?
+
+Released network `iGluSnFR4f_80Hz_v1`, no retraining. Test: how much of what it leaves (movie - F0, 8-frame means, photon-weighted) a linear prediction explains, always from pixels outside the pixel's 9 x 9 box, with coefficients fitted on half of the trial and scored on the other. Trial 5 of the two held-out GFP recordings; 288 bins of 8 frames, 8,400 to 11,500 pixels per trial-path. Scripts and logs: `D:/GIAnT_testdata/s9/inputs` (`sig*.py`, `maps9.py`, `noisefit.py`, `stackz.py`).
+
+**The time courses are the missing piece, and the weights need several trials.** `v1`: what the network gains over the mean image. The rows below it: what is explained on top of `v1`.
+
+| % of the 8-frame energy | g890 / 1 | g890 / 2 | g895 / 1 | g895 / 2 | mean |
+|---|---|---|---|---|---|
+| `v1` over the mean image | 0.40 | 0.21 | 0.95 | 0.23 | 0.45 |
+| + 3 modes x time courses, weights from one other trial | 0.19 | 0.06 | 0.14 | 0.01 | 0.10 |
+| + weights from 4 other trials | 0.42 | 0.25 | 0.49 | 0.05 | 0.30 |
+| + weights from 9 other trials | 0.44 | 0.24 | 0.53 | 0.05 | 0.31 |
+| + 8 modes instead of 3 | 0.45 | 0.25 | 0.52 | 0.04 | 0.32 |
+| + 3 modes (9 trials), shift, focus and blur | 0.52 | 0.31 | 0.56 | 0.06 | 0.36 |
+| 3 modes (9 trials) on the mean image, without the network | 0.67 | 0.40 | 1.46 | 0.16 | 0.67 |
+
+- Three modes and their time courses, used linearly, explain more than the whole network does (0.67 against 0.45%), and most of that is still missing from the network's F0.
+- The previous section found only 0.05%, because its weights came from half a trial (9 s). The modes saved per trial (3 weights and time courses in each `*_REGSTATS-80Hz.h5`) are enough to make a recording's modes, so nothing has to be registered again.
+- More than 3 modes, or more than about 4 trials, add little. Averaging the time courses over up to 9 frames changes little.
+- One pair of coefficients (brightness, modes) taken from the other mouse gives 0.29% on average instead of 0.31%: a network can learn this once.
+- **False correlation between sites.** 44-66 sites of 5 x 5 px per trial-path on GFP, where nothing is active; mean squared correlation beyond chance, x 1000: 8.2 with the mean image as F0, 2.9 with `v1`, 0.5 with the time courses added (coefficients of the other mouse).
+
+**Activity.** F0 must not follow events.
+
+- *Independent injected events* (copies `base`, modes made from copies with events): the added part takes up -0.05 to 0.00% of the injected activity. Event by event it changes F0 by -0.23 to +0.16% of F0 for events below 25% of F0 (standard errors 0.08 to 0.45%): no effect found.
+- *All sources active at once* (60 per path, added to the movies, also in the trials that give the weights): read from all pixels, the time courses take up 6 to 27% of the activity. Read only from pixels away from the active ones, 0.0%, with 0.28, 0.19, 0.39 and 0.04% still gained.
+- *Sensor recording* (780125, 2 trials x 2 paths): at quiet pixels the modes explain 0.17 to 0.46% on top of `v1`, like GFP. Read from quiet pixels (`fast_skew_rel` below its median, away from the most active ones), they take up 0.1 to 0.4% of the events, 0.2 to 0.5% in the 5% most synchronous bins.
+
+So the time courses have to be read from quiet pixels. One sensor recording only.
+
+**What the modes are: in large part Z motion.** Stack planes (1 um apart) were placed on the trial-mean image (correlation 0.94 to 0.99), and the image's slope along Z, without its part from brightness and in-plane shift, was compared with the modes' weights:
+
+| | 780125 / 1 | 780125 / 2 | 847983 / 1 | 847983 / 2 |
+|---|---|---|---|---|
+| part of the slope along Z that the 3 modes hold | 50% | 34% | 14% | 0.9% |
+| the same for other places of the stack: mean (99th percentile) | 0.1 (0.6)% | 0.1 (0.9)% | 0.2 (1.0)% | 0.2 (1.2)% |
+| Z motion left in the registered movie, as the modes hold it: SD / largest range in a trial (um) | 0.05 / 1.3 | 0.05 / 1.2 | 0.03 / 0.25 | 0.01 / 0.08 |
+
+- The image changes by 34 to 44% of a pixel's brightness per um (RMS; the stack's noise included), so 0.05 um is 2% of F0.
+- On g890 and g895 no stack was at hand. Mode 1 has the same time course in the two paths of g890 (r = 0.60), which image different planes, and follows the microscope's Z estimate in all four trial-paths (|r| 0.26 to 0.77).
+- The stack's slope along Z as the only template explains 0.06 to 0.15% on 780125 (the modes 0.18 to 0.46%) and takes up -0.02 to +0.06% of the events: it holds neither activity nor the recording's noise. The modes hold more than Z motion.
+
+**The simulations have no Z motion and do not use stacks.** A virtual trial's tissue is the mean image of one real trial, a flat image. It moves in plane only: the recorded trial's motion, and 0.08 to 0.16 px of slow residual drift per axis. The closest thing to Z motion are the fast brightness changes (`--virtual_fast`: a global one of up to 3%, three smooth fields of up to 5%, 15 to 100 px wide, 20 to 250 ms). They are smooth, and mode 1 is not: smoothed over 15 px, 29 to 57% of its repeatable pattern is left. The GFP and the real windows are recordings and have the real Z motion. Virtual trials are half of stage 1 and a quarter of stage 2.
+
+**The other inputs**
+
+- **Pooled surround of the same frame:** used completely (0.01% left).
+- **Time context:** nearly so. With pixels taken together by brightness, 0.04 to 0.13% is left on GFP: F0 follows slow changes slightly too little.
+- **Shift and focus templates:** 0.01 to 0.09% (mean 0.06%). **Sub-pixel blur x curvature:** 0.01%.
+- **Motion traces, online X/Y/Z, registration error, focus gain and loss,** each with a slope per pixel from 4 other trials: at most 0.08%.
+- **Statistics maps: the trial's own `slow_rel` is mostly noise, and the network is rewarded for using it.** On these GFP recordings a pixel's `slow_rel` correlates at 0.02 to 0.09 with that of another trial and at 0.03 to 0.25 with the mean of nine. It is the variance of about 23 blocks, so photon noise alone gives it an SD of 0.35. A pixel whose blocks differ by chance gets a high value, and following its neighbouring frames then "explains" its noise: in pure noise, a time-context predictor by thirds of `slow_rel` explains 0.37%, and 0.00% with another trial's `slow_rel`.
+
+| `slow_rel` given to `v1`: gain over a flat map (points) | g890 / 1 | g890 / 2 | g895 / 1 | g895 / 2 | mean |
+|---|---|---|---|---|---|
+| the trial's own | 0.18 | 0.12 | 0.19 | 0.08 | 0.14 |
+| mean of nine other trials | 0.04 | 0.01 | 0.08 | -0.01 | 0.03 |
+
+This corrects "The slow and fast statistics maps are needed" above: their effect on the injected activity stands, but most of what `slow_rel` gains in the error against the recording is this trial's noise. The part of it that is a real change of only this trial cannot be told apart here. Errors against the recording favour networks that use the trial's own maps; compare networks with maps of other trials, or on simulations with a known F0.
+
+**Next network, in this order**
+
+1. **Shared change as an input:** for each pixel and frame, weight x time course for brightness, the 3 modes, shift and focus. Weights from the other trials of the recording (never the trial itself), time courses fitted per frame on quiet pixels without the pixel's 9 x 9 box. As extra channels of the fusion that start at zero, so that training starts from `v1` exactly. Recordings of one trial get zeros and a flag.
+2. **Z motion in the virtual trials,** or half of stage 1 teaches the network that these channels are empty: the tissue as a slab of the reference stack moved along Z (SD about 0.05 um with excursions of up to 1 um), or the measured modes as further images with time courses of their own. Events that many sources share, so that it learns when not to follow a mode.
+3. **Statistics maps of the recording without the predicted trial.** `--session_maps` pools all trials, the predicted one included.
 
 ### Without simulations, and with repaired ones (2026-12-27)
 
