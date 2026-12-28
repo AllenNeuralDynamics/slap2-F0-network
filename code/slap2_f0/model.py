@@ -370,7 +370,9 @@ class ModelConfig:
     def window_frames(self) -> int:
         """Frames of context that a window needs on each side of its output frames."""
         blocks = self.arm_gap + 1 + self.temporal_reach
-        return blocks if self.arm_rate <= 1 else self.arm_rate * (blocks + 1)  # + 1: the interpolation's other block
+        blocks = blocks if self.arm_rate <= 1 else self.arm_rate * (blocks + 1)  # + 1: the interpolation's other block
+        # the shared changes over 8 frames take the 4 after the output frame; a multiple of arm_rate, as the tiles start
+        return blocks if not self.shared_change else max(blocks, 4 + -4 % max(self.arm_rate, 1))
 
     @property
     def arm_gap(self) -> int:

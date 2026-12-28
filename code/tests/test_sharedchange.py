@@ -296,6 +296,9 @@ def test_blind_spot_of_the_network():
 def test_what_the_configuration_needs():
     plain, both = ModelConfig(**KW), ModelConfig(**KW, shared_change=True, others_maps=True)
     assert plain.input_maps() == plain.needed_maps() and set(sc.MAPS) <= set(both.input_maps())
+    small = dict(gap=0, temporal_dilations=[], window_reach=1, box_radius=1)
+    assert ModelConfig(**small).window_frames == 1 and ModelConfig(**small, shared_change=True).window_frames == 4
+    assert both.window_frames == plain.window_frames
     assert "others_slow_rel" in both.needed_maps() and "slow_rel" not in both.needed_maps()
     assert both.n_fuse_inputs == plain.n_fuse_inputs + N_SHARED if hasattr(plain, "n_fuse_inputs") else True
     with pytest.raises(ValueError, match="box"):
