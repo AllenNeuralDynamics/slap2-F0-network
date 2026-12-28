@@ -634,7 +634,7 @@ class VirtualWindowDataset(Dataset):
         if not rng.random() < self.scene.bright_prob:
             return None
         rows, cols = np.nonzero(_crop(tp.valid, core, False))
-        level = float(tissue_rate(np.array([tp.scale]), tp.model)[0])
+        level = tp.scale / (tp.model.own + tp.model.spill)  # it is added: the detector's background stays out of it
         if rows.size == 0 or level <= 0:
             return None
         k = int(rng.integers(rows.size))
@@ -682,7 +682,8 @@ class VirtualWindowDataset(Dataset):
         if c.step_weight > 0:
             mot = np.asarray(tp.layout["frames/motion"], np.float64)
             weight *= frame_emphasis(motion_steps(mot[:, 0], mot[:, 1])[:n], t0, nt, c.step_weight)[:, None, None]
-        if trial["bright"]:  # a relative error costs no more on the object than at bright_loss_cap x the scale
+        if trial["bright"]:  # a relative error costs no more on the object than at bright_loss_cap x the scale. For
+            # training alone: validation counts frames by their weight, and its scenes have no such object
             weight *= np.minimum(1.0, np.float32(self.scene.bright_loss_cap * tp.scale)
                                  / np.maximum(np.nan_to_num(mean_image), 1e-6))[None]
         mean_act = np.where(np.isfinite(mean_image), trial["mean_act"], np.nan)

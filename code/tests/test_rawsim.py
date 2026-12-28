@@ -1024,6 +1024,14 @@ def test_many_events_in_a_sample_keep_poisson_statistics():
         inner = x[1:3]  # they have a sample before and one after
         np.testing.assert_allclose(inner.var(1), rate * (model.var_own + model.var_spill), rtol=0.02)
         assert abs(np.cov(inner)[0, 1] / (rate * model.cov_next) - 1) < 0.12
+    # rare long bursts: a sample after a bright one, with no events of its own, never holds less than nothing
+    rare = PhotonModel([np.array([[80.0], [120.0]]), np.array([[50.0, 50.0], [90.0, 10.0]])], [99.0, 1.0])
+    rate = np.zeros((2, 200_000))
+    for rate[0] in (40.0, 400.0, 4000.0):
+        x = rare.draw(rate, np.array([1, -1]), np.random.default_rng(4)).astype(np.float64)
+        mean, square = 0.01 * 30.0, 0.01 * (50.0 ** 2 + 10.0 ** 2) / 2  # of what one event leaves there
+        assert x.min() >= 0 and abs(x[1].mean() / (rate[0, 0] * mean) - 1) < 0.02
+        assert abs(x[1].var() / (rate[0, 0] * square) - 1) < 0.03
     dim = np.full((4, 500), 2.0)
     before = model.draw(dim, nxt, np.random.default_rng(1))
     bright = np.vstack([dim, np.full((1, 500), 300.0)])  # another slot is bright: the same model, no error

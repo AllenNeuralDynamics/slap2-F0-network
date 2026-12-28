@@ -1589,15 +1589,18 @@ def train(args) -> None:
         kin_kw = {k: float(v) for k, v in (("decay_s", getattr(args, "virtual_tau_s", None)),
                                            ("rise_s", getattr(args, "virtual_rise_s", None))) if v is not None}
         ev_cfg = EventConfig(**ev_kw, **kin_kw)
-        scene_cfg = scene_config(args)  # of the training and the validation windows alike
+        scene_cfg = scene_config(args)
+        # the validation windows have the same scenes, but no very bright object: a few pixels of it would decide the
+        # scores, which would no longer compare with those of runs without the option
+        scene_val = replace(scene_cfg, bright_prob=0.0)
 
-        def virtual_set(fl, cfg, seed, n, per_trial, flip, events_cfg=ev_cfg):
+        def virtual_set(fl, cfg, seed, n, per_trial, flip, events_cfg=ev_cfg, scene=scene_val):
             """Windows of virtual trials rendered from these trials' templates (None without any)."""
             have = [f for f in fl if str(f) in kd["templates"]]
             if not have:
                 return None
             return VirtualWindowDataset([kd["templates"][str(f)] for f in have], cfg, length=n, seed=seed,
-                                        scene=scene_cfg, events=events_cfg, per_trial=per_trial, flip=flip,
+                                        scene=scene, events=events_cfg, per_trial=per_trial, flip=flip,
                                         map_names=map_names,
                                         groups=by_session(range(len(have)), have) if equal else None)
 
@@ -1615,7 +1618,7 @@ def train(args) -> None:
             if "virtual" in shares:
                 parts["virtual"] = virtual_set(
                     fl, cfg, seed + 2, n, args.per_trial, flip,
-                    events_cfg=ev_cfg if train else EventConfig(**kin_kw))
+                    events_cfg=ev_cfg if train else EventConfig(**kin_kw), scene=scene_cfg if train else scene_val)
             if "gfpinj" in shares:
                 parts["gfpinj"] = gfpinj_set(inj_train, cfg, seed + 3, n, flip, args, inj_cfg, map_names, out,
                                              equal, train=train)
