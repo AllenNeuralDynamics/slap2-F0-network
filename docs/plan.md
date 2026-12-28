@@ -3986,7 +3986,7 @@ Two runs with `fast0`'s network, features and recipe: `nosim` has no virtual tri
 - **Why.** The movie enters as movie / scale, with the trial's median brightness as the scale, and linearly. Typical pixels are at 1-10; at 350 the network extrapolates.
 - **The GFP tests cannot see it:** the held-out fields reach 16x. Up to there every network is within about 1% of the recording at every brightness.
 - **A larger scale repairs it without training.** Predicted with 2 or 4 times the scale, the error above 100x goes from between -4 and +17% to between -8 and +1% (3 networks, 2 checkpoints each; 8 windows of 2 recordings, the ones it was found on). At 4 times the scale dim pixels (up to 3x) lose 0.05-0.2 points, so it should be used only around bright objects. Not built in, not tested on other recordings.
-- **In training,** a random scale per window would show the network such values. Not tried.
+- **In training,** a random scale per window would show the network such values. Not tried. What was added instead: very bright objects in the virtual trials (next section).
 
 **Source extraction** with `simfix`'s baselines (`giant silo`, GIAnT-Python 3640b01, as for `fast0` above; not run for `nosim`):
 
@@ -4004,3 +4004,21 @@ Two runs with `fast0`'s network, features and recipe: `nosim` has no virtual tri
 **Simulations without activity** (the old simulator, not trained on; without statistics maps): `nosim` is far worse than the others there, +24% at background pixels against -8% for `fast0` and -9% for `simfix`. Why is not known: none of the three saw windows without maps in training. Real background pixels show the opposite order. Until it is understood, a recording without `REGSTATS` files is another reason not to use `nosim`.
 
 **Recommendation:** `simfix` for iGluSnFR4f. In these tests it is never clearly worse than `fast0`, and better than `s8_ft` except for a slightly lower F0 on GFP (0.2-0.4% too low, against 0.1% too high). The iGluSnFR4s network trains with the repaired simulations, now the default. Before the next training: a random scale per window, for the bright objects.
+
+### Very bright objects in the virtual trials (2026-12-28)
+
+**What the objects are.** By their looks the neuron's cell body: a strip scanned across it shows two bright membranes and a dimmer inside. In 776270 (window 51) it reaches 376 times the trial's median pixel, in 876767 (window 64) 492 times. The GFP fields that are trained on reach 16-25 times. A few training sessions have such strips (780125: 180 times, 776266: 234 times), but few windows show them. In 776270 GIAnT fitted footprints on the whole object, in 876767 on 67 of its 577 pixels.
+
+**Their noise is photon noise.** Fast variance over Poisson variance at 100-500 times the median: 0.96-1.03 in 876767 (about 8 photon events per sample); 2.4 in 776270, where the interpolation's variance factor is 2.0, so about 1.2. The object's pixels fluctuate together with an SD of about 2.4%.
+
+**What was added** (`--virtual_bright SHARE`, `virtual.bright_object`): in that share of the virtual trials, an ellipse with a bright rim and a dimmer inside in the plane of the tissue, half-axis 6-30 px, peak 30-1000 times the median pixel, both log-uniform, at a pixel where the loss is computed. It goes through the same raster, motion, shared brightness changes and photon noise as the rest of the tissue.
+
+- **Poisson at any brightness.** The number of events in a sample is a Poisson draw. In samples with 32 events or more the sum of their pulses is drawn at once, with the mean and covariance that so many pulses have; single pulses are drawn below that.
+- **Activity stays as it was:** the sources sit where they would without the object, or all of them would sit on it. Those that fall inside it have events of the usual dF/F.
+- **The loss** weighs squared errors by 1 / photon noise, so the same relative error costs 100 times as much at 300 times the median as at 3. In trials with an object the weight of pixels above 30 times the median is held at that of 30 times.
+- **Other trials do not change:** the object has its own random draws, and a trial that gets one keeps its template, window and motion.
+
+**Checks** (templates of 780125, 804733, 878030 and 885235; movie without events minus the noise-free baseline): variance over the expected photon noise 0.98-1.05 at every brightness from 1 to 1000 times the median (878030 has 1.03-1.05 from 5 times up, without a trend, the others 0.98-1.02); the mean is off by at most 0.07%. Photon events are now drawn in blocks, so the memory of a worker does not grow with the object (780125: 5.6 GB at the peak with and without one of 1000 times; 11.2 GB before that change). Rendering takes no longer with an object than without.
+
+**Not known yet:** whether it helps. A run with `simfix`'s recipe (`iGluSnFR4f_80Hz_v1`) and `--virtual_bright 0.25` was started on 2026-12-28. The measure is the spread of F0 between checkpoints on pixels above 100 times the median (776270 windows 51, 62, 63; 876767 windows 64, 75), next to the usual tests.
+

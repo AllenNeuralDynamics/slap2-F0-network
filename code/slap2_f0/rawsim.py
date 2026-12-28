@@ -975,21 +975,23 @@ class _Bursts:
                 what.append(parts[ok, k])
                 slot = np.where(ok, nxt[np.maximum(slot, 0)], -1)
 
-    def deposit_many(self, idx, n_events, n_cycles, slot_next, rng, where, what) -> None:
-        """As ``deposit``, for samples in which many events start: ``n_events`` in the sample ``idx``. What the
-        events of one sample leave in it and in each sample after it is one normal draw, with the mean and the
-        covariance that the sum of so many bursts has."""
+    CHUNK = 1 << 18  # samples that deposit_many draws at a time
+
+    def deposit_many(self, idx, n_events, n_cycles, slot_next, rng, out) -> None:
+        """As ``deposit``, for samples in which many events start: ``n_events`` in the sample ``idx`` (each sample
+        once), added to the flat array ``out`` itself. What the events of one sample leave in it and in each sample
+        after it is one normal draw, with the mean and the covariance that the sum of so many bursts has."""
         w, v = np.linalg.eigh(self.moments - np.outer(self.mean_parts, self.mean_parts))
         factor = v * np.sqrt(np.maximum(w, 0.0))
-        n = np.asarray(n_events, dtype=np.float64)[:, None]
-        parts = n * self.mean_parts + np.sqrt(n) * (rng.standard_normal((n.size, w.size)) @ factor.T)
         nxt = np.asarray(slot_next, dtype=np.int64)
-        slot, cyc = idx // n_cycles, idx % n_cycles
-        for k in range(w.size):
-            ok = slot >= 0
-            where.append(slot[ok] * n_cycles + cyc[ok])
-            what.append(parts[ok, k])
-            slot = np.where(ok, nxt[np.maximum(slot, 0)], -1)
+        for i in range(0, idx.size, self.CHUNK):
+            n = np.asarray(n_events[i:i + self.CHUNK], dtype=np.float64)[:, None]
+            parts = n * self.mean_parts + np.sqrt(n) * (rng.standard_normal((n.size, w.size)) @ factor.T)
+            slot, cyc = np.divmod(idx[i:i + self.CHUNK], n_cycles)
+            for k in range(w.size):
+                ok = slot >= 0
+                np.add.at(out, slot[ok] * n_cycles + cyc[ok], parts[ok, k])
+                slot = np.where(ok, nxt[np.maximum(slot, 0)], -1)
 
 
 _ONE_SAMPLE_CELLS = 41  # the cells of one-sample bursts come first (GIAnT-Python's burst_cells)
@@ -1318,6 +1320,8 @@ class PhotonModel:
 
     MANY = 32
     """Events that start in one sample from which their bursts are drawn as one sum (``_Bursts.deposit_many``)."""
+    BLOCK = 1 << 23
+    """Events drawn at a time, about; each takes some 50 bytes while it is drawn."""
 
     def draw(self, rate: np.ndarray, slot_next: np.ndarray, rng: np.random.Generator,
              background: bool = True) -> np.ndarray:
@@ -1348,13 +1352,23 @@ class PhotonModel:
         n_many = counts.ravel()[many]
         counts.ravel()[many] = 0
         flat = np.flatnonzero(counts)
-        idx = np.repeat(flat, counts.ravel()[flat])  # one entry per event
-        where, what = [np.zeros(0, dtype=np.int64)], [np.zeros(0, dtype=np.float32)]
-        self.photon.deposit(idx, n_cycles, slot_next, rng, where, what)
-        if many.size:
-            self.photon.deposit_many(many, n_many, n_cycles, slot_next, rng, where, what)
+        each = counts.ravel()[flat]
+        del counts
+        out = np.zeros(rate.size)
+
+        def add(bursts, idx):  # one entry of idx per event
+            where, what = [], []
+            bursts.deposit(idx, n_cycles, slot_next, rng, where, what)
+            for w, v in zip(where, what):
+                np.add.at(out, w, v.astype(np.float64))  # both float64: numpy's fast path
+
+        ends = np.cumsum(each, dtype=np.int64)
+        cuts = np.searchsorted(ends, np.arange(self.BLOCK, ends[-1] if ends.size else 0, self.BLOCK))
+        for part, n in zip(np.split(flat, cuts), np.split(each, cuts)):
+            add(self.photon, np.repeat(part, n))
         if background and self.background is not None:
             n_back = rng.poisson(self.background_rate * rate.size)
-            self.background.deposit(rng.integers(0, rate.size, n_back), n_cycles, slot_next, rng, where, what)
-        out = np.bincount(np.concatenate(where), weights=np.concatenate(what), minlength=rate.size)
+            add(self.background, rng.integers(0, rate.size, n_back))
+        if many.size:
+            self.photon.deposit_many(many, n_many, n_cycles, slot_next, rng, out)
         return out.reshape(n_slots, n_cycles).astype(np.float32)
