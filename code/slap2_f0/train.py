@@ -106,6 +106,8 @@ from .model import (ModelConfig, SlabBlindSpotNet, blind_window_stats, config_fr
                     make_stats_from_maps)
 from .regmaps import find_statistics
 from .sessionmaps import siblings
+from .sharedchange import FIELDS as SHARED_FIELDS
+from .sharedchange import MAPS as SHARED_MAPS
 from .simulate import SimConfig, excess_summary
 from .stats import load_stats
 from .trialmaps import read_maps
@@ -676,8 +678,14 @@ def _forward(model, b, device, amp_dtype, region, aux=False):
             raise SystemExit("this model has a statistics encoder (--stats_width): the windows need the trials' "
                              "maps (--regstats)")
         stats = make_stats_from_maps(b["mean_image"], b["scale"], b["gain"], b, cfg)
+    shared = None
+    if getattr(cfg, "shared_change", False):
+        if any(k not in b for k in SHARED_FIELDS):
+            raise SystemExit("this model takes the changes that the field shares (--shared_change): the windows need "
+                             "the sums over their field (WindowConfig.shared_change)")
+        shared = {k[len("shared_"):]: b[k] for k in SHARED_FIELDS}
     with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
-        out = model(x, b["scale"], b["gain"], region, aux=aux, stats=stats, subpixel=b.get("subpixel"))
+        out = model(x, b["scale"], b["gain"], region, aux=aux, stats=stats, subpixel=b.get("subpixel"), shared=shared)
     if aux:
         return b, out[0].float(), out[1].float(), out[2]
     return b, out[0].float(), out[1].float()
@@ -988,6 +996,8 @@ def _model_config(args) -> ModelConfig:
     mcfg.frame_varfac = getattr(args, "frame_varfac", False)
     mcfg.subpixel_features = getattr(args, "subpixel_features", False)
     mcfg.arm_rate = getattr(args, "arm_rate", 1)
+    mcfg.shared_change = getattr(args, "shared_change", False)
+    mcfg.others_maps = getattr(args, "others_maps", False)
     if args.hp_temporal_dilations:
         mcfg.hp_temporal_dilations = [int(d) for d in args.hp_temporal_dilations.split(",")]
     if args.hp_spatial_dilations:
@@ -1251,6 +1261,11 @@ def scene_config(args) -> SceneConfig:
         if not 0 < lo <= hi < math.inf:
             raise SystemExit(f"--virtual_bright_peak {args.virtual_bright_peak!r}: lo,hi with 0 < lo <= hi")
         kw.update(bright_prob=share, bright_peak=(lo, hi))
+    share = float(getattr(args, "virtual_modes", 0.0))
+    if not 0 <= share <= 1:
+        raise SystemExit(f"--virtual_modes {share}: a share, 0 to 1")
+    if share > 0:
+        kw["mode_prob"] = share
     return SceneConfig(**kw)
 
 
@@ -1320,7 +1335,7 @@ def fill_cache(fields, rule: str, cache: Path, found, map_names, workers: int, m
     fields' and the sensor trials' of ``found``) made before training, ``workers`` at a time, rather than by the
     first window that needs each. ``minutes`` > 0: none is started after so long; the windows make the rest."""
     t0 = time.time()
-    session = tuple(k for k in map_names if k.startswith("sess_"))
+    session = tuple(k for k in map_names if k.startswith(("sess_", "others_")))
     jobs, seen = [], set()
     if session:
         for file, channel in [(f.stats, f.channel) for f in fields] + [(r["file"], r["channel"])
@@ -1465,7 +1480,8 @@ def train(args) -> None:
     wcfg = WindowConfig(out_frames=args.out_frames, out_px=args.out_px,
                         t_reach=mcfg.window_frames, s_reach=mcfg.spatial_reach,
                         w_unfitted=args.w_unfitted, real_edge_s=args.real_edge_s,
-                        frame_varfac=mcfg.frame_varfac, subpixel_features=mcfg.subpixel_features)
+                        frame_varfac=mcfg.frame_varfac, subpixel_features=mcfg.subpixel_features,
+                        shared_change=mcfg.shared_change)
     # event masking only in training windows, so validation metrics stay comparable across runs
     act_mask = args.activity_mask and ("real" in shares if shares is not None else args.data != "sim")
     wcfg_train = replace(wcfg, event_mask=args.event_mask, event_margin=args.event_margin,
@@ -1473,7 +1489,8 @@ def train(args) -> None:
                          activity_mask=act_mask,
                          mask_widen_tau=getattr(args, "mask_widen_tau", 0.0) if act_mask else 0.0,
                          step_weight=getattr(args, "step_weight", 0.0),
-                         mask_support=getattr(args, "mask_support", False) and act_mask)
+                         mask_support=getattr(args, "mask_support", False) and act_mask,
+                         others_drop=getattr(args, "others_drop", 0.0) if mcfg.shared_change or mcfg.others_maps else 0.0)
     device = torch.device(args.device if args.device != "auto" else ("cuda" if torch.cuda.is_available() else "cpu"))
     amp_dtype = None
     if device.type == "cuda" and not args.no_amp:
@@ -1517,7 +1534,8 @@ def train(args) -> None:
         shutil.copytree(d, shared, dirs_exist_ok=True)
         print(f"shared cache {shared}: started from {d}", flush=True)
     if getattr(args, "fill_cache", 0):
-        fill_cache(inj_train + inj_val, getattr(args, "gfpinj_discards", "focus"), shared, found, mcfg.needed_maps(),
+        fill_cache(inj_train + inj_val, getattr(args, "gfpinj_discards", "focus"), shared, found,
+                   mcfg.needed_maps() + (SHARED_MAPS if mcfg.shared_change else ()),
                    args.fill_cache, float(getattr(args, "fill_minutes", 0.0)))
 
     model = SlabBlindSpotNet(mcfg).to(device)
@@ -1624,9 +1642,11 @@ def train(args) -> None:
                                              equal, train=train)
             return parts
 
-        keys = (ITEM_KEYS + (("subpixel",) if mcfg.subpixel_features else ())
-                + (map_names if found is not None else ())  # the maps only with --regstats, as every kind has them then
-                + (pair_keys(map_names if found is not None else ()) if pairs_on else ()))
+        with_maps = map_names if found is not None else ()  # only with --regstats, as every kind has them then
+        if mcfg.shared_change:
+            with_maps += SHARED_FIELDS
+        keys = (ITEM_KEYS + (("subpixel",) if mcfg.subpixel_features else ()) + with_maps
+                + (pair_keys(with_maps) if pairs_on else ()))
 
         def mixed(seed, n, cfg, flip, train=False):
             parts = kind_parts(train_files, kd["gfp_train"], cfg, seed, n, flip, train)
@@ -2329,6 +2349,10 @@ def add_arguments(p) -> None:
                         "body (virtual.bright_object; 0 = off)")
     p.add_argument("--virtual_bright_peak", default="30,1000",
                    help="lo,hi: that object's peak brightness, in units of the trial's median pixel (log-uniform)")
+    p.add_argument("--virtual_modes", type=float, default=0.0,
+                   help="virtual kind: share of the trials whose fast shared changes are those of their recording "
+                        "(othertrials.recording_modes, which hold its motion through focus) instead of the smooth "
+                        "fields of --virtual_fast (SceneConfig.mode_prob)")
     p.add_argument("--virtual_tau_s", type=float, default=None,
                    help="virtual kind: the events' decay time constant, s, in place of the recording's (SILo's tau_s "
                         "in event_statistics.json, else 0.024), e.g. 0.153 for iGluSnFR4s events on 4f templates")
@@ -2589,6 +2613,17 @@ def add_arguments(p) -> None:
     p.add_argument("--subpixel_features", action="store_true",
                    help="add 2 frame-level subpixel bilinear blur channels [4*fr*(1-fr), 4*fc*(1-fc)] to fusion "
                         "(ModelConfig.subpixel_features); starts out exactly as --init")
+    p.add_argument("--shared_change", action="store_true",
+                   help="add the changes that the whole field shares, fitted in every frame to its quiet pixels "
+                        "(sharedchange; ModelConfig.shared_change), to the fusion and, gated, to the correction. "
+                        "Needs --regstats. Without a field to fit it starts out exactly as --init")
+    p.add_argument("--others_maps", action="store_true",
+                   help="the statistics encoder reads the slow variance and the shared modes of the recording's other "
+                        "trials (othertrials) instead of the trial's own, which hold the noise of its frames "
+                        "(ModelConfig.others_maps)")
+    p.add_argument("--others_drop", type=float, default=0.0,
+                   help="with either: share of the training windows without the other trials' maps, as in a recording "
+                        "of one trial (WindowConfig.others_drop)")
     p.add_argument("--pointwise_init", choices=["rezero", "zero_out"], default="zero_out",
                    help="how --fuse_blocks/--branch_mlp blocks start: rezero (scale 0; their weights get no gradient "
                         "until the scale moves, and warm-started they stayed off in S4's deep arm) or zero_out "

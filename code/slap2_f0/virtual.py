@@ -271,6 +271,19 @@ class SceneConfig:
     # the loss weighs squared errors by 1 / photon noise, so a relative error costs in proportion to the brightness;
     # in trials with such an object the weight of brighter pixels is held at that of this many times the scale
     bright_loss_cap: float = 30.0
+    # the changes that a recording's own pixels share (``othertrials.recording_modes``: up and down, in and out of
+    # focus, brighter and dimmer) instead of the smooth fast fields and the fast global change above, in mode_prob of
+    # the trials whose recording has them: its modes with the time courses of one of its trials, all sizes times a
+    # factor uniform in mode_size. The courses are known for 8-frame means; mode_fast is the size of a faster part
+    # (uniform, relative to the course; time constant log-uniform in mode_fast_tau_s), which they average out
+    mode_prob: float = 0.0
+    mode_size: tuple = (0.6, 1.4)
+    mode_fast: tuple = (0.3, 1.0)
+    mode_fast_tau_s: tuple = (0.02, 0.06)
+    # in those trials the drift and the residual motion above are this many times as large: the recording's modes hold
+    # part of its own. With these sizes the changes that a field shares are as large as in recordings (docs/plan.md,
+    # "Shared changes as an input")
+    mode_rest: float = 0.5
 
 
 def bright_object(shape: Sequence[int], at: Sequence[float], level: float, cfg: SceneConfig,
@@ -309,8 +322,23 @@ def bright_object(shape: Sequence[int], at: Sequence[float], level: float, cfg: 
     return np.where(image > 1e-4, peak * image, 0.0).astype(np.float32)
 
 
+def mode_courses(courses: Sequence[np.ndarray], n: int, frame_hz: float, cfg: SceneConfig,
+                 rng: np.random.Generator) -> np.ndarray:
+    """Time courses ``(modes, n)`` at the frames of a trial, from those of one of a recording's trials (8-frame bins,
+    ``recording_modes``), as measured or run backwards, with a faster part (``SceneConfig.mode_fast``)."""
+    z = np.asarray(courses[int(rng.integers(len(courses)))], np.float64)
+    if rng.random() < 0.5:
+        z = z[::-1]
+    t = np.arange(n)
+    out = np.stack([np.interp(t, 8 * np.arange(len(z)) + 3.5, c) for c in z.T])
+    k = len(out)
+    fast = _ou(n, np.exp(rng.uniform(*np.log(cfg.mode_fast_tau_s), k)) * frame_hz,
+               out.std(1) * rng.uniform(*cfg.mode_fast, k), rng)
+    return rng.uniform(*cfg.mode_size) * (out + fast)
+
+
 def draw_scene(engine: FrameEngine, tissue: np.ndarray, cfg: SceneConfig, frame_hz: float,
-               rng: np.random.Generator) -> dict:
+               rng: np.random.Generator, modes: Optional[tuple] = None) -> dict:
     """The baseline of one virtual trial: the arguments of ``render``.
 
     Parameters
@@ -323,6 +351,9 @@ def draw_scene(engine: FrameEngine, tissue: np.ndarray, cfg: SceneConfig, frame_
     frame_hz : float
         The trial's frame rate (the layout file's ``align_hz``).
     rng : numpy.random.Generator
+    modes : tuple, optional
+        A recording's own shared changes, in place of the fast brightness changes: images ``(modes, rows, cols)`` as
+        fractions of the tissue's brightness, on its area, and their courses at the frames (``mode_courses``).
 
     Returns
     -------
@@ -343,13 +374,19 @@ def draw_scene(engine: FrameEngine, tissue: np.ndarray, cfg: SceneConfig, frame_
     taus = np.concatenate([[rng.uniform(*cfg.global_tau_s)], rng.uniform(*cfg.field_tau_s, k)]) * frame_hz
     sds = np.concatenate([[rng.uniform(0, cfg.global_sd)], rng.uniform(0, cfg.field_sd, k)])
     ou = _ou(n, taus, sds, rng)
-    drift = np.vstack([bleach + ou[0], ou[1:]])
+    rest = 1.0 if modes is None else float(cfg.mode_rest)
+    drift = np.vstack([bleach + rest * ou[0], rest * ou[1:]])
     images = [tissue]
     for _ in range(k):
         images.append(tissue * _field(tissue.shape[0], tissue.shape[1], rng.uniform(*cfg.field_px), rng))
     lines = engine.line_course(drift)
     courses = [(1.0 + lines[0]).astype(np.float32)] + [lines[i].astype(np.float32) for i in range(1, k + 1)]
-    if cfg.fast_global_sd > 0 or (cfg.fast_field_sd > 0 and cfg.n_fast_fields > 0):
+    if modes is not None:
+        lines = engine.line_course(modes[1])
+        images += [tissue * m for m in modes[0].astype(np.float32)]
+        courses += [c.astype(np.float32) for c in lines]
+        drift = np.vstack([drift, modes[1]])
+    elif cfg.fast_global_sd > 0 or (cfg.fast_field_sd > 0 and cfg.n_fast_fields > 0):
         own = rng.spawn(1)[0]  # leaves rng where it was: the slow drift, motion and sources stay (not the photons)
         kf = int(cfg.n_fast_fields) if cfg.fast_field_sd > 0 else 0
         sds = np.concatenate([[own.uniform(0, cfg.fast_global_sd)], own.uniform(0, cfg.fast_field_sd, kf)])
@@ -365,7 +402,7 @@ def draw_scene(engine: FrameEngine, tissue: np.ndarray, cfg: SceneConfig, frame_
     for sd, tau in ((cfg.motion_sd_px, cfg.motion_tau_s), (cfg.slow_motion_sd_px, cfg.slow_motion_tau_s)):
         if sd[1] > 0:
             taus_m = np.exp(rng.uniform(*np.log(tau), 2)) * frame_hz
-            part = _ou(n, taus_m, rng.uniform(*sd, 2), rng).T
+            part = rest * _ou(n, taus_m, rng.uniform(*sd, 2), rng).T
             residual = part if residual is None else residual + part
     return {"images": np.stack(images), "courses": courses, "residual": residual, "drift": drift}
 

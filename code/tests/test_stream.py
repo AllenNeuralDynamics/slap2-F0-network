@@ -84,7 +84,8 @@ def _active(cfg: ModelConfig) -> tuple[SlabBlindSpotNet, WindowConfig]:
             for layer in m.layers:
                 torch.nn.init.normal_(layer.weight, std=0.2)
                 torch.nn.init.normal_(layer.bias, std=0.1)
-    for head in [model.head_mu, model.head_var, model.head_mix] + ([model.head_edge] if model.head_edge else []):
+    for head in [model.head_mu, model.head_var, model.head_mix] + ([model.head_edge] if model.head_edge else []) + (
+            [model.head_shared] if model.head_shared else []):
         torch.nn.init.normal_(head.weight, std=0.3)
     s_reach = max(cfg.spatial_reach, 14) if cfg.stats_width else cfg.spatial_reach
     wcfg = WindowConfig(out_frames=16, out_px=8, t_reach=cfg.gap + 1 + cfg.temporal_reach, s_reach=s_reach)
@@ -92,8 +93,9 @@ def _active(cfg: ModelConfig) -> tuple[SlabBlindSpotNet, WindowConfig]:
 
 
 def _synth_maps(R: int, C: int, seed: int = 9) -> dict[str, np.ndarray]:
-    """Synthetic trial maps covering ALL_MAPS (and the session's, ``sess_<map>`` and ``sess_mean``) for
-    StatsEncoder parity tests."""
+    """Synthetic trial maps covering ALL_MAPS (and the session's, ``sess_<map>`` and ``sess_mean``, and the other
+    trials', ``others_<map>``) for StatsEncoder parity tests."""
+    from slap2_f0.othertrials import NAMES
     from slap2_f0.trialmaps import ALL_MAPS
     g = np.random.default_rng(seed)
     out = {}
@@ -104,6 +106,12 @@ def _synth_maps(R: int, C: int, seed: int = 9) -> dict[str, np.ndarray]:
         elif k in ("excess_var_ratio", "fast_skew", "svd_var_share"):
             a = np.abs(a) * 0.5
         out[k] = a
+    for k in NAMES:
+        out[k] = g.standard_normal((R, C)).astype(np.float32) * (0.3 if k.endswith("skew_rel") else 1.0)
+    out["others_svd_var_share"] = np.abs(out["others_svd_var_share"]) * 0.1
+    out["others_n"] = np.where(g.random((R, C)) < 0.9, 7.0, 0.0).astype(np.float32)
+    for k in NAMES[:-1]:
+        out[k][out["others_n"] == 0] = np.nan
     return out
 
 

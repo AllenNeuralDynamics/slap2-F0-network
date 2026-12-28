@@ -118,6 +118,9 @@ from torch.utils.data import Dataset
 
 from .io import TrialFile
 from .regmaps import export_maps
+from .sharedchange import FIELDS as SHARED_FIELDS
+from .sharedchange import MAPS as SHARED_MAPS
+from .sharedchange import N_BASIS, SharedField, empty_window, flip_window, without_others
 from .simulate import SimConfig, Template, draw, window
 from .trialmaps import MAPS
 
@@ -157,6 +160,11 @@ class WindowConfig:
     subpixel_features: bool = False
     # loss weight of the frames at sharp motion steps, over 1 (``frame_emphasis``; 0: as the other frames)
     step_weight: float = 0.0
+    # the fields of the changes that the whole field shares (``sharedchange.FIELDS``), from the whole field's frames
+    shared_change: bool = False
+    # training windows: the share whose maps from the recording's other trials (``othertrials``) are left out, as in a
+    # recording of one trial (``sharedchange.without_others``)
+    others_drop: float = 0.0
 
 
 class SessionShares:
@@ -253,6 +261,9 @@ class WindowDataset(Dataset):
         self._open: OrderedDict[str, TrialFile] = OrderedDict()
         self._tpl: dict[str, Template] = {}
         self._maps: dict[str, dict] = {}
+        self._fields: dict[str, SharedField] = {}
+        if cfg.shared_change and self.regstats is None:
+            raise ValueError("shared_change: the fit over the field needs the trials' statistics files (regstats)")
 
     def __len__(self) -> int:
         return self.length
@@ -267,6 +278,7 @@ class WindowDataset(Dataset):
             old, otf = self._open.popitem(last=False)
             self._tpl.pop(old, None)  # a template refers to its trial
             self._maps.pop(old, None)
+            self._fields.pop(old, None)
             otf.close()
         return tf
 
@@ -275,6 +287,23 @@ class WindowDataset(Dataset):
         if fn not in self._maps:
             self._maps[fn] = export_maps(self.regstats[fn], self.map_names)
         return self._maps[fn]
+
+    def _shared(self, fn: str, t0: int, r0: int, c0: int) -> dict:
+        """The window's fields of the changes that the field shares (``sharedchange``): the fit's sums at the output
+        frames and the few around them, from the whole field's frames as the trial gives them (``TrialFile.read``)."""
+        tr, c = self._trial(fn), self.cfg
+        nt, ns = c.out_frames + 2 * c.t_reach, c.out_px + 2 * c.s_reach
+        if fn not in self._fields:
+            mean = np.where(tr.valid, tr.mean_image, np.nan)
+            self._fields[fn] = SharedField(export_maps(self.regstats[fn], SHARED_MAPS), mean, tr.scale)
+        sf = self._fields[fn]
+        a, b = max(t0 + c.t_reach - 3, 0), min(t0 + c.t_reach + c.out_frames + 4, tr.n_frames)
+        rhs, gram = np.zeros((0, N_BASIS), np.float32), np.zeros((0, N_BASIS, N_BASIS), np.float32)
+        if a < b:
+            movie = tr._f["movie"][tr.channel, a:b]
+            movie[tr.discard[a:b]] = np.nan
+            rhs, gram = sf.sums(movie)
+        return sf.window((r0, r0 + ns, c0, c0 + ns), rhs, gram, t0 - a, nt)
 
     def _template(self, fn: str) -> Template:
         if fn not in self._tpl:
@@ -378,6 +407,9 @@ class WindowDataset(Dataset):
                 full = self._regmaps(fn)
                 maps = {k: np.where(inside, _crop(full[k], r0, ns, c0, ns), np.nan).astype(np.float32)
                         for k in self.map_names}
+        if c.shared_change:
+            maps.update(empty_window(ns, ns, nt) if use_sim else self._shared(fn, t0, r0, c0))
+        maps = drop_others(maps, c.others_drop, (self.seed, idx))
         if self.flip != "none":
             axes = [ax for ax in ((1, 2) if self.flip == "both" else (1,)) if rng.random() < 0.5]
             if axes:
@@ -387,7 +419,7 @@ class WindowDataset(Dataset):
                 varfac = f3(varfac) if varfac.ndim == 3 else f2(varfac)
                 mean_image, var_map, mean_act, labeled, support = (
                     f2(a) for a in (mean_image, var_map, mean_act, labeled, support))
-                maps = {k: f2(v) for k, v in maps.items()}
+                maps = {k: v if k in SHARED_FIELDS else f2(v) for k, v in flip_window(maps, axes).items()}
         s = np.float32(tr.scale)
         out = {
             **{k: torch.from_numpy(v) for k, v in maps.items()},
@@ -407,6 +439,14 @@ class WindowDataset(Dataset):
         if c.subpixel_features:
             out["subpixel"] = torch.from_numpy(subpixel.astype(np.float32))
         return out
+
+
+def drop_others(fields: dict, share: float, seed: tuple) -> dict:
+    """``fields`` of a window, in ``share`` of the windows without what the recording's other trials say
+    (``sharedchange.without_others``); drawn apart from the window's other draws."""
+    if share > 0 and np.random.default_rng(seed + (7,)).random() < share:
+        return without_others(fields)
+    return fields
 
 
 STEP_PX = (0.3, 0.7)

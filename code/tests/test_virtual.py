@@ -5,7 +5,7 @@ import pytest
 
 from slap2_f0.rawsim import FrameEngine, PhotonModel
 from slap2_f0.virtual import (EventConfig, EventStats, SceneConfig, Source, bright_object, draw_scene, draw_sources,
-                              event_course, labeled_pixels, labeled_threshold, render, tissue_rate)
+                              event_course, labeled_pixels, labeled_threshold, mode_courses, render, tissue_rate)
 from test_rawsim import make_layout
 
 
@@ -234,6 +234,36 @@ def test_fast_brightness():
     # on by default, at the sizes that match recordings
     usual = draw_scene(eng, tissue, SceneConfig(), 80.0, np.random.default_rng(3))
     assert usual["images"].shape[0] == 6 and (SceneConfig().fast_global_sd, SceneConfig().fast_field_sd) == (0.03, 0.05)
+
+
+def test_modes_of_the_recording():
+    """A scene with the recording's own shared changes: its images and courses, in place of the fast fields, and a
+    smaller drift and residual motion; the courses keep their slow part and get a faster one."""
+    layout = moving_layout(n_frames=400)
+    layout["attrs"]["n_cycles"] = 480
+    layout["attrs"]["total_lines"] = (2 + 480) * 7
+    eng = FrameEngine(layout, (6, 13, 7, 16))
+    r0, r1, c0, c1 = eng.tissue_area()
+    tissue = np.full((r1 - r0, c1 - c0), 0.4, np.float32)
+    n = layout["frames/lines"].size
+    g = np.random.default_rng(0)
+    bins = [np.cumsum(g.standard_normal((n // 8, 3)), 0) for _ in range(4)]
+    bins = [b / b.std(0) for b in bins]
+    cfg = SceneConfig(mode_size=(1.0, 1.0), mode_fast=(0.5, 0.5))
+    z = mode_courses(bins, n, 80.0, cfg, np.random.default_rng(1))
+    assert z.shape == (3, n)
+    means = z[:, : n // 8 * 8].reshape(3, -1, 8).mean(2)
+    fit = max(abs(np.corrcoef(means[0], b[::s, 0])[0, 1]) for b in bins for s in (1, -1))
+    assert fit > 0.9  # one of the trials' courses, forwards or backwards
+    assert 0.2 < np.diff(z, axis=1).std() / z.std() < 1.0  # and faster changes on top
+    images = 0.1 * g.standard_normal((3,) + tissue.shape).astype(np.float32)
+    on = draw_scene(eng, tissue, cfg, 80.0, np.random.default_rng(3), (images, z))
+    off = draw_scene(eng, tissue, SceneConfig(fast_global_sd=0.0, fast_field_sd=0.0), 80.0, np.random.default_rng(3))
+    assert on["images"].shape[0] == len(on["courses"]) == 6 and on["drift"].shape == (6, n)
+    np.testing.assert_allclose(on["images"][3:], tissue * images)
+    np.testing.assert_allclose(on["courses"][4], eng.line_course(z)[1], rtol=1e-6)
+    np.testing.assert_allclose(on["residual"], cfg.mode_rest * off["residual"])
+    np.testing.assert_allclose(on["drift"][1:3], cfg.mode_rest * off["drift"][1:])
 
 
 def stats_record(n=40, seed=0):

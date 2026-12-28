@@ -648,7 +648,7 @@ def test_field_blocks_change_nothing(tmp_path, monkeypatch):
     first = None
     for block in (8, 24, 4096):
         monkeypatch.setattr(gi, "FIELD_BLOCK", block)
-        ev, raw, maps = gi.render_field(fl, layout, box, inj, cfg, np.random.default_rng(5), None, (R, C), 1, curves)
+        ev, raw, maps, _, _ = gi.render_field(fl, layout, box, inj, cfg, np.random.default_rng(5), None, (R, C), 1, curves)
         np.testing.assert_array_equal(raw, gi._crop_frames(movie, box))
         for k in ("frames", "mean_frames"):
             np.testing.assert_array_equal(ev[k], gi._crop_frames(whole[k], box), err_msg=k)

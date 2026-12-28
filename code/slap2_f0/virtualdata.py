@@ -56,15 +56,18 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from .data import SessionShares, WindowConfig, _dilate_time, frame_emphasis
+from .data import SessionShares, WindowConfig, _dilate_time, drop_others, frame_emphasis
 from .io import _path_id, _scalar, motion_steps, subpixel_blur, unpublished
+from .othertrials import MODES, is_others, quiet, recording_modes, top_modes
 from .rawsim import FrameEngine, PhotonModel, read_layout
 from .regmaps import SESSION, STATS_NAME
 from .sessionmaps import SQUARED, base_name, is_session
-from .trialmaps import (GEOMETRY, MAPS, SVD_MAPS, gain_curves, gains_at, read_maps,
+from .sharedchange import MAPS as SHARED_MAPS
+from .sharedchange import SharedField, basis_images, empty_window, flip_window
+from .trialmaps import (GEOMETRY, MAPS, SVD_BIN, SVD_MAPS, gain_curves, gains_at, moments, read_maps,
                         shared_modes_from_bins, stored_svd_geometry, svd_geometry_from_engine, trial_maps)
 from .virtual import (EventConfig, EventStats, SceneConfig, bright_object, draw_scene, draw_sources, labeled_pixels,
-                      labeled_threshold, render, tissue_rate)
+                      labeled_threshold, mode_courses, render, tissue_rate)
 
 LAYOUT_NAME = re.compile(r"^(?P<stem>.+)_F0LAYOUT\.h5$")
 
@@ -322,6 +325,33 @@ class VirtualTemplate:
     varfac_ref: float = 1.0
     frame_varfac_ref: float = 0.0
     labeled_limit: float = float("nan")  # the brightness (raw units) above which ``labeled`` starts
+    stats_file: str = ""  # the trial's statistics file and channel, for what its recording's trials share
+    channel: int = 0
+    shared: dict = field(default_factory=dict)
+
+    def field_maps(self) -> dict:
+        """The recording's maps for the fit of the changes that the field shares (``sharedchange.MAPS``) and
+        ``sigma8_ph``, the photon SD of an 8-frame mean (read once and kept)."""
+        if "maps" not in self.shared:
+            self.shared["maps"] = read_maps(self.stats_file, SHARED_MAPS + ("sigma8_ph",), self.channel)
+        return self.shared["maps"]
+
+    def modes(self) -> Optional[tuple]:
+        """The changes that the recording's pixels share (``othertrials.recording_modes``) as fractions of the
+        brightness ``(modes, rows, cols)``, smoothed over about a pixel (a mode of nine trials holds a few percent of
+        photon noise in dim pixels), and their courses; None for a recording of fewer than two trials."""
+        if "modes" not in self.shared:
+            found = recording_modes(self.stats_file, self.channel)
+            if found is not None:
+                from scipy import ndimage
+
+                ok = self.valid & np.isfinite(found["modes"]).all(0) & (np.nan_to_num(self.mean) > 0)
+                smooth = lambda a: ndimage.gaussian_filter(np.where(ok, a, 0.0), 1.0)  # noqa: E731
+                level = np.maximum(smooth(self.mean), 1e-6)
+                rel = np.stack([np.where(ok, smooth(m) / level, 0.0) for m in found["modes"]])
+                found = (np.clip(rel, -MODE_LIMIT, MODE_LIMIT).astype(np.float32), found["courses"])
+            self.shared["modes"] = found
+        return self.shared["modes"]
 
     def ensure_frame_varfac_ref(self, eng: Optional[FrameEngine] = None) -> float:
         """Median over ``valid`` of the retained-frame mean reciprocal summed weight ``1 / D_t`` (computed once and
@@ -369,18 +399,20 @@ class VirtualTemplate:
                    varfac=(geometry["var_q"] / ref).astype(np.float32), scale=float(np.median(mean[valid])), gain=gain,
                    frame_hz=float(at.get("align_hz", 80.0)), line_period_s=float(at["line_period_s"]), events=events,
                    name=Path(str(layout_file)).name, n_frames=n_frames, svd_geometry=svd_geo, varfac_ref=ref,
-                   labeled_limit=float(limit))
+                   labeled_limit=float(limit), stats_file=str(stats_file), channel=int(channel))
 
 
 def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, events: EventConfig,
                   rng: np.random.Generator, map_names: Sequence[str] = MAPS,
-                  frame_varfac: bool = False, added: Optional[np.ndarray] = None) -> dict:
+                  frame_varfac: bool = False, added: Optional[np.ndarray] = None, shared: bool = False) -> dict:
     """One virtual trial at the pixels of ``box`` (rows ``r0:r1`` and columns
     ``c0:c1`` of the registered grid; it may reach beyond the grid).
     ``added``: photon events per sample on the registered grid to add to the
     template's tissue (``bright_object``). It counts as labeled where the sum
     is as bright as labeled pixels are; the sources sit where they would
     without it, and those inside it have events of the same dF/F.
+    ``shared``: also ``shared``, the fit of the changes that the field shares
+    (``sharedchange``: its ``SharedField`` and the sums of every frame).
 
     Returns
     -------
@@ -413,6 +445,7 @@ def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, e
             out["frame_varfac"] = np.zeros((tp.n_frames,) + size, dtype=np.float32)
         out["maps"] = {k: np.full(size, np.nan) for k in map_tuple + ("mean", "var")}
         out["mean_act"] = np.full(size, np.nan)
+        out["shared"] = None
         return out
 
     if inner[0] >= inner[1] or inner[2] >= inner[3]:
@@ -427,7 +460,9 @@ def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, e
                                         > tp.labeled_limit)
         out["labeled"] = _crop(tp.labeled | lit, box, False)
     svd_needed = any(k in SVD_MAPS for k in map_tuple)
-    render_box = (0, shape[0], 0, shape[1]) if svd_needed else inner
+    from_others = tuple(k for k in map_tuple if is_others(k))
+    whole = svd_needed or shared
+    render_box = (0, shape[0], 0, shape[1]) if whole else inner
     eng = probe_eng if render_box == inner else FrameEngine(tp.layout, render_box, upstream=tp.model.reach)
     area = eng.tissue_area()
     pad = max(0, -area[0], -area[2], area[1] - shape[0], area[3] - shape[1])
@@ -438,7 +473,12 @@ def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, e
 
     tissue = on_area(field)
     origin = (area[0], area[2])
-    made = draw_scene(eng, tissue, scene, tp.frame_hz, rng)
+    own = rng.spawn(1)[0] if shared or from_others or scene.mode_prob > 0 else None  # leaves the other draws as they are
+    modes = None
+    if scene.mode_prob > 0 and own.random() < scene.mode_prob and tp.modes() is not None:
+        rel, courses = tp.modes()
+        modes = (np.stack([on_area(m) for m in rel]), mode_courses(courses, eng._all_lines.size, tp.frame_hz, scene, own))
+    made = draw_scene(eng, tissue, scene, tp.frame_hz, rng, modes)
     sources = []
     if tp.events is not None:
         act = draw_sources(eng, tissue, origin, tp.events, events, tp.line_period_s, rng,
@@ -458,7 +498,7 @@ def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, e
         out["sources"] = len(sources)
     out["subpixel"] = subpixel_blur(eng.motion[:, 0], eng.motion[:, 1], ~eng.moved)
     got = render(eng, tp.model, made["images"], origin, made["courses"], sources, made["residual"], rng,
-                 keep_samples=True, sub_box=inner, return_movie_sums=svd_needed)
+                 keep_samples=True, sub_box=inner, return_movie_sums=whole)
     # as in an exported trial (mask/valid), a pixel without data in most of the frames shows none at all
     hidden_inner = ~_crop(tp.valid, inner, False)
     if hidden_inner.any():
@@ -471,11 +511,25 @@ def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, e
             fvf_in[:, hidden_inner] = 0.0
         fvf_in[~np.isfinite(got["movie"])] = 0.0
     curves = gain_curves(got.pop("samples"), eng.photon_next)
-    non_svd = tuple(k for k in map_tuple if k not in SVD_MAPS)
+    non_svd = tuple(k for k in map_tuple if k not in SVD_MAPS and not is_others(k))
     crop_geometry = {k: _crop(v, inner) for k, v in tp.geometry.items()}
     maps = trial_maps(got["movie"], crop_geometry, curves, None, names=non_svd)
+    movie_sums = got.pop("movie_sums", None)
+    if shared or from_others:
+        found = _shared_changes(tp, made, added, area, curves, own, sources if shared else None)
+        maps.update({k: _crop(v, inner) for k, v in found["maps"].items() if k in from_others})
+        if "others_slow_rel" in from_others:
+            # over the other trials of the recording: the change itself, without the photon noise of this trial's
+            # blocks, but with that of theirs, and not the same size as here
+            still = moments(got["truth"] + got["activity"])["slow_var"] / np.maximum(maps["slow_var_ph"], 1e-12)
+            noise = np.sqrt(2 / np.maximum(maps["n_blocks"] * found["n"], 1))
+            maps["others_slow_rel"] = np.where(np.isfinite(maps["slow_rel"]), still * np.exp(own.normal(0, 0.25))
+                                               + noise * own.standard_normal(noise.shape), np.nan)
+        if shared:
+            sf = found["field"]
+            out["shared"] = (sf,) + sf.sums_of_pixels(((part, v) for part, v, _ in eng._at_pixels(sf.px, movie_sums)),
+                                                      tp.n_frames)
     if svd_needed:
-        movie_sums = got.pop("movie_sums")
         hidden_full = ~_crop(tp.valid, render_box, False)
         mu_full, bins_full, cnt_full = eng.register_8bins(movie_sums, hidden_full)
         del movie_sums
@@ -519,6 +573,67 @@ def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, e
             full[place[1:]] = maps[k]
             out["maps"][k] = full
     out["mean_act"] = out["maps"].pop("mean_act")
+    return out
+
+
+MODE_LIMIT = 0.5
+"""The largest change of a pixel's brightness, as a fraction, that a mode of unit course gives it."""
+MISSED_SOURCES = 0.1
+"""The share of the sources that the fit of the shared changes does not leave out (as activity that is not seen)."""
+OTHER_TRIALS = (1, 12)
+"""How many other trials of its recording a virtual trial has, uniform (what their number does: the modes' noise)."""
+
+
+def _shared_changes(tp: VirtualTemplate, made: dict, added: Optional[np.ndarray], area: Sequence[int], curves: dict,
+                    rng: np.random.Generator, sources: Optional[list]) -> dict:
+    """What the other trials of its recording would say about a virtual trial (``othertrials``), on the registered
+    grid: ``maps`` with the modes that its scene's shared changes have (drift, the fields, the recording's modes and
+    the residual motion, each as large in the other trials as here up to a random factor), measured in ``n`` trials,
+    so with the photon noise of as many; and, with ``sources``, ``field``: the images and weights of the fit of the
+    field's shared changes (``sharedchange.SharedField``), without most of the sources and without the pixels that
+    are active in the recording."""
+    shape = tp.mean.shape
+    rec = tp.field_maps()
+    per = tp.model.own + tp.model.spill  # raw units per photon event of the tissue
+    mean = np.where(tp.valid, tp.mean if added is None else tp.mean + added * per, np.nan)
+    on_grid = lambda a: _crop(a, (-area[0], shape[0] - area[0], -area[2], shape[1] - area[2]), 0.0)  # noqa: E731
+    images = np.stack([on_grid(np.asarray(a, np.float64)) * per for a in made["images"]])
+    drift = np.asarray(made["drift"], np.float64)
+    course = [drift]
+    if made["residual"] is not None:
+        images = np.concatenate([images, basis_images(mean, None)[-3:-1]])
+        course.append(np.asarray(made["residual"], np.float64).T)
+    course = np.concatenate(course)
+    nb = course.shape[1] // SVD_BIN
+    sd = course[:, :nb * SVD_BIN].reshape(len(course), nb, SVD_BIN).mean(2).std(1)
+    stack = (images * (sd * np.exp(rng.normal(0, 0.4, len(sd))))[:, None, None]).reshape(len(sd), -1)
+    n = int(rng.integers(OTHER_TRIALS[0], OTHER_TRIALS[1] + 1))
+    with np.errstate(invalid="ignore", divide="ignore"):
+        more = np.sqrt(np.where(tp.mean > 0, mean / tp.mean, 1.0))  # an added object has its own photon noise
+        sigma8 = np.where(tp.valid, rec["sigma8_ph"] * more, np.nan)
+    ok = np.isfinite(mean) & np.isfinite(sigma8) & (np.nan_to_num(sigma8) > 0)
+    known = np.zeros(shape, bool)
+    for src in sources or ():
+        if rng.random() < MISSED_SOURCES or not float(src.footprint.max()) > 0:
+            continue
+        r, c = np.nonzero(src.footprint > 0.1 * float(src.footprint.max()))
+        r, c = r + src.origin[0], c + src.origin[1]
+        at = (r >= 0) & (r < shape[0]) & (c >= 0) & (c < shape[1])
+        known[r[at], c[at]] = True
+    use = quiet((rec["fast_skew_rel"], rec["others_fast_skew_rel"]), ok) & ~known
+    modes = top_modes(stack, np.where(ok, sigma8, np.nan).reshape(-1), use.reshape(-1)).reshape((-1,) + shape)
+    modes += np.nan_to_num(sigma8) / np.sqrt(max(n * nb, 1)) * rng.standard_normal(modes.shape)
+    modes = np.where(ok, modes, np.nan)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        w = modes / sigma8
+    maps = {**dict(zip(MODES, modes)), "others_svd_var_share": (w * w).sum(0),
+            **{f"others_svd_w{k + 1}": w[k] for k in range(3)}, "others_n": np.where(ok, float(n), 0.0)}
+    out = {"maps": maps, "n": n}
+    if sources is not None:
+        g = gains_at(curves, np.nan_to_num(mean))
+        var = mean * (g["g2"] * tp.geometry["var_q"] + 2 * g["c2"] * tp.geometry["var_qa"])
+        out["field"] = SharedField({**maps, "var_ph": var, "fast_skew_rel": rec["fast_skew_rel"],
+                                    "others_fast_skew_rel": rec["others_fast_skew_rel"]}, mean, tp.scale, known)
     return out
 
 
@@ -582,7 +697,8 @@ class VirtualWindowDataset(Dataset):
         # the trial's own maps that are rendered: the requested ones and the bases of the session's (a virtual trial
         # is a session of one trial: its session maps are its own, ``session_plane``)
         self._trial_names = tuple(dict.fromkeys(
-            [base_name(k) for k in self.map_names if base_name(k) != "mean"]))
+            [base_name(k) for k in self.map_names if base_name(k) != "mean"]
+            + (["slow_rel", "n_blocks"] if "others_slow_rel" in self.map_names else [])))
         self._shares = None
         if groups is not None:
             self._shares = SessionShares({g: [int(i) for i in m] for g, m in groups.items()}, group_weights)
@@ -621,7 +737,8 @@ class VirtualWindowDataset(Dataset):
         added = self._bright(tp, group, (r0 + c.s_reach, r0 + c.s_reach + c.out_px,
                                          c0 + c.s_reach, c0 + c.s_reach + c.out_px))
         trial = virtual_trial(tp, (r0, r0 + ns, c0, c0 + ns), self.scene, self.events, rng, map_names=self._trial_names,
-                              frame_varfac=c.frame_varfac, added=added)
+                              frame_varfac=c.frame_varfac, added=added, shared=c.shared_change)
+        trial["box"] = (r0, r0 + ns, c0, c0 + ns)
         trial["bright"] = added is not None
         self._last = (group, (tp, trial))
         return self._last[1]
@@ -692,12 +809,20 @@ class VirtualWindowDataset(Dataset):
         if not c.frame_varfac:
             planes["varfac"] = trial["varfac"]
         planes.update({k: session_plane(maps, k) for k in self.map_names})
+        others = [k for k in self.map_names if is_others(k)]
+        fields = {}  # of the changes that the field shares: not planes alone
+        if c.shared_change:
+            fields = empty_window(c.out_px + 2 * c.s_reach, c.out_px + 2 * c.s_reach, nt) if trial["shared"] is None \
+                else trial["shared"][0].window(trial["box"], *trial["shared"][1:], t0, nt)
+        fields = drop_others({**fields, **{k: planes[k] for k in others}}, c.others_drop, (self.seed, idx))
+        planes.update({k: fields.pop(k) for k in others})
         if self.flip != "none":
             axes = [ax for ax in ((1, 2) if self.flip == "both" else (1,)) if rng.random() < 0.5]
             if axes:
                 cut = {k: np.ascontiguousarray(np.flip(v, axes)) for k, v in cut.items()}
                 weight = np.ascontiguousarray(np.flip(weight, axes))
                 planes = {k: np.ascontiguousarray(np.flip(v, [ax - 1 for ax in axes])) for k, v in planes.items()}
+                fields = flip_window(fields, axes)
         s = np.float32(tp.scale)
         target, noisy = cut["truth"], cut["quiet"]
         vf_out = cut["frame_varfac"] if c.frame_varfac else planes.pop("varfac")
@@ -716,4 +841,5 @@ class VirtualWindowDataset(Dataset):
             item["subpixel"] = torch.from_numpy(subpixel)
         for k in ("mean_image", "var_map", "mean_act") + self.map_names:
             item[k] = torch.from_numpy(np.asarray(planes[k], dtype=np.float32))
+        item.update({k: torch.from_numpy(v) for k, v in fields.items()})
         return item

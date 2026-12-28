@@ -66,6 +66,7 @@ from .data import WindowConfig
 from .io import TrialFile, list_trials
 from .model import SlabBlindSpotNet, config_from_dict, make_inputs, make_stats_from_maps
 from .regmaps import export_maps, find_statistics
+from .sharedchange import trial_field
 from .stats import load_stats
 from .train import averaged_checkpoint, silo_baseline
 
@@ -363,8 +364,8 @@ def predict_trial(model: SlabBlindSpotNet, wcfg: WindowConfig, tr: TrialFile, st
     time (a batch of tiles is first split into single tiles). ``maps``: the
     trial's registration maps on its grid (``regmaps.export_maps``), which a
     model with a statistics encoder reads."""
-    if model.cfg.stats_width and maps is None:
-        raise ValueError("this model reads the trial's maps (stats_width): pass maps (regmaps.export_maps)")
+    if model.cfg.reads_maps and maps is None:
+        raise ValueError("this model reads the trial's maps: pass maps (regmaps.export_maps)")
     if rows is None or cols is None:
         rows, cols = valid_index(tr)
     T, R, C = tr.n_frames, tr.n_rows, tr.n_cols
@@ -405,6 +406,14 @@ def predict_trial(model: SlabBlindSpotNet, wcfg: WindowConfig, tr: TrialFile, st
     sub_p = np.zeros((T + pt0 + pt1, 2), np.float32)
     if getattr(tr, "subpixel", None) is not None:
         sub_p[pt0:pt0 + T] = tr.subpixel
+    shared = None
+    if model.cfg.shared_change:  # the changes that the field shares: the fit's sums of every frame
+        sf, sums = trial_field(tr, maps), []
+        for a in range(0, T, 256):
+            m = tr._f["movie"][tr.channel, a:a + 256]
+            m[tr.discard[a:a + 256]] = np.nan
+            sums.append(sf.sums(m))
+        shared = (sf, *(np.concatenate(q) for q in zip(*sums)))
     use_fvf = bool(getattr(model.cfg, "frame_varfac", False))
     has_3d_vf = use_fvf and bool(getattr(tr, "has_frame_varfac", False))
     for r0, cs in tile_origins(index >= 0, op):  # one band of rows at a time: each compressed chunk is read about twice
@@ -448,6 +457,11 @@ def predict_trial(model: SlabBlindSpotNet, wcfg: WindowConfig, tr: TrialFile, st
                     stats = make_stats_from_maps(mean_t, scale, gain, tile_maps, model.cfg)
                 sub_in = (torch.from_numpy(np.stack([sub_p[t0:t0 + nf + 2 * tR] for t0, _, _ in chunk])).to(device)
                           if model.cfg.subpixel_features else None)
+                field = None
+                if shared is not None:
+                    got = [shared[0].window((r0 - sR, r0 - sR + ns, c0 - sR, c0 - sR + ns), *shared[1:], t0 - tR,
+                                            nf + 2 * tR) for t0, _, c0 in chunk]
+                    field = {k[len("shared_"):]: torch.from_numpy(np.stack([g[k] for g in got])).to(device) for k in got[0]}
                 x = make_inputs(torch.from_numpy(movie).to(device), mean_t,
                                 torch.from_numpy(vf_np).to(device), scale,
                                 torch.from_numpy(np.stack([sp(var_p, c0) for *_, c0 in chunk])).to(device), gain,
@@ -455,14 +469,14 @@ def predict_trial(model: SlabBlindSpotNet, wcfg: WindowConfig, tr: TrialFile, st
                 del movie, vf_np
                 region = (slice(tR, tR + nf), slice(sR, sR + op), slice(sR, sR + op))
                 with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
-                    mu, var = model(x, scale, gain, region, stats=stats, subpixel=sub_in)
+                    mu, var = model(x, scale, gain, region, stats=stats, subpixel=sub_in, shared=field)
                 return (mu.float() * s).cpu().numpy(), (var.float() * s * s).cpu().numpy()
             except (torch.OutOfMemoryError, RuntimeError) as e:
                 if not _is_oom(e):
                     raise
             # retry outside the except block: the exception's traceback holds the
             # failed pass's tensors, so memory is only freed once it is gone
-            x = mu = var = stats = sub_in = None
+            x = mu = var = stats = sub_in = field = None
             torch.cuda.empty_cache()
             if len(chunk) > 1:
                 h = len(chunk) // 2
@@ -583,7 +597,7 @@ def run(args: argparse.Namespace) -> None:
         print(f"{name}: {path} (step {ck.get('step')}, box radius {model.cfg.box_radius}, "
               f"{next(model.parameters()).dtype}, autocast {amp_dtype}); {describe_indicator(ck)}", flush=True)
     found = {}  # the trials' statistics files, for checkpoints with a statistics encoder
-    if any(m[2].cfg.stats_width for m in models):
+    if any(m[2].cfg.reads_maps for m in models):
         roots = [d.strip() for d in (getattr(args, "regstats", "") or "").split(",") if d.strip()]
         if not roots:
             raise SystemExit("a checkpoint with a statistics encoder reads the trials' maps: give --regstats")
@@ -625,7 +639,7 @@ def run(args: argparse.Namespace) -> None:
             names = list(f.attrs.get("models", []))
             for name, path, model, wcfg, ck, amp_dtype in models:
                 t1 = time.time()
-                maps = export_maps(found[str(fn)], model.cfg.needed_maps()) if model.cfg.stats_width else None
+                maps = export_maps(found[str(fn)], model.cfg.input_maps()) if model.cfg.reads_maps else None
                 mu, var = predict_trial(model, wcfg, tr, st, device, amp_dtype, args.out_frames, args.out_px,
                                         args.batch, rows, cols, maps)
                 _write(f, f"baseline/{name}", mu, checkpoint=str(path), step=int(ck.get("step") or 0), kind="network",

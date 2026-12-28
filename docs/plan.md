@@ -4022,3 +4022,48 @@ Two runs with `fast0`'s network, features and recipe: `nosim` has no virtual tri
 
 **Not known yet:** whether it helps. A run with `simfix`'s recipe (`iGluSnFR4f_80Hz_v1`) and `--virtual_bright 0.25` was started on 2026-12-28. The measure is the spread of F0 between checkpoints on pixels above 100 times the median (776270 windows 51, 62, 63; 876767 windows 64, 75), next to the usual tests.
 
+### Shared changes as an input, statistics maps from the other trials, and measured modes in the simulations (2026-12-28)
+
+The user: "Yes, build in the changes and train another 4f network on codeocean". The reasons are in "Are the inputs in a form that the network can use?" (2026-12-28).
+
+**1. What the whole field does in a frame** (`--shared_change`, `sharedchange.py`, `model.shared_features`).
+
+- **The fit.** The change of every frame from the mean image is fitted over the field with 7 images: the mean image (brightness), three modes, and the mean image's two gradients and Laplacian (shift and focus). A pixel weighs by 1 / (photon noise + 5% of its brightness, squared).
+- **Quiet pixels only:** those whose fast changes are not skewed, in this trial and in the others, and that are not near an active one. Synchronous activity therefore does not enter F0.
+- **Blind.** The pixel's own box (9 x 9) is taken out of the sums before they are solved, exactly in the data and to first order in the matrix.
+- **What the network gets:** for the frame and for the 8 frames around it, the change of the pixel from brightness, from the modes and from shift and focus, as fractions of its mean; the noise of the three; how many trials the modes come from. These 11 numbers enter the fusion. The six changes also enter the log correction through gates that the network can vary; they start at the values that fitted best on GFP (brightness 0.15, modes 0.3, shift and focus 0.45 for one frame; 0.1, 0.3, 0 for eight).
+
+**2. Maps from the recording's other trials** (`--others_maps`, `othertrials.py`). Slow variance and shared modes of a trial hold the noise of the frames that are predicted. They now come from the other trials.
+
+- **How modes are combined.** Each statistics file holds three modes of its trial, in any order, sign and mixture. They are not matched to each other. All modes of the other trials (27 images for 10 trials) are aligned by the mean images and stacked, in units of photon noise, and the three leading modes of the stack over quiet pixels are taken. That result does not depend on how each trial's modes are ordered or mixed.
+- The trial's fast maps, counts and photon noise stay its own: they show where this trial is active.
+- `--others_drop 0.1`: a tenth of the training windows have no other trials.
+
+**3. The recording's own modes in the simulations** (`--virtual_modes`). In that share of the virtual trials the modes of all trials of the recording, with the time courses of one of them and a faster part, replace the smooth random fields. So the simulations hold its motion through focus as far as the modes show it (12 to 21% of their variance on three of four GFP trial-paths). The drift and the residual motion are halved there. Virtual trials get "other trials" too: the leading modes of their own shared changes with the noise of 1 to 12 trials.
+
+**Checks**
+
+*The network's own code on held-out GFP*, features and gates on top of `iGluSnFR4f_80Hz_v1`, gates fitted on one half and scored on the other. Error reduction in percent, 8-frame means / single frames:
+
+| | g890 / 1 | g890 / 2 | g895 / 1 | g895 / 2 | 780125 trial 3 / 1 | 780125 trial 5 / 2 |
+|---|---|---|---|---|---|---|
+| fitted gates | 0.59 / 0.26 | 0.36 / 0.18 | 0.57 / 0.26 | 0.11 / 0.06 | 0.31 / 0.19 | 0.76 / 0.33 |
+| six pooled modes instead of three | 0.60 | 0.34 | 0.55 | 0.10 | 0.33 | 0.82 |
+
+- For scale: `iGluSnFR4f_80Hz_v1` gains 0.45% over the mean image on the first four.
+- Six modes are not better, so three are used.
+
+*Size of the shared changes*, the fit's sums over quiet pixels in units of one frame's photon noise (squared), geometric mean of 8 trial-paths of 4 sensor recordings (two draws each); two GFP trial-paths of 847983 agree:
+
+| | recorded | modes | modes, half the drift and motion | the same, modes x 0.4-1.2 |
+|---|---|---|---|---|
+| faster than 0.8 s | 39 | 33 | 33 | 25 |
+| slower | 32 | 51 | 39 | 26 |
+| brightness alone, fast | 12.8 | 6.6 | 6.3 | 4.6 |
+| brightness alone, slow | 9.9 | 13.7 | 11.1 | 7.9 |
+
+The third column is the default. Fast changes of the brightness alone are half as large as in recordings; part of that is likely activity that quiet pixels still show.
+
+*Code:* with changed values in a pixel's box, and the field's sums made from the changed movie, its features stay the same (float32: 2e-4). A checkpoint without the inputs gives the same baselines when nothing is known of the field. The `--sparse` stream engine gives `predict_trial`'s baselines. The dense stream engine does not take the inputs.
+
+**Not known yet:** whether the trained network keeps the gain of the fitted gates, and whether small events lose anything. In the evaluation the same network is also run without the new input (`others_n` 0 and no sums), which separates the input from the longer training.

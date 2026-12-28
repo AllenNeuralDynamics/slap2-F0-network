@@ -613,7 +613,7 @@ def run(args: argparse.Namespace) -> None:
           + (f", elementwise steps {'compiled' if compiled else 'fused' if fused else 'as the model'}, branches at "
              f"{'the pixels that carry data' if sparse else 'every pixel of the rectangles'}"
              if args.engine == "stream" else ""), flush=True)
-    if model.cfg.stats_width:  # the statistics encoder reads each trial's maps
+    if model.cfg.reads_maps:  # the statistics encoder reads each trial's maps
         missing = [m.name for m in movies
                    if not (moco / f"{m.name[: m.name.index('_REGISTERED')]}_REGSTATS-80Hz.h5").exists()]
         if missing:
@@ -690,8 +690,8 @@ def run(args: argparse.Namespace) -> None:
             t2 = time.time()
             rows, cols = valid_index(tr)
             maps = None
-            if model.cfg.stats_width:  # on the registered grid, which is the trial's own here
-                found = read_maps(moco / f"{stem}_REGSTATS-80Hz.h5", model.cfg.needed_maps(), args.channel - 1)
+            if model.cfg.reads_maps:  # on the registered grid, which is the trial's own here
+                found = read_maps(moco / f"{stem}_REGSTATS-80Hz.h5", model.cfg.input_maps(), args.channel - 1)
                 maps = {k: v.astype(np.float32) for k, v in found.items()}
             own = prep.get("own")
             if sp is not None:

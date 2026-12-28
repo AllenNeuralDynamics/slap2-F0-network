@@ -1,0 +1,308 @@
+"""The changes that the whole field shares (``sharedchange``, ``model.shared_features``)."""
+
+import numpy as np
+import pytest
+import torch
+from scipy import ndimage
+
+from slap2_f0 import sharedchange as sc
+from slap2_f0.model import (N_SHARED, SHARED_START, ModelConfig, SlabBlindSpotNet, make_inputs, make_stats_from_maps,
+                            shared_features)
+from slap2_f0.train import load_compatible
+
+R, C, T, SCALE = 60, 70, 60, 25.0
+
+
+def field(seed=0, sizes=(0.04, 0.05, 0.03), noise=True, step=None):
+    """A field that changes along its brightness, three modes and a shift: movie, maps, mean image, changes."""
+    g = np.random.default_rng(seed)
+    smooth = lambda s: ndimage.gaussian_filter(g.standard_normal((R, C)), s)  # noqa: E731
+    m = smooth(2.0)
+    mean = 30 * np.exp(0.8 * m / m.std())
+    mean[:, :4] = np.nan
+    modes = np.stack([mean * (a / a.std()) for a in (smooth(3.0), smooth(3.0), smooth(3.0))]) * 0.1
+    var = mean * 0.8
+    maps = {"var_ph": var, "fast_skew_rel": g.normal(0, 0.05, (R, C)), "others_fast_skew_rel": g.normal(0, 0.05, (R, C)),
+            "others_n": np.where(np.isfinite(mean), 9.0, 0.0), **{k: a for k, a in zip(sc.MODES, modes)}}
+    images = sc.basis_images(mean, modes)
+    a = np.zeros((T, sc.N_BASIS))
+    a[:, 0] = sizes[0] * g.standard_normal(T)
+    a[:, 1:4] = sizes[1] * 10 * g.standard_normal((T, 3))
+    a[:, 4:6] = sizes[2] * 10 * g.standard_normal((T, 2))
+    true = np.einsum("tk,krc->trc", a, images)
+    movie = np.where(np.isfinite(mean), mean + true, np.nan)
+    if noise:
+        movie = movie + g.standard_normal(movie.shape) * np.sqrt(var)
+    return movie.astype(np.float32), maps, mean, true, a
+
+
+def window(movie, maps, mean, box, t0=0, nt=T, field_movie=None, dtype=torch.float64):
+    """The window's inputs and fields, the sums made from ``field_movie`` (default ``movie``)."""
+    sf = sc.SharedField(maps, mean, SCALE)
+    w = sf.window(box, *sf.sums(movie if field_movie is None else field_movie), t0, nt)
+    shared = {k[len("shared_"):]: torch.from_numpy(v)[None].to(dtype) for k, v in w.items()}
+    r0, r1, c0, c1 = box
+    cut = lambda a: torch.from_numpy(np.asarray(a[..., r0:r1, c0:c1], np.float64))[None].to(dtype)  # noqa: E731
+    x = make_inputs(cut(movie[t0:t0 + nt]), cut(mean), torch.ones(1, r1 - r0, c1 - c0, dtype=dtype),
+                    torch.tensor([SCALE], dtype=dtype), cut(maps["var_ph"]), torch.tensor([1.0], dtype=dtype))
+    return x, shared
+
+
+def test_basis_images():
+    """The mean image, the modes and the mean image's derivatives; 0 without data and beside it."""
+    _, maps, mean, *_ = field()
+    b = sc.basis_images(mean, np.stack([maps[k] for k in sc.MODES]))
+    assert b.shape == (sc.N_BASIS, R, C) and np.isfinite(b).all() and not b[:, :, :4].any()
+    assert not b[5:, :, 4].any()  # no neighbour to the left
+    np.testing.assert_allclose(b[4, 10, 20], (mean[11, 20] - mean[9, 20]) / 2)
+    np.testing.assert_allclose(b[5, 10, 20], (mean[10, 21] - mean[10, 19]) / 2)
+    np.testing.assert_allclose(b[6, 10, 20], mean[11, 20] + mean[9, 20] + mean[10, 21] + mean[10, 19] - 4 * mean[10, 20])
+    assert not sc.basis_images(mean, None)[1:4].any()
+
+
+def test_the_fit_finds_the_changes():
+    """The features of the frame give the planted changes of each group, in fractions of the mean image."""
+    movie, maps, mean, true, a = field()
+    box = (10, 50, 20, 60)
+    x, shared = window(movie, maps, mean, box)
+    f = shared_features(x, shared, 5, T - 5, 4, slice(8, 32), slice(8, 32))[0].numpy()
+    assert f.shape == (N_SHARED, T - 10, 24, 24)
+    images = sc.basis_images(mean, np.stack([maps[k] for k in sc.MODES]))
+    for g, (i, j) in enumerate(sc.GROUPS):
+        want = (np.einsum("tk,krc->trc", a[:, i:j], images[i:j]) / mean)[5:T - 5, 18:42, 28:52].clip(-1, 1)
+        assert np.corrcoef(f[g].ravel(), want.ravel())[0, 1] > (0.9, 0.97, 0.9)[g], g
+    k = np.ones(8) / 8  # the wide fit: the mean change of the frames t-3..t+4
+    total = np.apply_along_axis(lambda v: np.convolve(v, k, "valid"), 0, (true / mean)[:, 18:42, 28:52])
+    assert np.corrcoef(f[3:6].sum(0).ravel(), total[2:2 + T - 10].ravel())[0, 1] > 0.98
+    np.testing.assert_allclose(f[9], np.log1p(9) / 2, rtol=1e-6)
+    assert (f[10] == 1).all() and (f[6:9] < 2).all()
+
+
+def test_blind_spot():
+    """The features of a pixel and frame do not change with the values in the pixel's box in that frame (and those of the
+    wide fit neither in its 8 frames), though the sums of the field are made from the changed movie; they do change with
+    the values outside the box."""
+    movie, maps, mean, *_ = field()
+    box, radius = (10, 50, 20, 60), 2
+    t, r, c = 20, 25, 33  # in the window
+    at = (slice(None), t)
+    r_, c_ = r + box[0], c + box[2]
+    x, shared = window(movie, maps, mean, box, dtype=torch.float32)
+    want = shared_features(x, shared, 0, T, radius, slice(r, r + 1), slice(c, c + 1))[0][at].numpy()
+    inside = movie.copy()
+    inside[t - 3:t + 5, r_ - radius:r_ + radius + 1, c_ - radius:c_ + radius + 1] *= 3
+    inside[t, r_, c_ + 1] = np.nan  # and without a value
+    x, shared = window(inside, maps, mean, box, dtype=torch.float32)
+    got = shared_features(x, shared, 0, T, radius, slice(r, r + 1), slice(c, c + 1))[0][at].numpy()
+    lost = np.abs(got - want).max()
+    outside = movie.copy()
+    outside[t, r_ - radius - 1:r_ + radius + 2, c_ - radius - 1:c_ + radius + 2] *= 3
+    x, shared = window(outside, maps, mean, box, dtype=torch.float32)
+    seen = np.abs(shared_features(x, shared, 0, T, radius, slice(r, r + 1), slice(c, c + 1))[0][at].numpy() - want).max()
+    assert lost < 2e-4 and seen > 50 * lost, (lost, seen)
+
+
+def test_frames_without_sums_and_the_trials_ends():
+    """A frame of which the field gives nothing has no change, whatever the window shows there; beyond the trial's ends
+    the wide fit takes the frames there are."""
+    movie, maps, mean, *_ = field()
+    box = (10, 50, 20, 60)
+    x, shared = window(movie, maps, mean, box)
+    shared["rhs"][:, 30:33] = 0
+    shared["gram"][:, 30:33] = 0
+    f = shared_features(x, shared, 0, T, 4, slice(8, 32), slice(8, 32))[0]
+    assert torch.count_nonzero(f[:3, 30:33]) == 0 and f[:3, 29].abs().max() > 0 and torch.isfinite(f).all()
+    # sums before the window's first frame are not there: as a trial that starts with the window
+    x2, s2 = window(movie, maps, mean, box, t0=0, nt=20)
+    g = shared_features(x2, s2, 0, 16, 4, slice(8, 32), slice(8, 32))[0]
+    x3, s3 = window(movie, maps, mean, box, t0=0, nt=T)
+    h = shared_features(x3, s3, 0, 16, 4, slice(8, 32), slice(8, 32))[0]
+    torch.testing.assert_close(g, h)
+
+
+def test_active_pixels_do_not_enter():
+    """Skewed pixels, and those excluded, have no weight, so what they do does not move the fit."""
+    movie, maps, mean, *_ = field()
+    maps = dict(maps, fast_skew_rel=maps["fast_skew_rel"].copy())
+    maps["fast_skew_rel"][30:36, 40:46] = 4.0
+    known = np.zeros((R, C), bool)
+    known[45:50, 50:60] = True
+    sf = sc.SharedField(maps, mean, SCALE, exclude=known)
+    assert not sf.weight[27:39, 37:49].any() and not sf.weight[known].any() and (sf.weight > 0).mean() > 0.4
+    a = sf.sums(movie)[0]
+    movie[:, 30:36, 40:46] += 100
+    movie[:, 45:50, 50:60] += 100
+    np.testing.assert_array_equal(sf.sums(movie)[0], a)
+
+
+def test_sums_in_pieces():
+    """The three ways to make the sums agree: whole frames, values at the pixels, some pixels at a time."""
+    movie, maps, mean, *_ = field()
+    movie[7, 20:30] = np.nan
+    movie[9] = np.nan
+    own = np.where(np.isfinite(mean), np.nanmean(movie, 0), np.nan)
+    sf = sc.SharedField(maps, own, SCALE)
+    rhs, gram = sf.sums(movie, block=17)
+    assert not rhs[9].any() and not gram[9].any()
+    np.testing.assert_allclose(gram[0], sf.gram0, atol=1e-5)
+    v = movie.reshape(T, -1)[:, sf.px]
+    parts = [slice(a, a + 500) for a in range(0, len(sf.px), 500)]
+    for got in (sf.sums_at(v), sf.sums_of_pixels(((p, v[:, p].T) for p in parts), T)):
+        np.testing.assert_allclose(got[0], rhs, atol=2e-3)
+        np.testing.assert_allclose(got[1], gram, atol=1e-5)
+
+
+def test_windows_beyond_the_field_and_flips():
+    movie, maps, mean, *_ = field()
+    sf = sc.SharedField(maps, mean, SCALE)
+    rhs, gram = sf.sums(movie)
+    w = sf.window((-5, 15, 60, 80), rhs, gram, -4, 20)
+    assert set(w) == set(sc.FIELDS) and w["shared_basis"].shape == (sc.N_BASIS, 20, 20)
+    assert not w["shared_basis"][:, :5].any() and not w["shared_weight"][:, 10:].any() and not w["shared_rhs"][:4].any()
+    np.testing.assert_array_equal(w["shared_basis"][:, 5:, :10], sf.basis[:, :15, 60:])
+    np.testing.assert_array_equal(w["shared_rhs"][4:], rhs[:16])
+    f = sc.flip_window(w, [1])
+    np.testing.assert_array_equal(f["shared_basis"], w["shared_basis"][:, ::-1])
+    np.testing.assert_array_equal(f["shared_n"], w["shared_n"][::-1])
+    np.testing.assert_array_equal(f["shared_rhs"], w["shared_rhs"])
+    e = sc.empty_window(20, 20, 20)
+    assert {k: v.shape for k, v in e.items()} == {k: v.shape for k, v in w.items()} and not any(v.any() for v in e.values())
+
+
+def test_without_others_is_a_recording_of_one_trial():
+    """Dropping the other trials' part gives what a recording of one trial has: brightness, shift and focus alone."""
+    movie, maps, mean, *_ = field()
+    box = (10, 50, 20, 60)
+    sf = sc.SharedField(maps, mean, SCALE)
+    w = sc.without_others(dict(sf.window(box, *sf.sums(movie), 0, T), others_slow_rel=np.ones((40, 40)), slow_rel=np.ones(3)))
+    assert np.isnan(w["others_slow_rel"]).all() and np.isfinite(w["slow_rel"]).all()
+    one = dict(maps, others_n=np.zeros((R, C)), **{k: np.full((R, C), np.nan) for k in sc.MODES})
+    s1 = sc.SharedField(one, mean, SCALE)
+    want = s1.window(box, *s1.sums(movie), 0, T)
+    for k in sc.FIELDS:
+        np.testing.assert_allclose(w[k], want[k], atol=1e-6, err_msg=k)
+
+
+KW = dict(gap=2, width=4, temporal_dilations=[1, 2], spatial_dilations=[1, 1], window_reach=6, checkpoint=False,
+          box_radius=1, hp_width=4, hp_temporal_dilations=[1], hp_spatial_dilations=[1], stats_width=6, svd_features=True)
+
+
+def nets(**change):
+    torch.manual_seed(0)
+    old = SlabBlindSpotNet(ModelConfig(**KW)).double().eval()
+    for p in old.parameters():
+        torch.nn.init.normal_(p, std=0.2)
+    new = SlabBlindSpotNet(ModelConfig(**{**KW, "shared_change": True, "others_maps": True, **change})).double().eval()
+    load_compatible(new, old.state_dict(), old.cfg)
+    return old, new
+
+
+def run(net, x, maps, mean, shared=None):
+    s, g = torch.tensor([SCALE], dtype=torch.float64), torch.tensor([1.0], dtype=torch.float64)
+    with torch.no_grad():
+        return net(x, s, g, (slice(None),) * 3, stats=make_stats_from_maps(mean, s, g, maps, net.cfg), shared=shared)
+
+
+def test_warm_start():
+    """A checkpoint without the inputs gives the same baselines while nothing is known of the field, and with them
+    starts as its baseline times the changes with the gates of ``SHARED_START``; the statistics encoder's weights stay
+    for maps that now come from the other trials."""
+    movie, maps, mean, *_ = field()
+    x, shared = window(movie, maps, mean, (10, 30, 20, 40))
+    old, new = nets()
+    g = torch.Generator().manual_seed(1)
+    names = dict.fromkeys(old.cfg.needed_maps() + new.cfg.needed_maps())
+    m = {k: torch.rand(1, 20, 20, generator=g, dtype=torch.float64) + 0.5 for k in names}
+    for k in new.cfg.needed_maps():  # the other trials' maps with the values of the trial's own
+        if k.startswith("others_") and k[len("others_"):] in m:
+            m[k] = m[k[len("others_"):]]
+    mi = torch.from_numpy(mean[10:30, 20:40])[None]
+    a, b, c = run(old, x, m, mi), run(new, x, m, mi), run(new, x, m, mi, shared)
+    for u, v in zip(a, b):
+        torch.testing.assert_close(u, v)
+    f = shared_features(x, shared, 0, T, 1, slice(None), slice(None))
+    want = (torch.tensor(SHARED_START).view(-1, 1, 1, 1) * f[0, :6]).sum(0).double()
+    small = (torch.log(a[0][0] / x[0, 2]).abs() < 0.3) & (want.abs() < 0.05)  # far from the bound of the correction
+    ratio = torch.log(c[0] / a[0])[0]
+    assert small.sum() > 100 and np.corrcoef(ratio[small], want[small])[0, 1] > 0.95
+    assert not torch.allclose(c[0], a[0])
+
+
+def test_blind_spot_of_the_network():
+    """The baseline of a pixel does not depend on its box's values in the hidden frames through the field's sums."""
+    movie, maps, mean, *_ = field()
+    old, new = nets()
+    for p in new.parameters():
+        torch.nn.init.normal_(p, std=0.2)
+    m = {k: torch.full((1, 20, 20), 0.5, dtype=torch.float64) for k in new.cfg.needed_maps()}
+    mi, box = torch.from_numpy(mean[10:30, 20:40])[None], (10, 30, 20, 40)
+    base = run(new, *[window(movie, maps, mean, box)[0], m, mi], window(movie, maps, mean, box)[1])
+    other = movie.copy()
+    other[30, 19:22, 29:32] += 500  # the box of the pixel (10, 10) of the window, frame 30
+    x, shared = window(other, maps, mean, box)
+    got = run(new, x, m, mi, shared)
+    for u, v in zip(base, got):
+        d = (torch.log(v / u)[0]).abs()
+        assert d[30, 10, 10] < 1e-3 and d[30].max() > 0.05
+
+
+def test_what_the_configuration_needs():
+    plain, both = ModelConfig(**KW), ModelConfig(**KW, shared_change=True, others_maps=True)
+    assert plain.input_maps() == plain.needed_maps() and set(sc.MAPS) <= set(both.input_maps())
+    assert "others_slow_rel" in both.needed_maps() and "slow_rel" not in both.needed_maps()
+    assert both.n_fuse_inputs == plain.n_fuse_inputs + N_SHARED if hasattr(plain, "n_fuse_inputs") else True
+    with pytest.raises(ValueError, match="box"):
+        SlabBlindSpotNet(ModelConfig(**{**KW, "box_radius": -1, "stats_width": 0, "svd_features": False}, shared_change=True))
+
+
+def test_training_windows_hold_the_fields(tmp_path):
+    """The windows of the real, the injected and the virtual kind carry the fields."""
+    from slap2_f0 import gfpinject as gi
+    from slap2_f0.data import WindowConfig, WindowDataset
+    from slap2_f0.stats import load_stats
+    from slap2_f0.virtual import EventConfig, SceneConfig
+    from slap2_f0.virtualdata import VirtualWindowDataset
+    from test_gfpinject import SESSION, write_field
+    from test_mixdata import BOX
+    from test_mixdata import write_trial as export
+
+    root = tmp_path / "reg" / SESSION / "motion_correction"
+    fields = [write_field(root, stem=f"E1T{k}DMD1", seed=k) for k in (4, 5, 6)]
+    names = ("slow_rel", "var_ph", "others_slow_rel", "others_svd_w1")
+    cfg = WindowConfig(out_frames=16, out_px=6, t_reach=8, s_reach=3, edge_frac=0.0, shared_change=True)
+    inj = gi.GFPInjectDataset([f for f, _ in fields], cfg, gi.InjectConfig(edge_px=1.0, label_factor=1.0), length=4, seed=0,
+                              per_trial=2, rule="recnegerr", map_names=names, pairs=True, flip="both")
+    vir = VirtualWindowDataset([(f.layout, f.stats) for f, _ in fields], cfg, length=4, seed=0, per_trial=2,
+                               scene=SceneConfig(mode_prob=1.0), events=EventConfig(), map_names=names)
+    fn = export(tmp_path / "exp" / "Path1" / "trial_004.h5", np.nan_to_num(np.nanmean(fields[0][1], 0), nan=1.0))
+    found = {str(fn): {"file": fields[0][0].stats, "channel": 0, "box": list(BOX), "r": 1.0, "scale": 1.0}}
+    real = WindowDataset([fn], cfg, load_stats([fn]), length=4, seed=0, regstats=found, map_names=names)
+    for ds, prefixes in ((inj, ("", "pair_")), (vir, ("",)), (real, ("",))):
+        for i in range(2):
+            it = ds[i]
+            for p in prefixes:
+                w = {k: it[p + k] for k in sc.FIELDS}
+                assert all(torch.isfinite(v).all() for v in w.values())
+                assert w["shared_basis"].shape == (sc.N_BASIS, 12, 12) and w["shared_rhs"].shape == (32, sc.N_BASIS)
+                assert (w["shared_gram"][5:28, 0, 0] > 0).any()
+    with pytest.raises(ValueError, match="statistics files"):
+        WindowDataset([fn], cfg, load_stats([fn]), length=4, seed=0)
+
+
+def test_train_with_every_option(tmp_path):
+    """A run with every new option on injected fields and their pairs; the gates learn."""
+    from slap2_f0.cli import main
+    from test_gfpinject import MODEL, SESSION, write_field
+
+    root = tmp_path / "reg" / SESSION / "motion_correction"
+    for k in (4, 5, 6):
+        write_field(root, stem=f"E1T{k}DMD1", seed=k)
+    out = tmp_path / "out"
+    main(["train", str(tmp_path / "reg"), "--out", str(out), "--shares", "gfpinj=1", "--gfpinj_root",
+          str(tmp_path / "reg"), "--gfpinj_holdout", "5", "--stats_width", "4", "--regstats", str(tmp_path / "reg"),
+          "--svd_features", "--box_radius", "1", "--hp_width", "4", "--hp_temporal_dilations", "1",
+          "--hp_spatial_dilations", "1", "--shared_change", "--others_maps", "--others_drop", "0.3", "--pair_w_mu", "1"]
+         + MODEL)
+    ck = torch.load(out / "last.pt", weights_only=False)
+    assert ck["config"]["shared_change"] and ck["config"]["others_maps"] and ck["window"]["shared_change"]
+    assert ck["model"]["head_shared.weight"].abs().max() > 0  # the gates learn

@@ -31,7 +31,7 @@ import torch
 import torch.nn.functional as F
 
 from . import lowrate
-from .model import _pooled_ctx, make_inputs
+from .model import _pooled_ctx, make_inputs, shared_solution
 from .stream import (_apply_mod_cl, _causal_block_from, _gelu_cat, _lin, _mod_pair_cl, _ModPair, _sym_block_from,
                      _SymBlockCL)
 
@@ -373,6 +373,48 @@ class PooledSums:
                 out += [torch.where(b > 1e-6, a / b.clamp_min(1e-6), 0.0).clamp(-1, 1).float()
                         for a, b in ((n[3:-4], d[3:-4]), (n8, d8))]
         return torch.stack(out, 1)
+
+
+class SharedSums:
+    """``model.shared_features`` at the output pixels: the changes that the whole field shares (``sharedchange``), from
+    the field's sums less each output pixel's own box."""
+
+    def __init__(self, plan: SparsePlan, pr: torch.Tensor, pc: torch.Tensor, radius: int, shared: tuple):
+        """``shared``: the trial's ``SharedField`` and its sums ``rhs`` and ``gram`` (``sharedchange.trial_field``)."""
+        sf, rhs, gram = shared
+        dev, rect, px = pr.device, plan.rect, plan.px
+        got = sf.window((rect.r0, rect.r1, rect.c0, rect.c1), rhs[:0], gram[:0], 0, 0)
+        t = lambda a: torch.from_numpy(np.ascontiguousarray(a)).to(dev)  # noqa: E731
+        basis, weight = t(got["shared_basis"]), t(got["shared_weight"])
+        self.plan, self.rhs, self.gram, self.gram0 = plan, t(rhs), t(gram), t(got["shared_gram0"])[None]
+        whole = torch.tensor([0, plan.H, 0, plan.W], device=dev)
+        self.box = PooledSums(plan, pr, pc, whole[:, None].expand(-1, len(pr)), radius, ())
+        near = basis[:, px.r, px.c].double()
+        self.weighted = weight[px.r, px.c].double() * near  # (images, valid pixels)
+        K = len(basis)
+        self.own_gram = self.box._sums((self.weighted[:, None] * near[None]).reshape(K * K, -1))[0].float().view(1, K, K, -1)
+        self.basis = basis[:, pr, pc][None]
+        self.mi = torch.nan_to_num(plan.maps[0][:, :, 0] / plan.scale)[:, px.at(pr, pc)]
+        self.n = t(got["shared_n"])[pr, pc][None]
+
+    def frames_per_pass(self, room: float) -> int:
+        """Frames at a time for ``room`` bytes: the integral images, and some 12 values per image and output pixel."""
+        return max(16, min(256, int(room / (8 * 3 * self.box.size + 4 * 12 * len(self.basis[0]) * self.box.n_out))))
+
+    def _sum(self, a: torch.Tensor, f0: int, f1: int) -> torch.Tensor:
+        """Frames f0..f1-1 of the field's sums, 0 outside the trial."""
+        i, j = max(f0, 0), min(f1, len(a))
+        return F.pad(a[i:j], (0, 0) * (a.dim() - 1) + (i - f0, f1 - j))[None]
+
+    def __call__(self, f0: int, f1: int) -> torch.Tensor:
+        """Frames f0..f1-1: (N_SHARED, frames, output pixels)."""
+        plan, a, b = self.plan, f0 - 3, f1 + 4
+        x = plan._frames(plan.movie, a, b, float("nan")) / plan.scale
+        d = torch.nan_to_num(x - torch.nan_to_num(plan.maps[0][0, :, 0] / plan.scale)).double()
+        own = torch.stack([self.box._sums(d * w)[0].float() for w in self.weighted])[None]  # (1, images, frames, pixels)
+        with torch.autocast(device_type=d.device.type, enabled=False):
+            return shared_solution(self._sum(self.rhs, a, b), self._sum(self.gram, a, b), self.gram0, own, self.own_gram,
+                                   self.basis, self.mi, self.n)[0]
 
 
 class _ListInput:

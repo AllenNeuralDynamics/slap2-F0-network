@@ -36,6 +36,9 @@ def _masked_model(kind: str) -> tuple[SlabBlindSpotNet, WindowConfig]:
         cfg = ModelConfig(**{**asdict(_model("slab")[0].cfg), "mask_branch_inputs": True})
     elif kind == "shared":
         cfg = ModelConfig(**{**asdict(cfg), "hp_shared": True})
+    elif kind in ("field", "field_only"):  # the changes that the whole field shares; the maps of the other trials
+        cfg = ModelConfig(**{**asdict(_model("stats_all" if kind == "field" else "box")[0].cfg), "pool_to_arms": False,
+                             "mask_branch_inputs": True, "shared_change": True, "others_maps": kind == "field"})
     elif kind == "full_resolution":
         cfg = ModelConfig(**{**asdict(cfg), "full_res_blocks": 3, "hp_full_res_blocks": 2, "downsample": 1})
     elif kind == "wide":  # several layers per resolution with growing dilations, as the released networks
@@ -45,7 +48,8 @@ def _masked_model(kind: str) -> tuple[SlabBlindSpotNet, WindowConfig]:
     return _active(cfg)
 
 
-KINDS = ["slab", "box", "shared", "wide", "full_resolution", "edge_motion", "stats_all", "s8", "s8_radius_0"]
+KINDS = ["slab", "box", "shared", "wide", "full_resolution", "edge_motion", "stats_all", "s8", "s8_radius_0", "field",
+         "field_only"]
 
 
 @pytest.fixture
@@ -58,7 +62,7 @@ def trial(tmp_path):
 
 def _run(fn, model, wcfg, sparse=True, **kw):
     st = load_stats([fn])[str(fn)]
-    maps = _synth_maps(40, 58) if model.cfg.stats_width else None
+    maps = _synth_maps(40, 58) if model.cfg.reads_maps else None
     with TrialFile(fn) as tr:
         rows, cols = valid_index(tr)
         if kw.pop("reference", False):
@@ -80,9 +84,14 @@ def test_sparse_matches_predict_trial(trial, monkeypatch, kind, fused):
     for chunk, max_px, rows in ((5, 0, 1_000_000), (40, 600, 1000), (400, 0, 1_000_000)):
         monkeypatch.setattr(sparse, "GATHER_ROWS", rows)
         mu_b, var_b, _ = _run(trial, model, wcfg, chunk=chunk, max_px=max_px)
-        mu_r, var_r, _ = _run(trial, model, wcfg, sparse=False, chunk=chunk, max_px=max_px)
-        for got, ref, rects in ((mu_b, mu_a, mu_r), (var_b, var_a, var_r)):
+        for got, ref in ((mu_b, mu_a), (var_b, var_a)):
             np.testing.assert_allclose(got, ref, rtol=2e-5, atol=2e-5)
+        if model.cfg.shared_change:  # the rectangles do not take these inputs
+            with pytest.raises(ValueError, match="shared_change"):
+                _run(trial, model, wcfg, sparse=False, chunk=chunk, max_px=max_px)
+            continue
+        mu_r, var_r, _ = _run(trial, model, wcfg, sparse=False, chunk=chunk, max_px=max_px)
+        for got, rects in ((mu_b, mu_r), (var_b, var_r)):
             np.testing.assert_allclose(got, rects, rtol=3e-6, atol=3e-6)
 
 

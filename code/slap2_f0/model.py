@@ -108,6 +108,12 @@ taken as they are (no gradient through these inputs; the weights learn
 through the fusion's weighted features), and the first layers' new columns
 start at 0.
 
+**Changes shared by the whole field** (``shared_change``, box model): the time courses of the field's brightness, of the
+modes that the recording's other trials share, and of a shift and a change of focus, fitted in every frame to all quiet
+pixels of the field outside the pixel's own box, times the pixel's own weights in them (``shared_features``). They are
+inputs of the fusion and enter the baseline's correction with one gate each. With ``others_maps`` the encoder's slow
+variance and shared modes also come from the recording's other trials.
+
 Outputs, in units of the trial scale (see ``io.TrialFile.scale``):
     mu      baseline = base * exp(correction), where base = mean image +
             mix * (window mean - mean image); correction and mix start at 0,
@@ -131,6 +137,8 @@ import torch.nn.functional as F
 import torch.utils.checkpoint
 
 from . import lowrate
+from .sharedchange import GROUPS as SHARED_GROUPS
+from .sharedchange import MAPS as SHARED_MAPS
 from .trialmaps import COUNT_MAPS, MAPS, SVD_MAPS
 
 N_INPUTS = 5  # movie, valid flag, mean image, variance factor, log variance ratio
@@ -139,6 +147,12 @@ N_EDGE = 6  # edge features (edge_features)
 N_STATS = 10  # channels of the statistics encoder's input (make_stats)
 CAMPBELL_DELTA = 0.05  # smooth cumulant-ratio floor under photon noise
 SOFTPLUS_ONE = math.log(math.e - 1)  # softplus(SOFTPLUS_ONE) = 1: where the pooling weights start
+SHARED_WIDTHS = (1, 8)  # frames over which the field's shared changes are fitted (shared_features)
+N_SHARED = len(SHARED_GROUPS) * (len(SHARED_WIDTHS) + 1) + 2  # the changes, their noise, the other trials' count and flag
+SHARED_START = (0.15, 0.3, 0.45, 0.1, 0.3, 0.0)
+"""Where the gates of the shared changes start (brightness, modes, shift and focus over 1 frame, then over 8): what a
+linear fit on the residual of ``iGluSnFR4f_80Hz_v1`` gives on held-out GFP recordings."""
+SHARED_RIDGE = 1e-3  # added to the diagonal of the shared fit, whose images have a photon noise of one per frame
 STATS_REACH = 3  # pixels of maps around a pixel that its context reads (StatsEncoder)
 
 
@@ -263,6 +277,12 @@ class ModelConfig:
     # (``lowrate``); the parts that see the current frame, the fusion and the outputs stay at the full rate.
     # ``temporal_dilations`` then count blocks
     arm_rate: int = 1
+    # the changes that the whole field shares (``sharedchange``, ``shared_features``): inputs of the fusion, and terms
+    # of the baseline's correction with a gate each (``head_edge``'s pattern; the gates start at SHARED_START)
+    shared_change: bool = False
+    # the slow variance and the shared modes of the statistics encoder from the recording's other trials
+    # (``othertrials``) instead of the trial's own, which hold the noise of the frames to predict
+    others_maps: bool = False
 
     def stats_input_parts(self) -> list[tuple[str, int]]:
         """Input parts of ``StatsEncoder.inp`` in channel order: ``(name, count)``; the session parts
@@ -282,10 +302,26 @@ class ModelConfig:
     def needed_maps(self) -> tuple[str, ...]:
         """Trial map names required from ``regstats`` / ``trialmaps`` when ``stats_width > 0``; with
         ``session_maps`` also the session's (``sess_<map>`` and ``sess_mean``)."""
-        trial = MAPS + (COUNT_MAPS if self.count_features else ()) + (SVD_MAPS if self.svd_features else ())
+        base = MAPS + (COUNT_MAPS if self.count_features else ()) + (SVD_MAPS if self.svd_features else ())
+        trial = tuple(self.map_of(k) for k in base)
         if not self.session_maps:
             return trial
-        return trial + tuple(f"sess_{k}" for k in trial) + ("sess_mean",)
+        return trial + tuple(f"sess_{k}" for k in base) + ("sess_mean",)
+
+    @property
+    def reads_maps(self) -> bool:
+        """Whether prediction needs the trial's statistics file (``input_maps``)."""
+        return bool(self.stats_width or self.shared_change)
+
+    def input_maps(self) -> tuple[str, ...]:
+        """The maps of a trial that prediction reads: the encoder's (``needed_maps``) and those of the fit of the
+        changes that the field shares (``sharedchange.MAPS``)."""
+        return tuple(dict.fromkeys(self.needed_maps() + (SHARED_MAPS if self.shared_change else ())))
+
+    def map_of(self, name: str) -> str:
+        """The map that the statistics encoder reads as ``name``: with ``others_maps`` the other trials' for the slow
+        variance and the shared modes."""
+        return f"others_{name}" if self.others_maps and (name == "slow_rel" or name in SVD_MAPS) else name
 
     @property
     def n_pool_weighted(self) -> int:
@@ -409,6 +445,10 @@ class ModelConfig:
     def n_subpixel(self) -> int:
         return 2 if self.subpixel_features else 0
 
+    @property
+    def n_shared(self) -> int:
+        return N_SHARED if self.shared_change else 0
+
     def fusion_inputs(self) -> list[tuple[str, int]]:
         """The first fusion layer's input channels, in order: (name, count),
         counts of 0 for parts the model does not have. ``train.load_compatible``
@@ -418,7 +458,7 @@ class ModelConfig:
                 ("half_planes", 4 * self.hp_width if box else 0), ("pooled", self.n_pool),
                 ("motion", self.n_motion), ("edge", self.n_edge), ("stats", self.stats_width),
                 ("pooled_weighted", self.n_pool_weighted), ("pooled_quiet", self.n_pool_quiet),
-                ("subpixel", self.n_subpixel)]
+                ("subpixel", self.n_subpixel), ("shared", self.n_shared)]
 
 
 def _residual(x: torch.Tensor, alpha: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
@@ -746,6 +786,89 @@ def pooled_frames(x: torch.Tensor, radius: int, scales: list[int], weights: torc
     return torch.cat(out, 2)
 
 
+def shared_solution(rhs: torch.Tensor, gram: torch.Tensor, gram0: torch.Tensor, own_rhs: torch.Tensor,
+                    own_gram: torch.Tensor, basis: torch.Tensor, mi: torch.Tensor, n: torch.Tensor) -> torch.Tensor:
+    """The field's shared changes at flat pixels, without what the pixels' own boxes hold (``shared_features``).
+
+    rhs (B, T + 7, K) and gram (B, T + 7, K, K): the field's sums (``sharedchange.SharedField``) for the output frames
+    t0..t1-1 and the 3 before and 4 after them (0: no data); gram0 (B, K, K): over all pixels; own_rhs (B, K, T + 7, P)
+    and own_gram (B, K, K, P): each pixel's box's part of them, own_gram for a frame with data; basis (B, K, P), mi and
+    n (B, P): the images, the mean image and the other trials' count at the pixels. Returns (B, N_SHARED, T, P)."""
+    B, K, _, P = own_rhs.shape
+    T = rhs.shape[1] - 7
+    eye = torch.eye(K, device=rhs.device, dtype=torch.float64) * SHARED_RIDGE
+    seen = (gram.diagonal(dim1=-2, dim2=-1).sum(-1) > 0).to(rhs.dtype)  # (B, T + 7): frames with data
+    own_rhs = own_rhs * seen[:, None, :, None]  # a frame without the field's sums (another trial's, say) gives nothing
+    lit = mi > 0
+    per = basis / mi.clamp_min(1e-3)[:, None]  # the images as fractions of the mean image
+    groups = [slice(a, b) for a, b in SHARED_GROUPS]
+    out = []
+    for w in SHARED_WIDTHS:
+        lo, hi = (3, 4) if w == 1 else (0, 8)  # frames t, or t-3..t+4, of the padded ones
+
+        def over(a, dim):  # sums over the w frames of each output frame
+            if w == 1:
+                return a.narrow(dim, lo, T)
+            c = torch.cat([torch.zeros_like(a.narrow(dim, 0, 1)), a.cumsum(dim)], dim)
+            return c.narrow(dim, hi, T) - c.narrow(dim, 0, T)
+        inv = torch.linalg.inv(over(gram.double(), 1) + eye).to(rhs.dtype)  # (B, T, K, K)
+        r = over(rhs, 1).permute(0, 2, 1)[..., None] - over(own_rhs, 2)  # (B, K, T, P)
+        c0 = torch.einsum("btjk,bktp->bjtp", inv, r)
+        # the box also leaves the matrix: to first order, as it holds a small part of the field
+        fix = torch.einsum("bjkp,bktp->bjtp", own_gram, c0) * over(seen, 1)[:, None, :, None]
+        c = c0 + torch.einsum("btjk,bktp->bjtp", inv, fix)
+        out += [torch.where(lit[:, None], (per[:, g, None] * c[:, g]).sum(1).clamp(-1, 1), c.new_zeros(())) for g in groups]
+    inv0 = torch.linalg.inv(gram0.double() + eye).to(rhs.dtype)
+    for g in groups:  # the photon noise of a frame's estimate at the pixel, as a power of ten
+        sd = torch.einsum("bjp,bjk,bkp->bp", per[:, g], inv0[:, g, g], per[:, g]).clamp_min(0).sqrt()
+        out.append(torch.where(lit, torch.log10(sd.clamp_min(1e-4)).clamp(-4, 0) + 2, 0.0)[:, None].expand(-1, T, -1))
+    out += [torch.log1p(n.clamp_min(0))[:, None].expand(-1, T, -1) / 2, (n >= 0.5).to(rhs.dtype)[:, None].expand(-1, T, -1)]
+    return torch.stack(out, 1)
+
+
+def shared_features(x: torch.Tensor, shared: dict, t0: int, t1: int, radius: int, rows: slice, cols: slice) -> torch.Tensor:
+    """The changes that the whole field shares (``sharedchange``) at the pixels ``rows`` x ``cols`` of a window and its
+    frames t0..t1-1: (B, N_SHARED, t1 - t0, H', W'). For the frame and for the frames t-3..t+4, the brightness change, the
+    change along the recording's modes and that of a shift and a change of focus, each as a fraction of the pixel's mean
+    image (clamped to +-1); then the photon noise of the three (log10, constant in time), how many other trials the modes
+    come from (log1p / 2) and whether there is any.
+
+    x as from ``make_inputs``; ``shared``: the window's fields (``sharedchange.FIELDS`` without the prefix). The sums over
+    the field hold the pixel's own box (|dr|, |dc| <= radius); its part is made from the window's movie in the same way
+    and subtracted, so the output does not depend on the frame's values in the box. Computed in float32 outside
+    autocast."""
+    with torch.autocast(device_type=x.device.type, enabled=False):
+        B, _, T, H, W = x.shape
+        r0, r1, _ = rows.indices(H)
+        c0, c1, _ = cols.indices(W)
+        i0, i1, j0, j1 = max(r0 - radius, 0), min(r1 + radius, H), max(c0 - radius, 0), min(c1 + radius, W)
+        a, b = t0 - 3, t1 + 4
+        f = [shared[k].float() for k in ("rhs", "gram", "basis", "weight", "n", "gram0")]
+        rhs, gram, basis, weight, n, gram0 = f
+        pad = (max(0, -a), max(0, b - T))
+        ts = slice(max(a, 0), min(b, T))
+        rhs = F.pad(rhs[:, ts], (0, 0) + pad)
+        gram = F.pad(gram[:, ts], (0, 0, 0, 0) + pad)
+        m, v, mi = (x[:, q, ts, i0:i1, j0:j1].float() for q in range(3))
+        near, wt = basis[:, :, i0:i1, j0:j1], weight[:, None, i0:i1, j0:j1]
+        K, h, w = near.shape[1], i1 - i0, j1 - j0
+        cut = (Ellipsis, slice(r0 - i0, r1 - i0), slice(c0 - j0, c1 - j0))
+        d = (v * (m - mi))[:, None]
+        own = torch.cat([_box_sums(((wt * near)[:, k, None, None] * d).reshape(-1, h, w), radius)[cut].reshape(B, 1, -1, (r1 - r0) * (c1 - c0))
+                         for k in range(K)], 1)  # (B, K, frames, pixels)
+        own = F.pad(own, (0, 0) + pad)
+        pairs = _box_sums((wt[:, :, None] * near[:, :, None] * near[:, None]).reshape(-1, h, w), radius)[cut]
+        out = shared_solution(rhs, gram, gram0, own, pairs.reshape(B, K, K, -1), basis[:, :, r0:r1, c0:c1].flatten(2),
+                              x[:, 2, 0, r0:r1, c0:c1].float().flatten(1), n[:, r0:r1, c0:c1].flatten(1))
+        return out.reshape(B, N_SHARED, t1 - t0, r1 - r0, c1 - c0)
+
+
+def shared_correction(gates: torch.Tensor, feats: torch.Tensor) -> torch.Tensor:
+    """What the shared changes add to the baseline's log correction: the sum of the gates (B, 6, ...) times the changes
+    (the first 6 channels of ``shared_features``)."""
+    return (gates.float() * feats[:, :gates.shape[1]].float()).sum(1)
+
+
 def mean_image_derivs(mi: torch.Tensor) -> torch.Tensor:
     """d/drow, d/dcol, d2/drow2, d2/dcol2 of the mean image (B, H, W) by
     central differences: (B, 4, H, W), 0 where a neighbour is not imaged
@@ -939,6 +1062,15 @@ class SlabBlindSpotNet(nn.Module):
             if head is not None:
                 nn.init.zeros_(head.weight)
                 nn.init.zeros_(head.bias)
+        # the shared changes' gates (shared_change), one per change: they start at SHARED_START in every pixel and frame
+        self.head_shared = None
+        if self.cfg.shared_change:
+            if not self.cfg.box:
+                raise ValueError("shared_change needs the box model (box_radius >= 0): the pixel's box leaves the sums")
+            self.head_shared = nn.Conv3d(w, len(SHARED_START), 1)
+            nn.init.zeros_(self.head_shared.weight)
+            with torch.no_grad():
+                self.head_shared.bias.copy_(torch.tensor(SHARED_START))
         self.log_floor = nn.Parameter(torch.tensor(0.0))  # variance floor, counts^2
 
     def _features(self, x, wm, wv, n, gs):
@@ -974,22 +1106,23 @@ class SlabBlindSpotNet(nn.Module):
 
     def forward(self, x: torch.Tensor, scale: torch.Tensor | None = None, gain: torch.Tensor | None = None,
                 region: tuple[slice, slice, slice] | None = None, aux: bool = False,
-                stats: torch.Tensor | None = None, subpixel: torch.Tensor | None = None):
+                stats: torch.Tensor | None = None, subpixel: torch.Tensor | None = None, shared: dict | None = None):
         """x: (B, n_inputs, T, H, W) from ``make_inputs``; stats: (B, n_stats,
         H, W) from ``make_stats``, for a model with a statistics encoder
         (``stats_width``) and ignored by one without; subpixel: (B, T, 2)
-        frame-level subpixel blur for ``subpixel_features``; scale (B,) the trial
+        frame-level subpixel blur for ``subpixel_features``; shared: the fields of the window for
+        ``shared_change`` (``shared_features``; None: a field of which nothing is known); scale (B,) the trial
         scale the inputs were divided by; gain (B,) the trial's variance/mean
         ratio in counts; region (frames, rows, cols) limits the output to that
         part of the window (training needs only the loss region, and the
         pointwise layers then run only there). Returns mu and var, each (B, T',
         H', W'), in units of the trial scale, and with aux=True a dict with the
         window mean, the base and the mix."""
-        return self.head(self.parts(x, scale, gain, region, stats, subpixel), aux)
+        return self.head(self.parts(x, scale, gain, region, stats, subpixel, shared), aux)
 
     def parts(self, x: torch.Tensor, scale: torch.Tensor | None = None, gain: torch.Tensor | None = None,
               region: tuple[slice, slice, slice] | None = None, stats: torch.Tensor | None = None,
-              subpixel: torch.Tensor | None = None) -> dict:
+              subpixel: torch.Tensor | None = None, shared: dict | None = None) -> dict:
         """Everything the pointwise fusion layers get, on the region: the past
         and future branches (hp, hf), the window statistics (wm, wv, n), the
         same-frame context (extra: half-planes, pooled and motion features),
@@ -1078,13 +1211,23 @@ class SlabBlindSpotNet(nn.Module):
             if region is not None:
                 sp_in = sp_in[:, region[0]]
             sub = sp_in.permute(0, 2, 1)[:, :, :, None, None]  # (B, 2, T', 1, 1)
+        shf = None
+        if self.cfg.shared_change:
+            tr, rs, cs = (slice(None),) * 3 if region is None else region
+            t0, t1, _ = tr.indices(T)
+            if shared is None:
+                shf = x.new_zeros((B, N_SHARED, t1 - t0, len(range(*rs.indices(x.shape[3]))),
+                                   len(range(*cs.indices(x.shape[4])))), dtype=torch.float32)
+            else:
+                shf = shared_features(x, shared, t0, t1, self.cfg.box_radius, rs, cs)
         if region is not None:
             x = x[sel]
             wm, wv, n = (a[(slice(None),) + tuple(region)] for a in (wm, wv, n))
             if ctx is not None:
                 ctx = ctx[(slice(None), slice(None)) + tuple(region[1:])]
         return {"hp": hp, "hf": hf, "wm": wm, "wv": wv, "n": n, "extra": extra, "edge": edge, "gates": gates,
-                "x": x, "s": s, "g": g, "ctx": ctx, "pooled_w": pooled_w, "pooled_q": pooled_q, "subpixel": sub}
+                "x": x, "s": s, "g": g, "ctx": ctx, "pooled_w": pooled_w, "pooled_q": pooled_q, "subpixel": sub,
+                "shared": shf}
 
     def head(self, p: dict, aux: bool = False):
         """mu and var (and with aux the window mean, base and mix) from ``parts``."""
@@ -1100,6 +1243,8 @@ class SlabBlindSpotNet(nn.Module):
             tail.append(p["pooled_q"])
         if p.get("subpixel") is not None:
             tail.append(p["subpixel"].expand(-1, -1, hp.shape[2], hp.shape[3], hp.shape[4]))
+        if p.get("shared") is not None:
+            tail.append(p["shared"])
         # in the order of ModelConfig.fusion_inputs (load_compatible matches columns by it)
         h = self.fuse(torch.cat([hp, hf, feats] + [e.to(hp.dtype) for e in extra + edge + tail], 1))
         for i, b in enumerate(self.fuse_more or ()):
@@ -1115,6 +1260,8 @@ class SlabBlindSpotNet(nn.Module):
             e, gt = self.head_edge(h).float(), p["gates"].float()
             c_mu = c_mu + gt[:, 0] * e[:, 0] + gt[:, 1] * e[:, 1]
             c_var = c_var + gt[:, 0] * e[:, 2] + gt[:, 1] * e[:, 3]
+        if self.head_shared is not None:
+            c_mu = c_mu + shared_correction(self.head_shared(h), p["shared"])
         mu = base * torch.exp(soft_cap(c_mu, self.cfg.max_log_correction))
         var = (gs * mu + self.log_floor.exp() / s.view(-1, 1, 1, 1) ** 2) * \
             torch.exp(soft_cap(c_var, self.cfg.max_log_var))
@@ -1290,14 +1437,14 @@ def make_stats_from_maps(mean_image: torch.Tensor, scale: torch.Tensor, gain: to
     features of the session maps (``sess_<map>``, with ``sess_mean`` as their mean image) follow."""
 
     def part(prefix: str, mean: torch.Tensor) -> torch.Tensor:
+        of = (lambda k: k) if cfg is None or prefix else cfg.map_of  # with others_maps, the trial's part alone
         extra = {}
         if cfg is not None:
             if cfg.count_features:
                 extra.update(n_fast=maps[prefix + "n_fast"], n_blocks=maps[prefix + "n_blocks"])
             if cfg.svd_features:
-                extra.update(svd_var_share=maps[prefix + "svd_var_share"], svd_w1=maps[prefix + "svd_w1"],
-                             svd_w2=maps[prefix + "svd_w2"], svd_w3=maps[prefix + "svd_w3"])
-        return make_stats(mean, scale, gain, *(maps[prefix + k] for k in MAPS), cfg=cfg, **extra)
+                extra.update({k: maps[prefix + of(k)] for k in SVD_MAPS})
+        return make_stats(mean, scale, gain, *(maps[prefix + of(k)] for k in MAPS), cfg=cfg, **extra)
 
     out = part("", mean_image)
     if cfg is not None and cfg.session_maps:  # the session part where the trial has data: the same pixels at

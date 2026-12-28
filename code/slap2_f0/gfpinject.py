@@ -109,10 +109,14 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from .data import SessionShares, WindowConfig, frame_emphasis
+from .data import SessionShares, WindowConfig, drop_others, frame_emphasis
 from .io import _discard_masked_varfac, motion_steps, read_pages_direct, subpixel_blur, unpublished
 from .rawsim import FrameEngine, PhotonModel, read_layout
+from .othertrials import is_others
 from .regmaps import SESSION
+from .sharedchange import FIELDS as SHARED_FIELDS
+from .sharedchange import MAPS as SHARED_MAPS
+from .sharedchange import SharedField, flip_window
 from .trialmaps import (COUNT_MAPS, GEOMETRY, MAPS, SVD_BIN, SVD_BIN_VALID, SVD_MAPS, _regression_weights,
                         _svd_from_weight_ph, gains_at, moments, read_maps, trial_maps)
 
@@ -941,10 +945,12 @@ def _event_engine(fl: Field, layout: dict, inner: Sequence[int], inj: Injection,
 
 def render_field(fl: Field, layout: dict, box: Sequence[int], inj: Injection, cfg: InjectConfig,
                  rng: np.random.Generator, model: Optional[PhotonModel], shape: Sequence[int], n_ch: int,
-                 curves: dict) -> tuple:
+                 curves: dict, svd: bool = True, px: Optional[np.ndarray] = None, original: bool = False) -> tuple:
     """The events drawn over the whole field ``shape`` ``(rows, cols)``: ``render_events``' result cut to
-    ``box``, the recording at ``box`` and the shared-mode maps of the whole injected movie (``full_svd_maps``).
-    The field is formed and read ``FIELD_BLOCK`` frames at a time, so that a worker never holds a whole field."""
+    ``box``, the recording at ``box``, the shared-mode maps of the whole injected movie (``full_svd_maps``; with
+    ``svd``) and, for ``px`` (flat pixels of the field), the injected movie there ``(frames, pixels)`` and, with
+    ``original``, the recording (else None). The field is formed and read ``FIELD_BLOCK`` frames at a time, so that
+    a worker never holds a whole field."""
     R, C = (int(v) for v in shape)
     n = int(np.asarray(layout["frames/lines"]).size)
     r0, r1, c0, c1 = (int(v) for v in box)
@@ -961,6 +967,8 @@ def render_field(fl: Field, layout: dict, box: Sequence[int], inj: Injection, cf
         n_movie = f[next(iter(f.keys()))].shape[0] // n_ch
     raw = np.full((n_movie, r1 - r0, c1 - c0), np.nan, np.float32)
 
+    at = {k: np.empty((n_movie, px.size), np.float32) for k in ("inj",) + (("orig",) if original else ())} \
+        if px is not None else {}
     reached = None if eng is None else eng.reached(sums)  # the events' pixels: a small part of the field
 
     def blocks():
@@ -968,13 +976,22 @@ def render_field(fl: Field, layout: dict, box: Sequence[int], inj: Injection, cf
             i1 = min(i0 + FIELD_BLOCK, n_movie)
             x = _read_box(Path(fl.movie), n_ch, fl.channel, (0, R, 0, C), (R, C), (i0, i1))
             raw[i0:i1] = _crop_frames(x, box)
+            if "orig" in at:
+                at["orig"][i0:i1] = x.reshape(i1 - i0, -1)[:, px]
             if eng is not None and i0 < n:  # a layout with fewer frames than the movie: no events in the rest
                 f1 = min(i1, n)  # NaN stays NaN where the movie has no data
                 eng.add_registered(x[: f1 - i0], sums, reached, (i0, f1))
+            if "inj" in at:
+                at["inj"][i0:i1] = x.reshape(i1 - i0, -1)[:, px]
             yield x
 
-    maps = _svd_maps_of_blocks(fl.stats, fl.channel, blocks(), (n_movie, R, C), curves)
-    return ev, raw, maps
+    maps = {}
+    if svd:
+        maps = _svd_maps_of_blocks(fl.stats, fl.channel, blocks(), (n_movie, R, C), curves)
+    else:
+        for _ in blocks():
+            pass
+    return ev, raw, maps, at.get("inj"), at.get("orig")
 
 
 def render_events(fl: Field, layout: dict, box: Sequence[int], inj: Injection, cfg: InjectConfig,
@@ -1063,6 +1080,11 @@ def support_mask(inj: Injection, box: Sequence[int]) -> np.ndarray:
 
 SPOT_JITTER, SPOT_RADIUS = 16, 4.0
 """``GFPInjectDataset``'s spots (px): how far off a spot its windows are centred, and the reach of its loss weight."""
+
+
+KNOWN_SOURCES = 0.9
+"""The share of the injected sources that the fit of the field's shared changes leaves out, as it leaves out a
+recording's pixels with signs of activity (``othertrials.quiet``); the others stand for the activity it misses."""
 
 
 class GFPInjectDataset(Dataset):
@@ -1195,16 +1217,40 @@ class GFPInjectDataset(Dataset):
         return self.inject.svd == "full" and any((k[5:] if k.startswith("sess_") else k) in SVD_MAPS
                                                  for k in self.map_names)
 
+    def _whole_field(self) -> bool:
+        """Whether a trial's whole field is rendered, not only the window's box."""
+        return self._full_svd() or self.cfg.shared_change
+
+    def _shared_field(self, i: int, inj: Injection, rng: np.random.Generator) -> SharedField:
+        """The images and weights of the fit of the field's shared changes (``sharedchange``) of field ``i`` with the
+        sources of ``inj``, known ones left out as a recording's active pixels are (``KNOWN_SOURCES`` of them)."""
+        fl, summ, _, _, _ = self._field(i)
+        shape = tuple(int(v) for v in summ["shape"])
+        mean = np.where(np.asarray(summ["valid"], bool), np.asarray(summ["mean_image"]), np.nan)
+        known = inj.select(rng.random(len(inj.positions)) < KNOWN_SOURCES)
+        return SharedField(read_maps(fl.stats, SHARED_MAPS, fl.channel), mean, float(summ["scale"]),
+                           support_mask(known, (0, shape[0], 0, shape[1])))
+
     def render_trial(self, i: int, box: Sequence[int], inj: Injection, rng: np.random.Generator) -> dict:
         """The original and the injected trial of field ``i`` at ``box`` (whole trial): prepared movies, maps,
         means and variances."""
         fl, summ, layout, model, curves = self._field(i)
         R, C = (int(v) for v in summ["shape"])
         names = tuple(self.map_names)
-        full = self._full_svd()
-        if full:  # the whole field's events and movie: the shared modes are estimated again on them
-            ev, raw, svd_full = render_field(fl, layout, box, inj, self.inject, rng, model, (R, C),
-                                             int(summ["n_ch"]), curves)
+        full, shared = self._full_svd(), {}
+        if self._whole_field():  # the whole field's events and movie: the shared modes are estimated again on them,
+            # and the changes that the field shares are fitted to them
+            sf = self._shared_field(i, inj, rng.spawn(1)[0]) if self.cfg.shared_change else None
+            ev, raw, svd_full, at_inj, at_orig = render_field(
+                fl, layout, box, inj, self.inject, rng, model, (R, C), int(summ["n_ch"]), curves, svd=full,
+                px=None if sf is None else sf.px, original=self.pairs)
+            for k, v in (("", at_inj), ("pair_", at_orig)):
+                if v is not None:
+                    v[np.asarray(summ["discard"], bool)[:len(v)]] = np.nan
+                    ok = np.isfinite(v)
+                    mean = np.where(ok, v, 0).sum(0, dtype=np.float64) / np.maximum(ok.sum(0), 1)
+                    shared[k] = (sf,) + sf.sums_at(v, mean)
+            del at_inj, at_orig
         else:
             ev = render_events(fl, layout, box, inj, self.inject, rng, model)
             raw = _read_box(Path(fl.movie), int(summ["n_ch"]), fl.channel, box, (R, C))
@@ -1215,7 +1261,7 @@ class GFPInjectDataset(Dataset):
             events, expected = np.concatenate([events, pad]), np.concatenate([expected, pad])
         events = np.where(np.isfinite(raw), np.nan_to_num(events), np.nan).astype(np.float32)
         sess = [k for k in names if k.startswith("sess_")]
-        trial_names = tuple(dict.fromkeys([k for k in names if not k.startswith("sess_")]
+        trial_names = tuple(dict.fromkeys([k for k in names if not (k.startswith("sess_") or is_others(k))]
                                           + [k[5:] for k in sess if k != "sess_mean"]))
         if full:  # the shared-mode maps come from the whole field (below)
             trial_names = tuple(k for k in trial_names if k not in SVD_MAPS)
@@ -1224,6 +1270,12 @@ class GFPInjectDataset(Dataset):
         if full:
             maps_inj.update({k: _crop_frames(svd_full[k][None], box)[0] for k in SVD_MAPS})
         maps_orig = read_maps(fl.stats, names, fl.channel, box) if names else {}
+        # the other trials of the recording have sources in the same places, so the same change of the slow variance;
+        # their modes come from pixels without sources (``othertrials``)
+        maps_inj.update({k: maps_orig[k] for k in names if is_others(k)})
+        if "others_slow_rel" in names:
+            maps_inj["others_slow_rel"] = maps_orig["others_slow_rel"] + np.nan_to_num(
+                maps_inj["slow_rel"] - read_maps(fl.stats, ("slow_rel",), fl.channel, box)["slow_rel"])
         if sess:
             maps_inj.update(self.session_change(fl, box, sess, maps_inj, maps_orig))
 
@@ -1246,7 +1298,7 @@ class GFPInjectDataset(Dataset):
         fvf = self._frame_varfac(fl, summ, box, valid, discard, n) if self.cfg.frame_varfac else None
         ext = self._through_cuts(fl, box, valid) if self.through_cuts else {}
         return {"orig": orig, "inj": injm, "maps_inj": maps_inj, "maps_orig": maps_orig, "valid": valid,
-                "frame_varfac": fvf, "ext": ext,
+                "frame_varfac": fvf, "ext": ext, "shared": shared, "box": tuple(box),
                 "mean_inj": mean_i, "var_inj": var_i, "mean_orig": crop(np.asarray(summ["mean_image"])),
                 "var_orig": crop(np.asarray(summ["var_map"])), "mean_act": act,
                 "support": support_mask(inj, box) & valid, "labeled": crop(labeled(np.asarray(summ["stats_mean"])), False)
@@ -1392,7 +1444,7 @@ class GFPInjectDataset(Dataset):
                       + rng.uniform(-SPOT_JITTER, SPOT_JITTER, 2))
         r0, c0 = r - ns // 2, col - ns // 2
         box = (r0, r0 + ns, c0, c0 + ns)
-        inj = self.draw_injection(summ, layout, rng, box, self.fields[i], keep_all=self._full_svd())
+        inj = self.draw_injection(summ, layout, rng, box, self.fields[i], keep_all=self._whole_field())
         trial = self.render_trial(i, box, inj, rng)
         mot = np.asarray(layout["frames/motion"], np.float64)
         trial["steps"] = motion_steps(mot[:, 0], mot[:, 1])[:trial["n"]]
@@ -1457,6 +1509,15 @@ class GFPInjectDataset(Dataset):
                   "pair_mean_image": tr["mean_orig"], "pair_var_map": tr["var_orig"]}
         planes.update({k: np.asarray(tr["maps_inj"][k], np.float32) for k in self.map_names})
         planes.update({f"pair_{k}": np.asarray(tr["maps_orig"][k], np.float32) for k in self.map_names})
+        fields = {}  # of the changes that the field shares: not planes alone
+        for p, (sf, rhs, gram) in tr["shared"].items():
+            fields[p] = sf.window(tr["box"], rhs, gram, t0, nt)
+        others = [k for k in self.map_names if is_others(k)]
+        for p in ("", "pair_"):  # in some windows as in a recording of one trial, both versions alike
+            got = drop_others({**fields.get(p, {}), **{k: planes[p + k] for k in others}}, c.others_drop, (self.seed, idx))
+            planes.update({p + k: got.pop(k) for k in others})
+            if p in fields:
+                fields[p] = got
         axes = []
         if self.flip != "none":
             axes = [ax for ax in ((1, 2) if self.flip == "both" else (1,)) if rng.random() < 0.5]
@@ -1464,6 +1525,7 @@ class GFPInjectDataset(Dataset):
                 cut = {k: np.ascontiguousarray(np.flip(v, axes)) for k, v in cut.items()}
                 weight = np.ascontiguousarray(np.flip(weight, axes))
                 planes = {k: np.ascontiguousarray(np.flip(v, [ax - 1 for ax in axes])) for k, v in planes.items()}
+                fields = {p: flip_window(v, axes) for p, v in fields.items()}
         s = np.float32(tr["scale"])
         varfac = planes.pop("varfac")
         if c.frame_varfac:  # the per-frame factor as at inference; without one, the trial's mean in every frame
@@ -1502,6 +1564,8 @@ class GFPInjectDataset(Dataset):
             item["pair_movie"] = torch.from_numpy(cut["orig"])
             for k in ("mean_image", "var_map") + self.map_names:
                 item[f"pair_{k}"] = torch.from_numpy(np.asarray(planes[f"pair_{k}"], np.float32))
+        for p, v in fields.items():
+            item.update({p + k: torch.from_numpy(v[k]) for k in SHARED_FIELDS})
         return item
 
 

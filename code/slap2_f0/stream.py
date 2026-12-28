@@ -56,7 +56,8 @@ import torch
 import torch.nn.functional as F
 
 from . import lowrate
-from .model import (SOFTPLUS_ONE, STATS_REACH, SlabBlindSpotNet, _pooled_ctx, _residual, blind_window_stats,
+from .sharedchange import trial_field
+from .model import (SHARED_START, SOFTPLUS_ONE, STATS_REACH, SlabBlindSpotNet, _pooled_ctx, _residual, blind_window_stats,
                     edge_features, make_inputs, make_stats_from_maps, motion_features, normalised_channels,
                     pooled_features, pooled_frames, quiet_pool_weights, soft_cap)
 from .predict import _is_oom, host_memory_gb, tile_origins
@@ -849,6 +850,9 @@ class StreamPredictor:
         if cfg.arm_rate > 1 and not self.sparse:
             raise ValueError("the stream engine runs the branches on blocks of frames (ModelConfig.arm_rate) only with "
                              "sparse=True (--sparse)")
+        if cfg.shared_change and not self.sparse:
+            raise ValueError("the stream engine takes the changes that the field shares (ModelConfig.shared_change) only "
+                             "with sparse=True (--sparse)")
         if cfg.stats_width and maps is None:
             raise ValueError("this model reads the trial's maps (stats_width): pass maps (regmaps.export_maps)")
         self._valid = np.asarray(tr.valid, bool)
@@ -862,6 +866,10 @@ class StreamPredictor:
         elif movie.dtype != np.float32:
             movie = movie.astype(np.float32)
         T, R, C = movie.shape
+        self._shared = None
+        if cfg.shared_change:  # the changes that the field shares: the fit's sums of every frame
+            sf = trial_field(tr, maps)
+            self._shared = (sf, *sf.sums(movie))
         sub_np = getattr(tr, "subpixel", None)
         if sub_np is None:
             sub_np = np.zeros((T, 2), np.float32)
@@ -962,7 +970,7 @@ class StreamPredictor:
             self.timings = tim
             return mu_out, var_out
         finally:
-            self._fvf = self._sub_t = None
+            self._fvf = self._sub_t = self._shared = None
             self._rect_ram_tot = self._rect_host_budget = None
             self._rect_host_used = 0
 
@@ -1174,6 +1182,21 @@ class StreamPredictor:
                         tail_pf[a:b, :, k_tail] = t_fe.permute(1, 0, 2).to(half).to(tail_pf.device)
                         del t_feats, t_fe
                     del x, feats, fe
+        # and the changes that the whole field shares: 6 per frame, the others constant in time
+        sh_f = sh_const = None
+        n_sh = len(SHARED_START)
+        if cfg.shared_change:
+            from .sparse import SharedSums
+            sh_f = self._store((T, n_sh, N), half, 0.15)
+            sums = SharedSums(plan, prt, pct, cfg.box_radius, self._shared)
+            Lp = max(16, int(sums.frames_per_pass(0.2 * torch.cuda.mem_get_info()[0] if dev.type == "cuda" else 1e9)
+                             * self._shrink))
+            for a in range(0, T, Lp):
+                b = min(a + Lp, T)
+                fe = sums(a, b)  # (N_SHARED, frames, N)
+                sh_f[a:b] = fe[:n_sh].permute(1, 0, 2).to(half).to(sh_f.device)
+                sh_const = fe[n_sh:, :1].clone()
+            del sums, fe
         del r_stats, r_wq
         tim["same_frame"] += time.time() - t0
         if dev.type == "cuda":  # the chunk again, now that the stores and the movie hold their memory
@@ -1328,6 +1351,10 @@ class StreamPredictor:
             est_p = None if est is None else est[out_t:t1].to(dev, non_blocking=True).permute(1, 0, 2)
             gst_p = None if gst is None else gst[out_t:t1].to(dev, non_blocking=True).permute(1, 0, 2)
             tpf_p = None if tail_pf is None else tail_pf[out_t:t1].to(dev, non_blocking=True).permute(1, 0, 2)
+            sh_p = None
+            if sh_f is not None:
+                sh_p = torch.cat([sh_f[out_t:t1].to(dev, non_blocking=True).permute(1, 0, 2).float(),
+                                  sh_const.expand(-1, n, -1)])
             for k0 in range(0, N, B):
                 k1 = min(k0 + B, N)
                 tail = []
@@ -1337,6 +1364,8 @@ class StreamPredictor:
                     tail.append(tpf_p[:, :, k0:k1])
                 if cfg.subpixel_features:
                     tail.append(self._sub_t[:, out_t:t1, None].expand(-1, -1, k1 - k0))
+                if sh_p is not None:
+                    tail.append(sh_p[:, :, k0:k1])
                 fgb_k = (None if fuse_gb is None
                          else [(g_i[:, k0:k1], b_i[:, k0:k1]) for g_i, b_i in fuse_gb])
                 if getattr(cfg, "frame_varfac", False):
@@ -1353,13 +1382,14 @@ class StreamPredictor:
                         None if est_p is None else est_p[:, :, k0:k1],
                         None if gst_p is None else gst_p[:, :, k0:k1],
                         [w[:, k0:k1] for w in ws_p], x_piece,
-                        scale.float(), gain.float(), tail=tail, fuse_gb=fgb_k)
+                        scale.float(), gain.float(), tail=tail, fuse_gb=fgb_k,
+                        shared=None if sh_p is None else sh_p[:n_sh, :, k0:k1])
                 mus.append(mu.float().cpu().numpy())
                 vars_.append(var.float().cpu().numpy())
             mu_out[out_t:t1, px] = np.concatenate(mus, 1) * s
             var_out[out_t:t1, px] = np.concatenate(vars_, 1) * s * s
             # the fusion's inputs are not needed while the branches run on (2 GB for 25,000 pixels)
-            hh = hp_c = extra = hf_p = ws_p = est_p = gst_p = tpf_p = x_piece = tail = mu = var = None
+            hh = hp_c = extra = hf_p = ws_p = est_p = gst_p = tpf_p = sh_p = x_piece = tail = mu = var = None
             tim["fusion"] += time.time() - tf
             out_t = t1
         if plan is not None:  # noted once done: a pass that runs out of memory starts again
@@ -1389,12 +1419,12 @@ class StreamPredictor:
                     store[a:j + shift] = g
         return store
 
-    def _head_cl(self, hp, hf, extra, edge, gates, ws, x, s, g, tail=(), fuse_gb=None):
+    def _head_cl(self, hp, hf, extra, edge, gates, ws, x, s, g, tail=(), fuse_gb=None, shared=None):
         """``SlabBlindSpotNet.head`` on flat pixels, channels last: the same
         features (the model's ``_features``) and layers (its 1 x 1 x 1 weights
         as matrix products). hp, hf (C, n, P); extra, edge (C', n, P); gates
         (2, n, P); ws = window mean, variance, count (n, P); x (1, 5, n, P, 1)
-        inputs at the voxels; s, g (1,). Returns mu and var (n, P), scale units."""
+        inputs at the voxels; s, g (1,); shared (6, n, P): the changes that the field shares. Returns mu and var (n, P), scale units."""
         m, cfg = self.m, self.cfg
         gs = (g / s).view(-1, 1, 1, 1)
         wm, wv, nn_ = (a[None, :, :, None] for a in ws)
@@ -1417,6 +1447,8 @@ class StreamPredictor:
             e, gt = _lin(h, m.head_edge).float(), gates.float()
             c_mu = c_mu + gt[0] * e[..., 0] + gt[1] * e[..., 1]
             c_var = c_var + gt[0] * e[..., 2] + gt[1] * e[..., 3]
+        if m.head_shared is not None:
+            c_mu = c_mu + (_lin(h, m.head_shared).float() * shared.permute(1, 2, 0)).sum(-1)
         mu = base * torch.exp(soft_cap(c_mu, cfg.max_log_correction))
         var = (gs[0, 0] * mu + m.log_floor.exp() / s.view(-1, 1) ** 2) * torch.exp(soft_cap(c_var, cfg.max_log_var))
         return mu, var
