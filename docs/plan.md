@@ -3894,7 +3894,7 @@ Around the 200 sharpest motion steps of each recording (10 trial-paths; median 1
 - **Activity:** the 99th percentile of `fast_rel` agrees within a factor of about 2 in 4 of the 5 sensor recordings; in 780125 the virtual events are too strong (2.2 against 0.5).
 - **Through the training** the errors on real and on virtual windows do not move together: in stage 2 of `fast0` real windows improve (-1.70 to -2.86%) while virtual ones get worse (-19.1 to -10.5%).
 
-Whether the virtual trials help or harm on real recordings takes a training run without them, and one with the repaired scene. Both were started on 2026-12-27 (`nosim`, `simfix`) with `fast0`'s network, all features and recipe otherwise.
+Whether the virtual trials help or harm on real recordings takes a training run without them, and one with the repaired scene. Both were started on 2026-12-27 (`nosim`, `simfix`) with `fast0`'s network, all features and recipe otherwise. Their results are in the last section.
 
 **What can go.** `fast0` with inputs or parts removed and no retraining: trial 5 of the two held-out GFP recordings (4 trial-paths) and their injected copies. Network time (the whole network: 5.1 s): 889332_2026-12-23, one path, 25,607 pixels with data, 600 frames, 4060 Ti.
 
@@ -3949,3 +3949,43 @@ What the products could add, on the 4 trial-paths of the held-out GFP recordings
 - `--motion_features` (shift and blur fitted per pixel's surround) did not help v10b in November, on another network and with simulated motion that did not match.
 
 **Next design to try:** the products as inputs of the fusion: the shift, focus and blur templates fitted over the field without the pixel's box, and the modes' values with weights from other parts of the trial.
+
+### Without simulations, and with repaired ones (2026-12-27)
+
+Two runs with `fast0`'s network, features and recipe: `nosim` has no virtual trials: stage 1 is GFP with injected events only, stage 2 real recordings and GFP in the same proportion as before (0.4 to 0.35). `simfix` has the repaired ones (`--virtual_fast`), at the same shares as `fast0` (half of stage 1, a quarter of stage 2). One run per recipe, so differences between seeds are not known. `nosim` took 2.8 h, `simfix` and `fast0` 4.6 h: nothing has to be rendered. The last checkpoint of stage 2 (step 1400) is compared.
+
+**Held-out GFP** (`g890`, `g895`; 10 trials each, both paths). Shared error and motion steps: trial 5 only (4 trial-paths).
+
+| | `s8_ft` | `fast0` | `nosim` | `simfix` |
+|---|---|---|---|---|
+| 8-frame error, % of the mean image's: g890 / g895 | 99.96 / 99.31 | 99.75 / 99.10 | 99.55 / 98.84 | 99.74 / 99.05 |
+| bias (%, positive: F0 too low): g890 / g895 | -0.05 / -0.08 | +0.20 / +0.33 | +0.31 / +0.42 | +0.22 / +0.37 |
+| injected mean taken up: g890 / g895 | +0.24 / -0.03 | +0.20 / -0.04 | +0.19 / -0.04 | +0.19 / -0.06 |
+| the same, events of 2-4% of the brightness | +0.42 / +0.28 | +0.36 / +0.19 | +0.34 / +0.16 | +0.34 / +0.18 |
+| error the field shares (%) / after motion steps (%) | 1.34 / 1.34 | 1.28 / 1.26 | 1.16 / 1.14 | 1.16 / 1.15 |
+
+**Eight real sensor recordings** (96 windows each, the same for all networks; 4 mice held out of training, 4 used for validation). Error of 8-frame means against the mean image, mean over mice:
+
+| | `s8_ft` | A2 | `fast0` | `nosim` | `simfix` |
+|---|---|---|---|---|---|
+| footprint support (%) | -2.94 | -4.59 | -3.96 | -2.63 | -4.47 |
+| labeled pixels outside footprints (%) | -2.80 | -3.69 | -3.45 | -2.86 | -4.00 |
+| background (%) | -0.65 | -0.88 | -0.83 | -1.01 | -0.83 |
+| mice where it is lower than `fast0`'s: support / background | 1 / 0 | 8 / 8 | - | 4 / 8 | 7 / 4 |
+| support without the 9 hardest windows (%) | -3.13 | -4.76 | -4.46 | -4.26 | -4.61 |
+
+(Hardest windows: those where any of the networks is more than 1.5% worse than the mean image and which count for more than 0.03% of the mouse's sum.)
+
+- **`nosim` is the best network on dim and GFP pixels and the worst of the new ones on bright sensor pixels.** In 876767 its error is lower than `fast0`'s up to 3x the median brightness, equal at 3-10x and higher above (10-30x: -6.7 against -8.1%).
+- **`simfix` is `fast0` with less shared error and better bright pixels.** In typical windows the two are level (`simfix` lower in 46% of them at footprint support). The shared error falls by 9%, as without simulations, which fits the idea that the old virtual trials taught the network not to follow what neighbours share.
+- **One reading:** simulations help where recordings are short of examples, above all at bright pixels, and cost some accuracy at dim ones. With one run per recipe this is not shown. A smaller share of them was not tried.
+
+**Extremely bright objects are a weakness of every recipe.** The losses of `nosim` come from few windows: +8.4% at footprint support in 776270 (window 51 alone 7.3 points) and +5.5% at labeled pixels in 876767 (windows 64 and 75). They hold objects about 350 times as bright as the trial's median pixel, without fitted activity, where F0 is too high: in window 51 by 13% on the brightest pixels in `nosim`, 7% in `fast0`, 2% in `s8_ft`.
+
+- **It changes from checkpoint to checkpoint in every run.** On pixels above 100x in window 51, F0 is off by between -1.4 and +32% over the steps of `fast0`, -5.7 and +5.7% in `nosim`, -5.2 and +7.5% in `simfix`. Averaging the last 8 checkpoints helps only partly, so where a run ends is partly chance, `simfix`'s good end included.
+- **Why.** The movie enters as movie / scale, with the trial's median brightness as the scale, and linearly. Typical pixels are at 1-10; at 350 the network extrapolates.
+- **The GFP tests cannot see it:** the held-out fields reach 16x. Up to there every network is within about 1% of the recording at every brightness.
+- **A larger scale repairs it without training.** Predicted with 2 or 4 times the scale, the error above 100x goes from between -4 and +17% to between -8 and +1% (3 networks, 2 checkpoints each; 8 windows of 2 recordings, the ones it was found on). At 4 times the scale dim pixels (up to 3x) lose 0.05-0.2 points, so it should be used only around bright objects. Not built in, not tested on other recordings.
+- **In training,** a random scale per window would show the network such values. Not tried.
+
+**Simulations without activity** (the old simulator, not trained on; without statistics maps): `nosim` is far worse than the others there, +24% at background pixels against -8% for `fast0` and -9% for `simfix`. Why is not known: none of the three saw windows without maps in training. Real background pixels show the opposite order. Until it is understood, a recording without `REGSTATS` files is another reason not to use `nosim`.
