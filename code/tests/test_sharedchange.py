@@ -371,11 +371,15 @@ def test_train_with_every_option(tmp_path):
     for k in (4, 5, 6):
         write_field(root, stem=f"E1T{k}DMD1", seed=k)
     out = tmp_path / "out"
-    main(["train", str(tmp_path / "reg"), "--out", str(out), "--shares", "gfpinj=1", "--gfpinj_root",
-          str(tmp_path / "reg"), "--gfpinj_holdout", "5", "--stats_width", "4", "--regstats", str(tmp_path / "reg"),
-          "--svd_features", "--box_radius", "1", "--hp_width", "4", "--hp_temporal_dilations", "1",
-          "--hp_spatial_dilations", "1", "--shared_change", "--others_maps", "--others_drop", "0.3", "--pair_w_mu", "1"]
-         + MODEL)
+    args = ["train", str(tmp_path / "reg"), "--out", str(out), "--shares", "gfpinj=1", "--gfpinj_root",
+            str(tmp_path / "reg"), "--gfpinj_holdout", "5", "--stats_width", "4", "--regstats", str(tmp_path / "reg"),
+            "--svd_features", "--box_radius", "1", "--hp_width", "4", "--hp_temporal_dilations", "1",
+            "--hp_spatial_dilations", "1", "--shared_change", "--others_maps", "--others_drop", "0.3", "--pair_w_mu",
+            "1"] + MODEL
+    with pytest.raises(SystemExit, match="session_maps"):  # refused before training: its checkpoints could not be read
+        main(args + ["--session_maps"])
+    assert not list(tmp_path.rglob("*.pt"))
+    main(args)
     ck = torch.load(out / "last.pt", weights_only=False)
     assert ck["config"]["shared_change"] and ck["config"]["others_maps"] and ck["window"]["shared_change"]
     assert ck["model"]["head_shared.weight"].abs().max() > 0  # the gates learn

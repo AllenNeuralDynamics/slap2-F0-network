@@ -1004,7 +1004,10 @@ def _model_config(args) -> ModelConfig:
         mcfg.hp_spatial_dilations = [int(d) for d in args.hp_spatial_dilations.split(",")]
     if args.pool_scales:
         mcfg.pool_scales = [int(d) for d in args.pool_scales.split(",")]
-    return mcfg
+    try:
+        return replace(mcfg)  # the checks of the whole configuration, as when a checkpoint is read
+    except ValueError as e:
+        raise SystemExit(f"the network's options: {e}") from e
 
 
 def adapt_varfac_input(state: dict, width: int) -> dict:
