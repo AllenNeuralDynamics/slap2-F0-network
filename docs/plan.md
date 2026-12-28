@@ -3982,17 +3982,20 @@ Released network `iGluSnFR4f_80Hz_v1`, no retraining. Test: how much of what it 
 
 So the time courses have to be read from quiet pixels. One sensor recording only.
 
-**What the modes are: in large part Z motion.** Stack planes (1 um apart) were placed on the trial-mean image (correlation 0.94 to 0.99), and the image's slope along Z, without its part from brightness and in-plane shift, was compared with the modes' weights:
+**The modes contain Z motion, but it is a small part of them.** Stack planes (1 um apart) were placed on the trial-mean image (correlation 0.94 to 0.99), and the image's slope along Z, without its part from brightness and in-plane shift, was compared with the modes' weights. The second and third rows go the other way (`zshare.py`): of the modes' variance that repeats between odd and even trials, the part that the slope explains.
 
 | | 780125 / 1 | 780125 / 2 | 847983 / 1 | 847983 / 2 |
 |---|---|---|---|---|
 | part of the slope along Z that the 3 modes hold | 50% | 34% | 14% | 0.9% |
 | the same for other places of the stack: mean (99th percentile) | 0.1 (0.6)% | 0.1 (0.9)% | 0.2 (1.0)% | 0.2 (1.2)% |
+| part of the modes' variance that the slope explains | 21% | 12% | 14% | 1% |
+| the same for other places of the stack: mean (99th percentile) | 0.1 (0.4)% | 0.1 (0.5)% | 0.3 (1.6)% | 0.2 (0.9)% |
 | Z motion left in the registered movie, as the modes hold it: SD / largest range in a trial (um) | 0.05 / 1.3 | 0.05 / 1.2 | 0.03 / 0.25 | 0.01 / 0.08 |
 
+- So in three of four paths Z motion is certainly in the modes, as 12 to 21% of their variance. That is a lower bound, since the slope measured in the stack is noisy. Brightness and in-plane shift explain 5 to 58%. The rest is not explained here.
 - The image changes by 34 to 44% of a pixel's brightness per um (RMS; the stack's noise included), so 0.05 um is 2% of F0.
 - On g890 and g895 no stack was at hand. Mode 1 has the same time course in the two paths of g890 (r = 0.60), which image different planes, and follows the microscope's Z estimate in all four trial-paths (|r| 0.26 to 0.77).
-- The stack's slope along Z as the only template explains 0.06 to 0.15% on 780125 (the modes 0.18 to 0.46%) and takes up -0.02 to +0.06% of the events: it holds neither activity nor the recording's noise. The modes hold more than Z motion.
+- The stack's slope along Z as the only template explains 0.06 to 0.15% on 780125 (the modes 0.18 to 0.46%) and takes up -0.02 to +0.06% of the events: it holds neither activity nor the recording's noise.
 
 **The simulations have no Z motion and do not use stacks.** A virtual trial's tissue is the mean image of one real trial, a flat image. It moves in plane only: the recorded trial's motion, and 0.08 to 0.16 px of slow residual drift per axis. The closest thing to Z motion are the fast brightness changes (`--virtual_fast`: a global one of up to 3%, three smooth fields of up to 5%, 15 to 100 px wide, 20 to 250 ms). They are smooth, and mode 1 is not: smoothed over 15 px, 29 to 57% of its repeatable pattern is left. The GFP and the real windows are recordings and have the real Z motion. Virtual trials are half of stage 1 and a quarter of stage 2.
 
@@ -4014,7 +4017,7 @@ This corrects "The slow and fast statistics maps are needed" above: their effect
 **Next network, in this order**
 
 1. **Shared change as an input:** for each pixel and frame, weight x time course for brightness, the 3 modes, shift and focus. Weights from the other trials of the recording (never the trial itself), time courses fitted per frame on quiet pixels without the pixel's 9 x 9 box. As extra channels of the fusion that start at zero, so that training starts from `v1` exactly. Recordings of one trial get zeros and a flag.
-2. **Z motion in the virtual trials,** or half of stage 1 teaches the network that these channels are empty: the tissue as a slab of the reference stack moved along Z (SD about 0.05 um with excursions of up to 1 um), or the measured modes as further images with time courses of their own. Events that many sources share, so that it learns when not to follow a mode.
+2. **Shared modes, with their Z motion, in the virtual trials,** or half of stage 1 teaches the network that these channels are empty: the measured modes of real recordings as further images with time courses of their own (they hold the Z motion and what else is shared). A slab of the reference stack moved along Z (SD about 0.05 um with excursions of up to 1 um) is the cleaner simulation, but covers only the smaller part of the modes. Events that many sources share, so that it learns when not to follow a mode.
 3. **Statistics maps of the recording without the predicted trial.** `--session_maps` pools all trials, the predicted one included.
 
 ### Without simulations, and with repaired ones (2026-12-27)
