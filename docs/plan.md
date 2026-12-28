@@ -4039,7 +4039,7 @@ The user: "Yes, build in the changes and train another 4f network on codeocean".
 - The trial's fast maps, counts and photon noise stay its own: they show where this trial is active.
 - `--others_drop 0.1`: a tenth of the training windows have no other trials.
 
-**3. The recording's own modes in the simulations** (`--virtual_modes`). In that share of the virtual trials the modes of all trials of the recording, with the time courses of one of them and a faster part, replace the smooth random fields. So the simulations hold its motion through focus as far as the modes show it (12 to 21% of their variance on three of four GFP trial-paths). The drift and the residual motion are halved there. Virtual trials get "other trials" too: the leading modes of their own shared changes with the noise of 1 to 12 trials.
+**3. The recording's own modes in the simulations** (`--virtual_modes`). In that share of the virtual trials the modes of all trials of the recording, with the time courses of one of them and a faster part, replace the smooth random fields. So the simulations hold its motion through focus as far as the modes show it (12 to 21% of their variance on three of four GFP trial-paths). The drift and the residual motion are halved there. Virtual trials get "other trials" too: the leading modes of their own shared changes with the noise of 1 to 12 trials. An injected trial's other trials have the slow variance of its events without their noise, over the injected mean's photon noise; the change of the trial's own map would bring its noise back.
 
 **Checks**
 
@@ -4063,6 +4063,8 @@ The user: "Yes, build in the changes and train another 4f network on codeocean".
 | brightness alone, slow | 9.9 | 13.7 | 11.1 | 7.9 |
 
 The third column is the default. Fast changes of the brightness alone are half as large as in recordings; part of that is likely activity that quiet pixels still show.
+
+*Loaders* (one worker, two trials each; peak memory and the time to render a trial, without and with the new fields): injected 2.8 and 2.9 GB, 81 and 82 s; virtual 3.7 GB both, 62 and 71 s. Real windows take 2 to 6 s instead of 2 to 3 (the field's frames are read once more).
 
 *Code:* with changed values in a pixel's box, and the field's sums made from the changed movie, its features stay the same (float32: 2e-4). A checkpoint without the inputs gives the same baselines when nothing is known of the field. The `--sparse` stream engine gives `predict_trial`'s baselines. The dense stream engine does not take the inputs.
 

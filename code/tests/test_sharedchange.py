@@ -147,9 +147,56 @@ def test_sums_in_pieces():
     np.testing.assert_allclose(gram[0], sf.gram0, atol=1e-5)
     v = movie.reshape(T, -1)[:, sf.px]
     parts = [slice(a, a + 500) for a in range(0, len(sf.px), 500)]
-    for got in (sf.sums_at(v), sf.sums_of_pixels(((p, v[:, p].T) for p in parts), T)):
-        np.testing.assert_allclose(got[0], rhs, atol=2e-3)
-        np.testing.assert_allclose(got[1], gram, atol=1e-5)
+    other = sc.SharedField(maps, own, SCALE)
+    other._mean = other._mean * 1.1  # frames in blocks: the pixels' means over them, whatever the field's mean image is
+    blocks = other.summing(T, np.arange(T) == 12)
+    for a in range(0, T, 13):
+        blocks.add(a, movie[a:a + 13].copy())
+    skipped = movie.copy()
+    skipped[12] = np.nan
+    s1 = sc.SharedField(maps, np.where(np.isfinite(mean), np.nanmean(skipped, 0), np.nan), SCALE)
+    s1.weight, s1._rhs, s1._gram = sf.weight, sf._rhs, sf._gram
+    want = s1.sums(skipped)
+    for got, (r, g) in ((sf.sums_at(v), (rhs, gram)), (blocks.done(), want),
+                        (sf.sums_of_pixels(((p, v[:, p].T) for p in parts), T), (rhs, gram))):
+        np.testing.assert_allclose(got[0], r, atol=2e-3)
+        np.testing.assert_allclose(got[1], g, atol=1e-5)
+    assert len(blocks.partial) == 1 and not want[0][12].any()
+
+
+def test_injected_trials_other_trials(tmp_path, monkeypatch):
+    """What an injected trial's other trials have: a larger slow variance at the sources, which does not depend on the
+    trial's own noise; and the injected and the original movie's sums, each from the pixels' own means."""
+    from slap2_f0 import gfpinject as gi
+    from slap2_f0.data import WindowConfig
+    from slap2_f0.trialmaps import read_maps
+    from test_gfpinject import SESSION, injection, write_field
+
+    fields = [write_field(tmp_path / SESSION / "motion_correction", stem=f"E1T{k}DMD1", seed=k) for k in (4, 5, 6)]
+    cfg = WindowConfig(out_frames=32, out_px=8, t_reach=20, s_reach=4, shared_change=True)
+    names = ("slow_rel", "others_slow_rel")
+    ds = gi.GFPInjectDataset([f for f, _ in fields], cfg, gi.InjectConfig(), length=2, rule="recnegerr", map_names=names,
+                             pairs=True)
+    box, inj = (2, 18, 3, 19), injection(size=20.0)
+    monkeypatch.setattr(gi, "KNOWN_SOURCES", 0.0)
+    got = ds.render_trial(0, box, inj, np.random.default_rng(5))
+    at = got["support"]
+    change = got["maps_inj"]["others_slow_rel"] - got["maps_orig"]["others_slow_rel"]
+    assert np.nanmax(change[at]) > 0.5 and np.nanmedian(np.abs(change[~at])) < 0.05
+    movie = fields[0][1]
+    assert set(got["shared"]) == {"", "pair_"}
+    sf, rhs, gram = got["shared"]["pair_"]
+    keep = np.where(got["discard"][:, None, None], np.nan, movie) if "discard" in got else movie
+    want = sc.SharedField(read_maps(fields[0][0].stats, sc.MAPS, 0), np.nanmean(keep, 0), sf.scale)
+    want._rhs, want._gram, want.px = sf._rhs, sf._gram, sf.px
+    want._mean = np.nanmean(keep, 0).reshape(-1)[sf.px].astype(np.float32)
+    r = want.sums(keep)[0]
+    seen = gram[:, 0, 0] > 0
+    np.testing.assert_allclose(rhs[seen], r[seen], atol=0.02)
+    assert np.abs(got["shared"][""][1] - rhs).max() > 0.05  # sources that are not known enter the injected one
+    monkeypatch.setattr(gi, "KNOWN_SOURCES", 1.0)
+    known = ds.render_trial(0, box, inj, np.random.default_rng(5))["shared"]
+    assert np.abs(known[""][1] - known["pair_"][1]).max() < 0.1 * np.abs(got["shared"][""][1] - rhs).max()
 
 
 def test_windows_beyond_the_field_and_flips():

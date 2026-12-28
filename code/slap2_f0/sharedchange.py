@@ -130,6 +130,11 @@ class SharedField:
             pairs += p
         return rhs, self._square(pairs)
 
+    def summing(self, n: int, skip: Optional[np.ndarray] = None) -> "FieldSums":
+        """``sums`` of ``n`` frames given some at a time, with the changes from each pixel's mean over them (which is
+        known only at the end); ``skip`` ``(n,)``: frames without data."""
+        return FieldSums(self, n, skip)
+
     def sums(self, movie: np.ndarray, block: int = 128) -> tuple:
         """The sums of the fit of each frame of ``movie`` ``(frames, rows, cols)`` (the whole field, in the units of
         the mean image, NaN where there is no data): ``rhs`` ``(frames, N_BASIS)``, the weighted products of the
@@ -161,6 +166,45 @@ class SharedField:
         if a < b:
             out["shared_rhs"][a - t0:b - t0], out["shared_gram"][a - t0:b - t0] = rhs[a:b], gram[a:b]
         return out
+
+
+class FieldSums:
+    """The sums of a trial whose frames come in blocks (``SharedField.summing``): what it keeps does not grow with
+    frames x pixels. The changes are first taken from the field's mean image; each pixel's own mean is put in at the
+    end, which takes only the pixels' mean changes and, for frames that miss some pixels, which ones they are."""
+
+    def __init__(self, field: SharedField, n: int, skip: Optional[np.ndarray] = None):
+        self.field, self.skip = field, None if skip is None else np.asarray(skip, bool)
+        self.rhs = np.zeros((n, N_BASIS), np.float32)
+        self.pairs = np.zeros((n, field._gram.shape[1]), np.float32)
+        self.seen = np.zeros(n, bool)
+        self.total, self.count = np.zeros(field.px.size, np.float64), np.zeros(field.px.size, np.int64)
+        self.partial: dict = {}  # frame: its pixels with data, as bits
+
+    def add(self, t0: int, block: np.ndarray) -> None:
+        """The frames from ``t0`` on: ``block`` ``(frames, rows, cols)`` of the whole field, NaN without data."""
+        f = self.field
+        x = block.reshape(block.shape[0], -1)[:, f.px].astype(np.float32, copy=False)
+        at = slice(t0, t0 + len(x))
+        if self.skip is not None and self.skip[at].any():
+            x[self.skip[at]] = np.nan
+        self.rhs[at], self.pairs[at] = f._products(x, slice(None), None)
+        ok = np.isfinite(x)
+        self.total += np.where(ok, x - f._mean, np.float32(0)).sum(0, dtype=np.float64)
+        self.count += ok.sum(0)
+        some, whole = ok.any(1), ok.all(1)
+        self.seen[at] = some
+        for i in np.flatnonzero(some & ~whole):
+            self.partial[t0 + int(i)] = np.packbits(ok[i])
+
+    def done(self) -> tuple:
+        """``rhs`` and ``gram`` as ``SharedField.sums``."""
+        f = self.field
+        by = (self.total / np.maximum(self.count, 1)).astype(np.float32)[:, None] * f._rhs
+        rhs = self.rhs - np.where(self.seen[:, None], by.sum(0, dtype=np.float64), 0.0).astype(np.float32)
+        for i, bits in self.partial.items():
+            rhs[i] = self.rhs[i] - np.unpackbits(bits, count=f.px.size).astype(np.float32) @ by
+        return rhs, f._square(self.pairs)
 
 
 def trial_field(tr, maps: Optional[dict]) -> SharedField:

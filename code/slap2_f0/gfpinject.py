@@ -945,12 +945,12 @@ def _event_engine(fl: Field, layout: dict, inner: Sequence[int], inj: Injection,
 
 def render_field(fl: Field, layout: dict, box: Sequence[int], inj: Injection, cfg: InjectConfig,
                  rng: np.random.Generator, model: Optional[PhotonModel], shape: Sequence[int], n_ch: int,
-                 curves: dict, svd: bool = True, px: Optional[np.ndarray] = None, original: bool = False) -> tuple:
+                 curves: dict, svd: bool = True, see: Optional[dict] = None) -> tuple:
     """The events drawn over the whole field ``shape`` ``(rows, cols)``: ``render_events``' result cut to
-    ``box``, the recording at ``box``, the shared-mode maps of the whole injected movie (``full_svd_maps``; with
-    ``svd``) and, for ``px`` (flat pixels of the field), the injected movie there ``(frames, pixels)`` and, with
-    ``original``, the recording (else None). The field is formed and read ``FIELD_BLOCK`` frames at a time, so that
-    a worker never holds a whole field."""
+    ``box``, the recording at ``box`` and, with ``svd``, the shared-mode maps of the whole injected movie
+    (``full_svd_maps``). The field is formed and read ``FIELD_BLOCK`` frames at a time, so that a worker never holds
+    a whole field; ``see``: functions that are given each block, ``(first frame, frames (frames, rows, cols))``,
+    ``orig`` the recording's and ``inj`` the injected movie's."""
     R, C = (int(v) for v in shape)
     n = int(np.asarray(layout["frames/lines"]).size)
     r0, r1, c0, c1 = (int(v) for v in box)
@@ -967,8 +967,7 @@ def render_field(fl: Field, layout: dict, box: Sequence[int], inj: Injection, cf
         n_movie = f[next(iter(f.keys()))].shape[0] // n_ch
     raw = np.full((n_movie, r1 - r0, c1 - c0), np.nan, np.float32)
 
-    at = {k: np.empty((n_movie, px.size), np.float32) for k in ("inj",) + (("orig",) if original else ())} \
-        if px is not None else {}
+    see = see or {}
     reached = None if eng is None else eng.reached(sums)  # the events' pixels: a small part of the field
 
     def blocks():
@@ -976,13 +975,13 @@ def render_field(fl: Field, layout: dict, box: Sequence[int], inj: Injection, cf
             i1 = min(i0 + FIELD_BLOCK, n_movie)
             x = _read_box(Path(fl.movie), n_ch, fl.channel, (0, R, 0, C), (R, C), (i0, i1))
             raw[i0:i1] = _crop_frames(x, box)
-            if "orig" in at:
-                at["orig"][i0:i1] = x.reshape(i1 - i0, -1)[:, px]
+            if "orig" in see:
+                see["orig"](i0, x)
             if eng is not None and i0 < n:  # a layout with fewer frames than the movie: no events in the rest
                 f1 = min(i1, n)  # NaN stays NaN where the movie has no data
                 eng.add_registered(x[: f1 - i0], sums, reached, (i0, f1))
-            if "inj" in at:
-                at["inj"][i0:i1] = x.reshape(i1 - i0, -1)[:, px]
+            if "inj" in see:
+                see["inj"](i0, x)
             yield x
 
     maps = {}
@@ -991,7 +990,7 @@ def render_field(fl: Field, layout: dict, box: Sequence[int], inj: Injection, cf
     else:
         for _ in blocks():
             pass
-    return ev, raw, maps, at.get("inj"), at.get("orig")
+    return ev, raw, maps
 
 
 def render_events(fl: Field, layout: dict, box: Sequence[int], inj: Injection, cfg: InjectConfig,
@@ -1231,6 +1230,19 @@ class GFPInjectDataset(Dataset):
         return SharedField(read_maps(fl.stats, SHARED_MAPS, fl.channel), mean, float(summ["scale"]),
                            support_mask(known, (0, shape[0], 0, shape[1])))
 
+    def _others_slow(self, fl: Field, box: Sequence[int], orig: np.ndarray, maps_inj: dict, curves: dict,
+                     expected: np.ndarray) -> np.ndarray:
+        """``others_slow_rel`` of an injected trial: the other trials' slow variance ``orig`` and that of the events
+        without noise (``expected``), over the photon noise of the injected mean. Not the change of the trial's own
+        map, which holds the products of its noise with the events."""
+        own = read_maps(fl.stats, ("mean", "slow_q", "slow_qa"), fl.channel, box)
+        g = gains_at(curves, np.nan_to_num(own["mean"]))
+        before = own["mean"] * (g["g2"] * own["slow_q"] + 2 * g["c2"] * own["slow_qa"])
+        with np.errstate(invalid="ignore", divide="ignore"):
+            after = np.where(maps_inj["slow_var_ph"] > 0, maps_inj["slow_var_ph"], np.nan)
+            events = np.nan_to_num(moments(expected)["slow_var"])
+            return (orig + 1) * before / after + events / after - 1
+
     def render_trial(self, i: int, box: Sequence[int], inj: Injection, rng: np.random.Generator) -> dict:
         """The original and the injected trial of field ``i`` at ``box`` (whole trial): prepared movies, maps,
         means and variances."""
@@ -1241,16 +1253,11 @@ class GFPInjectDataset(Dataset):
         if self._whole_field():  # the whole field's events and movie: the shared modes are estimated again on them,
             # and the changes that the field shares are fitted to them
             sf = self._shared_field(i, inj, rng.spawn(1)[0]) if self.cfg.shared_change else None
-            ev, raw, svd_full, at_inj, at_orig = render_field(
-                fl, layout, box, inj, self.inject, rng, model, (R, C), int(summ["n_ch"]), curves, svd=full,
-                px=None if sf is None else sf.px, original=self.pairs)
-            for k, v in (("", at_inj), ("pair_", at_orig)):
-                if v is not None:
-                    v[np.asarray(summ["discard"], bool)[:len(v)]] = np.nan
-                    ok = np.isfinite(v)
-                    mean = np.where(ok, v, 0).sum(0, dtype=np.float64) / np.maximum(ok.sum(0), 1)
-                    shared[k] = (sf,) + sf.sums_at(v, mean)
-            del at_inj, at_orig
+            gone = np.asarray(summ["discard"], bool)
+            sums = {} if sf is None else {k: sf.summing(len(gone), gone) for k in ("inj",) + ("orig",) * self.pairs}
+            ev, raw, svd_full = render_field(fl, layout, box, inj, self.inject, rng, model, (R, C), int(summ["n_ch"]),
+                                             curves, svd=full, see={k: v.add for k, v in sums.items()})
+            shared = {{"inj": "", "orig": "pair_"}[k]: (sf,) + v.done() for k, v in sums.items()}
         else:
             ev = render_events(fl, layout, box, inj, self.inject, rng, model)
             raw = _read_box(Path(fl.movie), int(summ["n_ch"]), fl.channel, box, (R, C))
@@ -1270,12 +1277,12 @@ class GFPInjectDataset(Dataset):
         if full:
             maps_inj.update({k: _crop_frames(svd_full[k][None], box)[0] for k in SVD_MAPS})
         maps_orig = read_maps(fl.stats, names, fl.channel, box) if names else {}
-        # the other trials of the recording have sources in the same places, so the same change of the slow variance;
-        # their modes come from pixels without sources (``othertrials``)
+        # the other trials of the recording have sources in the same places; their modes come from pixels without
+        # sources (``othertrials``)
         maps_inj.update({k: maps_orig[k] for k in names if is_others(k)})
         if "others_slow_rel" in names:
-            maps_inj["others_slow_rel"] = maps_orig["others_slow_rel"] + np.nan_to_num(
-                maps_inj["slow_rel"] - read_maps(fl.stats, ("slow_rel",), fl.channel, box)["slow_rel"])
+            maps_inj["others_slow_rel"] = self._others_slow(fl, box, maps_orig["others_slow_rel"], maps_inj, curves,
+                                                            np.where(np.isfinite(raw), np.nan_to_num(expected), np.nan))
         if sess:
             maps_inj.update(self.session_change(fl, box, sess, maps_inj, maps_orig))
 
