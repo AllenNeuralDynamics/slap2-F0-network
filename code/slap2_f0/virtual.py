@@ -251,7 +251,7 @@ class SceneConfig:
     slow_motion_tau_s: tuple = (1.0, 10.0)
     # fast brightness changes that neighbouring pixels share, on top of the slow drift: a global one and
     # n_fast_fields smooth spatial ones, with SDs uniform up to the values given and time constants log-uniform in
-    # fast_tau_s. Recordings have them, GFP too (motion along the axis, mostly; at 2-10 Hz): a window's labeled
+    # fast_tau_s. Recordings have them, GFP too, mostly at 2-10 Hz (their cause is not established): a window's labeled
     # pixels fluctuate together by 1-2% of their brightness beyond the photon noise. 0 = none (the trials that S8
     # and S9 trained on); FAST_BRIGHTNESS holds the sizes that match recordings
     fast_global_sd: float = 0.0
