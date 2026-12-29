@@ -158,6 +158,27 @@ def registered(folder, stem, seed=0, mean=40.0):
     return lay, stats, np.nan_to_num(image)
 
 
+def test_real_share(tmp_path):
+    """--real_share: the named sessions' share of the real windows, the rest shared by the others."""
+    from slap2_f0.train import real_weights
+
+    names = ["780125_a", "837963_b", "837963_c", "832049_d", "800000_e"]
+    assert real_weights("", names) is None
+    w = real_weights("837963, 832049=0.375", names)
+    np.testing.assert_allclose([w[n] for n in names], [0.3125, 0.125, 0.125, 0.125, 0.3125])
+    draw = SessionShares({n: [n] for n in names}, w)
+    rng = np.random.default_rng(0)
+    got = [draw.draw(rng)[:6] for _ in range(4000)]
+    assert abs(np.mean([g in ("837963", "832049") for g in got]) - 0.375) < 0.03
+    for bad in ("837963", "837963=1", "=0.5", "837963=x", "999=0.5", "7,8=0.5"):
+        with pytest.raises(SystemExit, match="real_share"):
+            real_weights(bad, names)
+    # not ignored where it could have no effect: without --shares, without the kind real, with sessions by their trials
+    for more in ([], ["--shares", "virtual=1"], ["--shares", "real=1", "--session_shares", "trials"]):
+        with pytest.raises(SystemExit, match="--real_share needs"):
+            main(["train", str(tmp_path), "--out", str(tmp_path / "out"), "--real_share", "837963=0.5"] + more)
+
+
 def test_window_datasets_by_session(tmp_path):
     """With groups a session's share of the windows does not depend on its number of trials."""
     files, levels = [], {}
@@ -361,8 +382,9 @@ def test_train_on_kinds(tmp_path, capsys):
     args = ["--shares", "real=0.25,gfp=0.25,virtual=0.5", "--regstats", str(reg), "--layouts", str(lays),
             "--gfp_root", str(gfp), "--activity_mask", "--val_sessions", SESSIONS[3], "--steps", "3",
             "--val_every", "3"] + MODEL
-    main(["train", str(data), "--out", str(out)] + args)
+    main(["train", str(data), "--out", str(out), "--real_share", f"{SESSIONS[0]}=0.6"] + args)
     log = capsys.readouterr().out
+    assert f"real training windows by session: {SESSIONS[0]} 60.0%, " in log
     assert "registration's statistics files for 9 of 10 trials; the other 1 are left out" in log
     assert "no maps: " in log and "trial_009.h5: no statistics file (stem E1T9DMD1)" in log
     assert "virtual trials: templates for 3 of 3 training trials and 1 of 1 validation trials; 1 without event" in log

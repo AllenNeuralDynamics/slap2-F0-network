@@ -273,6 +273,30 @@ def session_groups(files: list[Path]) -> dict[str, list[Path]]:
     return dict(groups)
 
 
+def real_weights(spec: str, names) -> dict[str, float] | None:
+    """``--real_share "START[,START...]=SHARE"``: the shares of the sessions ``names`` in the real kind's training windows,
+    as weights for ``data.SessionShares``: the sessions whose label begins with one of the names given have SHARE of the
+    windows together, the others the rest, alike within each group. None (every session alike) without the option."""
+    if not spec:
+        return None
+    starts, _, share = spec.rpartition("=")
+    starts = tuple(s.strip() for s in starts.split(",") if s.strip())
+    try:
+        share = float(share)
+    except ValueError:
+        share = float("nan")
+    if not starts or not 0 < share < 1:
+        raise SystemExit(f'--real_share {spec!r}: "START[,START...]=SHARE" with a share between 0 and 1')
+    names = list(names)
+    some = [n for n in names if n.startswith(starts)]
+    rest = [n for n in names if n not in some]
+    lost = [s for s in starts if not any(n.startswith(s) for n in names)]
+    if lost or not rest:
+        raise SystemExit(f"--real_share {spec!r}: " + (f"no training session begins with {', '.join(lost)}" if lost else
+                                                       "it names every training session"))
+    return {**{n: share / len(some) for n in some}, **{n: (1 - share) / len(rest) for n in rest}}
+
+
 def split_files(files: list[Path], val_fraction: float, seed: int = 0) -> tuple[list[Path], list[Path], str]:
     """Hold out whole sessions if there are at least 3, else whole trials."""
     groups = session_groups(files)
@@ -1427,6 +1451,8 @@ def train(args) -> None:
         unknown = [k for k in shares if k not in KINDS]
         if unknown:
             raise SystemExit(f"--shares: no such kind {', '.join(unknown)} (the kinds are {', '.join(KINDS)})")
+    if getattr(args, "real_share", "") and ("real" not in (shares or {}) or getattr(args, "session_shares", "equal") != "equal"):
+        raise SystemExit("--real_share needs the kind real in --shares, and --session_shares equal")
     if getattr(args, "stats_width", 0) and not getattr(args, "regstats", ""):
         raise SystemExit("--stats_width: the statistics encoder reads the trials' maps; give --regstats")
     if getattr(args, "regstats", "") and args.subtract_frac > 0:
@@ -1625,6 +1651,11 @@ def train(args) -> None:
                                         map_names=map_names,
                                         groups=by_session(range(len(have)), have) if equal else None)
 
+        weights = None
+        if getattr(args, "real_share", ""):
+            weights = real_weights(args.real_share, by_session([str(f) for f in train_files], train_files))
+            print("real training windows by session: " + ", ".join(f"{n} {100 * v:.1f}%" for n, v in weights.items()), flush=True)
+
         def kind_parts(fl, gfp, cfg, seed, n, flip, train):
             """The datasets of the kinds of --shares (``train``: the training windows, whose real kind has
             --subtract_frac as without --shares)."""
@@ -1635,7 +1666,8 @@ def train(args) -> None:
                                              subtract_frac=args.subtract_frac if train and k == "real" else 0.0,
                                              max_open=getattr(args, "max_open", 32), regstats=found,
                                              map_names=map_names,
-                                             groups=by_session([str(f) for f in members], members) if equal else None)
+                                             groups=by_session([str(f) for f in members], members) if equal else None,
+                                             group_weights=weights if train and k == "real" else None)
             if "virtual" in shares:
                 parts["virtual"] = virtual_set(
                     fl, cfg, seed + 2, n, args.per_trial, flip,
@@ -1739,6 +1771,7 @@ def train(args) -> None:
         "train_seconds": secs,
         "kinds": None if shares is None else {
             "shares": shares, "session_shares": getattr(args, "session_shares", "equal"),
+            "real_share": getattr(args, "real_share", ""),
             "gfp_train": [str(f) for f in kd["gfp_train"]] if kd else [],
             "gfp_val": [str(f) for f in kd["gfp_val"]] if kd else [],
             "templates": {k: list(v[:2]) + [v[2] is not None, v[3]] for k, v in kd["templates"].items()} if kd else {},
@@ -2484,6 +2517,10 @@ def add_arguments(p) -> None:
     p.add_argument("--session_shares", choices=["equal", "trials"], default="equal",
                    help="with --shares: every session has the same share of its kind's windows (equal), or sessions "
                         "count by their trials, as without --shares (trials)")
+    p.add_argument("--real_share", default="", metavar="START[,START...]=SHARE",
+                   help="with --session_shares equal: the sessions whose name begins so have this share of the real "
+                        "kind's training windows together, the others the rest (a few recordings of another indicator "
+                        "among many: 837963,832049=0.375). Validation stays as it is")
     p.add_argument("--silent_trial", type=float, default=0.0,
                    help="probability that a simulated trial has no activity at all")
     p.add_argument("--silent_frac", default="0,0",
