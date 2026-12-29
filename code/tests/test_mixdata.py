@@ -574,5 +574,16 @@ def test_pairing_cache_reuses_stage1_pairing(tmp_path, monkeypatch, capsys):
     assert made_v[0]["events"].sub_rate_factor == (0.5, 0.5) and made_v[0]["events"].sync_prob == 0.2
     assert all(kv["events"].sub_rate_factor == (0.0, 0.0) and kv["events"].sync_prob == 0.0 for kv in made_v[1:])
     assert made_v[0]["scene"].bright_prob == 0.5 and all(kv["scene"].bright_prob == 0 for kv in made_v[1:])
+    assert all(kv["events"].rate_factor == (0.5, 2.0) for kv in made_v)  # the default is EventConfig's
+    # the events' rates (--virtual_rate_factor) are the validation windows' too
+    n_before = len(made_v)
+    rated = ["--shares", "virtual=1", "--regstats", str(reg), "--layouts", str(lays), "--steps", "1", "--val_every", "1",
+             "--pairing_cache", str(p_cache2), "--stats_cache", str(tmp_path / "s1" / "stats")] + MODEL
+    main(["train", str(data), "--out", str(tmp_path / "s8"), "--virtual_rate_factor", "1,30", "--val_sessions",
+          SESSIONS[3]] + rated)
+    assert len(made_v) > n_before + 1 and all(kv["events"].rate_factor == (1.0, 30.0) for kv in made_v[n_before:])
+    for bad in ("0,2", "3,2", "1", "a,b", "1,inf"):
+        with pytest.raises(SystemExit, match="virtual_rate_factor"):
+            main(["train", str(data), "--out", str(tmp_path / "s9"), "--virtual_rate_factor", bad] + rated)
     # the fast brightness changes are part of what a recording looks like: on by default, in the validation windows too
     assert len(made_v) > 1 and all((kv["scene"].fast_global_sd, kv["scene"].fast_field_sd) == (0.03, 0.05) for kv in made_v)

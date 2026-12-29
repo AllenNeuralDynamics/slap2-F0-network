@@ -333,6 +333,25 @@ def explicit_split(groups: dict[str, list[Path]], val_sessions: str, train_sessi
     return train, val, f"by session (validation: {', '.join(val_names) or 'none'}; training: {', '.join(train_names)})"
 
 
+def last_trials_split(groups: dict[str, list[Path]], n: int) -> tuple[list[Path], list[Path], str]:
+    """Training and validation files from the same sessions (``--val_trials``): the last ``n`` trials of each session
+    and path are for validation (all but one where a path has no more than ``n``), the others for training. For an
+    indicator with too few recordings to hold whole ones out."""
+    train, val = [], []
+    for fl in groups.values():
+        paths = defaultdict(list)
+        for f in fl:
+            paths[f.parent].append(f)
+        for own in paths.values():
+            own = sorted(own)
+            k = min(n, len(own) - 1)
+            train += own[:len(own) - k]
+            val += own[len(own) - k:]
+    if not val:
+        raise SystemExit("--val_trials: no session and path has two trials")
+    return train, val, f"by trial (validation: the last {n} of each session and path of {', '.join(groups)})"
+
+
 def cap_seconds(files: list[Path], max_s: float, fps: float = 80.0) -> list[Path]:
     """The first trials of each session and path (in file order) up to max_s
     seconds of movie: a trial is kept if the ones before it make less than max_s
@@ -989,6 +1008,17 @@ def combined_selection(row: dict, per_group: dict, kinds: dict, how: str) -> flo
     return tot / wsum if wsum > 0 else math.inf
 
 
+def _pair_of(spec: str, flag: str) -> tuple[float, float]:
+    """"lo,hi" with 0 < lo <= hi, both finite."""
+    try:
+        lo, hi = (float(v) for v in str(spec).split(","))
+    except ValueError:
+        lo = hi = math.nan
+    if not (0 < lo <= hi < math.inf):
+        raise SystemExit(f"{flag} {spec!r}: lo,hi with 0 < lo <= hi")
+    return lo, hi
+
+
 def _model_config(args) -> ModelConfig:
     mcfg = ModelConfig(gap=args.gap, width=args.width, spatial_kernel=args.spatial_kernel,
                        downsample=args.downsample, full_res_blocks=args.full_res_blocks,
@@ -1453,6 +1483,12 @@ def train(args) -> None:
             raise SystemExit(f"--shares: no such kind {', '.join(unknown)} (the kinds are {', '.join(KINDS)})")
     if getattr(args, "real_share", "") and ("real" not in (shares or {}) or getattr(args, "session_shares", "equal") != "equal"):
         raise SystemExit("--real_share needs the kind real in --shares, and --session_shares equal")
+    n_last = int(getattr(args, "val_trials", 0))
+    if n_last < 0:
+        raise SystemExit(f"--val_trials must be >= 0 (0: off), not {n_last}")
+    if n_last and (args.val_sessions or args.train_sessions):
+        raise SystemExit("--val_trials holds out trials of every session: not with --val_sessions or --train_sessions")
+    rates = _pair_of(getattr(args, "virtual_rate_factor", "0.5,2"), "--virtual_rate_factor")
     if getattr(args, "stats_width", 0) and not getattr(args, "regstats", ""):
         raise SystemExit("--stats_width: the statistics encoder reads the trials' maps; give --regstats")
     if getattr(args, "regstats", "") and args.subtract_frac > 0:
@@ -1490,6 +1526,8 @@ def train(args) -> None:
         raise SystemExit(f"no trial files under {args.root}")
     if not files:
         train_files, val_files, how = [], [], "no sensor trials"
+    elif n_last:
+        train_files, val_files, how = last_trials_split(session_groups(files), n_last)
     elif args.val_sessions or args.train_sessions:
         if not args.val_sessions:
             raise SystemExit("--train_sessions needs --val_sessions")
@@ -1635,6 +1673,7 @@ def train(args) -> None:
         # training and the validation windows alike
         kin_kw = {k: float(v) for k, v in (("decay_s", getattr(args, "virtual_tau_s", None)),
                                            ("rise_s", getattr(args, "virtual_rise_s", None))) if v is not None}
+        kin_kw["rate_factor"] = rates  # the events' rates (--virtual_rate_factor), in both as well
         ev_cfg = EventConfig(**ev_kw, **kin_kw)
         scene_cfg = scene_config(args)
         # the validation windows have the same scenes, but no very bright object: a few pixels of it would decide the
@@ -2392,6 +2431,10 @@ def add_arguments(p) -> None:
     p.add_argument("--virtual_tau_s", type=float, default=None,
                    help="virtual kind: the events' decay time constant, s, in place of the recording's (SILo's tau_s "
                         "in event_statistics.json, else 0.024), e.g. 0.153 for iGluSnFR4s events on 4f templates")
+    p.add_argument("--virtual_rate_factor", default="0.5,2",
+                   help="lo,hi: virtual kind: each trial's event rates are its recording's times a factor drawn "
+                        "log-uniformly from this range (EventConfig.rate_factor), in the validation windows too. Recordings "
+                        "with few events need more to teach the network not to follow them (the iGluSnFR4s ones: 1,30)")
     p.add_argument("--virtual_rise_s", type=float, default=None,
                    help="virtual kind: the events' rise time constant, s (default EventConfig's 0.002)")
     p.add_argument("--real_edge_s", type=float, default=2.0,
@@ -2551,6 +2594,9 @@ def add_arguments(p) -> None:
     p.add_argument("--val_sessions", default="",
                    help="comma-separated validation sessions (best.pt is chosen on these); default: drawn at random "
                         "(--val_fraction)")
+    p.add_argument("--val_trials", type=int, default=0, metavar="N",
+                   help="validate on the last N trials of each session and path instead of on whole sessions, and train "
+                        "on their other trials: for an indicator with too few recordings to hold whole ones out (0: off)")
     p.add_argument("--train_sessions", default="",
                    help="comma-separated training sessions (needs --val_sessions); default: all other sessions")
     p.add_argument("--max_train_s", type=float, default=0.0,
