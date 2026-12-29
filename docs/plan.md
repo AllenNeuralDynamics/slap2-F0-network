@@ -4020,7 +4020,7 @@ Two runs with `fast0`'s network, features and recipe: `nosim` has no virtual tri
 
 **Checks** (templates of 780125, 804733, 878030 and 885235; movie without events minus the noise-free baseline): variance over the expected photon noise 0.98-1.05 at every brightness from 1 to 1000 times the median (878030 has 1.02-1.05 from 5 times up, the others 0.98-1.02; 0.95 once, on 33 pixels); the mean is off by at most 0.07%. Photon events are now drawn in blocks, so the memory of a worker does not grow with the object (780125: 5.6 GB at the peak with and without one of 1000 times; 11.2 GB before that change). Rendering takes no longer with an object than without.
 
-**Not known yet:** whether it helps. A run with `simfix`'s recipe (`iGluSnFR4f_80Hz_v1`) and `--virtual_bright 0.25` was started on 2026-12-28. The measure is the spread of F0 between checkpoints on pixels above 100 times the median (776270 windows 51, 62, 63; 876767 windows 64, 75), next to the usual tests.
+**Result:** it does what it was made for. On pixels above 100 times the median the spread of F0 over the checkpoints of steps 900-1400 falls from 1.61 to 0.69%, the largest excess from +3.0 to +0.9%. The other tests are in "Results of the two trainings" below.
 
 ### Shared changes as an input, statistics maps from the other trials, and measured modes in the simulations (2026-12-28)
 
@@ -4068,4 +4068,40 @@ The third column is the default. Fast changes of the brightness alone are half a
 
 *Code:* with changed values in a pixel's box, and the field's sums made from the changed movie, its features stay the same (float32: 2e-4). A checkpoint without the inputs gives the same baselines when nothing is known of the field. The `--sparse` stream engine gives `predict_trial`'s baselines. The dense stream engine does not take the inputs.
 
-**Not known yet:** whether the trained network keeps the gain of the fitted gates, and whether small events lose anything. In the evaluation the same network is also run without the new input (`others_n` 0 and no sums), which separates the input from the longer training.
+**Results:** next section.
+
+### Results of the two trainings (2026-12-28)
+
+`bright`: the recipe of `iGluSnFR4f_80Hz_v1` with `--virtual_bright 0.25`. `shared`: the three changes above on top, started from `bright`'s last checkpoint. Both ran 1800 + 1400 steps; one run per recipe.
+
+| | `iGluSnFR4f_80Hz_v1` | `bright` | `shared` |
+|---|---|---|---|
+| held-out GFP 890919 / 895958, 8-frame error, % of the mean image's | 99.74 / 99.05 | 99.76 / 99.06 | **99.27 / 98.21** |
+| the same, F0 too low by (%) | 0.22 / 0.37 | 0.24 / 0.38 | 0.08 / 0.22 |
+| the same, mean squared z | 1.000 / 0.974 | 0.998 / 0.972 | 0.984 / 0.959 |
+| false sources on the two plain GFP recordings | 2 | 3 | 0 |
+| false sources / share found with injected sources | 2 / all | 2 / all | 0 / all |
+| share of the injected activity that F0 takes up (leak), standard set, 890919 / 895958 | 0.19 / -0.06 | 0.21 / -0.01 | **0.12** / -0.07 |
+| the same, small and frequent events | 0.93 / 0.91 | 0.93 / 0.90 | 0.93 / 0.90 |
+| 8 sensor mice, real windows, footprints: against v1 (points) | | +0.42 (+0.21 to +0.56) | -0.17 (-0.44 to +0.19) |
+| the same, background | | +0.02 (+0.01 to +0.02) | -0.04 (-0.08 to -0.01) |
+| 5 training recordings, footprints: against v1 | | +0.33 (+0.15 to +0.49) | +0.40 (+0.18 to +0.62) |
+| the same, background | | | +0.10 (+0.07 to +0.13) |
+| pixels > 100x the median: spread over checkpoints (%) | 1.61 | 0.69 | 0.34 |
+| prediction of the held-out sets, run time (min) | 28.1 | 29.3 | 30.2 |
+
+- **`shared` is the best network on held-out GFP**, where nothing is active and the recording itself is the test: against the mean image it gains 0.7 and 1.8%, v1 0.3 and 1.0%.
+- **Small injected events keep their size.** The median change per event is at most 0.3% in every size class. The mean change of the smallest class in 890919 is larger (-5.7% of the true size, 95% -8.9 to -2.8, at a fitted size of 5.3 times the true one); 8 of 60 sources make it, and their traces have up to 12% less noise. The fitted traces follow the true events better at 55 of 60 sources (890919) and at 85 of 120 (895958), by small amounts (median correlation +0.002 and +0.001).
+- **On footprints of sensor recordings it is level with v1:** better in 3 of 8 mice (by 0.4 to 2.0 points), worse in 5 (by 0.2 to 0.5).
+- **The new input itself** (`shared` with it switched off, 5 training recordings): -0.21 points at footprints (-0.46 to +0.06), -0.06 in the background (-0.08 to -0.05). Switching it off is not the same as training without it.
+- **Tests on real windows favour v1 a little.** v1 reads slow variance and modes of the trial it predicts, which hold the noise of the predicted frames; `shared` takes them from the other trials. Without any maps and shared changes (same windows of the 5 recordings) v1 loses 0.22 points in the background and `shared` 0.08, and `shared` is then the better one there (-0.05, -0.06 to -0.03). At footprints it stays 0.4 behind on these five.
+
+**Open: the activity-free simulations.** On the older template simulator's recordings without activity (`free`), the background error against the mean image is -9% for v1 and `bright` and **+6% for `shared`** (worse in 8 of 8 mice; dim: +2, +2 and +20%).
+
+- *It does not happen on real background.* The same loss there would be +0.21 to +0.30 points in every mouse; measured are -0.24 to +0.07, -0.04 on average.
+- *Missing inputs are not the cause.* These windows have no statistics maps and no shared changes, but without them `shared` is not worse than v1 on real background (above).
+- *What fits, not tested:* networks score by how much their training simulations resemble these (smooth, slow, local fluctuations). `s8_ft` trained on this simulator: -27%. Virtual trials with such smooth fields: -8 to -9%. `shared`, where measured modes replace the smooth fields in two thirds of the virtual trials: +6%. `nosim`, without simulations: +24%.
+
+**Correction.** The first report on `bright` gave 7 points less error on labeled tissue in the 8 sensor mice. That number is from the activity-free simulations made from those recordings. On their real windows `bright` is 0.4 points worse than v1 at footprints. `cmp_sensor.py`'s kinds `free` and `freedim` are simulations. It also called `bright`'s F0 slightly higher; the bias is truth minus F0, so in those simulations it is lower (1.2 instead of 1.1% too low on labeled pixels, 0.9 instead of 0.5% in the background).
+
+**Recommendation:** `shared` for iGluSnFR4f, and its recipe for the iGluSnFR4s network. It needs the statistics files of the recording's other trials when it predicts, and the `--sparse` engine.
