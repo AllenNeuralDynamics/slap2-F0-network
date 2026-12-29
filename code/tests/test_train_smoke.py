@@ -591,6 +591,27 @@ def test_named_sessions_caps_and_kept_steps(tmp_path):
               "--val_sessions", "sessA", "--train_sessions", "sessA"] + small)
 
 
+def test_last_trials_validate(tmp_path):
+    """--val_trials holds out the last trials of each session and path, and trains on the others."""
+    for k, (label, path) in enumerate([("sessA", 1), ("sessA", 1), ("sessA", 1), ("sessA", 2), ("sessB", 1), ("sessB", 1)]):
+        d = tmp_path / "data" / label / f"Path{path}"
+        d.mkdir(parents=True, exist_ok=True)
+        _trial(d / f"trial_{k:03d}.h5", label, k)
+    small = ["--steps", "1", "--batch", "1", "--width", "4", "--temporal_dilations", "1,2", "--spatial_dilations", "1,1",
+             "--gap", "2", "--window_reach", "6", "--out_frames", "16", "--out_px", "8", "--workers", "0",
+             "--val_every", "1", "--val_windows", "1", "--data", "real"]
+    run = ["train", str(tmp_path / "data"), "--out", str(tmp_path / "out"), "--val_trials", "2"]
+    main(run + small)
+    cfg = json.load(open(tmp_path / "out" / "config.json"))
+    short = {k: sorted(Path(p).name[6:9] for p in cfg[k]) for k in ("train_files", "val_files")}
+    assert short == {"train_files": ["000", "003", "004"], "val_files": ["001", "002", "005"]}  # each path trains
+    row = list(csv.DictReader(open(tmp_path / "out" / "metrics.csv")))[-1]
+    assert all(f"real@{s}_balanced" in row for s in ("sessA", "sessB"))  # scored by session, as whole ones are
+    for more in (["--val_sessions", "sessB"], ["--train_sessions", "sessA"]):
+        with pytest.raises(SystemExit, match="val_trials"):
+            main(run + more + small)
+
+
 def test_selection_per_mouse_and_weighted(tmp_path):
     """Validation scores each validation mouse on its own --val_windows windows
     (the first windows held-out evaluation draws for that session); --select_on
