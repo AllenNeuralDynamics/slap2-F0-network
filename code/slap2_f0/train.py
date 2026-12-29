@@ -708,6 +708,18 @@ def _pair_losses(net, b, mu, var, device, amp_dtype, region) -> tuple:
     return (w * d_mu).sum() / n, (w * d_lv).sum() / n, int(sel.sum())
 
 
+def amp_type(args, device) -> torch.dtype | None:
+    """Autocast's type (``--amp``), None: float32. auto: bf16 on a GPU that computes in it (Ampere, compute
+    capability 8.0, or newer), else fp16, which training scales its loss for. torch.cuda.is_bf16_supported()
+    also counts GPUs that only emulate bf16, slowly (Turing, such as the T4)."""
+    if device.type != "cuda" or getattr(args, "no_amp", False):
+        return None
+    kind = getattr(args, "amp", "auto")
+    if kind == "auto":
+        kind = "bf16" if torch.cuda.get_device_capability(device)[0] >= 8 else "fp16"
+    return {"bf16": torch.bfloat16, "fp16": torch.float16}[kind]
+
+
 def _forward(model, b, device, amp_dtype, region, aux=False):
     """Model outputs on the loss region only (mu, var: (B, frames, rows, cols))."""
     b = {k: v.to(device, non_blocking=True) for k, v in b.items()}
@@ -1559,9 +1571,7 @@ def train(args) -> None:
                          mask_support=getattr(args, "mask_support", False) and act_mask,
                          others_drop=getattr(args, "others_drop", 0.0) if mcfg.shared_change or mcfg.others_maps else 0.0)
     device = torch.device(args.device if args.device != "auto" else ("cuda" if torch.cuda.is_available() else "cpu"))
-    amp_dtype = None
-    if device.type == "cuda" and not args.no_amp:
-        amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    amp_dtype = amp_type(args, device)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
@@ -1827,7 +1837,9 @@ def train(args) -> None:
 
     fields = None
     best = math.inf
+    from .predict import host_memory_gb  # here: predict imports this module
     ema = None
+    skipped = 0  # steps that fp16's loss scaling left out
     pooled = parse_pooled(getattr(args, "pooled_loss", ""))
     pool_ema: dict[str, list] = {}  # with --pooled_loss: the running means of its terms, by kind of windows
     if pooled:
@@ -1933,7 +1945,9 @@ def train(args) -> None:
             scaler.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             scaler.step(opt)
+            scale = scaler.get_scale()
             scaler.update()
+            skipped += scaler.get_scale() < scale  # fp16: a gradient overflowed, so the step was left out
             opt.zero_grad(set_to_none=True)
             lr_step = sched.get_last_lr()[0]  # the rate this step used
             prof.before_val(step)
@@ -1943,7 +1957,8 @@ def train(args) -> None:
                     torch._foreach_lerp_(list(model.parameters()), anchor, min(1.0, lr_step * args.l2sp))
                 if avg_model is not None:
                     torch._foreach_lerp_(list(avg_model.parameters()), list(model.parameters()), 1.0 - args.ema)
-            ema = mu_loss.item() if ema is None else 0.98 * ema + 0.02 * mu_loss.item()
+            if math.isfinite(mu_now := mu_loss.item()):  # not a window that overflowed fp16
+                ema = mu_now if ema is None else 0.98 * ema + 0.02 * mu_now
             if "kind" in b:  # the last micro-batch's windows, by kind
                 with torch.no_grad():
                     per = _window_mu_loss(b, mu, region)
@@ -1953,8 +1968,13 @@ def train(args) -> None:
                         kind_ema[k] = v.mean().item() if k not in kind_ema else 0.98 * kind_ema[k] + 0.02 * v.mean().item()
             if step % args.log_every == 0 or step == 1:
                 mem = f" gpu peak {torch.cuda.max_memory_allocated() / 2**30:.1f} GB" if device.type == "cuda" else ""
+                if scaler.is_enabled():
+                    mem += f" (fp16: loss scale {scaler.get_scale():.0f}, {skipped} steps left out)"
+                total, free = host_memory_gb()
+                if total:
+                    mem += f"; host memory {total - (free or 0):.0f} of {total:.0f} GB"
                 wait, interval = waits.report()
-                print(f"step {step} mu_loss {mu_loss.item():.4f} (avg {ema:.4f}) var_loss {var_loss.item():.4f} "
+                print(f"step {step} mu_loss {mu_now:.4f} (avg {math.nan if ema is None else ema:.4f}) var_loss {var_loss.item():.4f} "
                       f"lr {sched.get_last_lr()[0]:.2e} {time.time() - t0:.0f} s{mem}; data wait {wait:.1f} of "
                       f"{interval:.1f} s"
                       + (f"; pair mu {pair_ema[0]:.4g} var {pair_ema[1]:.4g}" if pair_ema is not None else "")
@@ -2010,9 +2030,7 @@ def evaluate_checkpoints(args) -> None:
         raise SystemExit(f"no trial files under {args.root}")
     groups = session_groups(files)
     device = torch.device(args.device if args.device != "auto" else ("cuda" if torch.cuda.is_available() else "cpu"))
-    amp_dtype = None
-    if device.type == "cuda" and not args.no_amp:
-        amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    amp_dtype = amp_type(args, device)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     cache = stats_cache(args, out)
@@ -2235,6 +2253,8 @@ def add_eval_arguments(p) -> None:
     add_quality_arguments(p)
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--device", default="auto")
+    p.add_argument("--amp", choices=("auto", "bf16", "fp16"), default="auto",
+                   help="mixed precision's type on the GPU (auto: bf16 where the GPU computes in it, else fp16, as on a T4)")
     p.add_argument("--no_amp", action="store_true")
     p.add_argument("--no_compile", action="store_true", help="no torch.compile (default: compiled when Triton is installed)")
     p.add_argument("--no_cudnn_benchmark", action="store_true", help="cuDNN's default algorithms instead of autotuning")
@@ -2247,7 +2267,7 @@ def probe(args) -> None:
     """Peak GPU memory and time per training step over a grid of settings, on
     random inputs of the real window size; writes probe.csv to --out."""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    amp_dtype = torch.bfloat16 if device.type == "cuda" and torch.cuda.is_bf16_supported() else None
+    amp_dtype = amp_type(args, device)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     rows = []
@@ -2739,6 +2759,8 @@ def add_arguments(p) -> None:
     p.add_argument("--val_every", type=int, default=1000)
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--device", default="auto")
+    p.add_argument("--amp", choices=("auto", "bf16", "fp16"), default="auto",
+                   help="mixed precision's type on the GPU (auto: bf16 where the GPU computes in it, else fp16, as on a T4)")
     p.add_argument("--no_amp", action="store_true", help="disable mixed precision on the GPU")
     p.add_argument("--no_compile", action="store_true", help="no torch.compile (default: compiled when Triton is installed)")
     p.add_argument("--no_cudnn_benchmark", action="store_true", help="cuDNN's default algorithms instead of autotuning")

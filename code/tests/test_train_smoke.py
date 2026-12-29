@@ -944,3 +944,43 @@ def test_evaluate_scores_averaged_checkpoints(tmp_path):
         r1 = next(r for r in rows if r["checkpoint"] == "last" and r["session"] == s)
         r2 = next(r for r in rows if r["checkpoint"] == "same" and r["session"] == s)
         assert float(r1["sup_mse8_net"]) == pytest.approx(float(r2["sup_mse8_net"]), rel=1e-5)
+
+
+def test_amp_type_avoids_emulated_bf16(monkeypatch):
+    """--amp auto: bf16 only where the GPU computes in it; a T4 (capability 7.5) trains in fp16."""
+    import argparse
+
+    import torch
+
+    from slap2_f0.train import amp_type
+
+    gpu, auto = torch.device("cuda"), argparse.Namespace()
+    for capability, want in (((7, 5), torch.float16), ((8, 0), torch.bfloat16), ((8, 9), torch.bfloat16)):
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None, c=capability: c)
+        assert amp_type(auto, gpu) is want
+        assert amp_type(argparse.Namespace(amp="fp16"), gpu) is torch.float16
+        assert amp_type(argparse.Namespace(amp="fp16", no_amp=True), gpu) is None
+    assert amp_type(auto, torch.device("cpu")) is None
+
+
+def test_training_in_fp16(tmp_path, capsys):
+    """--amp fp16 trains with loss scaling: the weights move and stay finite, and the log counts left-out steps."""
+    import torch
+
+    if not torch.cuda.is_available():
+        pytest.skip("needs a GPU")
+    exp = tmp_path / "S1" / "f0_export" / "Path1"
+    exp.mkdir(parents=True)
+    for k in range(3):
+        _trial(exp / f"trial_00{k + 1}.h5", f"p1_t{k + 1}", k)
+    out = tmp_path / "run"
+    main(["train", str(tmp_path), "--out", str(out), "--data", "real", "--amp", "fp16", "--steps", "12", "--batch", "2",
+          "--val_every", "12", "--val_windows", "2", "--width", "4", "--out_frames", "16", "--out_px", "8",
+          "--temporal_dilations", "1,2", "--spatial_dilations", "1,1", "--gap", "2", "--window_reach", "6",
+          "--workers", "0", "--log_every", "1",
+          "--no_compile", "--keep_every", "12"])
+    log = capsys.readouterr().out
+    assert "amp torch.float16" in log and "loss scale" in log and "host memory" in log
+    first, last = (torch.load(out / "steps" / f"step_{n:06d}.pt", map_location="cpu", weights_only=False)["model"] for n in (0, 12))
+    assert all(torch.isfinite(v).all() for v in last.values() if v.is_floating_point())
+    assert any(not torch.equal(first[k], last[k]) for k in first)
