@@ -52,6 +52,7 @@ from typing import Iterable, Optional, Sequence
 import numpy as np
 
 from .io import TrialFile, _path_id, unpublished
+from .othertrials import MODES
 from .trialmaps import MAPS, read_maps
 
 SESSION = re.compile(r"\d{6}_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}")
@@ -237,6 +238,7 @@ def export_maps(record: dict, names: Sequence[str] = MAPS) -> dict:
     for k in ("var_ph", "sess_var_ph"):  # photon variances in the export's units squared, means in its units
         if k in out:
             out[k] *= np.float32(record["scale"] ** 2)
-    if "sess_mean" in out:
-        out["sess_mean"] *= np.float32(record["scale"])
+    for k in ("sess_mean",) + MODES:
+        if k in out:
+            out[k] *= np.float32(record["scale"])
     return out

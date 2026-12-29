@@ -175,8 +175,16 @@ def read_maps(path: Union[str, Path], names: Sequence[str], channel: int = 0,
     channel, as ``(rows, cols)`` on the registered grid, or its part
     ``box`` (``r0, r1, c0, c1``; NaN beyond the grid). Also derives
     ``SVD_MAPS`` from ``svd/weight_ph`` and ``svd/n_bins`` when requested,
-    and the session's maps for names ``sess_<map>`` (``sessionmaps``)."""
+    the session's maps for names ``sess_<map>`` (``sessionmaps``) and the
+    other trials' for names ``others_<map>`` (``othertrials``)."""
     out = {}
+    others = [n for n in names if n.startswith("others_")]
+    if others:  # what the recording's other trials say (othertrials), on this trial's grid
+        from .othertrials import others_maps
+
+        for k, v in others_maps(path, others, channel).items():
+            out[k] = _crop_box(v, box)
+        names = [n for n in names if not n.startswith("others_")]
     session = [n for n in names if n.startswith("sess_")]
     if session:  # the session's maps (sessionmaps), on this trial's grid
         from .sessionmaps import session_maps
