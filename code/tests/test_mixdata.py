@@ -544,12 +544,13 @@ def test_pairing_cache_reuses_stage1_pairing(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(train_mod, "VirtualWindowDataset",
                         lambda *a, **kw: (made_v.append(kw), orig_vds(*a, **kw))[1])
     main(["train", str(data), "--out", str(tmp_path / "s7"), "--shares", "virtual=1",
-          "--sub_rate_factor", "0.5,0.5", "--sync_prob", "0.2",
+          "--sub_rate_factor", "0.5,0.5", "--sync_prob", "0.2", "--virtual_bright", "0.5",
           "--regstats", str(reg), "--layouts", str(lays), "--val_sessions", SESSIONS[3],
           "--steps", "1", "--val_every", "1", "--pairing_cache", str(p_cache2),
           "--stats_cache", str(tmp_path / "s1" / "stats")] + MODEL)
     capsys.readouterr()
     assert made_v[0]["events"].sub_rate_factor == (0.5, 0.5) and made_v[0]["events"].sync_prob == 0.2
     assert all(kv["events"].sub_rate_factor == (0.0, 0.0) and kv["events"].sync_prob == 0.0 for kv in made_v[1:])
+    assert made_v[0]["scene"].bright_prob == 0.5 and all(kv["scene"].bright_prob == 0 for kv in made_v[1:])
     # the fast brightness changes are part of what a recording looks like: on by default, in the validation windows too
     assert len(made_v) > 1 and all((kv["scene"].fast_global_sd, kv["scene"].fast_field_sd) == (0.03, 0.05) for kv in made_v)

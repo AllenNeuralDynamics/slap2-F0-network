@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from slap2_f0.rawsim import FrameEngine, PhotonModel
-from slap2_f0.virtual import (EventConfig, EventStats, SceneConfig, Source, draw_scene, draw_sources,
+from slap2_f0.virtual import (EventConfig, EventStats, SceneConfig, Source, bright_object, draw_scene, draw_sources,
                               event_course, labeled_pixels, labeled_threshold, render, tissue_rate)
 from test_rawsim import make_layout
 
@@ -418,3 +418,21 @@ def test_labels_belong_to_the_whole_field():
     step = 0.9 / (c1 - c0 - 1)
     np.testing.assert_allclose(act["brightness"][inside], 0.1 + step * x[inside], rtol=1e-9)
     assert inside.sum() > 5 and act["brightness"].min() >= 0.1 - 1e-12
+
+
+def test_bright_object():
+    """A bright object has its peak in the range asked for, holds the point given and leaves the rest of the field."""
+    cfg = SceneConfig(bright_prob=1.0, bright_peak=(50.0, 200.0), bright_px=(6.0, 8.0))
+    peaks, at_point = [], []
+    for seed in range(40):
+        image = bright_object((90, 120), (40, 60), 0.02, cfg, np.random.default_rng(seed))
+        assert image.shape == (90, 120) and image.dtype == np.float32 and image.min() == 0
+        peaks.append(image.max() / 0.02)
+        at_point.append(image[40, 60] / image.max())
+        rows, cols = np.nonzero(image > 0.05 * image.max())
+        assert np.hypot(rows - 40, cols - 60).max() < 2 * 8 + 3 * 5 + 2  # its far side and the rim's blur
+        assert image[0, 0] == 0 and (image == 0).mean() > 0.5
+    assert 49 < min(peaks) < 70 and 150 < max(peaks) < 201  # log-uniform over the range
+    assert min(at_point) > 0.05
+    again = bright_object((90, 120), (40, 60), 0.02, cfg, np.random.default_rng(0))
+    np.testing.assert_array_equal(again, bright_object((90, 120), (40, 60), 0.02, cfg, np.random.default_rng(0)))

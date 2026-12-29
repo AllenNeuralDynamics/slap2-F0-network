@@ -313,3 +313,75 @@ def test_virtual_extended_maps_and_parallel_templates(tmp_path):
     for k in ("svd_var_share", "svd_w1", "svd_w2", "svd_w3"):
         np.testing.assert_allclose(t_a["maps"][k][2:12, 2:14], t_b["maps"][k][:10, :12], equal_nan=True, err_msg=k)
     assert t_a["movie"].base is None and t_a["maps"]["svd_w1"].base is None  # cropped copies release full-field buffers
+
+
+@pytest.mark.filterwarnings("ignore:Mean of empty slice")
+def test_bright_objects(tmp_path):
+    """--virtual_bright: a share of the virtual trials gets a very bright object, in the movie, the target and the
+    maps alike, with a bounded loss weight; the other trials and the default stay as they were."""
+    files = [write_files(tmp_path, seed=s, stem=f"E1T{s + 1}DMD1")[:2] for s in range(2)]
+    cfg = WindowConfig(out_frames=32, out_px=6, t_reach=8, s_reach=3, min_valid_fraction=0.05)
+    stats = events_record()
+
+    def make(**scene):
+        return VirtualWindowDataset([f + (stats,) for f in files], cfg, length=24, seed=3, per_trial=1, flip="rows",
+                                    events=EventConfig(density_factor=(1.0, 1.0)), scene=SceneConfig(**scene))
+
+    plain, off = make(), make(bright_prob=0.0)
+    peak = {"bright_peak": (100.0, 300.0), "bright_px": (3.0, 5.0)}
+    some, every = make(bright_prob=0.5, **peak), make(bright_prob=1.0, **peak)
+    changed = 0
+    for i in range(12):
+        a, b, c = plain[i], off[i], some[i]
+        for k in a:
+            np.testing.assert_array_equal(a[k].numpy(), b[k].numpy(), err_msg=k)
+        if some._last[1][1]["bright"]:
+            changed += 1
+            assert c["mean_image"].nan_to_num().max() > a["mean_image"].nan_to_num().max()
+        else:
+            for k in a:
+                np.testing.assert_array_equal(a[k].numpy(), c[k].numpy(), err_msg=k)
+    assert 2 <= changed <= 10
+
+    def noise(x, lo):
+        """Photon variance per unit mean (units of the scale) at the pixels above ``lo`` times the scale, and the mean
+        error: the movie without events against the noise-free target."""
+        mean, seen = x["mean_image"].numpy() / float(x["scale"]), x["weight"].numpy() > 0
+        px = np.isfinite(mean) & (np.nan_to_num(mean) > lo) & (seen.sum(0) > 24)
+        level = np.where(seen, x["target"].numpy(), np.nan)[:, px]
+        r = np.where(seen, x["noisy"].numpy() - x["target"].numpy(), np.nan)[:, px]
+        return (np.nanvar(r, 0) / np.nanmean(level, 0), np.nanmean(r) / np.nanmean(level)) if px.any() else ([], 0.0)
+
+    top, dim_noise, bright_noise = [], [], []
+    for i in range(12):
+        x = every[i]
+        dim_noise.extend(noise(plain[i], 0.5)[0])
+        ratio, error = noise(x, 50)
+        bright_noise.extend(ratio)
+        assert abs(error) < 0.01
+        s, mean, w = float(x["scale"]), x["mean_image"].numpy(), x["weight"].numpy()
+        top.append(np.nanmax(mean) / s)
+        seen = w > 0
+        assert s == 40.0  # the network still gets the template's scale
+        bright = np.isfinite(mean) & (np.nan_to_num(mean) > 50 * s)
+        assert x["labeled"].numpy()[bright & seen.any(0)].all()
+        cap = np.minimum(1.0, 30.0 * s / np.maximum(np.nan_to_num(mean), 1e-6))
+        np.testing.assert_allclose(w[seen], np.broadcast_to(cap, w.shape)[seen], rtol=1e-5)
+    assert max(top) > 60 and len(bright_noise) > 30
+    # photon noise: the same variance per unit mean at 50-300 times the scale as at the template's own brightness
+    assert 0.85 < np.median(bright_noise) / np.median(dim_noise) < 1.15
+
+
+def test_scene_from_the_arguments():
+    from types import SimpleNamespace as Args
+
+    from slap2_f0.train import scene_config
+
+    assert scene_config(Args(virtual_fast=True)) == SceneConfig()
+    assert scene_config(Args(virtual_fast=True, virtual_bright=0.0, virtual_bright_peak="x")) == SceneConfig()
+    s = scene_config(Args(virtual_fast=False, virtual_bright=0.25, virtual_bright_peak="50,500"))
+    assert s.fast_global_sd == 0 and s.bright_prob == 0.25 and s.bright_peak == (50.0, 500.0)
+    for bad in ({"virtual_bright": 1.5}, {"virtual_bright": 0.2, "virtual_bright_peak": "500,50"},
+                {"virtual_bright": 0.2, "virtual_bright_peak": "5"}, {"virtual_bright": float("nan")}):
+        with pytest.raises(SystemExit):
+            scene_config(Args(**{"virtual_bright_peak": "30,1000", **bad}))

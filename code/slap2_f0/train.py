@@ -1238,8 +1238,20 @@ def sim_config(args, free: bool = False) -> SimConfig:
 
 def scene_config(args) -> SceneConfig:
     """The virtual trials' scene from the arguments: with the fast brightness changes that pixels share, or without
-    (--no-virtual_fast)."""
-    return SceneConfig() if getattr(args, "virtual_fast", True) else SceneConfig(fast_global_sd=0.0, fast_field_sd=0.0)
+    (--no-virtual_fast), and with very bright objects in a share of the trials (--virtual_bright)."""
+    kw = {} if getattr(args, "virtual_fast", True) else {"fast_global_sd": 0.0, "fast_field_sd": 0.0}
+    share = float(getattr(args, "virtual_bright", 0.0))
+    if not 0 <= share <= 1:
+        raise SystemExit(f"--virtual_bright {share}: a share, 0 to 1")
+    if share > 0:
+        try:
+            lo, hi = (float(v) for v in str(getattr(args, "virtual_bright_peak", "30,1000")).split(","))
+        except ValueError:
+            lo = hi = math.nan
+        if not 0 < lo <= hi < math.inf:
+            raise SystemExit(f"--virtual_bright_peak {args.virtual_bright_peak!r}: lo,hi with 0 < lo <= hi")
+        kw.update(bright_prob=share, bright_peak=(lo, hi))
+    return SceneConfig(**kw)
 
 
 def gfpinj_fields(args) -> tuple:
@@ -1577,15 +1589,18 @@ def train(args) -> None:
         kin_kw = {k: float(v) for k, v in (("decay_s", getattr(args, "virtual_tau_s", None)),
                                            ("rise_s", getattr(args, "virtual_rise_s", None))) if v is not None}
         ev_cfg = EventConfig(**ev_kw, **kin_kw)
-        scene_cfg = scene_config(args)  # of the training and the validation windows alike
+        scene_cfg = scene_config(args)
+        # the validation windows have the same scenes, but no very bright object: a few pixels of it would decide the
+        # scores, which would no longer compare with those of runs without the option
+        scene_val = replace(scene_cfg, bright_prob=0.0)
 
-        def virtual_set(fl, cfg, seed, n, per_trial, flip, events_cfg=ev_cfg):
+        def virtual_set(fl, cfg, seed, n, per_trial, flip, events_cfg=ev_cfg, scene=scene_val):
             """Windows of virtual trials rendered from these trials' templates (None without any)."""
             have = [f for f in fl if str(f) in kd["templates"]]
             if not have:
                 return None
             return VirtualWindowDataset([kd["templates"][str(f)] for f in have], cfg, length=n, seed=seed,
-                                        scene=scene_cfg, events=events_cfg, per_trial=per_trial, flip=flip,
+                                        scene=scene, events=events_cfg, per_trial=per_trial, flip=flip,
                                         map_names=map_names,
                                         groups=by_session(range(len(have)), have) if equal else None)
 
@@ -1603,7 +1618,7 @@ def train(args) -> None:
             if "virtual" in shares:
                 parts["virtual"] = virtual_set(
                     fl, cfg, seed + 2, n, args.per_trial, flip,
-                    events_cfg=ev_cfg if train else EventConfig(**kin_kw))
+                    events_cfg=ev_cfg if train else EventConfig(**kin_kw), scene=scene_cfg if train else scene_val)
             if "gfpinj" in shares:
                 parts["gfpinj"] = gfpinj_set(inj_train, cfg, seed + 3, n, flip, args, inj_cfg, map_names, out,
                                              equal, train=train)
@@ -2309,6 +2324,11 @@ def add_arguments(p) -> None:
                         "(SceneConfig.fast_global_sd, fast_field_sd). "
                         "--no-virtual_fast: without them, as S8 and S9 were trained. "
                         "--fast_global_sd and --fast_field_sd set those of the template simulator (kinds sim, free) only")
+    p.add_argument("--virtual_bright", type=float, default=0.0,
+                   help="virtual kind: share of the trials with a very bright object more, like a strip across the cell "
+                        "body (virtual.bright_object; 0 = off)")
+    p.add_argument("--virtual_bright_peak", default="30,1000",
+                   help="lo,hi: that object's peak brightness, in units of the trial's median pixel (log-uniform)")
     p.add_argument("--virtual_tau_s", type=float, default=None,
                    help="virtual kind: the events' decay time constant, s, in place of the recording's (SILo's tau_s "
                         "in event_statistics.json, else 0.024), e.g. 0.153 for iGluSnFR4s events on 4f templates")
