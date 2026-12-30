@@ -36,6 +36,7 @@ def test_released_names_point_at_the_release():
     for name, (tag, fname, digest) in C.RELEASED.items():
         assert fname == f"slap2_f0_{name}.pt" and len(digest) == 64
         assert C.url(name) == f"{C.RELEASE_URL}/{tag}/{fname}"
+    assert "iGluSnFR4s_80Hz_v1" in C.RELEASED  # iGluSnFR4s has its own network; the default stays iGluSnFR4f's
 
 
 def test_download_is_checked_and_cached(fake_release, tmp_path):

@@ -2,8 +2,8 @@
 
 The weights are assets of this repository's GitHub releases. A network's name
 says what it was trained for: indicator, frame rate, version
-(``iGluSnFR4f_80Hz_v2``); the earlier ``s8_ft``, ``s7_ft`` and ``s6_ft`` are
-for iGluSnFR4f at 80 Hz too. A ``--ckpt`` value that is not an existing file
+(``iGluSnFR4f_80Hz_v2``, ``iGluSnFR4s_80Hz_v1``); the earlier ``s8_ft``,
+``s7_ft`` and ``s6_ft`` are for iGluSnFR4f at 80 Hz too. A ``--ckpt`` value that is not an existing file
 but a released name is downloaded once into the cache folder
 (``$SLAP2_F0_CKPT_CACHE``, default ``~/.cache/slap2_f0/checkpoints``), its
 sha256 is checked, and the cached file is used from then on.
@@ -37,10 +37,14 @@ RELEASE_URL = "https://github.com/AllenNeuralDynamics/slap2-F0-network/releases/
 # (CVE-2025-32434); the Code Ocean images still have 2.4, so older versions are allowed, with a warning
 SAFE_LOAD_TORCH = (2, 6)
 CURRENT = "iGluSnFR4f_80Hz_v2"
+"""The network for iGluSnFR4f recordings, and ``slap2-f0 checkpoint``'s default. iGluSnFR4s has its own
+(``iGluSnFR4s_80Hz_v1``)."""
 # name -> (release tag, file name, sha256)
 RELEASED = {
     "iGluSnFR4f_80Hz_v2": ("iGluSnFR4f_80Hz_v2", "slap2_f0_iGluSnFR4f_80Hz_v2.pt",
                            "c299cd7241bdcdcf81fc02dbea7b949c1a86981ab32ab2ffcc790497d96c4e39"),
+    "iGluSnFR4s_80Hz_v1": ("iGluSnFR4s_80Hz_v1", "slap2_f0_iGluSnFR4s_80Hz_v1.pt",
+                           "4da8408570a4d95013913498e872a359ff91f10c2d3d416a160695c0cad4baa6"),
     "iGluSnFR4f_80Hz_v1": ("iGluSnFR4f_80Hz_v1", "slap2_f0_iGluSnFR4f_80Hz_v1.pt",
                            "aced7de06985bcb6483b25b66604541cc77d49e2b3a46b195dfa62c839ab82ca"),
     "s8_ft": ("s8_ft", "slap2_f0_s8_ft.pt", "c7b17ed845d92c5aa5ffe79db7b815c80d65c6e210c35793a31dba1e9b48df22"),

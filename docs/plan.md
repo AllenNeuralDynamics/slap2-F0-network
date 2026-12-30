@@ -4177,3 +4177,46 @@ The third column is the default. Fast changes of the brightness alone are half a
 **Recommendation:** `shared` for iGluSnFR4f, and its recipe for the iGluSnFR4s network. It needs the statistics files of the recording's other trials when it predicts, and the `--sparse` engine.
 
 **Adopted (2026-12-29, the user: "adopt it as v2"):** released as `iGluSnFR4f_80Hz_v2`, the current network. `giant silo --f0-ckpt` runs it without a change to GIAnT-Python: its `predict-registered --fast` command takes the `--sparse` engine by itself and finds the other trials' statistics files beside the registered movies (checked on trial 4, both paths, of a five-trial copy of the GFP recording 847983: all four other trials read, 8-frame error 99.56 and 99.44% of the mean image's, v1 99.63 and 99.73%).
+
+### The iGluSnFR4s network (2026-12-30)
+
+`iGluSnFR4s_80Hz_v1` (run `igs4s`) is the network and recipe of `iGluSnFR4f_80Hz_v2` for iGluSnFR4s, whose events decay with about 153 ms.
+
+**No iGluSnFR4f data** (the user, 2026-12-29): "No iGluSnFR4f data (or mice with ambiguous metadata about the iglusnfr variant) should be used to train the 4s network". So it starts from random weights and is trained on:
+
+- **Real windows and simulation templates:** three iGluSnFR4s recordings of two mice (832049_2025-12-06, 837963_2026-05-09 and 2026-09-22; 278 trials), half of the real windows from each mouse.
+- **Exact targets:** the three GFP fields (847983, 890919_12-15, 895958_12-16) with 153 ms events from the loader (`--gfpinj_tau_s 0.153 --gfpinj_keep 0.825`).
+- **Simulated trials** at 1 to 30 times their recording's event rates (`--virtual_rate_factor 1,30`), since iGluSnFR4s recordings have few events: 0.2 to 7 detected per second and field, against 7 to 110 with iGluSnFR4f.
+
+Settings of the indicator: `--gap 46 --event_margin 46`, activity mask widened to 3 decay constants. Stage 1 took 5500 steps, Stage 2 1800; 6.5 h on an L40S. Two things still come from iGluSnFR4f work: the RCaMP3 unmixing matrix, and settings such as network size and loss weights.
+
+**Tests.** Held-out GFP 890919_12-16 / 895958_12-15, both with stored 153 ms events in two further versions, and the held-out mouse 837962. One run per network.
+
+| | `iGluSnFR4f_80Hz_v2` | `iGluSnFR4s_80Hz_v1` |
+|---|---|---|
+| GFP without events: F0 too low by (%) | 0.06 / 0.21 | 0.27 / 0.56 |
+| the same, mean squared z | 0.977 / 0.959 | 1.003 / 0.980 |
+| the same, 8-frame error, % of the mean image's | 99.32 / 98.59 | 99.34 / 98.66 |
+| `base` (events of all sizes, 0.59 a second and source): share of an event's time course in F0 (%) | 1.9 / 1.5 | 0.13 / 0.07 |
+| the same, F0's level at the sources (%) | +2.9 / +4.3 | -1.8 / -3.4 |
+| `small_busy` (sizes 0.25 to 1, 1.0 a second): F0's level at the sources (%) | +3.8 / +5.7 | +3.5 / +5.0 |
+| 837962, F0's rise 0 to 0.1 s after isolated events, two paths (% of F0; the median event is about 300%) | 6.4 / 8.1 | 3.1 / 3.2 |
+| 837962, quiet samples: F0 below the signal at source pixels (%) | 1.0 | 3.2 |
+
+- **The baseline does not follow events.** Around an isolated injected event it stays within 0.2% from 0.2 s before to 0.77 s after the peak. The 3% rise at real events is not explained; activity shared by neighbouring pixels is one possible cause.
+- **Its level at active sources is off by 2 to 5%,** more than the 0.5% that was aimed for, and less than `iGluSnFR4f_80Hz_v2`'s.
+
+**Source extraction** with GIAnT-Python on the six GFP sets (two paths each), with the settings of a network baseline; the median baseline has its own settings:
+
+| | `iGluSnFR4f_80Hz_v2` | `iGluSnFR4s_80Hz_v1` | moving median |
+|---|---|---|---|
+| false sources in all | 0 | 3 (one bright spot) | 187 |
+| injected sources found, `base` (%) | 97 to 100 | 97 to 100 | 97 to 100 |
+| events of size 0.25 / 0.5 / 1 found, `base` (%) | within 1 point of `iGluSnFR4s_80Hz_v1` | 18-31 / 38-64 / 75-92 | 5-7 / 15-27 / 49-74 |
+| injected sources found, `small_busy`, four paths (%) | 0, 22, 60, 50 | 0, 35, 58, 53 | 70, 93, 97, 93 |
+| false events a source and minute | 63 to 65 | 74 to 77 | 16 to 24 |
+
+- **Events are 2 to 4% of their true size larger** than with `iGluSnFR4f_80Hz_v2`, about what that network's baseline takes away. All three arms measure events 8 to 12% too large, so this test does not show which one is nearer to the truth.
+- **Sources with only small events are missed with either network.** Most of them are visible among the localized events; the selection of source positions, tuned on iGluSnFR4f, turns them down. That is GIAnT-Python's part.
+
+**Adopted (2026-12-30, the user: "adopt and release"):** released as `iGluSnFR4s_80Hz_v1`, for iGluSnFR4s recordings only. `iGluSnFR4f_80Hz_v2` stays the default name of `slap2-f0 checkpoint`. The release file ran through `giant silo`'s prediction step, which records the indicator in the baseline files and warns for a recording of another one.

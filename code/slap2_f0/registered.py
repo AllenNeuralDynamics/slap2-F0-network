@@ -55,7 +55,7 @@ import h5py
 import numpy as np
 import torch
 
-from .checkpoints import baseline_attrs, describe_indicator
+from .checkpoints import RELEASED, baseline_attrs, describe_indicator
 from .io import _discard_masked_varfac, read_pages_direct, subpixel_blur
 from .predict import host_memory_gb, load_checkpoint, movie_gain, predict_trial, prepare, tile_frames, valid_index
 from .redfree import clean, deflation
@@ -773,8 +773,8 @@ def run(args: argparse.Namespace) -> None:
 def add_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("moco_dir", help="GIAnT motion_correction folder")
     p.add_argument("--ckpt", required=True,
-                   help="checkpoint file, or a released checkpoint by name (iGluSnFR4f_80Hz_v2, "
-                        "iGluSnFR4f_80Hz_v1, s8_ft, s7_ft, s6_ft: downloaded once, checked)")
+                   help="checkpoint file, or a released checkpoint by name, the one for the recording's indicator "
+                        f"({', '.join(RELEASED)}: downloaded once, checked)")
     p.add_argument("--out", required=True)
     p.add_argument("--files", default="", help="comma-separated substrings of the movie names to include")
     p.add_argument("--channel", type=int, default=1, help="activity channel, 1-based (SiLo's activityChannel)")
