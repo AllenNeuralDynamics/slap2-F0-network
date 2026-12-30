@@ -4188,7 +4188,7 @@ The third column is the default. Fast changes of the brightness alone are half a
 - **Exact targets:** the three GFP fields (847983, 890919_12-15, 895958_12-16) with 153 ms events from the loader (`--gfpinj_tau_s 0.153 --gfpinj_keep 0.825`).
 - **Simulated trials** at 1 to 30 times their recording's event rates (`--virtual_rate_factor 1,30`), since iGluSnFR4s recordings have few events: 0.2 to 7 detected per second and field, against 7 to 110 with iGluSnFR4f.
 
-Settings of the indicator: `--gap 46 --event_margin 46`, activity mask widened to 3 decay constants. Stage 1 took 5500 steps, Stage 2 1800; 6.5 h on an L40S. Two things still come from iGluSnFR4f work: the RCaMP3 unmixing matrix, and settings such as network size and loss weights.
+Settings of the indicator: `--gap 46 --event_margin 46`, `--mask_widen_tau 3` (the exports' activity masks are 2 decay constants wide). Stage 1 took 5500 steps, Stage 2 1800; 6.5 h on an L40S. Two things still come from iGluSnFR4f work: the RCaMP3 unmixing matrix, and settings such as network size and loss weights.
 
 **Tests.** Held-out GFP 890919_12-16 / 895958_12-15, both with stored 153 ms events in two further versions, and the held-out mouse 837962. One run per network.
 
