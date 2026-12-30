@@ -4203,7 +4203,7 @@ Settings of the indicator: `--gap 46 --event_margin 46`, activity mask widened t
 | 837962, F0's rise 0 to 0.1 s after isolated events, two paths (% of F0; the median event is about 300%) | 6.4 / 8.1 | 3.1 / 3.2 |
 | 837962, quiet samples: F0 below the signal at source pixels (%) | 1.0 | 3.2 |
 
-- **The baseline does not follow events.** Around an isolated injected event it stays within 0.2% from 0.2 s before to 0.77 s after the peak. The 3% rise at real events is not explained; activity shared by neighbouring pixels is one possible cause.
+- **The baseline does not follow injected events.** Around an isolated one it stays within 0.2% from 0.2 s before to 0.77 s after the peak. **At real events of the held-out mouse it still rises by 3%,** which is not explained; activity shared by neighbouring pixels is one possible cause.
 - **Its level at active sources is off by 2 to 5%,** more than the 0.5% that was aimed for, and less than `iGluSnFR4f_80Hz_v2`'s.
 
 **Source extraction** with GIAnT-Python on the six GFP sets (two paths each), with the settings of a network baseline; the median baseline has its own settings:
@@ -4217,6 +4217,6 @@ Settings of the indicator: `--gap 46 --event_margin 46`, activity mask widened t
 | false events a source and minute | 63 to 65 | 74 to 77 | 16 to 24 |
 
 - **Events are 2 to 4% of their true size larger** than with `iGluSnFR4f_80Hz_v2`, about what that network's baseline takes away. All three arms measure events 8 to 12% too large, so this test does not show which one is nearer to the truth.
-- **Sources with only small events are missed with either network.** Most of them are visible among the localized events; the selection of source positions, tuned on iGluSnFR4f, turns them down. That is GIAnT-Python's part.
+- **Sources with only small events are missed with either network.** GIAnT-Python's search for source positions loses them, not the baseline: it keeps a localized event from 6 SDs of the filtered movie on, a cut set on iGluSnFR4f. The filter for the slower decay averages more photons, so noise reaches 6 SDs about ten times less often than with iGluSnFR4f's filter, and the cut is stricter than it needs to be: most small events stay below it (median strength at size 1: 3.7 and 4.9 SDs on the two paths of one field).
 
 **Adopted (2026-12-30, the user: "adopt and release"):** released as `iGluSnFR4s_80Hz_v1`, for iGluSnFR4s recordings only. `iGluSnFR4f_80Hz_v2` stays the default name of `slap2-f0 checkpoint`. The release file ran through `giant silo`'s prediction step, which records the indicator in the baseline files and warns for a recording of another one.
