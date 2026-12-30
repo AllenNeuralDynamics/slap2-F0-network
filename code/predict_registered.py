@@ -529,7 +529,7 @@ def main(argv=None) -> int:
     p.add_argument("out", type=Path, help="where the baselines go (OUT/<session>/...)")
     p.add_argument("--ckpt", type=Path, required=True,
                    help="the slap2-f0 checkpoint file, or a released one by name (iGluSnFR4f_80Hz_v2, "
-                        "iGluSnFR4f_80Hz_v1, s8_ft, s7_ft, s6_ft: downloaded once and checked)")
+                        "iGluSnFR4s_80Hz_v1, iGluSnFR4f_80Hz_v1, s8_ft, s7_ft, s6_ft: downloaded once and checked)")
     p.add_argument("--ckpt_label", default="", help="the checkpoint's name in the asset names (e.g. s6_ft)")
     p.add_argument("--sessions", default="all", help="'all' or comma-separated session names")
     p.add_argument("--trial_paths", default="", help="comma-separated stems (E1T1DMD1,...); default all kept")
