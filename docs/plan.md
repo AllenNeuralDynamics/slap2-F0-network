@@ -4099,7 +4099,7 @@ The user: "Yes, build in the changes and train another 4f network on codeocean".
 **1. What the whole field does in a frame** (`--shared_change`, `sharedchange.py`, `model.shared_features`).
 
 - **The fit.** The change of every frame from the mean image is fitted over the field with 7 images: the mean image (brightness), three modes, and the mean image's two gradients and Laplacian (shift and focus). A pixel weighs by 1 / (photon noise + 5% of its brightness, squared).
-- **Quiet pixels only:** those whose fast changes are not skewed, in this trial and in the others, and that are not near an active one. Synchronous activity therefore does not enter F0.
+- **Quiet pixels only:** those whose fast changes are not skewed, in this trial and in the others, and that are not near an active one. This was meant to keep synchronous activity out of F0. It does not: at synchronous moments of three held-out recordings, F0 rose by 6.6% at the sources, where the signal rose by 10.9% (2026-12-30, 51 moments, one trial each). The three modes caused most of it.
 - **Blind.** The pixel's own box (9 x 9) is taken out of the sums before they are solved, exactly in the data and to first order in the matrix.
 - **What the network gets:** for the frame and for the 8 frames around it, the change of the pixel from brightness, from the modes and from shift and focus, as fractions of its mean; the noise of the three; how many trials the modes come from. These 11 numbers enter the fusion. The six changes also enter the log correction through gates that the network can vary; they start at the values that fitted best on GFP (brightness 0.15, modes 0.3, shift and focus 0.45 for one frame; 0.1, 0.3, 0 for eight).
 
@@ -4200,7 +4200,7 @@ Settings of the indicator: `--gap 46 --event_margin 46`, activity mask widened t
 | `base` (events of all sizes, 0.59 a second and source): share of an event's time course in F0 (%) | 1.9 / 1.5 | 0.13 / 0.07 |
 | the same, F0's level at the sources (%) | +2.9 / +4.3 | -1.8 / -3.4 |
 | `small_busy` (sizes 0.25 to 1, 1.0 a second): F0's level at the sources (%) | +3.8 / +5.7 | +3.5 / +5.0 |
-| 837962, F0's rise 0 to 0.1 s after isolated events, two paths (% of F0; the median event is about 300%) | 6.4 / 8.1 | 3.1 / 3.2 |
+| 837962, F0's rise 0 to 0.1 s after isolated events, two paths (% of F0; the median event is about 300%) | 7.4 / 6.6 | 3.0 / 3.1 |
 | 837962, quiet samples: F0 below the signal at source pixels (%) | 1.0 | 3.2 |
 
 - **The baseline does not follow injected events.** Around an isolated one it stays within 0.2% from 0.2 s before to 0.77 s after the peak. **At real events of the held-out mouse it still rises by 3%,** which is not explained; activity shared by neighbouring pixels is one possible cause.
