@@ -4288,3 +4288,65 @@ v1 takes up less activity than v2, but hardly follows changes with depth.
 This is what Kort reported: with v2, more than half of the slow waves is taken for baseline. Part of the signal at quiet pixels may be a real change of brightness, so the share is an upper bound of the error there. `WISC_TEST_REC_3` says the same (21 trials, 62.5 to 69.5 min): 33 and 30% with v1, 62 and 53% with v2.
 
 **The end of a REM-like episode** (`WISC_TEST_REC_3`, the same trials; quiet pixels, 1-s means): in the episode the signal is 25 and 16% below the level after it, and F0 of both networks lies within 0.7% of the signal in it and after it. Within the three trials in which the brightness comes back, F0 follows 42 to 77% (path 1) and 16 to 58% (path 2) of the 1-s changes with v1, 83 to 90% and 49 to 75% with v2.
+
+
+### Results of the depth network (2026-12-31)
+
+`depth` (assets f0s9_depth_s1, f0s9_depth_s2; the last checkpoint, stage 2 step 1346 of 1400) against `iGluSnFR4f_80Hz_v1` and `_v2`. Trained on code 8fcba83, that is with the two differences between training and prediction that were repaired afterwards (the slow brightness of real windows; windows whose depth image is hidden).
+
+**Synchronous activity.** Test sets with known truth, mean over two GFP recordings, bursts / up-states:
+
+| | v1 | v2 | depth |
+|---|---|---|---|
+| F0's rise at the sources in the busiest frames, % of the level | 1.29 / 1.40 | 1.92 / 1.89 | 0.73 / 0.75 |
+| the same with brightness changes added | 1.46 / 1.58 | 2.24 / 2.17 | 0.77 / 0.82 |
+| share of the diffuse activity that F0 takes up, % | 51 / 60 | 73 / 81 | 30 / 36 |
+| size of events (1: true) | 0.95 / 0.95 | 0.92 / 0.94 | 0.97 / 0.98 |
+| size of small events | 0.78 / 0.73 | 0.75 / 0.71 | 0.82 / 0.77 |
+| depth changes that F0 follows, % | 34 / 45 | 78 / 82 | 85 / 89 |
+| brightness changes that F0 follows, % | 107 / 105 | 89 / 86 | 89 / 87 |
+| truth minus F0, % | 0.36 / 0.57 | 0.25 / 0.37 | 1.22 / 1.43 |
+
+Kort's slow waves, path 1 / path 2, share of the 0.4 to 3 Hz signal at active pixels that F0 follows, %:
+
+| | v1 | v2 | depth | depth, image hidden |
+|---|---|---|---|---|
+| `WISC_TEST_REC_2` | 26 / 25 | 59 / 55 | 15 / 16 | 15 / 16 |
+| `WISC_TEST_REC_3` | 33 / 30 | 62 / 53 | 31 / 26 | 23 / 19 |
+
+In `WISC_TEST_REC_3` 6 to 9 points come through the depth image, whether real movement or activity is not known. At the end of its REM-like episode the signal over F0 differs by less than 0.2% between inside and after it, as with v1 and v2.
+
+Synchronous moments of three held-out sensor recordings (51 bursts; the signal rises by 10.9% at the sources, 4.9% at equally bright places): F0 rises by 3.0 / 2.6% with v1, 6.6 / 4.1% with v2, 2.5 / 2.0% with depth.
+
+**Everything else.**
+
+| | v1 | v2 | depth |
+|---|---|---|---|
+| held-out GFP, 8-frame error, % of the mean image's (890919 / 895958) | 99.74 / 99.05 | 99.27 / 98.21 | 99.43 / 98.60 |
+| the same, truth minus F0, % | 0.22 / 0.37 | 0.08 / 0.22 | 1.10 / 1.23 |
+| false sources on the two (as recorded / with injected sources) | 2 / 2 | 0 / 0 | 0 / 0 |
+| injected sources found, of 240 | 240 | 240 | 240 |
+| dim and small sources found (847983_dim, of 219; trials 1 to 3 were training data of all three) | 142 | 140 | 143 |
+| false sources there | 0 | 0 | 0 |
+| sensor recordings, eight mice, error around sources against v2, points | +0.17 [-0.19, +0.46] | 0 | -0.54 [-0.78, -0.37] |
+| activity-free simulations, the same | +8.4 [+3.9, +10.4] | 0 | +3.1 [+1.9, +4.0] |
+| the same with a third of the photons | +9.8 [+5.0, +12.6] | 0 | +19.5 [+17.2, +22.3] |
+| the same, truth minus F0, % | 1.95 | 1.46 | 3.32 |
+
+The network's F0 is lower than v2's everywhere: by about 1% on GFP and in sensor recordings, by about 2% around sources in dim simulations without any activity (6 to 7% below the truth in the two worst mice). More than half of its training on injected and simulated windows holds synchronous activity with a diffuse part, so where a window cannot show whether there is some, F0 leaves room for it. On held-out GFP a constant factor explains about 60% of its larger error.
+
+**Which branch carries what** (2026-12-31). One branch's features were swapped between two versions of the same held-out GFP recording, without and with an added change, or one branch was held at its mean over 2.4 s. The change that F0 follows, % (two trial-paths, the 4 parts with most sources of each; changes within 2.4 s):
+
+| swapped | synchronous activity, at the sources | the same, other bright pixels | brightness changes | depth changes |
+|---|---|---|---|---|
+| everything | 5.6 | 33 | 73 | 80 |
+| pooled same-frame features only | 5.3 | 28 | 25 | 4 |
+| half-planes only | 2.3 | 10 | 6 | 2 |
+| past and future only | -1.8 | -4 | 30 | 10 |
+| slow brightness only | 0.0 | 0.1 | 8 | -0.1 |
+| depth only | 0.0 | 0.8 | 0.0 | 63 |
+| everything but the pooled features | 0.4 | 6 | 48 | 76 |
+
+- **What F0 still takes up of synchronous activity comes through the pooled same-frame features.** They give the brightness around a pixel, up to the whole window, frame by frame. The field's brightness was made slow, this route was not. In `WISC_TEST_REC_2` (trials 78 and 84, both paths, the most active parts) F0 follows 7.8% of the slow waves, and 1.2% with the pooled features held constant.
+- **On GFP they are worth little now:** held constant, the 8-frame error rises from 96.76 to 96.92 (mean image: 100); the depth features held constant: 98.92; the half-planes: 96.78. (A branch's mean over 2.4 s holds the frames themselves, so this test flatters the held version a little.)
+- **The slow brightness is hardly used** (its gates: 0.12 and 0.15), and all gates are nearly constant in time (SD 0.00 to 0.02).
