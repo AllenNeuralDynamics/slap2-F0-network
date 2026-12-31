@@ -130,8 +130,6 @@ def test_a_recordings_courses(tmp_path):
     for course, (_, z, _) in zip(d["courses"], files):
         assert abs(np.corrcoef(course, z)[0, 1]) > 0.95
     np.testing.assert_allclose(d["stack"], STACK, atol=1e-5)
-    got = di.brightness_course(files[1][0])
-    assert np.corrcoef(got, files[1][2])[0, 1] > 0.9 and np.std(got) == pytest.approx(np.std(files[1][2]), rel=0.2)
 
 
 def test_images_in_another_folder_and_the_disk_cache(tmp_path, monkeypatch):
@@ -197,12 +195,11 @@ def test_pixels_without_weights_are_not_measured(tmp_path):
     assert left["got"] < 1.6 * left["first"]
 
 
-def test_a_flat_image_leaves_the_brightness(tmp_path):
-    """A stack in which nothing changes with depth: the brightness is still found."""
-    fn, _, b = session(tmp_path, n=1)[0]
+def test_a_flat_image_has_no_course(tmp_path):
+    """A stack in which nothing changes with depth: no response and no course of depth, and no error."""
+    fn = session(tmp_path, n=1)[0][0]
     di.write_image(Path(str(fn).replace("_REGSTATS-80Hz.h5", di.SUFFIX)), np.zeros((1, R, C), np.float32), z=1.0)
-    got = di.brightness_course(fn)
-    assert len(got) == BINS and np.corrcoef(got, b)[0, 1] > 0.8
+    assert not np.nan_to_num(di.depth_maps(fn)["depth_rel"]).any() and di.recording_depth(fn) is None
 
 
 def test_the_learned_responses_variance():

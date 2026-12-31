@@ -554,6 +554,46 @@ def test_training_windows_with_depth(tmp_path):
                 assert w["shared_slow"].shape == (32, 2) and w["shared_slow"].abs().max() > 0
 
 
+def test_real_windows_have_predictions_slow_brightness(tmp_path, monkeypatch):
+    """A real window's slow brightness is what prediction makes of all the trial's frames, with the shared cache and
+    without; the cache is used again, not for another trial's mean image."""
+    from slap2_f0.data import WindowConfig, WindowDataset
+    from slap2_f0.stats import load_stats
+    from test_gfpinject import SESSION, write_field
+    from test_mixdata import BOX
+    from test_mixdata import write_trial as export
+
+    root = tmp_path / "reg" / SESSION / "motion_correction"
+    fields = [write_field(root, stem=f"E1T{k}DMD1", seed=k) for k in (4, 5)]
+    with_images(root, ["E1T4DMD1", "E1T5DMD1"])
+    cfg = WindowConfig(out_frames=16, out_px=6, t_reach=8, s_reach=3, edge_frac=0.0, shared_change=True, shared_images="depth")
+    fn = str(export(tmp_path / "exp" / "Path1" / "trial_004.h5", np.nan_to_num(np.nanmean(fields[0][1], 0), nan=1.0)))
+    found = {fn: {"file": fields[0][0].stats, "channel": 0, "box": list(BOX), "r": 1.0, "scale": 1.0}}
+
+    def slow_of():
+        ds = WindowDataset([fn], cfg, load_stats([fn]), length=2, seed=0, regstats=found, map_names=("var_ph",))
+        ds[0]
+        return ds, ds._slow(fn)
+
+    ds, got = slow_of()
+    tr, sf = ds._trial(fn), ds._fields[fn]
+    movie = tr._f["movie"][tr.channel]
+    movie[tr.discard] = np.nan
+    np.testing.assert_allclose(got, sf.slow(*sf.sums(movie)), atol=1e-7)
+    assert got.shape == (tr.n_frames, 2) and got.std() > 0
+    monkeypatch.setenv("SLAP2_F0_CACHE", str(tmp_path / "cache"))
+    np.testing.assert_array_equal(slow_of()[1], got)
+    kept = list((tmp_path / "cache" / "slow").iterdir())
+    assert len(kept) == 1
+    np.save(kept[0], got + 1)
+    ds, again = slow_of()
+    np.testing.assert_array_equal(again, got + 1)
+    ds._fields[fn].weight[:] *= 2
+    assert ds._slow_file(fn) != kept[0]
+    kept[0].write_bytes(b"")  # unreadable: made again
+    np.testing.assert_array_equal(slow_of()[1], got)
+
+
 def test_a_virtual_trials_depth_and_activity(tmp_path):
     """The truth holds the change with depth and brightness, the activity its diffuse part, and the network's image is
     the recording's response."""

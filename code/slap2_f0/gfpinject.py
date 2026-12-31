@@ -357,14 +357,16 @@ def draw_events(n_sources: int, first_line: float, last_line: float, line_period
     size)."""
     edge = float(design.get("edge_s", cfg.edge_s)) / line_period_s  # a design's own kinetics, else the config's
     lo, hi = float(first_line) + edge, float(last_line) - edge
-    rate = float(design.get("rate_hz", 1.0))
+    rate, states = float(design.get("rate_hz", 1.0)), float(design.get("state_hz", 0.0)) > 0
     empty = (np.zeros(0, np.int64), np.zeros(0), np.zeros(0))
-    if rate <= 0 or n_sources == 0 or hi <= lo:
+    if (rate <= 0 and not states) or n_sources == 0 or hi <= lo:
         return empty
-    mean_gap = 1.0 / rate / line_period_s
+    mean_gap = 1.0 / rate / line_period_s if rate > 0 else math.inf  # without a rate: events in up-states only
     dead = float(design.get("min_interval_s", cfg.min_interval_s)) / line_period_s
 
     def train(mean: float) -> np.ndarray:
+        if not math.isfinite(mean):
+            return np.zeros(0)
         n = int((hi - lo) / (mean + dead) * 1.5) + 20
         while True:
             gaps = rng.exponential(mean, n) + dead
@@ -378,7 +380,7 @@ def draw_events(n_sources: int, first_line: float, last_line: float, line_period
     common = train(mean_gap / share) if share > 0 else np.zeros(0)
     join, spread = float(design.get("sync_join", 1.0)), float(design.get("sync_spread_s", 0.0)) / line_period_s
     starts = lengths = np.zeros(0)
-    if float(design.get("state_hz", 0.0)) > 0:  # up-states: a source's events in them keep no dead time
+    if states:  # up-states: a source's events in them keep no dead time
         starts = np.sort(rng.uniform(lo, hi, rng.poisson(float(design["state_hz"]) * (hi - lo) * line_period_s)))
         lengths = np.exp(rng.uniform(*np.log(design["state_s"]), starts.size)) / line_period_s
         in_state = float(design["state_rate_hz"]) * line_period_s

@@ -758,6 +758,10 @@ def test_synchronous_designs():
     counts = np.histogram(on * period, np.arange(0, 60, 0.1))[0]
     assert counts.max() > 25 and np.median(counts) < 6 and (on <= 600_000 - cfg.edge_s / period).all()
     assert np.all(np.diff(on[src == 3]) >= 0)
+    only = dict(both["upstates"], rate_hz=0.0)  # no events between the states
+    src, on, sz = gi.draw_events(40, 1, 600_000, period, only, cfg, np.random.default_rng(2))
+    assert src.size == on.size == sz.size > 500 and np.median(np.histogram(on * period, np.arange(0, 60, 0.1))[0]) == 0
+    assert not gi.draw_events(40, 1, 600_000, period, dict(only, state_hz=0.0), cfg, np.random.default_rng(2))[0].size
 
 
 def test_diffuse_activity_comes_from_the_whole_field(tmp_path):

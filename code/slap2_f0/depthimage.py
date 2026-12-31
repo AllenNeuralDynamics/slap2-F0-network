@@ -46,7 +46,7 @@ FLOOR = 0.05
 """Added to the stack's planes before their ratio is taken, as a share of their median: dark pixels have no response."""
 LIMIT = 1.0
 """Largest ``depth_rel``: a change by the whole brightness per micrometre."""
-VERSION = 2
+VERSION = 3
 """Of what is kept on disk: raise it when it changes."""
 CACHE_SIZE, CACHE_MAPS = 4, 8
 _CACHE: "OrderedDict[tuple, Learned]" = OrderedDict()
@@ -144,8 +144,8 @@ class Learned:
     ``sessionmaps`` canvas: ``slope`` ``(trials, pixels)`` the stack's image (NaN: none), ``mean`` ``(pixels,)`` the
     session's mean image, ``noise`` ``(trials, pixels)`` the photon SD of an 8-frame mean (0: no data), ``sums``
     ``(trials, 2, pixels)`` and ``gram`` ``(trials, 2, 2)``: the regression of each pixel on the trial's depth and
-    brightness; ``courses`` ``(2, bins)``, ``starts``: the trials' depth and brightness (a fraction of the mean) in
-    8-frame bins, one trial after the other."""
+    brightness; ``courses`` ``(bins,)``, ``starts``: the trials' depth in 8-frame bins, one trial after the other (none of a
+    trial without an image or with too few quiet pixels under it)."""
 
     ARRAYS = ("px", "slope", "mean", "noise", "sums", "gram", "courses", "starts")
 
@@ -227,29 +227,25 @@ def _learn(e: dict, images: dict, channel: int) -> dict:
     for i, (sigma, modes, u, slope, known) in enumerate(trials):
         if slope is not None:
             out["slope"][i] = np.clip(slope.reshape(-1)[px], -LIMIT, LIMIT)
-        if modes is not None and px.size:
+        if modes is not None and slope is not None and px.size:
             ok = known & np.isfinite(mean) & (np.nan_to_num(mean) > 0) & np.isfinite(sigma) & (np.nan_to_num(sigma) > 0)
-            if slope is not None:
-                ok &= np.isfinite(slope)
+            ok &= np.isfinite(slope)
             use = quiet((skew,), ok)
             m = np.where(ok, mean, np.nan)
             b = basis_images(m, None)
-            x = np.stack([b[0], *b[-3:]] + ([] if slope is None else
-                                            [np.where(ok, np.nan_to_num(m * np.clip(slope, -LIMIT, LIMIT)), 0.0)]))[:, use]
+            x = np.stack([b[0], *b[-3:], np.where(ok, np.nan_to_num(m * np.clip(slope, -LIMIT, LIMIT)), 0.0)])[:, use]
             w = 1.0 / (8 * sigma[use] ** 2 + (MODEL_ERROR * mean[use]) ** 2)
             size = np.sqrt((x * x * w).sum(1))
             if use.sum() > 100 and size[0] > 0:
                 size[size <= 0] = 1.0  # an image that is zero everywhere (no change with depth) gets no share
                 x /= size[:, None]
                 part = np.linalg.solve((x * w) @ x.T + 1e-6 * np.eye(len(x)), (x * w) @ modes[:, use].T) / size[:, None]
-                q = np.stack([part[4] if len(part) > 4 else np.zeros(part.shape[1]), part[0]])  # each mode's depth and
-                # brightness (2, modes)
-                if slope is not None:
-                    out["gram"][i], out["sums"][i] = q @ q.T, (q @ modes.reshape(len(modes), -1)[:, px])
-                    out["noise"][i] = np.where(ok, sigma, 0.0).reshape(-1)[px]
-                courses.append((q @ u[:q.shape[1]]).astype(np.float32))
-        out["starts"][i + 1] = sum(c.shape[1] for c in courses)
-    out["courses"] = np.concatenate(courses, 1) if courses else np.zeros((2, 0), np.float32)
+                q = np.stack([part[4], part[0]])  # each mode's depth and brightness (2, modes)
+                out["gram"][i], out["sums"][i] = q @ q.T, (q @ modes.reshape(len(modes), -1)[:, px])
+                out["noise"][i] = np.where(ok, sigma, 0.0).reshape(-1)[px]
+                courses.append((q[0] @ u[:q.shape[1]]).astype(np.float32))
+        out["starts"][i + 1] = sum(map(len, courses))
+    out["courses"] = np.concatenate(courses) if courses else np.zeros(0, np.float32)
     return out
 
 
@@ -364,19 +360,9 @@ def recording_depth(stats_file, channel: int = 0, files: Optional[Sequence] = No
     if image_file(own) is None:
         return None
     c = Learned.read(files, channel)
-    courses = [c.courses[0, a:b] for a, b in zip(c.starts[:-1], c.starts[1:]) if b - a >= 8]
-    courses = [z for z in courses if z.any()]  # not those of trials without an image, whose depth is not known
+    courses = [z for z in (c.courses[a:b] for a, b in zip(c.starts[:-1], c.starts[1:]) if b - a >= 8) if z.any()]
     if not courses:
         return None
     rel, stack, _ = _response(c, c.files.index(str(own)), np.ones(len(c.files), bool))
     rel, stack = _on_grid(c, own, channel, rel, stack)
     return {"rel": rel, "stack": stack, "courses": courses}
-
-
-def brightness_course(stats_file, channel: int = 0, files: Optional[Sequence] = None) -> np.ndarray:
-    """The field's brightness in the trial of ``stats_file``, as a fraction of its mean, in 8-frame bins: what the
-    trial's three stored modes hold of it (empty for a trial without modes)."""
-    own, files = _files(stats_file, files)
-    c = Learned.read(files, channel)
-    i = c.files.index(str(own))
-    return c.courses[1, c.starts[i]:c.starts[i + 1]]

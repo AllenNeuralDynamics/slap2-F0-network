@@ -109,17 +109,21 @@ rotations: the image is not the same rotated (``model.ModelConfig.hp_shared``).
 
 from __future__ import annotations
 
+import hashlib
+import os
 from collections import OrderedDict
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import torch
 from torch.utils.data import Dataset
 
+from .diskcache import cache_dir, publish
 from .io import TrialFile
 from .regmaps import export_maps
 from .sharedchange import FIELDS as SHARED_FIELDS
-from .sharedchange import SLOW_FRAMES, maps_of, smoothed
+from .sharedchange import SLOW_FRAMES, maps_of
 from .sharedchange import N_BASIS, SharedField, empty_window, flip_window, without_others
 from .simulate import SimConfig, Template, draw, window
 from .trialmaps import MAPS
@@ -314,20 +318,39 @@ class WindowDataset(Dataset):
         return sf.window((r0, r0 + ns, c0, c0 + ns), rhs, gram, t0 - a, nt, slow)
 
     def _slow(self, fn: str) -> np.ndarray:
-        """The field's slow brightness in every frame of a trial (``SharedField.slow``), from its statistics file: the
-        window reads only its own frames of the field."""
+        """The field's slow brightness in every frame of a trial as prediction has it (``SharedField.slow`` of all its
+        frames): the window itself reads only its own frames of the field. Made once, and kept in the shared cache."""
         if fn not in self._slows:
-            from .depthimage import brightness_course
-
-            rec, tr = self.regstats[fn], self._trial(fn)
-            v = brightness_course(rec["file"], int(rec["channel"]))
-            out = np.zeros((tr.n_frames, len(SLOW_FRAMES)), np.float32)
-            if v.size > 1:
-                t = (np.arange(tr.n_frames) - 3.5) / 8
-                for k, sd in enumerate(SLOW_FRAMES):
-                    out[:, k] = np.interp(t, np.arange(v.size), smoothed(v, np.ones(v.size), sd / 8))
+            path, out = self._slow_file(fn), None
+            if path is not None and path.exists():
+                try:
+                    out = np.load(path)
+                except (OSError, ValueError, EOFError):  # unreadable: made again
+                    out = None
+            if out is None:
+                tr, sf, sums = self._trial(fn), self._fields[fn], []
+                for a in range(0, tr.n_frames, 256):
+                    movie = tr._f["movie"][tr.channel, a:a + 256]
+                    movie[tr.discard[a:a + 256]] = np.nan
+                    sums.append(sf.sums(movie))
+                out = sf.slow(*(np.concatenate(q) for q in zip(*sums)))
+                if path is not None:
+                    publish(path, lambda f: np.save(f, out))
             self._slows[fn] = out
         return self._slows[fn]
+
+    def _slow_file(self, fn: str):
+        """Where the cache keeps ``_slow`` of a trial: named by the trial and by the images of the fit, which hold all
+        that it depends on besides the movie. None without a cache."""
+        d = cache_dir()
+        if d is None:
+            return None
+        sf, st = self._fields[fn], os.stat(fn)
+        h = hashlib.sha1(repr((str(Path(fn).resolve()), st.st_size, st.st_mtime_ns, self._trial(fn).channel,
+                               SLOW_FRAMES)).encode())
+        for a in (sf.basis, sf.weight):
+            h.update(np.ascontiguousarray(a).tobytes())
+        return d / "slow" / f"{h.hexdigest()[:24]}.npy"
 
     def _template(self, fn: str) -> Template:
         if fn not in self._tpl:
