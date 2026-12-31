@@ -1180,7 +1180,7 @@ def fusion_columns(src: ModelConfig, dst: ModelConfig, drop: bool = False) -> li
     return part_columns(src.fusion_inputs(), dst.fusion_inputs(), "fusion", drop)
 
 
-def branch_columns(key: str, src: ModelConfig, dst: ModelConfig) -> list[tuple[slice, slice]] | None:
+def branch_columns(key: str, src: ModelConfig, dst: ModelConfig, drop: bool = False) -> list[tuple[slice, slice]] | None:
     """As ``fusion_columns`` for the first layer of a branch (``key``: its
     weight in the state: past, future, or a half-plane trunk); None for
     other tensors."""
@@ -1190,14 +1190,25 @@ def branch_columns(key: str, src: ModelConfig, dst: ModelConfig) -> list[tuple[s
         temporal = False
     else:
         return None
-    return part_columns(src.branch_input_parts(temporal), dst.branch_input_parts(temporal), "branch")
+    return part_columns(src.branch_input_parts(temporal), dst.branch_input_parts(temporal), "branch", drop)
 
 
-def stats_columns(key: str, src: ModelConfig, dst: ModelConfig) -> list[tuple[slice, slice]] | None:
+def stats_columns(key: str, src: ModelConfig, dst: ModelConfig, drop: bool = False) -> list[tuple[slice, slice]] | None:
     """As ``fusion_columns`` for ``StatsEncoder.inp.weight``."""
     if key != "stats.inp.weight":
         return None
-    return part_columns(src.stats_input_parts(), dst.stats_input_parts(), "stats")
+    return part_columns(src.stats_input_parts(), dst.stats_input_parts(), "stats", drop)
+
+
+def input_columns(key: str, cfg: ModelConfig) -> int:
+    """The input channels of a layer that ``fusion_columns``, ``branch_columns`` or ``stats_columns`` matches."""
+    if key == "fuse.0.weight":
+        parts = cfg.fusion_inputs()
+    elif key == "stats.inp.weight":
+        parts = cfg.stats_input_parts()
+    else:
+        parts = cfg.branch_input_parts(key in ("past.inp.weight", "future.inp.weight"))
+    return sum(n for _, n in parts)
 
 
 def load_compatible(model: torch.nn.Module, state: dict, src_config: dict | ModelConfig, drop: bool = False) -> str:
@@ -1238,15 +1249,14 @@ def load_compatible(model: torch.nn.Module, state: dict, src_config: dict | Mode
         fits = w.dim() == v.dim() >= 2 and w.shape[0] == v.shape[0] and w.shape[2:] == v.shape[2:]
         pairs = fusion_columns(src_config, model.cfg, drop) if k == "fuse.0.weight" and fits else None
         if pairs is None and fits:
-            pairs = branch_columns(k, src_config, model.cfg)
+            pairs = branch_columns(k, src_config, model.cfg, drop)
         if pairs is None and fits:
-            pairs = stats_columns(k, src_config, model.cfg)
+            pairs = stats_columns(k, src_config, model.cfg, drop)
         if pairs is not None:  # by input part, also at equal width
             used, there = sum(s.stop - s.start for s, _ in pairs), w.shape[1]
-            if drop and k == "fuse.0.weight":  # the columns of the parts that are left out
-                there -= sum(n for (name, n), (_, m) in zip(src_config.fusion_inputs(), model.cfg.fusion_inputs()) if n and not m)
-                if used < w.shape[1]:
-                    left.append(f"{w.shape[1] - used} columns of {k}")
+            if drop and used < there == input_columns(k, src_config):  # the columns of the parts that are left out
+                left.append(f"{there - used} columns of {k}")
+                there = used
             if used != there:
                 raise SystemExit(f"checkpoint tensor {k} {tuple(w.shape)} does not match its config")
             nv = torch.zeros_like(v)

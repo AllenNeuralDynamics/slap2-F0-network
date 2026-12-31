@@ -311,6 +311,9 @@ class ModelConfig:
         if self.field_fit and self.shared_change:
             raise ValueError("field_fit takes the changes that the field shares out before the network; shared_change "
                              "would fit them again to what is left")
+        if self.field_fit and self.box_radius >= 0:
+            raise ValueError("field_fit has the slab as its blind spot (box_radius -1): the half-plane branches and the "
+                             "pooled inputs of the output frame would show the network the activity of the frames to predict")
         if self.others_maps and self.session_maps:
             raise ValueError("others_maps leaves the trial's own noise out of the slow variance and the shared modes; "
                              "session_maps would bring it back: the session's means hold the trial itself")

@@ -33,7 +33,7 @@ def field(seed=0, noise=True, level=40.0):
     z, dy = 0.3 * g.standard_normal(T), ndimage.gaussian_filter1d(g.standard_normal(T), 3) * 0.4
     motion = z[:, None, None] * rel + dy[:, None, None] * images[-3] / mean
     t, x = np.arange(T), np.linspace(-1, 1, C)
-    slow = np.broadcast_to((0.06 * np.sin(t / 70))[:, None, None] + (0.08 * np.cos(t / 90))[:, None, None] * x, (T, R, C))
+    slow = np.broadcast_to((0.06 * np.sin(t / 100))[:, None, None] + (0.08 * np.cos(t / 130))[:, None, None] * x, (T, R, C))
     quick = 0.1 * (t % 40 == 7)
     movie = mean * (1 + motion + slow + quick[:, None, None])
     if noise:
@@ -89,7 +89,7 @@ def test_a_pixels_own_values_do_not_enter_its_fit(made, monkeypatch):
     own = max(np.abs(p - q).max() for p, q in zip(a.pixels(*at), b.pixels(*at)))
     far = (np.array([r + 20]), np.array([c]), 0, T)
     other = max(np.abs(p - q).max() for p, q in zip(a.pixels(*far), b.pixels(*far)))
-    assert own < 0.5 * other and own < 2e-3, (own, other)  # what is left goes through the gates, one for the field
+    assert own < other and own < 4e-3, (own, other)  # what is left goes through the gates, one for the field
     j = fit.tile[r, c]
     near, whole = sums.near[j] - made["sums"].near[j], sums.half.sum(0) - made["sums"].half.sum(0)
     np.testing.assert_allclose(near, whole, atol=1e-4 * np.abs(whole).max())  # the sums without the tile are the same
@@ -98,6 +98,56 @@ def test_a_pixels_own_values_do_not_enter_its_fit(made, monkeypatch):
     a, b = fit.solve(made["sums"]), fit.solve(sums)
     assert max(np.abs(p - q).max() for p, q in zip(a.pixels(*at), b.pixels(*at))) < 1e-5
     assert max(np.abs(p - q).max() for p, q in zip(a.pixels(*far), b.pixels(*far))) > 1e-3
+
+
+def test_the_level_below_shared_activity():
+    """The slow level follows a change of the light, up or down, and stays below up-states that the field shares."""
+    t = np.arange(900) / 10  # bins of 8 frames, 10 per second
+    light = 0.1 / (1 + np.exp(-(t - 30) / 1.5)) - 0.15 / (1 + np.exp(-(t - 60) / 1.5))
+    waves = 0.12 * (np.sin(2 * np.pi * 0.7 * t) > 0.2)
+    noise = np.random.default_rng(0).normal(0, 0.004, t.size)
+    sd, one, mid = ff.SLOW / ff.BIN, np.ones(t.size), slice(30, -30)
+    level = lambda x, **k: (lambda v: v - v[mid].mean())(ff.lower_level(x[None], one, sd, **k)[0][0])  # noqa: E731
+    want = light - light[mid].mean()
+    for x in (light + noise, light + noise + waves):
+        assert np.abs(level(x) - want)[mid].max() < 0.025 and np.corrcoef(level(x)[mid], want[mid])[0, 1] > 0.98
+    wave = np.sin(2 * np.pi * 0.7 * t)[mid]
+    assert abs((level(light + noise + waves)[mid] - level(light + noise)[mid]) @ wave) / abs(waves[mid] @ wave) < 0.03
+    asleep = np.where((t > 40) & (t < 55), waves, 0)  # up-states for a while: their mean of 5% is not followed
+    rise = lambda **k: np.ptp((level(light + asleep, **k) - level(light, **k))[mid])  # noqa: E731
+    assert rise() < 0.55 * rise(low=0.5)
+    np.testing.assert_allclose(ff.lower_level(light[None], one, sd, 0.5)[0], ff.slowly(light[None], one, sd))
+
+
+def test_frames_that_lack_pixels(made, monkeypatch):
+    """A frame's fit comes from the pixels that have data in it: what a tile's own pixels hold there does not enter by way
+    of the missing ones, and with none left beyond the tile there is no fit."""
+    fit, movie = made["fit"], made["movie"].copy()
+    r, c = 33, 40
+    j = fit.tile[r, c]
+    a, b = fit.corner[j]
+    own = (slice(a, a + ff.TILE), slice(b, b + ff.TILE))
+    movie[150:220, :, 50:] = np.nan  # more than a third of the field
+    movie[180:200, 30:36, 38:42] = np.nan  # some of the tile's own
+    other = movie.copy()
+    other[(slice(None),) + own] *= np.linspace(0.6, 1.4, T)[:, None, None].astype(np.float32)
+    gates = []
+    monkeypatch.setattr(ff, "_gates", lambda *a, of=ff._gates: gates.append(of(*a)) or gates[0])
+    p, q = fit.solve(fit.sums(movie)), fit.solve(fit.sums(other))
+    size = np.abs(p.course[j]).max()
+    np.testing.assert_allclose(q.course[j], p.course[j], atol=1e-4 * size)
+    assert np.abs(q.course - p.course).max() > 0.01 * size
+    # the pixels that are there tell the same courses as the whole field
+    for k in (0, 1):
+        x, y = (v.course[j, 160:210, k] - v.course[j, 160:210, k].mean() for v in (p, made["change"]))
+        assert np.corrcoef(x, y)[0, 1] > (0.9 if k else 0.8)
+    # quiet pixels in one tile alone
+    alone = np.ones((R, C), bool)
+    alone[own] = False
+    fit = ff.FieldFit(made["maps"], made["mean"], exclude=alone)
+    movie[170:175, a:a + 3] = np.nan
+    gone = fit.solve(fit.sums(np.where(alone, made["movie"], movie)))
+    assert np.abs(gone.course[j]).max() < 1e-3 < 0.01 < np.abs(gone.course).max()
 
 
 def test_blocks_of_frames_and_pixels(made):
@@ -122,7 +172,7 @@ def test_blocks_of_frames_and_pixels(made):
         np.testing.assert_allclose(got.fast, want.fast, atol=1e-5)
     assert not want.course[:, 100:130, 1:].any() and want.course[:, 200:210, 1].any() and np.isfinite(want.course).all()
     r, c = np.nonzero(fit.valid)
-    np.testing.assert_allclose(want.pixels(r, c, 0, 90)[0], made["change"].pixels(r, c, 0, 90)[0], atol=0.02)
+    np.testing.assert_allclose(want.pixels(r, c, 0, 90)[0], made["change"].pixels(r, c, 0, 90)[0], atol=0.03)
 
 
 def test_windows_pixels_and_files(made, tmp_path):
@@ -227,11 +277,37 @@ def test_the_network_multiplies_what_was_taken_out():
     assert fit_inputs(torch.tensor([3.0, 0.01])).tolist() == pytest.approx([5.0, 0.1])
 
 
+def test_a_warm_start_leaves_out_what_the_network_lacks():
+    """``load_compatible(drop=True)`` from a network with pooled inputs in its branches and more statistics: those columns
+    are left out by name in every first layer, and refused without ``drop``."""
+    from slap2_f0.train import load_compatible
+
+    new = SlabBlindSpotNet(ModelConfig(**NET))
+    kw = {**NET, "field_fit": False, "box_radius": 1, "hp_width": 4, "hp_temporal_dilations": [1], "hp_spatial_dilations": [1],
+          "pool_to_arms": True, "campbell_features": True}
+    old = SlabBlindSpotNet(ModelConfig(**kw))
+    keys = ("past.inp.weight", "future.inp.weight", "stats.inp.weight", "fuse.0.weight")
+    state = old.state_dict()
+    assert all(state[k].shape[1] > new.state_dict()[k].shape[1] for k in keys[:3])
+    with pytest.raises(SystemExit):
+        load_compatible(new, state, old.cfg)
+    msg = load_compatible(new, state, old.cfg, drop=True)
+    assert "left out" in msg
+    n = new.cfg.n_inputs
+    got = new.state_dict()
+    torch.testing.assert_close(got[keys[0]][:, :n], state[keys[0]][:, :n])
+    a, b = (dict(zip([k for k, m in c.stats_input_parts() if m], np.cumsum([m for _, m in c.stats_input_parts() if m])))
+            for c in (new.cfg, old.cfg))
+    torch.testing.assert_close(got[keys[2]][:, a["svd"] - 5:a["svd"]], state[keys[2]][:, b["svd"] - 5:b["svd"]])
+
+
 def test_the_configuration():
     cfg = ModelConfig(**NET)
     assert set(ff.MAPS) <= set(cfg.input_maps()) and cfg.reads_maps
     with pytest.raises(ValueError, match="field_fit"):
-        ModelConfig(**{**NET, "box_radius": 2, "shared_change": True})
+        ModelConfig(**{**NET, "shared_change": True})
+    with pytest.raises(ValueError, match="slab"):
+        ModelConfig(**{**NET, "box_radius": 2})
     assert ModelConfig(**asdict(cfg)) == cfg
 
 
@@ -287,6 +363,14 @@ def test_training_windows_carry_the_fit(tmp_path, monkeypatch):
     assert len(list((tmp_path / "cache" / "fit").glob("*.npz"))) == 2
     seen = {drops(0.5, (0, i)) for i in range(4)}
     assert seen == {True, False}
+    # another image of the change with depth: another fit, under another name
+    from slap2_f0.data import export_maps as read
+
+    monkeypatch.setattr("slap2_f0.data.export_maps", lambda rec, names: {
+        k: v * 2 if k == "depth_rel" else v for k, v in read(rec, names).items()})
+    new = real()._fit(fn, True)
+    assert len(list((tmp_path / "cache" / "fit").glob("*.npz"))) == 3
+    assert new.fit.unit[1] == pytest.approx(want[True].fit.unit[1] / 2, rel=1e-3)
 
 
 ARGS = ["--stats_width", "4", "--svd_features", "--field_fit", "--others_maps", "--others_drop", "0.3"]

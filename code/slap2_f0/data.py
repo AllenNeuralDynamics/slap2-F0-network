@@ -121,7 +121,6 @@ import torch
 from torch.utils.data import Dataset
 
 from . import fieldfit
-from .depthimage import ENV as DEPTH_ENV
 from .diskcache import cache_dir, publish
 from .io import TrialFile
 from .regmaps import export_maps
@@ -332,18 +331,21 @@ class WindowDataset(Dataset):
         if (fn, depth) in self._fits:
             return self._fits[fn, depth]
         tr, d, out, path = self._trial(fn), cache_dir(), None, None
+        maps = export_maps(self.regstats[fn], fieldfit.MAPS)
         if d is not None:
-            files = [Path(fn), Path(self.regstats[fn]["file"])]
-            name = repr((fieldfit.VERSION, depth, tr.channel, os.environ.get(DEPTH_ENV, ""),
-                         [(str(p.resolve()), os.stat(p).st_size, os.stat(p).st_mtime_ns) for p in files]))
-            path = d / "fit" / f"{hashlib.sha1(name.encode()).hexdigest()[:24]}.npz"
+            st = os.stat(fn)
+            h = hashlib.sha1(repr((fieldfit.VERSION, depth, tr.channel, str(Path(fn).resolve()), st.st_size,
+                                   st.st_mtime_ns)).encode())
+            for k in fieldfit.MAPS:  # as they are used: some come from the depth images and from the other trials
+                h.update(np.ascontiguousarray(maps[k]).tobytes())
+            path = d / "fit" / f"{h.hexdigest()[:24]}.npz"
             if path.exists():
                 try:
                     out = fieldfit.Change.load(path)
                 except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile):  # unreadable: made again
                     out = None
         if out is None:
-            fit = fieldfit.FieldFit(export_maps(self.regstats[fn], fieldfit.MAPS), np.where(tr.valid, tr.mean_image, np.nan))
+            fit = fieldfit.FieldFit(maps, np.where(tr.valid, tr.mean_image, np.nan))
             sums = fit.summing(tr.n_frames, tr.discard)
             for a in range(0, tr.n_frames, 256):
                 sums.add(a, tr._f["movie"][tr.channel, a:a + 256])
