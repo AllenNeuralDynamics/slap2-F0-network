@@ -125,6 +125,7 @@ class SharedField:
         self.shape, self.scale = mean.shape, float(scale)
         self.basis = (images / scale).astype(np.float32)
         self.weight = (w * scale ** 2).astype(np.float32)
+        self._slow_of: Optional[tuple] = None  # sums and what ``slow`` makes of them
         self.n = np.nan_to_num(np.asarray(maps["depth_n" if kind == "depth" else "others_n"], np.float64)).astype(np.float32)
         self._level = 1.0 / size[0] if size[0] > 0 else 0.0  # a brightness of one, as a fraction of the mean image
         self.px = np.flatnonzero(use)
@@ -217,7 +218,11 @@ class SharedField:
                "shared_slow": np.zeros((nt, len(SLOW_FRAMES)), np.float32)}
         a, b = max(t0, 0), min(t0 + nt, len(rhs))
         if a < b:
-            out["shared_slow"][a - t0:b - t0] = (self.slow(rhs, gram) if slow is None else slow)[a:b]
+            if slow is None:  # once for the windows of a trial, which come with the same sums
+                if self._slow_of is None or self._slow_of[0] is not rhs or self._slow_of[1] is not gram:
+                    self._slow_of = (rhs, gram, self.slow(rhs, gram))
+                slow = self._slow_of[2]
+            out["shared_slow"][a - t0:b - t0] = slow[a:b]
             out["shared_rhs"][a - t0:b - t0], out["shared_gram"][a - t0:b - t0] = rhs[a:b], gram[a:b]
         return out
 

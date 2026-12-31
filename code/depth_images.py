@@ -54,6 +54,8 @@ def depth_image(stats_file: Path, alignment_file: Path, stack, min_corr: float =
     at, planes = D.place(part, mean[both], origin)
     if not at.corr >= min_corr:
         raise ValueError(f"correlates {at.corr:.2f} with the stack")
+    if not stack.z[0] + 1.0 <= at.z <= stack.z[-1] - 1.0:  # its change needs the planes 1 um above and below
+        raise ValueError(f"lies at {at.z:.1f} um, at the end of the stack ({stack.z[0]:.1f} to {stack.z[-1]:.1f} um)")
     out = np.full(mean.shape, np.nan, np.float32)
     here, up, down = (D._at(planes, stack.z, at.z + d) for d in (0.0, 1.0, -1.0))
     for c, k in zip(both, range(len(both))):
@@ -73,6 +75,8 @@ def one_path(job: tuple) -> list:
     from slap2_f0.depthimage import SUFFIX, write_image
 
     stems = [Path(f).name[: -len(STATS)] for f in stats_files]
+    for s in stems:  # none stays from an earlier run for a trial that gets none now
+        (Path(out) / f"{s}{SUFFIX}").unlink(missing_ok=True)
     try:
         stack = load_table_stack(table, path)
     except (ValueError, KeyError, OSError) as e:

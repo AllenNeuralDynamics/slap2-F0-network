@@ -26,6 +26,7 @@ stack. ``trialmaps.read_maps`` serves both."""
 
 from __future__ import annotations
 
+import hashlib
 import os
 from collections import OrderedDict
 from pathlib import Path
@@ -78,25 +79,41 @@ def write_image(path, slope: np.ndarray, **attrs) -> Path:
     return path
 
 
-def image_file(stats_file) -> Optional[Path]:
-    """The stack's image of the trial of ``stats_file``: beside it, or under one of ``ENV``'s folders in its session's
-    folder; None without one."""
-    from .regmaps import SESSION, STATS_NAME
+def _image_folders(stats_file) -> list:
+    """Where the image of ``stats_file``'s trial may lie, the first first: beside it, then under each of ``ENV``'s
+    folders in a folder with the name of its session or, where its path names none (the injected test sets), of its
+    recording's folder."""
+    from .regmaps import SESSION
 
     p = Path(stats_file)
-    m = STATS_NAME.match(p.name)
+    token = SESSION.findall(p.resolve().as_posix()) or SESSION.findall(p.as_posix())
+    names = list(dict.fromkeys(reversed(token))) or [q.name for q in list(p.parents)[:2]
+                                                     if q.name not in ("", "motion_correction")]
+    return [p.parent] + [q for root in filter(None, os.environ.get(ENV, "").split(os.pathsep)) for s in names
+                         for q in (Path(root) / s, Path(root) / s / "motion_correction")]
+
+
+def image_file(stats_file) -> Optional[Path]:
+    """The stack's image of the trial of ``stats_file`` (``_image_folders``); None without one."""
+    from .regmaps import STATS_NAME
+
+    m = STATS_NAME.match(Path(stats_file).name)
     if m is None:
         return None
-    name = m["stem"] + SUFFIX
-    if p.with_name(name).exists():
-        return p.with_name(name)
-    token = SESSION.findall(p.resolve().as_posix()) or SESSION.findall(p.as_posix())
-    for root in filter(None, os.environ.get(ENV, "").split(os.pathsep)):
-        for s in dict.fromkeys(reversed([t if isinstance(t, str) else t[0] for t in token])):
-            for q in (Path(root) / s / name, Path(root) / s / "motion_correction" / name):
-                if q.exists():
-                    return q
-    return None
+    return next((d / (m["stem"] + SUFFIX) for d in _image_folders(stats_file) if (d / (m["stem"] + SUFFIX)).exists()), None)
+
+
+def _folder_times(files) -> tuple:
+    """The folders that may hold the images of ``files`` and when each last changed: another value once an image is
+    added, replaced (``write_image``) or removed."""
+    folders = {}
+    for f in {Path(f).parent: f for f in files}.values():
+        for d in _image_folders(f):
+            try:
+                folders[str(d)] = os.stat(d).st_mtime_ns
+            except OSError:
+                folders[str(d)] = None
+    return tuple(sorted(folders.items()))
 
 
 def coverage(stats_files) -> str:
@@ -149,8 +166,10 @@ class Learned:
         if key in _CACHE:
             _CACHE.move_to_end(key)
             return _CACHE[key]
-        with_image = "".join("0" if i is None else "1" for i in images)
-        kept = None if e.get("kept") is None else Path(e["kept"]) / f"depth_v{VERSION}_{int(with_image, 2):x}.npz"
+        # the images' sizes and times, not their folders: runs that share a cache may see them elsewhere
+        seen = [None if i is None else (i.name, i.stat().st_size, i.stat().st_mtime_ns) for i in images]
+        kept = None if e.get("kept") is None else (
+            Path(e["kept"]) / f"depth_v{VERSION}_{hashlib.sha1(repr(seen).encode()).hexdigest()[:16]}.npz")
         arrays = None
         if kept is not None and kept.exists():
             try:
@@ -315,7 +334,7 @@ def depth_maps(stats_file, names: Sequence[str] = NAMES, channel: int = 0, files
         found = {"depth_rel": np.full(shape, np.nan), "depth_n": np.zeros(shape)}
         return {k: found[k] for k in names}
     key = (str(own), int(channel), tuple(map(str, files)), tuple(f.stat().st_mtime_ns for f in files),
-           str(image), image.stat().st_mtime_ns)
+           str(image), image.stat().st_mtime_ns, _folder_times(files))
     if key not in _MAPS:
         c = Learned.read(files, channel)
         i = c.files.index(str(own))

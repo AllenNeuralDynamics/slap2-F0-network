@@ -157,7 +157,26 @@ def test_images_in_another_folder_and_the_disk_cache(tmp_path, monkeypatch):
     np.testing.assert_allclose(di.depth_maps(files[0][0])["depth_rel"], want, rtol=1e-5)
 
 
-def test_images_from_a_stack(tmp_path):
+def test_replaced_images_are_read_again(tmp_path, monkeypatch):
+    """Another image of any of the recording's trials changes the response, in memory and in the shared cache."""
+    monkeypatch.setenv("SLAP2_F0_CACHE", str(tmp_path / "cache"))
+    files = [f for f, _, _ in session(tmp_path)]
+    first = di.depth_maps(files[0])
+    image = Path(str(files[1]).replace("_REGSTATS-80Hz.h5", di.SUFFIX))
+    kept = image.read_bytes()
+    image.unlink()
+    fewer = di.depth_maps(files[0])
+    assert np.nanmax(np.abs(fewer["depth_rel"] - first["depth_rel"])) > 1e-6
+    image.write_bytes(kept)
+    own = Path(str(files[0]).replace("_REGSTATS-80Hz.h5", di.SUFFIX))
+    di.write_image(own, 3 * STACK[None].astype(np.float32), z=1.0)
+    again = di.depth_maps(files[0])
+    assert np.nanmax(np.abs(again["depth_rel"] - first["depth_rel"])) > 1e-5  # the other trials say the same as before
+    di._CACHE.clear(), di._MAPS.clear(), sm._CACHE.clear()
+    np.testing.assert_allclose(di.depth_maps(files[0])["depth_rel"], again["depth_rel"], rtol=1e-5)
+
+
+def test_images_from_a_stack(tmp_path, monkeypatch):
     """``depth_images.depth_image`` finds a trial in the reference stack and takes the slope there."""
     depth = pytest.importorskip("giant_python.registration.depth")
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -181,6 +200,18 @@ def test_images_from_a_stack(tmp_path):
     assert np.corrcoef(np.nan_to_num(slope[0]).ravel(), want.ravel())[0, 1] > 0.8
     with pytest.raises(ValueError, match="correlates"):
         depth_image(fn, al, stack, min_corr=1.1)
+    # its change with depth needs a plane on each side: none within 1 um of the stack's end
+    cut = depth.ReferenceStack(planes[None, 7:], z[7:], (1,), "d")
+    with pytest.raises(ValueError, match="end of the stack"):
+        depth_image(fn, al, cut)
+    # an image of an earlier run does not stay for a trial that gets none
+    import depth_images
+
+    out = tmp_path / "out"
+    old = di.write_image(out / f"E1T1DMD1{di.SUFFIX}", slope)
+    monkeypatch.setattr(depth, "load_table_stack", lambda table, path: None)
+    assert depth_images.one_path(("t", [str(fn)], str(out), 1, 0.3))[0][1].startswith("no reference stack")
+    assert not old.exists()
 
 
 def test_coverage(tmp_path):
@@ -193,3 +224,15 @@ def test_coverage(tmp_path):
         coverage(files)
     write_image(tmp_path / a / "E1T2DMD1_DEPTHIMAGE-80Hz.h5", np.zeros((1, 4, 5)))
     assert coverage(files + files[:1]) == f"depth images: 1 of 4 trials; none in {b}"
+
+
+def test_image_of_a_folder_without_a_session(tmp_path, monkeypatch):
+    """An injected set is found by its folder's name; a path that names a session never takes another folder's image."""
+    from slap2_f0.depthimage import ENV, image_file, write_image
+
+    stats = "E1T2DMD1_REGSTATS-80Hz.h5"
+    want = write_image(tmp_path / "images" / "g890_orig" / "E1T2DMD1_DEPTHIMAGE-80Hz.h5", np.zeros((1, 4, 5)))
+    monkeypatch.setenv(ENV, str(tmp_path / "images"))
+    assert image_file(tmp_path / "asset" / "g890_orig" / "motion_correction" / stats) == want
+    assert image_file(tmp_path / "asset" / "g890_base" / "motion_correction" / stats) is None
+    assert image_file(tmp_path / "123456_2026-01-02_03-04-05" / "g890_orig" / "motion_correction" / stats) is None
