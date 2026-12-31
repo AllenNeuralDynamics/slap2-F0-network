@@ -121,8 +121,8 @@
 <text x="397.0" y="813.6" font-size="11.8" font-weight="bold" fill="#A8326E" text-anchor="start">change = brightness · M + depth · depth map + shift · ∇M + focus · ∇²M</text>
 <text x="397.0" y="829.2" font-size="11.8" font-weight="normal" fill="#1F2933" text-anchor="start">Each part times this pixel’s own weight is a predicted change of its F0:</text>
 <text x="397.0" y="844.8" font-size="11.8" font-weight="bold" fill="#A8326E" text-anchor="start">depth, and shift with focus: in frame t and over t−3 … t+4;</text>
-<text x="397.0" y="860.4" font-size="11.8" font-weight="bold" fill="#A8326E" text-anchor="start">brightness: only slowly, averaged over 0.5 and 2 s (SD), so that slow waves</text>
-<text x="397.0" y="876.0" font-size="11.8" font-weight="bold" fill="#A8326E" text-anchor="start">and evoked responses are not offered as baseline</text>
+<text x="397.0" y="860.4" font-size="11.8" font-weight="bold" fill="#A8326E" text-anchor="start">brightness: only slowly, averaged over 0.5 and 2 s (SD). The pooled features</text>
+<text x="397.0" y="876.0" font-size="11.8" font-weight="bold" fill="#A8326E" text-anchor="start">above still offer it frame by frame</text>
 <text x="397.0" y="891.6" font-size="11.8" font-weight="normal" fill="#1F2933" text-anchor="start">and the noise of the three, and how many trials the map comes from</text>
 <line x1="855.0" y1="833.0" x2="873.0" y2="833.0" stroke="#52606D" stroke-width="1.6"/>
 <rect x="385.0" y="950.0" width="470.0" height="34.0" rx="7" fill="#F2F3F5" stroke="#5D6B7A" stroke-width="1.3"/>

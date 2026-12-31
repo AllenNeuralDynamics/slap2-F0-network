@@ -168,8 +168,8 @@ boxes = [  # y, h, color, title, channels, lines, context tag
       "+ change = brightness · M + depth · depth map + shift · ∇M + focus · ∇²M",
       "Each part times this pixel’s own weight is a predicted change of its F0:",
       "+ depth, and shift with focus: in frame t and over t−3 … t+4;",
-      "+ brightness: only slowly, averaged over 0.5 and 2 s (SD), so that slow waves",
-      "+ and evoked responses are not offered as baseline",
+      "+ brightness: only slowly, averaged over 0.5 and 2 s (SD). The pooled features",
+      "+ above still offer it frame by frame",
       "and the noise of the three, and how many trials the map comes from"], False),
 ]
 for y, h, col, title, right, lines, ctx in boxes:
