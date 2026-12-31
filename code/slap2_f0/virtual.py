@@ -611,15 +611,18 @@ class Diffuse:
     def of(self, engine: FrameEngine, shown: np.ndarray, motion: np.ndarray) -> np.ndarray:
         """``shown`` ``(photon slots, cycles)``, what the samples show of the tissue at rest, turned in place into what
         they show of the diffuse activity. The distances to the sources are those at the mean position of the cycles
-        in which a sample looks the same whole pixels away; the tissue is where the sample really is."""
+        in which a sample looks the same whole pixels away; the tissue and ``far`` are where the sample really is."""
         row = (engine.photon_row + engine.margin).astype(np.float64)
         col = (engine.photon_col + engine.margin).astype(np.float64)
-        h, w = self.far.shape
-        far = self.far[np.clip(np.round(row).astype(int) - self.origin[0], 0, h - 1),
-                       np.clip(np.round(col).astype(int) - self.origin[1], 0, w - 1)]
+        (h, w), r0, c0 = self.far.shape, (engine.photon_row + engine.margin).astype(np.int64) - self.origin[0], \
+            (engine.photon_col + engine.margin).astype(np.int64) - self.origin[1]
         mean = self.courses.mean(0, dtype=np.float64).astype(np.float32)
         for members, lines, groups, weight in engine._looks(motion):
-            share = far[members][:, None] * mean[lines][None]
+            share = np.empty((len(members), lines.size), np.float32)
+            for dy, dx, cycles in groups:
+                far = np.stack([self.far[np.clip(r0[members] + dy + i, 0, h - 1), np.clip(c0[members] + dx + j, 0, w - 1)]
+                                for i, j in ((0, 0), (0, 1), (1, 0), (1, 1))], 1)
+                share[:, cycles] = (far @ weight[:, cycles]) * mean[lines[cycles]]
             if self.near > 0:
                 course = self.courses[:, lines]
                 fy, fx = weight[2] + weight[3], weight[1] + weight[3]

@@ -557,6 +557,13 @@ def test_diffuse_part():
                              [part.courses[0], part.courses.mean(0)], motion)
     assert np.abs(got - want).max() < 0.1 * want.max() and np.corrcoef(got.ravel(), want.ravel())[0, 1] > 0.995
     assert got.sum() == pytest.approx(want.sum(), rel=0.02)
+    # a field-wide part that is steep across the field moves with the tissue
+    part.near, part.far = 0.0, np.linspace(0.0, 0.2, size[1], dtype=np.float32)[None].repeat(size[0], 0)
+    flat = np.ones(size, np.float32)
+    got = part.of(eng, eng.tissue_series(flat[None], (r0, c0), None, motion), motion)
+    want = eng.tissue_series(part.far[None], (r0, c0), [part.courses.mean(0)], motion)
+    np.testing.assert_allclose(got, want, atol=1e-5 * want.max())
+    assert np.ptp(motion, 0).max() > 0.5
     # one source that does not change, the whole field
     flat, only = np.full(size, 0.4, np.float32), DiffuseConfig(near=(0.0, 0.0), far=(0.1, 0.1))
     part = diffuse_part(size, (r0, c0), centres[:1], np.ones((1, n_lines)), only, np.random.default_rng(0))
