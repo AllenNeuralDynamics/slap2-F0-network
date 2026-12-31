@@ -475,8 +475,10 @@ def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, e
         out["labeled"] = _crop(tp.labeled | lit, box, False)
     svd_needed = any(k in SVD_MAPS for k in map_tuple)
     from_others = tuple(k for k in map_tuple if is_others(k))
-    # modes are a property of the whole field: from a part of it the network would see other ones than in prediction
-    whole = svd_needed or shared or any(k in MODES or k in OTHERS_SVD for k in from_others)
+    # modes are a property of the whole field: from a part of it the network would see other ones than in prediction;
+    # diffuse activity reaches the window from sources anywhere in the field
+    whole = (svd_needed or shared or any(k in MODES or k in OTHERS_SVD for k in from_others)
+             or (tp.events is not None and events.diffuse is not None))
     render_box = (0, shape[0], 0, shape[1]) if whole else inner
     eng = probe_eng if render_box == inner else FrameEngine(tp.layout, render_box, upstream=tp.model.reach)
     area = eng.tissue_area()

@@ -278,10 +278,10 @@ def _drawn(learned: np.ndarray, stack: np.ndarray, var: np.ndarray, use: np.ndar
         return np.where((var > 0) & np.isfinite(learned), stack + t2 / (t2 + var) * (learned - stack), stack)
 
 
-def _response(c: Learned, i: int, rest: np.ndarray) -> tuple:
-    """The response of trial ``i``'s pixels (canvas pixels ``c.px``) from its stack's image and the trials ``rest``, the
-    stack's image alone, and from how many trials it was learned."""
-    stack = c.slope[i].astype(np.float64)
+def _learned(c: Learned, rest: np.ndarray) -> tuple:
+    """Each pixel's response as the trials ``rest`` have it (NaN: not known), its variance by their photon noise, and from
+    how many trials: the regression of the pixel's part of each trial's modes on their courses of depth and
+    brightness."""
     seen = c.noise[rest] > 0
     g = np.einsum("tp,tab->abp", seen.astype(np.float64), c.gram[rest])
     det = g[0, 0] * g[1, 1] - g[0, 1] ** 2
@@ -291,11 +291,18 @@ def _response(c: Learned, i: int, rest: np.ndarray) -> tuple:
     x = np.where(seen[:, None], x, 0.0).sum(0)
     mean = c.mean.astype(np.float64)
     learned = np.where(ok, (g[1, 1] * x[0] - g[0, 1] * x[1]) / det, np.nan) / mean
-    n = seen.sum(0)
-    noise2 = np.where(seen, c.noise[rest].astype(np.float64) ** 2, 0.0).sum(0) / np.maximum(n, 1)
-    var = np.where(ok, noise2 * g[1, 1] / det, 0.0) / mean ** 2
-    out = _drawn(learned, stack, var, mean > np.median(mean))
-    return np.clip(out, -LIMIT, LIMIT), stack, np.where(ok, n, 0)
+    s = np.einsum("tp,tab->abp", np.where(seen, c.noise[rest].astype(np.float64) ** 2, 0.0), c.gram[rest])  # each trial's
+    # noise in its own share of the sums
+    var = np.where(ok, (g[1, 1] ** 2 * s[0, 0] - 2 * g[1, 1] * g[0, 1] * s[0, 1] + g[0, 1] ** 2 * s[1, 1]) / det ** 2, 0.0)
+    return learned, var / mean ** 2, np.where(ok, seen.sum(0), 0)
+
+
+def _response(c: Learned, i: int, rest: np.ndarray) -> tuple:
+    """The response of trial ``i``'s pixels (canvas pixels ``c.px``) from its stack's image and the trials ``rest``, the
+    stack's image alone, and from how many trials it was learned."""
+    stack = c.slope[i].astype(np.float64)
+    learned, var, n = _learned(c, rest)
+    return np.clip(_drawn(learned, stack, var, c.mean > np.median(c.mean)), -LIMIT, LIMIT), stack, n
 
 
 def _files(stats_file, files: Optional[Sequence]) -> tuple:
@@ -352,12 +359,13 @@ def depth_maps(stats_file, names: Sequence[str] = NAMES, channel: int = 0, files
 def recording_depth(stats_file, channel: int = 0, files: Optional[Sequence] = None) -> Optional[dict]:
     """A recording's own changes with depth, for simulating them (``virtualdata``): ``rel`` ``(rows, cols)`` the response
     learned from all its trials, on the grid of ``stats_file``'s trial, ``stack`` the stack's image alone (both NaN: no
-    data), and ``courses``, the depth of each trial in 8-frame bins. None without a stack or without a course."""
+    data), and ``courses``, the depth of each trial with an image in 8-frame bins. None without a stack or a course."""
     own, files = _files(stats_file, files)
     if image_file(own) is None:
         return None
     c = Learned.read(files, channel)
     courses = [c.courses[0, a:b] for a, b in zip(c.starts[:-1], c.starts[1:]) if b - a >= 8]
+    courses = [z for z in courses if z.any()]  # not those of trials without an image, whose depth is not known
     if not courses:
         return None
     rel, stack, _ = _response(c, c.files.index(str(own)), np.ones(len(c.files), bool))

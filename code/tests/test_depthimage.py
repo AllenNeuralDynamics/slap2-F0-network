@@ -205,6 +205,32 @@ def test_a_flat_image_leaves_the_brightness(tmp_path):
     assert len(got) == BINS and np.corrcoef(got, b)[0, 1] > 0.8
 
 
+def test_the_learned_responses_variance():
+    """Trials of unlike noise and unlike courses: the variance is that of the learned response over repeats."""
+    from types import SimpleNamespace
+
+    g = np.random.default_rng(0)
+    noise, n, f = np.array([0.5, 1.0, 4.0]), 20_000, 60
+    sums, gram = [], []
+    for sd, size in zip(noise, ((1.0, 0.2), (0.5, 0.5), (2.0, 1.0))):
+        z = g.standard_normal(f)
+        q = np.stack([size[0] * z, size[1] * (0.6 * z + 0.8 * g.standard_normal(f))])  # depth and brightness go together
+        y = 0.3 * q[0][:, None] + sd * g.standard_normal((f, n))
+        sums.append(q @ y)
+        gram.append(q @ q.T)
+    c = SimpleNamespace(sums=np.array(sums), gram=np.array(gram), noise=noise[:, None].repeat(n, 1), mean=np.full(n, 2.0))
+    learned, var, k = di._learned(c, np.ones(3, bool))
+    assert (k == 3).all() and learned.mean() == pytest.approx(0.15, rel=0.02)
+    np.testing.assert_allclose(var, learned.var(), rtol=0.05)
+
+
+def test_courses_only_of_trials_with_an_image(tmp_path):
+    files = [f for f, _, _ in session(tmp_path)]
+    Path(str(files[3]).replace("_REGSTATS-80Hz.h5", di.SUFFIX)).unlink()
+    d = di.recording_depth(files[0])
+    assert len(d["courses"]) == 4 and all(z.any() for z in d["courses"])
+
+
 def test_images_from_a_stack(tmp_path, monkeypatch):
     """``depth_images.depth_image`` finds a trial in the reference stack and takes the slope there."""
     depth = pytest.importorskip("giant_python.registration.depth")
