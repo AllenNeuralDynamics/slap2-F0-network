@@ -497,6 +497,11 @@ def test_growing_spots():
             assert np.ptp(c) <= 1 and np.diff(c).max() < 6 / (1.0 * hz)  # a second at least
             signs += [im.max() > 0.04, im.min() < -0.04]
     assert 0.5 < np.mean(signs) <= 1
+    seen = np.zeros(tissue.shape, bool)
+    seen[30:40, 5:60] = True  # a small part is imaged: there, on its brighter pixels, and nowhere else
+    for im, _ in growing_spots(tissue, n, hz, cfg, np.random.default_rng(0), seen):
+        r, c = np.nonzero(np.abs(im) == np.abs(im).max())
+        assert im.any() and seen[r, c].all() and (c >= 20).all() and not im[:22].any() and not im[48:].any()
     eng = FrameEngine(moving_layout(n_frames=200), (3, 17, 3, 21), upstream=0)
     r0, r1, c0, c1 = eng.tissue_area()
     small, still = np.full((r1 - r0, c1 - c0), 0.4), dict(bleach=0.0, global_sd=0.0, field_sd=0.0, fast_global_sd=0.0, fast_field_sd=0.0)

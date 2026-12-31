@@ -502,7 +502,7 @@ def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, e
         z = mode_courses([c[:, None] for c in tp.depth()["courses"]], eng._all_lines.size, tp.frame_hz,
                          replace(scene, mode_size=(1.0, 1.0)), own)[0]
         depth = (on_area(tp.depth()["rel"]), z * np.exp(own.uniform(*np.log(scene.depth_size))))
-    made = draw_scene(eng, tissue, scene, tp.frame_hz, rng, modes, depth)
+    made = draw_scene(eng, tissue, scene, tp.frame_hz, rng, modes, depth, on_area(tp.valid))
     sources, diffuse = [], None
     if tp.events is not None:
         act = draw_sources(eng, tissue, origin, tp.events, events, tp.line_period_s, rng,

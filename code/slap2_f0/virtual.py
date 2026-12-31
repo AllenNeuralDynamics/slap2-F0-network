@@ -314,10 +314,10 @@ class SceneConfig:
     rows_px: tuple = (10.0, 30.0)
     rows_tau_s: tuple = (3.0, 30.0)
     # single small structures that change by themselves, as spines that grow or shrink (``growing_spots``), in
-    # growth_prob of the trials: how many, how much of their brightness (log-uniform; a third of them lose it), how long
-    # a change takes, and their width (the SD of a Gaussian, px)
+    # growth_prob of the trials: how many where the recording has data, how much of their brightness (log-uniform; a third
+    # of them lose it), how long a change takes, and their width (the SD of a Gaussian, px)
     growth_prob: float = 0.0
-    growth_n: tuple = (10, 40)
+    growth_n: tuple = (20, 120)
     growth_size: tuple = (0.05, 0.5)
     growth_s: tuple = (1.0, 8.0)
     growth_px: tuple = (0.8, 1.8)
@@ -346,10 +346,14 @@ def brightness_changes(shape: Sequence[int], n: int, frame_hz: float, cfg: Scene
     return out
 
 
-def growing_spots(tissue: np.ndarray, n: int, frame_hz: float, cfg: SceneConfig, rng: np.random.Generator) -> list:
+def growing_spots(tissue: np.ndarray, n: int, frame_hz: float, cfg: SceneConfig, rng: np.random.Generator,
+                  seen: Optional[np.ndarray] = None) -> list:
     """Small structures that grow or shrink, each for good (``SceneConfig.growth_n`` ...), as ``(image, course)`` pairs
-    like ``brightness_changes``: at the brighter pixels of the tissue, in up to four groups of one time course each."""
-    bright = np.flatnonzero(tissue >= np.percentile(tissue, 60))
+    like ``brightness_changes``: at the brighter pixels of the tissue, in up to four groups of one time course each.
+    ``seen`` (bool, as ``tissue``): the pixels that the recording images, some 5% of the grid of one with many small
+    regions; the tissue beyond them is only filled in."""
+    seen = np.ones(tissue.shape, bool) if seen is None or not np.any(seen) else np.asarray(seen, bool)
+    bright = np.flatnonzero(seen & (tissue >= np.percentile(tissue[seen], 60)))
     k, t = int(rng.integers(cfg.growth_n[0], cfg.growth_n[1] + 1)), np.arange(n) / frame_hz
     group, out = rng.integers(0, 4, k), []
     rows, cols = np.unravel_index(rng.choice(bright, k), tissue.shape)
@@ -433,7 +437,8 @@ def mode_courses(courses: Sequence[np.ndarray], n: int, frame_hz: float, cfg: Sc
 
 
 def draw_scene(engine: FrameEngine, tissue: np.ndarray, cfg: SceneConfig, frame_hz: float,
-               rng: np.random.Generator, modes: Optional[tuple] = None, depth: Optional[tuple] = None) -> dict:
+               rng: np.random.Generator, modes: Optional[tuple] = None, depth: Optional[tuple] = None,
+               seen: Optional[np.ndarray] = None) -> dict:
     """The baseline of one virtual trial: the arguments of ``render``.
 
     Parameters
@@ -453,6 +458,8 @@ def draw_scene(engine: FrameEngine, tissue: np.ndarray, cfg: SceneConfig, frame_
         A recording's change with depth, beside smaller fast brightness changes (``SceneConfig.depth_fast``): the
         image ``(rows, cols)`` as a fraction of the brightness per unit of depth, on the tissue's area, and the
         depth at the frames ``(frames of the trial,)``.
+    seen : ndarray of bool, optional
+        The pixels of ``tissue`` that the recording images (``growing_spots``).
 
     Returns
     -------
@@ -504,7 +511,7 @@ def draw_scene(engine: FrameEngine, tissue: np.ndarray, cfg: SceneConfig, frame_
     if cfg.growth_prob > 0:
         own = rng.spawn(1)[0]
         if own.random() < cfg.growth_prob:
-            added += growing_spots(tissue, n, frame_hz, cfg, own)
+            added += growing_spots(tissue, n, frame_hz, cfg, own, seen)
     for image, course in added:
         line = engine.line_course(course[None])[0].astype(np.float32)
         if image is None:
