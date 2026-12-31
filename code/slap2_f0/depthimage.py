@@ -99,6 +99,22 @@ def image_file(stats_file) -> Optional[Path]:
     return None
 
 
+def coverage(stats_files) -> str:
+    """How many of the trials of ``stats_files`` have an image (``image_file``), and which of their sessions have none in
+    any trial. SystemExit where no trial has one: a run that asks for the images would train without them."""
+    from .regmaps import SESSION
+
+    got = {}
+    for f in {str(f) for f in stats_files}:
+        token = SESSION.findall(Path(f).as_posix())
+        got.setdefault(str(token[-1]) if token else str(Path(f).parent), []).append(image_file(f) is not None)
+    have, total = sum(map(sum, got.values())), sum(map(len, got.values()))
+    if not have:
+        raise SystemExit(f"depth images: none of the {total} trials has one (--depth_images, code/depth_images.py)")
+    none = sorted(k for k, v in got.items() if not any(v))
+    return f"depth images: {have} of {total} trials" + (f"; none in {', '.join(none)}" if none else "")
+
+
 def read_image(path, channel: int = 0) -> np.ndarray:
     """The stack's image ``(rows, cols)`` of one channel (channel 1's in a stack with fewer)."""
     with h5py.File(path, "r") as f:

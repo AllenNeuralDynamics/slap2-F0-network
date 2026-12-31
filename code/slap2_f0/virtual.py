@@ -128,7 +128,7 @@ def render(engine: FrameEngine, model: PhotonModel, images: np.ndarray, origin: 
            sources: Sequence[Source] = (), residual: Optional[np.ndarray] = None,
            rng: Optional[np.random.Generator] = None, keep_samples: bool = False,
            sub_box: tuple[int, int, int, int] | None = None,
-           return_movie_sums: bool = False, diffuse: Optional[tuple] = None) -> dict:
+           return_movie_sums: bool = False, diffuse: "Optional[Diffuse]" = None) -> dict:
     """The movies of one virtual trial.
 
     Parameters
@@ -154,9 +154,8 @@ def render(engine: FrameEngine, model: PhotonModel, images: np.ndarray, origin: 
         pixels) that registration did not remove: it is added to the
         registration's motion where the samples look, while the frames are
         formed with the registration's motion alone.
-    diffuse : tuple, optional
-        Activity beyond the sources: an image ``(rows, cols)`` as ``images`` and its course at every line
-        (``diffuse_part``).
+    diffuse : Diffuse, optional
+        Activity beyond the sources, a share of the baseline's light (``diffuse_part``).
     rng : numpy.random.Generator, optional
     keep_samples : bool
         Also return the raw samples of all photons, which the trial's
@@ -198,11 +197,9 @@ def render(engine: FrameEngine, model: PhotonModel, images: np.ndarray, origin: 
     per_sample = [float(rate.mean()), 0.0]
     if active:
         del quiet_sums
-        rate = np.zeros_like(rate)
+        rate = np.zeros_like(rate) if diffuse is None else diffuse.of(engine, rate, motion)
         for src in sources:
             engine.add_source(rate, src.footprint, src.origin, src.course, motion)
-        if diffuse is not None:
-            rate += engine.tissue_series(diffuse[0][None], origin, [diffuse[1]], motion)
         np.maximum(rate, 0.0, out=rate)
         per_sample[1] = float(rate.mean())
         out["activity"] = expected_frames(rate, False)
@@ -296,7 +293,7 @@ class SceneConfig:
     # animal that moves when many of its synapses are active): by depth_step times the SD of the course, at each one.
     # The fast changes above stay, depth_fast times as large: part of what they stand for is change of depth
     depth_prob: float = 0.0
-    depth_size: tuple = (0.5, 3.0)
+    depth_size: tuple = (0.4, 2.0)
     depth_with_events: float = 0.5
     depth_step: tuple = (1.0, 4.0)
     depth_fast: float = 0.5
@@ -593,44 +590,70 @@ class DiffuseConfig:
     limit: float = 4.0  # largest dF/F of a source that counts
 
 
-def diffuse_part(tissue: np.ndarray, origin: Sequence[int], centres: np.ndarray, dff: np.ndarray, cfg: DiffuseConfig,
-                 rng: np.random.Generator) -> tuple:
-    """The diffuse activity of a trial's sources.
+@dataclass
+class Diffuse:
+    """The diffuse activity of a trial (``diffuse_part``): what it adds to each sample is a share of the tissue's light
+    there, the sum of ``near`` times each source's course, falling off with the distance to it, and of ``far`` times the
+    sources' mean course."""
+
+    centres: np.ndarray  # (sources, 2) on the registered grid
+    courses: np.ndarray  # (sources, lines) dF/F
+    near: float
+    px: float
+    far: np.ndarray  # (rows, cols): uneven over the field
+    origin: tuple  # the registered-grid position of far[0, 0]
+
+    def _shape(self, d: np.ndarray) -> np.ndarray:
+        """The share of a source's dF/F at the distance ``d``: exponential, 0 from 2.5 of its lengths on."""
+        end = np.exp(-np.ceil(2.5 * self.px) / self.px)
+        return (self.near * np.maximum(np.exp(-d / self.px) - end, 0.0) / (1 - end)).astype(np.float32)
+
+    def of(self, engine: FrameEngine, shown: np.ndarray, motion: np.ndarray) -> np.ndarray:
+        """``shown`` ``(photon slots, cycles)``, what the samples show of the tissue at rest, turned in place into what
+        they show of the diffuse activity. The distances to the sources are those at the mean position of the cycles
+        in which a sample looks the same whole pixels away; the tissue is where the sample really is."""
+        row = (engine.photon_row + engine.margin).astype(np.float64)
+        col = (engine.photon_col + engine.margin).astype(np.float64)
+        h, w = self.far.shape
+        far = self.far[np.clip(np.round(row).astype(int) - self.origin[0], 0, h - 1),
+                       np.clip(np.round(col).astype(int) - self.origin[1], 0, w - 1)]
+        mean = self.courses.mean(0, dtype=np.float64).astype(np.float32)
+        for members, lines, groups, weight in engine._looks(motion):
+            share = far[members][:, None] * mean[lines][None]
+            if self.near > 0:
+                course = self.courses[:, lines]
+                fy, fx = weight[2] + weight[3], weight[1] + weight[3]
+                for dy, dx, cycles in groups:
+                    d = np.hypot(row[members][:, None] + dy + fy[cycles].mean() - self.centres[:, 0],
+                                 col[members][:, None] + dx + fx[cycles].mean() - self.centres[:, 1])
+                    k = self._shape(d)
+                    on = np.flatnonzero(k.any(0))
+                    if on.size:
+                        share[:, cycles] += k[:, on] @ course[np.ix_(on, cycles)]
+            shown[members] *= share
+        return shown
+
+
+def diffuse_part(shape: Sequence[int], origin: Sequence[int], centres: np.ndarray, dff: np.ndarray, cfg: DiffuseConfig,
+                 rng: np.random.Generator) -> Optional[Diffuse]:
+    """The diffuse activity of a trial's sources (None: there are none).
 
     Parameters
     ----------
-    tissue : ndarray
-        ``(rows, cols)`` the tissue's brightness, without NaN.
+    shape : (rows, cols)
+        The size of the tissue.
     origin : (row, col)
-        The registered-grid position of ``tissue[0, 0]``.
+        The registered-grid position of the tissue's first pixel.
     centres : ndarray
         ``(sources, 2)`` the sources' centres on the registered grid.
     dff : ndarray
-        ``(sources, lines)`` their activity as a fraction of the brightness at their centres.
-
-    Returns
-    -------
-    tuple
-        A list of ``Source``, the brightening around each source, and ``(image, course)`` of that of the whole field
-        (None: none), both in the tissue's units."""
+        ``(sources, lines)`` their activity as a fraction of the brightness at their centres."""
     near, px, far = rng.uniform(*cfg.near), rng.uniform(*cfg.near_px), rng.uniform(*cfg.far)
-    uneven = 1.0 + 0.3 * np.clip(_field(tissue.shape[0], tissue.shape[1], rng.uniform(20.0, 80.0), rng), -3, 3)
-    dff = np.minimum(np.asarray(dff, np.float32), np.float32(cfg.limit))
-    halos, half = [], int(np.ceil(2.5 * px))
-    if near > 0:
-        end = np.exp(-half / px)  # subtracted: it reaches 0 at the patch's edge
-        for (r, c), course in zip(np.asarray(centres, np.float64) - np.asarray(origin, np.float64), dff):
-            r0, c0 = int(np.round(r)) - half, int(np.round(c)) - half
-            i0, i1 = max(r0, 0), min(r0 + 2 * half + 1, tissue.shape[0])
-            j0, j1 = max(c0, 0), min(c0 + 2 * half + 1, tissue.shape[1])
-            if i0 >= i1 or j0 >= j1 or not course.any():
-                continue
-            d = np.hypot(np.arange(i0, i1)[:, None] - r, np.arange(j0, j1)[None] - c)
-            shape = near * np.maximum(np.exp(-d / px) - end, 0.0) / (1 - end)
-            halos.append(Source((shape * tissue[i0:i1, j0:j1]).astype(np.float32), (origin[0] + i0, origin[1] + j0), course))
-    if not (far > 0 and len(dff)):
-        return halos, None
-    return halos, ((far * uneven * tissue).astype(np.float32), dff.mean(0, dtype=np.float64).astype(np.float32))
+    uneven = 1.0 + 0.3 * np.clip(_field(shape[0], shape[1], rng.uniform(20.0, 80.0), rng), -3, 3)
+    if not len(dff):
+        return None
+    return Diffuse(np.asarray(centres, np.float64), np.minimum(np.asarray(dff, np.float32), np.float32(cfg.limit)),
+                   float(near), float(px), (far * uneven).astype(np.float32), (int(origin[0]), int(origin[1])))
 
 
 @dataclass
@@ -786,7 +809,7 @@ def draw_sources(engine: FrameEngine, tissue: np.ndarray, origin: Sequence[int],
         line of the samples' cycles) and size (dF/F) of every event;
         ``shared``: the shared onsets (empty unless the trial is
         synchronous; of up-states, their starts); with ``cfg.diffuse``,
-        ``halos`` and ``glow``: ``diffuse_part``.
+        ``diffuse``: ``diffuse_part``.
     """
     tissue = np.asarray(tissue, dtype=np.float64)
     n_lines = engine.n_cycles * engine.p
@@ -869,8 +892,8 @@ def draw_sources(engine: FrameEngine, tissue: np.ndarray, origin: Sequence[int],
                               (origin[0] + r_int - half, origin[1] + c_int - half), course))
         events.append(np.stack([np.full(onsets.size, i, dtype=np.float64), onsets, sizes], 1))
     if cfg.diffuse is not None:
-        out["halos"], out["glow"] = diffuse_part(tissue, origin, centre + np.asarray(origin, np.float64)[None, :],
-                                                 np.stack([s.course for s in sources]), cfg.diffuse, rng)
+        out["diffuse"] = diffuse_part(tissue.shape, origin, centre + np.asarray(origin, np.float64)[None, :],
+                                      [s.course for s in sources], cfg.diffuse, rng)
     out.update(sources=sources, position=centre + np.asarray(origin, dtype=np.float64)[None, :], width=width,
                brightness=bright, events=np.concatenate(events) if events else np.zeros((0, 3)))
     return out

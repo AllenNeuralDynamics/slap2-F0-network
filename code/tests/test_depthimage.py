@@ -181,3 +181,15 @@ def test_images_from_a_stack(tmp_path):
     assert np.corrcoef(np.nan_to_num(slope[0]).ravel(), want.ravel())[0, 1] > 0.8
     with pytest.raises(ValueError, match="correlates"):
         depth_image(fn, al, stack, min_corr=1.1)
+
+
+def test_coverage(tmp_path):
+    """Trials with an image are counted, sessions without any are named, and a run without any is refused."""
+    from slap2_f0.depthimage import coverage, write_image
+
+    a, b = "123456_2026-01-02_03-04-05", "654321_2026-01-02_03-04-05"
+    files = [tmp_path / s / f"E1T{t}DMD1_REGSTATS-80Hz.h5" for s in (a, b) for t in (1, 2)]
+    with pytest.raises(SystemExit, match="none of the 4"):
+        coverage(files)
+    write_image(tmp_path / a / "E1T2DMD1_DEPTHIMAGE-80Hz.h5", np.zeros((1, 4, 5)))
+    assert coverage(files + files[:1]) == f"depth images: 1 of 4 trials; none in {b}"

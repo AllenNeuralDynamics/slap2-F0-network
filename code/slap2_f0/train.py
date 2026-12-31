@@ -1623,6 +1623,9 @@ def train(args) -> None:
         train_files, val_files, found = kd["train_files"], kd["val_files"], kd["found"]
         files = train_files + val_files
         secs = seconds_by_session(train_files)
+    if mcfg.shared_change and mcfg.shared_images == "depth":
+        print(depthimage.coverage([r["file"] for r in (found or {}).values()]
+                                  + [f.stats for f in inj_train + inj_val]), flush=True)
     # on the trials that are kept: one left out above (no statistics file, no noise statistics) needs no mask.
     # Validation keeps movie - activity, so its scores compare across runs
     if wcfg_train.activity_mask:

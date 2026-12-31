@@ -534,27 +534,34 @@ def test_up_states_and_spread_onsets():
 
 def test_diffuse_part():
     """The brightening around a source falls with the distance and ends; that of the field follows the sources' mean;
-    render adds both to the activity."""
-    tissue = np.full((60, 70), 2.0)
-    course = np.zeros((2, 50), np.float32)
-    course[0, 10:20], course[1, 10:15] = 1.0, 9.0
+    both are shares of the light where the sample looks, and render adds them to the activity."""
     cfg = DiffuseConfig(near=(0.3, 0.3), near_px=(4.0, 4.0), far=(0.1, 0.1))
-    halos, (image, mean) = diffuse_part(tissue, (5, 5), np.array([[35.0, 35.0], [8.0, 70.0]]), course, cfg,
-                                        np.random.default_rng(0))
-    h = halos[0]
-    at = lambda d: float(h.footprint[35 - h.origin[0], 35 + d - h.origin[1]]) / 2.0  # noqa: E731
-    assert at(0) == pytest.approx(0.3) and at(4) == pytest.approx(0.3 * np.exp(-1), rel=0.25) and 0 < at(8) < 0.05
-    assert at(10) == 0 and halos[1].origin[0] >= 5 and halos[1].origin[1] + halos[1].footprint.shape[1] <= 75
-    np.testing.assert_allclose(mean[10:15], (1.0 + cfg.limit) / 2)  # no source counts more than the limit
-    assert 0.02 < image.mean() / 2.0 < 0.2 and image.min() > 0
-    none, glow = diffuse_part(tissue, (5, 5), np.zeros((0, 2)), np.zeros((0, 50)), cfg, np.random.default_rng(0))
-    assert not none and glow is None
     layout = moving_layout()
     eng, model = FrameEngine(layout, (3, 17, 3, 21), upstream=0), simple_model()
     r0, r1, c0, c1 = eng.tissue_area()
-    flat = np.full((r1 - r0, c1 - c0), 0.4, np.float32)
-    ones = np.ones(eng.n_cycles * eng.p, np.float32)
-    got = render(eng, model, flat[None], (r0, c0), rng=np.random.default_rng(0), diffuse=(0.1 * flat, ones))
+    size, n_lines = (r1 - r0, c1 - c0), eng.n_cycles * eng.p
+    assert diffuse_part(size, (r0, c0), np.zeros((0, 2)), np.zeros((0, 50)), cfg, np.random.default_rng(0)) is None
+    course = np.zeros((2, n_lines), np.float32)
+    course[0, n_lines // 2:], course[1, 3 * n_lines // 4:] = 1.0, 9.0
+    centres = np.array([[8.0, 9.0], [60.0, 70.0]])  # the second is outside
+    part = diffuse_part(size, (r0, c0), centres, course, cfg, np.random.default_rng(0))
+    assert part._shape(np.array([0.0, 4.0, 8.0, 10.0])) == pytest.approx([0.3, 0.3 * np.exp(-1), 0.02, 0], rel=0.25)
+    assert part.courses.max() == cfg.limit  # no source counts more
+    assert 0.02 < part.far.mean() < 0.2 and part.far.min() > 0
+    # against the images themselves: the patch around the source and the field, each times its course
+    motion = eng.line_motion()
+    image = np.random.default_rng(1).uniform(0.5, 1.5, size).astype(np.float32)
+    got = part.of(eng, eng.tissue_series(image[None], (r0, c0), None, motion), motion)
+    d = np.hypot(np.arange(r0, r1)[:, None] - 8.0, np.arange(c0, c1)[None] - 9.0)
+    want = eng.tissue_series(np.stack([part._shape(d) * image, part.far * image]), (r0, c0),
+                             [part.courses[0], part.courses.mean(0)], motion)
+    assert np.abs(got - want).max() < 0.1 * want.max() and np.corrcoef(got.ravel(), want.ravel())[0, 1] > 0.995
+    assert got.sum() == pytest.approx(want.sum(), rel=0.02)
+    # one source that does not change, the whole field
+    flat, only = np.full(size, 0.4, np.float32), DiffuseConfig(near=(0.0, 0.0), far=(0.1, 0.1))
+    part = diffuse_part(size, (r0, c0), centres[:1], np.ones((1, n_lines)), only, np.random.default_rng(0))
+    part.far[:] = 0.1
+    got = render(eng, model, flat[None], (r0, c0), rng=np.random.default_rng(0), diffuse=part)
     quiet = render(eng, model, flat[None], (r0, c0), rng=np.random.default_rng(0))
     ok = np.isfinite(got["activity"]) & np.isfinite(quiet["truth"])
     np.testing.assert_allclose(got["activity"][ok] / quiet["truth"][ok], 0.1, rtol=0.02)

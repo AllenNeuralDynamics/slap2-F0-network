@@ -987,12 +987,9 @@ def _add_diffuse(e: np.ndarray, fl: Field, eng: FrameEngine, inj: Injection, cou
     tissue = np.pad(mean, pad, mode="edge")[area[0] + pad:area[1] + pad, area[2] + pad:area[3] + pad]
     at = np.clip(np.round(inj.positions).astype(int), 0, np.array(mean.shape) - 1)
     level = np.maximum(mean[at[:, 0], at[:, 1]], max(float(np.median(mean[mean > 0])) if (mean > 0).any() else 1.0, 1e-6))
-    halos, glow = diffuse_part(tissue, (area[0], area[2]), inj.positions, counts / level[:, None], cfg, rng)
-    motion = eng.line_motion()
-    for h in halos:
-        eng.add_source(e, h.footprint, h.origin, h.course, motion)
-    if glow is not None:
-        e = e + eng.tissue_series(glow[0][None], (area[0], area[2]), [glow[1]], motion)
+    origin, motion = (area[0], area[2]), eng.line_motion()
+    part = diffuse_part(tissue.shape, origin, inj.positions, counts / level[:, None], cfg, rng)
+    e += part.of(eng, eng.tissue_series(tissue[None], origin, None, motion), motion)
     return np.maximum(e, 0.0).astype(np.float32)
 
 

@@ -574,7 +574,7 @@ def test_a_virtual_trials_depth_and_activity(tmp_path):
     assert np.nansum(more["activity"]) > 1.2 * np.nansum(plain["activity"]) > 0
 
 
-def test_train_with_depth(tmp_path):
+def test_train_with_depth(tmp_path, capsys):
     """A run on real, injected and virtual windows with every option of the depth network; the injected fields' images in
     a folder of their own; the checkpoint names its images."""
     from slap2_f0.cli import main
@@ -605,6 +605,9 @@ def test_train_with_depth(tmp_path):
     with pytest.raises(SystemExit, match="depth_images"):
         main(args + ["--depth_images", str(tmp_path / "nowhere")])
     main(args + ["--depth_images", str(tmp_path / "images")])
+    line = next(x for x in capsys.readouterr().out.splitlines() if x.startswith("depth images:"))
+    have, total = (int(v) for v in line.split(":")[1].split(" trials")[0].split(" of "))
+    assert have == total > 2 and "none in" not in line
     ck = torch.load(out / "last.pt", weights_only=False)
     assert ck["config"]["shared_images"] == ck["window"]["shared_images"] == "depth"
     assert ck["model"]["head_shared.weight"].abs().max() > 0

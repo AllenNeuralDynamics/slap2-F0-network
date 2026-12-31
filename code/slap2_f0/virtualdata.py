@@ -500,13 +500,13 @@ def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, e
                          replace(scene, mode_size=(1.0, 1.0)), own)[0]
         depth = (on_area(tp.depth()["rel"]), z * np.exp(own.uniform(*np.log(scene.depth_size))))
     made = draw_scene(eng, tissue, scene, tp.frame_hz, rng, modes, depth)
-    sources, halos, glow = [], [], None
+    sources, diffuse = [], None
     if tp.events is not None:
         act = draw_sources(eng, tissue, origin, tp.events, events, tp.line_period_s, rng,
                            labeled=_crop(tp.labeled, area, False),
                            place_by=None if added is None else on_area(tp.tissue))
         sources = act["sources"]
-        halos, glow = act.get("halos", []), act.get("glow")
+        diffuse = act.get("diffuse")
         if depth is not None and act["shared"].size and own.random() < scene.depth_with_events:
             # onsets count from the first line of the samples' cycles, frames from theirs
             first = (float(eng._all_lines[0]) - (eng.cycle0 * eng.p + 1)) * tp.line_period_s
@@ -526,8 +526,8 @@ def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, e
         out["support"] = _crop(support, box, False)
         out["sources"] = len(sources)
     out["subpixel"] = subpixel_blur(eng.motion[:, 0], eng.motion[:, 1], ~eng.moved)
-    got = render(eng, tp.model, made["images"], origin, made["courses"], sources + halos, made["residual"], rng,
-                 keep_samples=True, sub_box=inner, return_movie_sums=whole, diffuse=glow)
+    got = render(eng, tp.model, made["images"], origin, made["courses"], sources, made["residual"], rng,
+                 keep_samples=True, sub_box=inner, return_movie_sums=whole, diffuse=diffuse)
     # as in an exported trial (mask/valid), a pixel without data in most of the frames shows none at all
     hidden_inner = ~_crop(tp.valid, inner, False)
     if hidden_inner.any():
