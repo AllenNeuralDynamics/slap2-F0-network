@@ -851,8 +851,11 @@ class VirtualWindowDataset(Dataset):
         others = [k for k in self.map_names if is_others(k)]
         fields = {}  # of the changes that the field shares: not planes alone
         if c.shared_change:
-            fields = empty_window(c.out_px + 2 * c.s_reach, c.out_px + 2 * c.s_reach, nt) if trial["shared"] is None \
-                else trial["shared"][0].window(trial["box"], *trial["shared"][1:], t0, nt)
+            if trial["shared"] is None:
+                fields = empty_window(c.out_px + 2 * c.s_reach, c.out_px + 2 * c.s_reach, nt)
+            else:
+                sf, *sums = trial["shared"]
+                fields = sf.window(trial["box"], *sums, t0, nt, alone=sf.slow_of(*sums, depth=False))
         fields = drop_others({**fields, **{k: planes[k] for k in others}}, c.others_drop, (self.seed, idx))
         planes.update({k: fields.pop(k) for k in others})
         if self.flip != "none":

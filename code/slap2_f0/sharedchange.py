@@ -45,6 +45,8 @@ MODEL_ERROR = 0.05
 from deciding the field's time courses."""
 FIELDS = ("shared_basis", "shared_weight", "shared_n", "shared_rhs", "shared_gram", "shared_gram0", "shared_slow")
 """What a window carries (``SharedField.window``)."""
+ALONE = "shared_slow_alone"
+"""``shared_slow`` as without the image of the change with depth (``SharedField.window``)."""
 
 
 def maps_of(images: str) -> tuple:
@@ -187,32 +189,37 @@ class SharedField:
             rhs[a:a + block], gram[a:a + block] = self.sums_at(x)
         return rhs, gram
 
-    def slow(self, rhs: np.ndarray, gram: np.ndarray) -> np.ndarray:
+    def slow(self, rhs: np.ndarray, gram: np.ndarray, depth: bool = True) -> np.ndarray:
         """The field's brightness in each frame, as a fraction of its mean, averaged over ``SLOW_FRAMES``: ``(frames,
         2)`` from the sums of the trial's frames (zeros for ``modes``). A pixel's own box is not taken out: it is some
-        1e-5 of what is averaged."""
+        1e-5 of what is averaged. ``depth`` False: as a trial without an image of its change with depth has it."""
         out = np.zeros((len(rhs), len(SLOW_FRAMES)), np.float32)
         if self.kind == "depth" and len(rhs):
-            g = gram.astype(np.float64) + 1e-3 * np.eye(N_BASIS)
-            value = self._level * np.linalg.solve(g, rhs.astype(np.float64)[..., None])[:, 0, 0]
+            g, r = gram.astype(np.float64), rhs.astype(np.float64)
+            if not depth:
+                k = slice(*GROUPS[1])
+                r[:, k] = g[:, k] = g[:, :, k] = 0
+            value = self._level * np.linalg.solve(g + 1e-3 * np.eye(N_BASIS), r[..., None])[:, 0, 0]
             for k, sd in enumerate(SLOW_FRAMES):
                 out[:, k] = smoothed(value, gram[:, 0, 0], sd)
         return out
 
-    def slow_of(self, rhs: np.ndarray, gram: np.ndarray) -> np.ndarray:
+    def slow_of(self, rhs: np.ndarray, gram: np.ndarray, depth: bool = True) -> np.ndarray:
         """``slow``, once for the windows or the parts of a field that come with the same sums (the same arrays): those
         of the last few are kept, as the two trials of a pair take turns."""
-        for r, g, out in self._slow_of:
-            if r is rhs and g is gram:
+        for r, g, d, out in self._slow_of:
+            if r is rhs and g is gram and d == depth:
                 return out
-        self._slow_of = [(rhs, gram, self.slow(rhs, gram))] + self._slow_of[:3]
-        return self._slow_of[0][2]
+        self._slow_of = [(rhs, gram, depth, self.slow(rhs, gram, depth))] + self._slow_of[:7]
+        return self._slow_of[0][3]
 
-    def window(self, box, rhs: np.ndarray, gram: np.ndarray, t0: int, nt: int, slow: Optional[np.ndarray] = None) -> dict:
+    def window(self, box, rhs: np.ndarray, gram: np.ndarray, t0: int, nt: int, slow: Optional[np.ndarray] = None,
+               alone: Optional[np.ndarray] = None) -> dict:
         """What a window carries (``FIELDS``): the images, weights and trial counts at ``box`` ``(r0, r1, c0, c1)`` of
         the grid (0 beyond it), and the sums ``rhs`` and ``gram`` of the trial's frames at its frames ``t0`` to
         ``t0 + nt - 1`` (0 beyond the trial); ``slow``: the brightness of the same frames as ``slow`` gives it, for
-        sums that are only a part of the trial's."""
+        sums that are only a part of the trial's. ``alone``: the same without the depth, which a training window
+        carries as ``ALONE`` until it is known whether it keeps its image (``dropped``)."""
         def crop(a):
             r0, r1, c0, c1 = (int(v) for v in box)
             out = np.zeros(a.shape[:-2] + (r1 - r0, c1 - c0), np.float32)
@@ -230,6 +237,9 @@ class SharedField:
             if slow is None:
                 slow = self.slow_of(rhs, gram)
             out["shared_slow"][a - t0:b - t0] = slow[a:b]
+            if alone is not None:
+                out[ALONE] = np.zeros_like(out["shared_slow"])
+                out[ALONE][a - t0:b - t0] = alone[a:b]
             out["shared_rhs"][a - t0:b - t0], out["shared_gram"][a - t0:b - t0] = rhs[a:b], gram[a:b]
         return out
 
@@ -318,6 +328,19 @@ def without_others(fields: dict, prefix: str = "") -> dict:
     for k, v in out.items():
         if k.startswith(prefix + "others_"):
             out[k] = np.full_like(v, np.nan)
+    return out
+
+
+def dropped(fields: dict, drop: bool) -> dict:
+    """A training window's fields as they are or, with ``drop``, ``without_others``; then its slow brightness is the one
+    fitted without the depth, as such a recording has it. ``ALONE`` is taken out in both cases."""
+    fields = dict(fields)
+    alone = fields.pop(ALONE, None)
+    if not drop:
+        return fields
+    out = without_others(fields)
+    if alone is not None:
+        out["shared_slow"] = alone
     return out
 
 

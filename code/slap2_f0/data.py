@@ -124,7 +124,7 @@ from .io import TrialFile
 from .regmaps import export_maps
 from .sharedchange import FIELDS as SHARED_FIELDS
 from .sharedchange import SLOW_FRAMES, maps_of
-from .sharedchange import N_BASIS, SharedField, empty_window, flip_window, without_others
+from .sharedchange import N_BASIS, SharedField, dropped, empty_window, flip_window
 from .simulate import SimConfig, Template, draw, window
 from .trialmaps import MAPS
 
@@ -314,12 +314,13 @@ class WindowDataset(Dataset):
             movie = tr._f["movie"][tr.channel, a:b]
             movie[tr.discard[a:b]] = np.nan
             rhs, gram = sf.sums(movie)
-        slow = self._slow(fn)[a:b] if c.shared_images == "depth" and a < b else None
-        return sf.window((r0, r0 + ns, c0, c0 + ns), rhs, gram, t0 - a, nt, slow)
+        slow = np.split(self._slow(fn)[a:b], 2, 1) if c.shared_images == "depth" and a < b else ()
+        return sf.window((r0, r0 + ns, c0, c0 + ns), rhs, gram, t0 - a, nt, *slow)
 
     def _slow(self, fn: str) -> np.ndarray:
         """The field's slow brightness in every frame of a trial as prediction has it (``SharedField.slow`` of all its
-        frames): the window itself reads only its own frames of the field. Made once, and kept in the shared cache."""
+        frames), then the same without the depth, ``(frames, 4)``: the window itself reads only its own frames of the
+        field. Made once, and kept in the shared cache."""
         if fn not in self._slows:
             path, out = self._slow_file(fn), None
             if path is not None and path.exists():
@@ -333,7 +334,8 @@ class WindowDataset(Dataset):
                     movie = tr._f["movie"][tr.channel, a:a + 256]
                     movie[tr.discard[a:a + 256]] = np.nan
                     sums.append(sf.sums(movie))
-                out = sf.slow(*(np.concatenate(q) for q in zip(*sums)))
+                sums = [np.concatenate(q) for q in zip(*sums)]
+                out = np.concatenate([sf.slow(*sums), sf.slow(*sums, depth=False)], 1)
                 if path is not None:
                     publish(path, lambda f: np.save(f, out))
             self._slows[fn] = out
@@ -495,9 +497,7 @@ class WindowDataset(Dataset):
 def drop_others(fields: dict, share: float, seed: tuple) -> dict:
     """``fields`` of a window, in ``share`` of the windows without what the recording's other trials say
     (``sharedchange.without_others``); drawn apart from the window's other draws."""
-    if share > 0 and np.random.default_rng(seed + (7,)).random() < share:
-        return without_others(fields)
-    return fields
+    return dropped(fields, share > 0 and np.random.default_rng(seed + (7,)).random() < share)
 
 
 STEP_PX = (0.3, 0.7)

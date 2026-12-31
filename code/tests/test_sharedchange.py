@@ -451,6 +451,28 @@ def test_depth_in_place_of_the_modes():
     assert not plain.any()
 
 
+def test_a_window_without_its_image_has_the_brightness_of_such_a_recording():
+    """A training window whose image of the change with depth is left out carries all that a recording without a stack
+    has: also the slow brightness, which is another once the depth is not fitted beside it."""
+    from slap2_f0.data import drop_others
+
+    movie, maps, mean, rel, _ = depth_field()
+    rel = rel + 0.2  # a change with depth that looks like brightness in part
+    maps = {**maps, "depth_rel": rel}
+    movie = movie + (0.3 * np.sin(np.arange(len(movie)) / 15))[:, None, None].astype(np.float32) * mean * rel
+    box, whole = (4, 24, 6, 26), sc.SharedField(maps, mean, 2.0, kind="depth")
+    bare = sc.SharedField({**maps, "depth_rel": np.full_like(rel, np.nan), "depth_n": np.zeros_like(rel)}, mean, 2.0, kind="depth")
+    sums = whole.sums(movie)
+    want = bare.window(box, *bare.sums(movie), 20, 16)
+    w = whole.window(box, *sums, 20, 16, alone=whole.slow_of(*sums, depth=False))
+    kept, left = drop_others(w, 0.0, (0, 0)), drop_others(w, 1.0, (0, 0))
+    assert set(kept) == set(left) == set(sc.FIELDS)
+    for k in sc.FIELDS:
+        np.testing.assert_array_equal(kept[k], w[k])
+        np.testing.assert_allclose(left[k], want[k], rtol=1e-4, atol=1e-5 * max(np.abs(want[k]).max(), 1e-6), err_msg=k)
+    assert np.abs(kept["shared_slow"] - left["shared_slow"]).max() > 0.01
+
+
 def test_the_slow_brightness_is_made_once_for_a_pair(monkeypatch):
     """The windows of a trial and of its pair take turns with their sums; each one's brightness is computed once."""
     movie, maps, mean, *_ = depth_field()
@@ -579,8 +601,10 @@ def test_real_windows_have_predictions_slow_brightness(tmp_path, monkeypatch):
     tr, sf = ds._trial(fn), ds._fields[fn]
     movie = tr._f["movie"][tr.channel]
     movie[tr.discard] = np.nan
-    np.testing.assert_allclose(got, sf.slow(*sf.sums(movie)), atol=1e-7)
-    assert got.shape == (tr.n_frames, 2) and got.std() > 0
+    sums = sf.sums(movie)
+    np.testing.assert_allclose(got[:, :2], sf.slow(*sums), atol=1e-7)
+    np.testing.assert_allclose(got[:, 2:], sf.slow(*sums, depth=False), atol=1e-7)
+    assert got.shape == (tr.n_frames, 4) and got.std() > 0
     monkeypatch.setenv("SLAP2_F0_CACHE", str(tmp_path / "cache"))
     np.testing.assert_array_equal(slow_of()[1], got)
     kept = list((tmp_path / "cache" / "slow").iterdir())

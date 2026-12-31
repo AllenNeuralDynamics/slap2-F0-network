@@ -1577,7 +1577,7 @@ class GFPInjectDataset(Dataset):
         planes.update({f"pair_{k}": np.asarray(tr["maps_orig"][k], np.float32) for k in self.map_names})
         fields = {}  # of the changes that the field shares: not planes alone
         for p, (sf, rhs, gram) in tr["shared"].items():
-            fields[p] = sf.window(tr["box"], rhs, gram, t0, nt)
+            fields[p] = sf.window(tr["box"], rhs, gram, t0, nt, alone=sf.slow_of(rhs, gram, depth=False))
         others = [k for k in self.map_names if is_others(k)]
         for p in ("", "pair_"):  # in some windows as in a recording of one trial, both versions alike
             got = drop_others({**fields.get(p, {}), **{k: planes[p + k] for k in others}}, c.others_drop, (self.seed, idx))

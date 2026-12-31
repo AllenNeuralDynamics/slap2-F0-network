@@ -104,12 +104,11 @@ def main(argv=None) -> int:
     p.add_argument("--min_corr", type=float, default=MIN_CORR)
     args = p.parse_args(argv)
     from predict_registered import find_sessions
-    from slap2_f0.regmaps import SESSION
+    from slap2_f0.depthimage import session_name
 
     named = {}
-    for folder_name, folder in find_sessions(args.data):
-        m = SESSION.search(folder_name)
-        name = m.group(0) if m else folder_name
+    for _, folder in find_sessions(args.data):
+        name = session_name(folder)
         if name in named:
             print(f"two registrations of {name}: {named[name]} and {folder}", flush=True)
             return 1

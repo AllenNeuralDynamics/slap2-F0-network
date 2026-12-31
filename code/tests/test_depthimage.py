@@ -280,7 +280,7 @@ def test_coverage(tmp_path):
 
 def test_image_of_a_folder_without_a_session(tmp_path, monkeypatch):
     """An injected set is found by its folder's name; a path that names a session never takes another folder's image."""
-    from slap2_f0.depthimage import ENV, image_file, write_image
+    from slap2_f0.depthimage import ENV, image_file, session_name, write_image
 
     stats = "E1T2DMD1_REGSTATS-80Hz.h5"
     want = write_image(tmp_path / "images" / "g890_orig" / "E1T2DMD1_DEPTHIMAGE-80Hz.h5", np.zeros((1, 4, 5)))
@@ -288,3 +288,6 @@ def test_image_of_a_folder_without_a_session(tmp_path, monkeypatch):
     assert image_file(tmp_path / "asset" / "g890_orig" / "motion_correction" / stats) == want
     assert image_file(tmp_path / "asset" / "g890_base" / "motion_correction" / stats) is None
     assert image_file(tmp_path / "123456_2026-01-02_03-04-05" / "g890_orig" / "motion_correction" / stats) is None
+    for rec in (tmp_path / "123456_2026-01-02_03-04-05" / "reg", tmp_path / "asset" / "g895_orig"):  # as they are written
+        got = write_image(tmp_path / "images" / session_name(rec) / "E1T2DMD1_DEPTHIMAGE-80Hz.h5", np.zeros((1, 4, 5)))
+        assert image_file(rec / "motion_correction" / stats) == got

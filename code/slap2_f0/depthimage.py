@@ -79,6 +79,15 @@ def write_image(path, slope: np.ndarray, **attrs) -> Path:
     return path
 
 
+def session_name(folder) -> str:
+    """The name under which ``ENV``'s folders hold the images of the registered recording in ``folder`` (the one with
+    ``motion_correction``): the last session that its path names, else the folder's own name. ``image_file`` finds it."""
+    from .regmaps import SESSION
+
+    p = Path(folder)
+    return ((SESSION.findall(p.resolve().as_posix()) or SESSION.findall(p.as_posix())) or [p.name])[-1]
+
+
 def _image_folders(stats_file) -> list:
     """Where the image of ``stats_file``'s trial may lie, the first first: beside it, then under each of ``ENV``'s
     folders in a folder with the name of its session or, where its path names none (the injected test sets), of its
