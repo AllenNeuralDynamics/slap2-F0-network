@@ -4350,3 +4350,69 @@ The network's F0 is lower than v2's everywhere: by about 1% on GFP and in sensor
 - **What F0 still takes up of synchronous activity comes through the pooled same-frame features.** They give the brightness around a pixel, up to the whole window, frame by frame. The field's brightness was made slow, this route was not. In `WISC_TEST_REC_2` (trials 78 and 84, both paths, the most active parts) F0 follows 7.8% of the slow waves, and 1.2% with the pooled features held constant.
 - **On GFP they are worth little now:** held constant, the 8-frame error rises from 96.76 to 96.92 (mean image: 100); the depth features held constant: 98.92; the half-planes: 96.78. (A branch's mean over 2.4 s holds the frames themselves, so this test flatters the held version a little.)
 - **The slow brightness is hardly used** (its gates: 0.12 and 0.15), and all gates are nearly constant in time (SD 0.00 to 0.02).
+
+
+### The field's shared changes are fitted first, the network estimates the rest (2026-12-31)
+
+Why: the `depth` network still finds the field's depth, shift and slow brightness inside the network, from half-planes, pooled same-frame features and an input fit. The pooled features are the route by which synchronous activity still reaches F0 (the table above), and the result is one F0 in which the parts cannot be told apart. The size of a spine is one of those parts. On the two held-out GFP recordings a plain fit, with nothing learned, explains as much of what is not photon noise as the best trained network (8-frame means, lit pixels, 890919 / 895958): v1 5.2 / 11.2%, v2 16.6 / 19.1%, `depth` 14.8 / 16.9%, the fit alone 19.7% (mean of both).
+
+**The model** (`--field_fit`, `fieldfit.py`, `ModelConfig.field_fit`):
+
+F0 = mean image x (1 + motion + slow brightness) x own change
+
+| part | what it means | from | how fast | in F0 |
+|---|---|---|---|---|
+| field | light of the whole field: blood, laser power, bleaching | all quiet pixels | slower than about 3 to 6 s | yes |
+| near | the same, blotchy: a vessel, uneven bleaching, a part of the laser's line | quiet pixels within about 12 px, outside the 3 x 3 cells of 4 px about the pixel | slower than about 3 to 6 s | yes |
+| motion | depth, shift (2), focus, stretch, shear and rotation (4) | all quiet pixels, with the stack's depth image | every frame | yes |
+| own | what one structure does by itself: size, expression, its own bleaching, steady glutamate at it | the network | seconds and slower | yes |
+| fast shared | brightening of the field within less than about 3 s | all quiet pixels | every frame | no, saved beside it |
+
+- The network reads the movie divided by the fit, and F0 is its output times the fit. It has no half-planes and no pooled features: only past and future outside the blind window, the maps, and the two parts of the fit at the output pixel (each with a gate, `head_fit`). 309,542 parameters (`depth`: 437,698).
+- **Blind spot.** Each tile of 16 px has a fit of its own, without the pixels in it and within 4 px around it, at all frames. The network's inputs are divided by the fits of its neighbours, at least a blind window away; doubling one value changes those by at most 0.006% (GFP recordings; photon noise of a pixel: 30% and more).
+- **Gates.** Each course is fitted from two halves of the field that share no pixel; their agreement weighs it, its slow and its fast part separately. On GFP: depth 0.70 fast and 0.97 slow, focus 0.74 and 0.82, brightness 0.36 and 0.76, stretch and shear 0.1 to 0.6.
+- **Files.** `fieldfit.read_components` gives the courses and the parts of any pixel's baseline from a baseline file.
+
+**Slow brightness is a level, not an average.** With an average over 0.5 s the fit alone followed 12.9% of the slow waves of `WISC_TEST_REC_2`, about as much as the whole `depth` network: many synapses only ever add light. `lower_level` weighs values above the level by `LOW` and those below by 1 - `LOW`. Mean over the test trials, %:
+
+| `SLOW` (frames), `LOW` | slow waves followed | GFP explained | known brightness changes followed |
+|---|---|---|---|
+| 40, 0.5 (average) | 12.9 | 20.1 | 97.4 |
+| 60, 0.1 | 4.5 | 19.6 | 95.6 |
+| 80, 0.1 | 2.6 | 19.5 | 94.8 |
+| **80, 0.2** | **2.8** | **19.7** | **95.4** |
+| 100, 0.1 | 1.6 | 19.4 | 93.9 |
+
+**Which change goes where.** One known change at a time was added to real GFP trials (8 trial-paths of the two held-out recordings), % of it found in each part of the fit:
+
+| added | field | near | motion | fast shared | left for the network, or activity |
+|---|---|---|---|---|---|
+| whole field, periods of 3 and 7 s | 69 | 2 | 0 | 28 | 2 |
+| blotches of 15 px, 4 to 10 s | 8 | 47 | 2 | -1 | 45 |
+| bands of rows, 4 to 10 s | 19 | 27 | 1 | 10 | 43 |
+| depth | 0 | 0 | 98 | 0 | 2 |
+| shift | 0 | 0 | 95 | 0 | 5 |
+| focus | 0 | 0 | 96 | 0 | 4 |
+| stretch and shear | 0 | 0 | 89 | 0 | 11 |
+| one spine in ten grows by 30% | 0 | 0 | 0 | 0 | 100 |
+| 30 spines grow, one by one | 5 | 0 | 0 | -1 | 95 |
+| 30 spines grow, all at once | 7 | 0 | 0 | -1 | 94 |
+| events at 30 spines at once | 0 | 0 | 0 | 4 | 96 |
+| the same with 10% over the whole field | 0 | 0 | 0 | 15 | 84 |
+| the same as bursts of 0.4 s | 1 | 0 | 0 | 18 | 81 |
+
+Not separable: what brightens all pixels alike is brightness by definition (bleaching and laser power look the same; if all spines grow, about 7% of it goes to the field); size, expression and steady glutamate of one spine have the same shape; shared light with periods of about 2 to 5 s lies between the slow and the fast part.
+
+**Growth.** The networks so far do not follow a spine that grows: of known growth of single spines within a trial (15 to 45%, 60 per field) F0 of v2 follows 4%, that of `depth` 6% (6 and 9% with synchronous events and depth changes added). No training data showed any. `--virtual_growth 0.5`: in that share of the simulated trials single small structures grow or shrink.
+
+**The training** (`fit`, code eec0249): warm start from `depth` with `--init_drop` (the parts that this network lacks are left out) and `--field_fit --norm_channels --virtual_growth 0.5`, otherwise as `depth`. Criteria, set before it:
+
+| | `depth` | to pass |
+|---|---|---|
+| slow waves that F0 follows, `WISC_TEST_REC_2` / `_3` | 15 to 16 / 26 to 31% | at most 10 / 20% |
+| F0's rise at the sources in synchronous events | 0.73 to 0.75% | at most 0.5% |
+| known depth and brightness changes followed | 87, 88% | at least 85% each |
+| growth of single spines followed, within a trial | 6 to 9% | at least 50% |
+| held-out GFP, 8-frame error (100: mean image) | 99.43 / 98.60 | no higher |
+| truth minus F0 on GFP | 1.10 / 1.23% | no more |
+| false sources; injected sources found | 0; 240 of 240 | the same |
