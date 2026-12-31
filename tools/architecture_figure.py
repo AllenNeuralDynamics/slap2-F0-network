@@ -1,26 +1,28 @@
-"""Architecture figure of the F0 network (the deep architecture, S4's deep arm): inputs,
-branches, fusion, outputs, what the output at (t, r, c) sees, and how it is trained.
+"""Architecture figure of the F0 network: inputs, branches, fusion, outputs, what the output at (t, r, c) sees, and
+how it is trained. Drawn: the arm ``depth`` (docs/plan.md, "Depth in place of the modes"), the released
+``iGluSnFR4f_80Hz_v2`` with one image of how each pixel changes with depth in place of the three shared modes.
 
 usage: python architecture_figure.py [OUT.svg]   (default docs/figures/network_architecture.svg)
 
-The numbers are written in by hand from code/slap2_f0/model.py and the deep arm's
-training config (S4_deep2: --fuse_blocks 4 --branch_mlp 1 --pointwise_init zero_out);
-update them here when the architecture changes. Box lines starting with "+ " (the
-pointwise blocks new in the deep architecture) are drawn in bold, without the "+ ". A PNG for viewing:
-    chrome --headless=new --hide-scrollbars --window-size=1600,1040 --screenshot=OUT.png file:///.../OUT.svg
+The numbers are written in by hand from the checkpoint's configuration (``model.ModelConfig``); the reach of the
+branches is what the gradients of the trained network show. Update them here when the architecture changes. Box lines
+that start with "+ " are drawn in bold, without the "+ " (what differs from the released network). A PNG for viewing:
+    chrome --headless=new --hide-scrollbars --force-device-scale-factor=2 --window-size=1690,1170 \\
+        --screenshot=OUT.png file:///.../OUT.svg
 """
 import sys
 from pathlib import Path
 from xml.sax.saxutils import escape
 
 OUT = sys.argv[1] if len(sys.argv) > 1 else str(Path(__file__).resolve().parents[1] / "docs" / "figures" / "network_architecture.svg")
-W, H = 1600, 1040
+W, H = 1690, 1170
 FONT = "Helvetica, Arial, sans-serif"
 
 # palette: one hue per kind of context (fills light, strokes dark)
 C = {
     "blue": ("#DCE8F7", "#2F5F9E"), "green": ("#DDF1E4", "#2C7A4B"), "orange": ("#FBE6CF", "#B5651D"),
-    "purple": ("#ECE4F6", "#6B44A0"), "gray": ("#F2F3F5", "#7A808A"), "slate": ("#E8ECF1", "#34495E"),
+    "purple": ("#ECE4F6", "#6B44A0"), "gray": ("#F2F3F5", "#5D6B7A"), "slate": ("#E8ECF1", "#34495E"),
+    "olive": ("#F4F0CF", "#7A6400"), "pink": ("#FADFEA", "#A8326E"),
     "red": ("#F9D9D5", "#B03A2E"), "ink": "#1F2933", "muted": "#52606D",
 }
 out = []
@@ -51,15 +53,22 @@ def line(x1, y1, x2, y2, stroke=None, sw=1.4, arrow=False, dash=None):
         f'stroke-width="{sw}"{m}{d}/>')
 
 
-def box(x, y, w, h, color, title, lines, right=None, dash=None, size=11.2, step=15.2):
+def box(x, y, w, h, color, title, lines, right=None, dash=None, size=11.8, step=15.6):
     f, s = C[color]
     rect(x, y, w, h, f, s, 1.4, 7, dash)
     text(x + 12, y + 20, title, 13, "bold", s)
     if right:
         text(x + w - 12, y + 20, right, 12, "bold", s, "end")
     for i, ln in enumerate(lines):
-        new = ln.startswith("+ ")  # new in the deep architecture: bold, in the box's color
+        new = ln.startswith("+ ")  # differs from the released network: bold, in the box's color
         text(x + 12, y + 38 + i * step, ln[2:] if new else ln, size, "bold" if new else "normal", s if new else C["ink"])
+
+
+def tag(x, y, s, color):
+    """A small label at (x, y) (its left, middle)."""
+    w = 6.1 * len(s) + 12
+    rect(x, y - 8, w, 16, C[color][0], C[color][1], 1, 8)
+    text(x + w / 2, y + 4, s, 10.6, "bold", C[color][1], "middle")
 
 
 add(f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" '
@@ -72,132 +81,151 @@ add('<defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7
 add(f'<rect width="{W}" height="{H}" fill="#FFFFFF"/>')
 
 # ---------------------------------------------------------------- title
-text(20, 34, "SLAP2 F0 network: the deep architecture (S4 deep arm, the default from now on)", 21, "bold")
-text(20, 56, "One forward pass predicts the baseline F0 and the noise variance σ² at every pixel and frame. "
-     "The output at (t, r, c) never sees the movie within ±8 frames and ±4 px of itself, so events there cannot leak into it.",
-     12.5, fill=C["muted"])
-text(20, 74, "Deep: pointwise (1×1×1) residual blocks after every dilated block and after the fusion (bold, new) add nonlinear "
-     "processing of the same window; they see one voxel's features, so the reach and the blind spot are unchanged.",
-     12.5, fill=C["muted"])
-for x, s in ((20, "1  Inputs"), (350, "2  Branches: each sees a different part of the window"),
-             (815, "3  Fusion and outputs"), (1175, "4  What the output at (t, r, c) sees")):
-    text(x, 100, s, 15, "bold")
+text(20, 34, "SLAP2 F0 network with the depth map (arm “depth”, iGluSnFR4f, 80 Hz)", 21, "bold")
+text(20, 56, "One forward pass gives the baseline F0 and the noise variance σ² of every pixel and frame. The output at (t, r, c) never "
+     "sees the movie within ±8 frames and ±4 px of itself, so an event there cannot leak into its own baseline.", 12.8, fill=C["muted"])
+text(20, 74, "Bold colored lines: what differs from the released iGluSnFR4f_80Hz_v2.", 12.8, fill=C["muted"])
+for x, s in ((20, "1  Inputs"), (385, "2  Branches: each sees a different part of the data"),
+             (893, "3  Fusion and outputs"), (1262, "4  What the output at (t, r, c) sees")):
+    text(x, 102, s, 15, "bold")
 
 # ---------------------------------------------------------------- 1 inputs
-fx, fy, s, dx, dy = 40, 162, 118, 112, -46  # front face, side, depth offset (time)
-fill, stroke = "#F4F6F8", "#5D6B7A"
+iw = 320
+rect(20, 112, iw, 330, C["gray"][0], C["gray"][1], 1.3, 7)
+text(32, 132, "Movie window", 13, "bold", C["gray"][1])
+fx, fy, s, dx, dy = 62, 186, 88, 104, -40  # front face, side, depth offset (time)
+fill, stroke = "#FFFFFF", "#5D6B7A"
 add(f'<path d="M{fx},{fy} L{fx + dx},{fy + dy} L{fx + s + dx},{fy + dy} L{fx + s},{fy} z" fill="#E9EDF1" stroke="{stroke}"/>')
 add(f'<path d="M{fx + s},{fy} L{fx + s + dx},{fy + dy} L{fx + s + dx},{fy + s + dy} L{fx + s},{fy + s} z" fill="#DDE3E9" stroke="{stroke}"/>')
 rect(fx, fy, s, s, fill, stroke, 1.2, 0)
-# loss region: central 192 of 718 frames, central 48 of 94 px
-a0, a1, q = 263 / 718, 455 / 718, s * 48 / 94
+# loss region: central 192 of 732 frames, central 48 of 102 px
+a0, a1, q = 270 / 732, 462 / 732, s * 48 / 102
 ix, iy = fx + (s - q) / 2, fy + (s - q) / 2
 for a in (a0, a1):
     rect(ix + a * dx, iy + a * dy, q, q, "none", C["blue"][1], 1.3, 0, "4 3")
 for cx, cy in ((ix, iy), (ix + q, iy), (ix, iy + q), (ix + q, iy + q)):
     line(cx + a0 * dx, cy + a0 * dy, cx + a1 * dx, cy + a1 * dy, C["blue"][1], 1.1, dash="4 3")
-text(fx + s / 2, fy + s + 18, "94 px", 11, anchor="middle", fill=C["muted"])
-text(fx - 8, fy + s / 2, "94 px", 11, anchor="middle", fill=C["muted"], rotate=-90)
-text(fx + s + dx / 2 + 10, fy + s + dy / 2 + 14, "time: 718 frames", 11, fill=C["muted"], rotate=-22)
-text(20, 322, "Training window: 718 frames × 94 × 94 px", 12.2, "bold")
-text(20, 339, "loss on the central 192 frames × 48 × 48 px (dashed)", 11.2, fill=C["muted"])
-text(20, 354, "prediction tiles whole trials the same way", 11.2, fill=C["muted"])
+text(fx + s / 2, fy + s + 16, "102 px", 11.2, anchor="middle", fill=C["muted"])
+text(fx - 8, fy + s / 2, "102 px", 11.2, anchor="middle", fill=C["muted"], rotate=-90)
+text(fx + s + dx / 2 - 4, fy + s + dy / 2 + 16, "732 frames (9 s)", 11.2, fill=C["muted"], rotate=-21)
+text(32, 308, "loss on the central 192 frames × 48 × 48 px (dashed)", 11.2, fill=C["muted"])
+text(32, 330, "5 channels at every voxel:", 11.8, "bold")
+for i, c in enumerate(["movie ÷ trial scale (missing = 0)", "validity flag (imaged pixel, kept frame)", "mean image M ÷ scale (whole trial)",
+                       "log variance factor (sampling of the pixel)", "log (variance map ÷ g · M): events add variance"]):
+    y = 350 + i * 19
+    add(f'<circle cx="40" cy="{y - 4}" r="7.5" fill="{C["slate"][0]}" stroke="{C["slate"][1]}"/>')
+    text(40, y, str(i + 1), 10.4, "bold", C["slate"][1], "middle")
+    text(55, y, c, 11.8)
 
-text(20, 388, "5 input channels at every voxel", 12.5, "bold")
-chans = ["movie ÷ trial scale (missing = 0)", "validity flag (imaged pixel, kept frame)",
-         "mean image M ÷ scale (whole trial)", "log variance factor (SiLo's, ÷ trial median)",
-         "log (variance map ÷ g · M): events add variance"]
-for i, c in enumerate(chans):
-    y = 412 + i * 23
-    add(f'<circle cx="30" cy="{y - 4}" r="8" fill="{C["slate"][0]}" stroke="{C["slate"][1]}"/>')
-    text(30, y, str(i + 1), 10.5, "bold", C["slate"][1], "middle")
-    text(46, y, c, 11.3)
-for i, ln in enumerate(["Channels 3–5 are whole-trial maps, constant in", "time: each frame enters with weight 1/T,",
-                        "a negligible leak through the blind spot.", "",
-                        "Per trial: scale (median brightness) and", "photon gain g (variance per count)."]):
-    text(20, 542 + i * 15.5, ln, 11, fill=C["muted"])
-
-# input bus
-bus_in = 330
-line(300, 270, bus_in, 270, sw=1.6)
-line(bus_in, 160, bus_in, 735, sw=1.6)
+box(20, 612, iw, 134, "olive", "Statistics maps: one value per pixel", [
+    "from registration, whole trial, 21 channels:",
+    "slow and fast variance beyond photon noise,",
+    "skewness, photon variance, brightness; event size",
+    "and activity share; sample counts; weights in the",
+    "3 SVD components of the other trials,", "without their time courses"])
+box(20, 760, iw, 176, "pink", "The whole field, every frame", [
+    "the movie at all quiet pixels (tens of thousands)",
+    "+ and one image: how much each pixel changes",
+    "+ per µm of depth, from the reference stack,",
+    "+ refined with the recording’s other trials;",
+    "beside it the mean image (brightness), its",
+    "gradients (sideways shift) and Laplacian (focus)",
+    "+ no Z trace, no SVD time courses", "+ (v2: 3 SVD components of the other trials)"])
+rect(20, 950, iw, 34, C["gray"][0], C["gray"][1], 1.3, 7)
+text(32, 971, "Sub-pixel position of every frame", 12.4, "bold", C["gray"][1])
 
 # ---------------------------------------------------------------- 2 branches
-bx, bw = 350, 425
-boxes = [
-    (112, 119, "blue", "Past branch", "32 ch",
-     ["1×1×1 conv 5 → 32, then 7 residual (ReZero) blocks, each:",
-      "per-frame 3×3 conv, dilation 1, 1, 1, 1, 2, 2, 4 (blocks 3–7 at ½ res)",
-      "and a causal temporal conv, kernel 3, dilation 1, 2, 4, …, 64",
-      "+ then a pointwise block: x + α · W₂ GELU(W₁ x), 32 → 64 → 32",
-      "then shifted by 9 frames: sees frames t−263 … t−9, ±23 px"], None),
-    (241, 44, "blue", "Future branch: the same on reversed time (t+9 … t+263)", "32 ch", [], None),
-    (295, 134, "green", "Half-plane branches ×4 (one trunk per direction)", "4 × 24 ch",
-     ["1×1×1 conv 5 → 24, then 5 blocks: a 2×3 conv that sees rows r−d … r",
-      "only (dilation 1, 1, 1, 2, 4; blocks 3–5 at ½ res) and a symmetric",
-      "temporal conv, dilation 1, 2, 4, 8, 16; then shifted down 5 rows.",
-      "+ After each block a pointwise block, 24 → 48 → 24",
-      "Rotated 0, 90, 180, 270°, the four see every pixel outside the box,",
-      "up to 22 px away, in frames t−31 … t+31: the output frame too"], None),
-    (443, 89, "orange", "Pooled same-frame features", "8 ch",
-     ["fractional deviation Σ(movie − M) / Σ M over squares of half-width",
-      "8, 16, 32 px and the whole window, each minus the box, in frame t",
-      "and over frames t−3 … t+4: shared brightness changes, even fast ones"], None),
-    (546, 104, "purple", "The pixel's own long window, and its whole-trial maps", "6 ch",
-     ["mean W̄ and variance of the movie at (r, c) over 9 ≤ |dt| ≤ 262:",
-      "log (W̄ / M), log (variance / g W̄), share of the window with data;",
-      "and log M, log variance ratio, log variance factor at (r, c).",
-      "Enter at the output only: inside a branch they would reach hidden frames"], None),
-    (664, 74, "gray", "Motion features (v10b, optional)", "12 ch",
-     ["per pool square, the surround fitted as a M − d · ∇M + b · ∇²M;",
-      "the change that d and b make at the pixel, and its own ∇M / M, ∇²M / M"], "5 4"),
+bx, bw, bus_in, bus_out = 385, 470, 362, 873
+boxes = [  # y, h, color, title, channels, lines, context tag
+    (112, 116, "blue", "Past branch", "32 ch",
+     ["on means of 2 frames (40 Hz); 1×1×1 conv 5 → 32, then 7 residual blocks:",
+      "per-frame 3×3 conv, dilation 1, 1, 1, 1, 2, 2, 4 (blocks 3–7 at ½ resolution),",
+      "causal temporal conv, kernel 3, dilation 1, 1, 2, 4, 8, 16, 32,",
+      "pointwise block x + α · W₂ GELU(W₁ x), 32 → 64 → 32.",
+      "Sees frames t−270 … t−10, ±23 px"], True),
+    (238, 36, "blue", "Future branch: the same, reversed (t+10 … t+270)", "32 ch", [], True),
+    (284, 116, "green", "Half-plane branches × 4, one per direction", "4 × 24 ch",
+     ["at 80 Hz; 1×1×1 conv 5 → 24, then 3 residual blocks at ½ resolution:",
+      "2×3 conv that sees one side only (dilation 1, 2, 4), temporal conv",
+      "(dilation 4, 8, 16), pointwise block 24 → 48 → 24. Together the four see",
+      "every pixel outside the hidden box, 5 to 21 px away, in frames",
+      "t−28 … t+28, the output frame too: fast local changes"], True),
+    (410, 84, "orange", "Pooled same-frame features", "8 + 8 ch",
+     ["fractional deviation Σ(movie − M) / ΣM over squares of half-width 8, 16, 32 px",
+      "and the whole window, minus the box, in frame t and over t−3 … t+4;",
+      "once plain, once with active pixels weighing less"], False),
+    (504, 84, "purple", "The pixel’s own long window", "6 ch",
+     ["mean W̄ and variance of its movie over 9 ≤ |dt| ≤ 262 (relative to M and to",
+      "photon noise), share of that window with data; log M, variance ratio and",
+      "variance factor"], False),
+    (612, 100, "olive", "Statistics encoder", "24 ch",
+     ["three 3×3 conv layers turn the 21 maps into 24 numbers per pixel, the context.",
+      "It scales and shifts the features after every block of the parts marked “context”:",
+      "the network can treat a pixel with many events, few samples or much",
+      "movement differently. Constant in time"], False),
+    (760, 146, "pink", "Changes that the whole field shares", "11 ch",
+     ["Every frame is fitted over the quiet pixels outside the pixel’s own box:",
+      "+ change = brightness · M + depth · depth map + shift · ∇M + focus · ∇²M",
+      "Each part times this pixel’s own weight is a predicted change of its F0:",
+      "+ depth, and shift with focus: in frame t and over t−3 … t+4;",
+      "+ brightness: only slowly, averaged over 0.5 and 2 s (SD), so that slow waves",
+      "+ and evoked responses are not offered as baseline",
+      "and the noise of the three, and how many trials the map comes from"], False),
 ]
-bus_out = 795
-for y, h, col, title, right, lines, dash in boxes:
-    box(bx, y, bw, h, col, title, lines, right, dash)
-    line(bus_in, y + h / 2, bx - 2, y + h / 2, arrow=True)
-    line(bx + bw, y + h / 2, bus_out, y + h / 2, sw=1.6, dash="5 4" if dash else None)
-line(bus_out, 140, bus_out, 701, sw=1.6)
+for y, h, col, title, right, lines, ctx in boxes:
+    box(bx, y, bw, h, col, title, lines, right)
+    if ctx:
+        tag(bx + bw - 12 - 7.2 * len(right) - 62, y + 16 + (2 if h < 40 else 0), "context", "olive")
+    line(bx + bw, y + h / 2, bus_out, y + h / 2, sw=1.6)
+    if y < 600:
+        line(bus_in, y + h / 2, bx - 2, y + h / 2, arrow=True)
+rect(bx, 950, bw, 34, C["gray"][0], C["gray"][1], 1.3, 7)
+text(bx + 12, 971, "How much interpolation blurs the frame (rows, columns)", 12.4, "bold", C["gray"][1])
+text(bx + bw - 12, 971, "2 ch", 12, "bold", C["gray"][1], "end")
+line(20 + iw, 277, bus_in, 277, sw=1.6)
+line(bus_in, 170, bus_in, 546, sw=1.6)
+for y in (662, 833, 967):
+    line(20 + iw, y, bx - 2, y, sw=1.6, arrow=True)
+line(bx + bw, 967, bus_out, 967, sw=1.6)
+line(bus_out, 150, bus_out, 967, sw=1.6)
 
 # ---------------------------------------------------------------- 3 fusion and outputs
-fx0, fw = 815, 330
+fx0, fw = 893, 330
 line(bus_out, 150, fx0 - 2, 150, arrow=True)
-box(fx0, 120, fw, 60, "slate", "Concatenate at every voxel", ["174 channels (186 with motion features)"])
+box(fx0, 120, fw, 60, "slate", "Concatenate at every voxel", ["219 channels"])
 line(fx0 + fw / 2, 180, fx0 + fw / 2, 200, arrow=True)
-box(fx0, 202, fw, 76, "slate", "Pointwise fusion",
-    ["1×1×1 conv 174 → 64, GELU", "1×1×1 conv 64 → 32, GELU"])
+box(fx0, 202, fw, 76, "slate", "Pointwise fusion", ["1×1×1 conv 219 → 64, GELU", "1×1×1 conv 64 → 32, GELU"])
 line(fx0 + fw / 2, 278, fx0 + fw / 2, 298, arrow=True)
-box(fx0, 300, fw, 100, "slate", "4 pointwise residual blocks",
-    ["+ each x + α · W₂ GELU(W₁ x), 1×1×1, 32 → 64 → 32",
-     "combine the branches, window statistics and",
-     "same-frame context nonlinearly: 10 pointwise",
-     "layers after the concatenation instead of 2"], "new")
-hw, gap = 98, 18
-hx = [fx0 + i * (hw + gap) for i in range(3)]
-for x, (nm, sub) in zip(hx, (("mix m", "→ base"), ("correction c", "→ F0"), ("noise v", "→ σ²"))):
-    line(fx0 + fw / 2, 400, x + hw / 2, 426, arrow=True)
-    rect(x, 428, hw, 46, C["slate"][0], C["slate"][1], 1.3, 6)
-    text(x + hw / 2, 446, nm, 11.8, "bold", C["slate"][1], "middle")
-    text(x + hw / 2, 463, "1×1×1, 32 → 1", 10.2, fill=C["muted"], anchor="middle")
-    line(x + hw / 2, 474, x + hw / 2, 496, arrow=True)
-rect(fx0, 498, fw, 118, "#FFFFFF", C["slate"][1], 1.3, 7)
-eq = [("base = M + tanh(m) · (W̄ − M)", "between the mean image and the window mean"),
-      ("F0 = base · exp(0.7 · tanh(c / 0.7))", "a correction of ×0.5 … ×2 at most"),
-      ("σ² = (g · F0 + floor) · exp(3 · tanh(v / 3))", "photon noise, corrected")]
-for i, (e, note) in enumerate(eq):
-    text(fx0 + 12, 520 + i * 34, e, 12.6, "bold")
-    text(fx0 + 12, 536 + i * 34, note, 10.6, fill=C["muted"])
-line(fx0 + fw / 2, 616, fx0 + fw / 2, 636, arrow=True)
-rect(fx0, 638, fw, 80, C["slate"][1], C["slate"][1], 1.3, 7)
-text(fx0 + fw / 2, 662, "Outputs at every pixel and frame", 13.5, "bold", "#FFFFFF", "middle")
-text(fx0 + fw / 2, 683, "F0 (t, r, c): baseline, counts", 12.4, fill="#FFFFFF", anchor="middle")
-text(fx0 + fw / 2, 702, "σ² (t, r, c): noise variance, counts²", 12.4, fill="#FFFFFF", anchor="middle")
-text(fx0, 740, "Heads start at 0: the untrained network predicts F0 = M.", 11, fill=C["muted"])
-text(fx0, 756, "Pointwise blocks start as the identity (α = 1, W₂ = 0; α is learned).", 11, fill=C["muted"])
-text(fx0, 772, "432,524 parameters (309,510 without the pointwise blocks).", 11, fill=C["muted"])
+box(fx0, 300, fw, 84, "slate", "4 pointwise residual blocks",
+    ["each x + α · W₂ GELU(W₁ x), 32 → 64 → 32:", "nonlinear, but without any further reach,", "so the hidden box stays hidden"])
+tag(fx0 + fw - 68, 316, "context", "olive")
+hw, gap = 75, 10
+hx = [fx0 + i * (hw + gap) for i in range(4)]
+for x, (nm, sub, col) in zip(hx, (("mix m", "32 → 1", "slate"), ("correct. c", "32 → 1", "slate"), ("6 gates a", "32 → 6", "pink"), ("noise v", "32 → 1", "slate"))):
+    line(fx0 + fw / 2, 384, x + hw / 2, 412, arrow=True)
+    rect(x, 414, hw, 44, C[col][0], C[col][1], 1.3, 6)
+    text(x + hw / 2, 432, nm, 11.8, "bold", C[col][1], "middle")
+    text(x + hw / 2, 449, sub, 10.6, fill=C["muted"], anchor="middle")
+    line(x + hw / 2, 458, x + hw / 2, 480, arrow=True)
+rect(fx0, 482, fw, 196, "#FFFFFF", C["slate"][1], 1.3, 7)
+eq = [("base = M + tanh(m) · (W̄ − M)", "between the mean image and the pixel’s own window", "ink"),
+      ("k = c + Σ aᵢ · sᵢ", "sᵢ: slow brightness (2), depth (2), shift and focus (2)", "pink"),
+      ("F0 = base · exp(0.7 · tanh(k / 0.7))", "a correction of ×0.5 … ×2 at most", "ink"),
+      ("σ² = (g · F0 + floor) · exp(3 · tanh(v / 3))", "photon noise, corrected", "ink")]
+for i, (e, note, col) in enumerate(eq):
+    text(fx0 + 12, 506 + i * 45, e, 13.2, "bold", C[col][1] if col != "ink" else None)
+    text(fx0 + 12, 523 + i * 45, note, 11.4, fill=C["muted"])
+line(fx0 + fw / 2, 678, fx0 + fw / 2, 698, arrow=True)
+rect(fx0, 700, fw, 80, C["slate"][1], C["slate"][1], 1.3, 7)
+text(fx0 + fw / 2, 724, "Outputs at every pixel and frame", 13.5, "bold", "#FFFFFF", "middle")
+text(fx0 + fw / 2, 745, "F0 (t, r, c): baseline, counts", 12.6, fill="#FFFFFF", anchor="middle")
+text(fx0 + fw / 2, 764, "σ² (t, r, c): noise variance, counts²", 12.6, fill="#FFFFFF", anchor="middle")
+for i, ln in enumerate(["437,698 parameters.", "M, the maps and the slow brightness hold every frame or pixel,", "the hidden ones too, but each with a tiny weight:", "a negligible leak.",
+                        "g: photon gain of the trial (variance per count).", "Without a reference stack the depth part is 0; the rest", "works as before."]):
+    text(fx0, 804 + i * 16.5, ln, 11.6, fill=C["muted"])
 
 # ---------------------------------------------------------------- 4 what the output sees
-px0, pw = 1215, 355  # plot x range
+px0, pw = 1302, 365  # plot x range
 
 
 def tr_panel(y0, h, t_rng, r_rng, title, ticks_t, ticks_r):
@@ -212,11 +240,11 @@ def tr_panel(y0, h, t_rng, r_rng, title, ticks_t, ticks_r):
 
     def reg(t0, t1, r0, r1, col, op=1.0):
         rect(X(t0), Y(r1), X(t1) - X(t0), Y(r0) - Y(r1), C[col][0], C[col][1], 0.9, 0, opacity=op)
-    reg(-263, -9, -23, 23, "blue")
-    reg(9, 263, -23, 23, "blue")
-    for r0, r1 in ((5, 22), (-22, -5)):
-        reg(-31, 31, r0, r1, "green", 0.92)
-    for r0, r1 in ((5, 47), (-47, -5)):
+    reg(-270, -10, -23, 23, "blue")
+    reg(10, 270, -23, 23, "blue")
+    for r0, r1 in ((5, 21), (-21, -5)):
+        reg(-28, 28, r0, r1, "green", 0.92)
+    for r0, r1 in ((5, 51), (-51, -5)):
         reg(-3, 4, r0, r1, "orange")
     for t0, t1 in ((-262, -9), (9, 262)):
         add(f'<rect x="{X(t0):.1f}" y="{Y(0.5):.1f}" width="{X(t1) - X(t0):.1f}" height="{max(Y(-0.5) - Y(0.5), 2.2):.1f}" '
@@ -235,73 +263,71 @@ def tr_panel(y0, h, t_rng, r_rng, title, ticks_t, ticks_r):
     return X, Y
 
 
-tr_panel(132, 132, 263, 47, "a  Time × row through the output's column: the whole window",
-         [(-263, "t−263"), (-128, "−128"), (0, "t"), (128, "+128"), (263, "t+263")],
-         [(47, "47"), (23, "23"), (0, "0"), (-23, "−23"), (-47, "−47")])
-text(px0 + pw / 2, 298, "frames", 10.2, fill=C["muted"], anchor="middle")
+tr_panel(132, 132, 270, 51, "a  Time × row through the output’s column: the whole window",
+         [(-270, "t−270"), (-128, "−128"), (0, "t"), (128, "+128"), (270, "t+270")],
+         [(51, "51"), (23, "23"), (0, "0"), (-23, "−23"), (-51, "−51")])
+text(px0 + pw / 2, 298, "frames", 10.6, fill=C["muted"], anchor="middle")
 X, Y = tr_panel(334, 178, 40, 26, "b  Zoom on the output: frames t−40 … t+40, rows ±26",
-                [(-40, "−40"), (-31, "−31"), (-9, "−9"), (0, "t"), (9, "+9"), (31, "+31"), (40, "+40")],
-                [(22, "22"), (5, "5"), (0, "0"), (-5, "−5"), (-22, "−22")])
-text(px0 + pw / 2, 546, "frames", 10.2, fill=C["muted"], anchor="middle")
+                [(-40, "−40"), (-28, "−28"), (-10, "−10"), (0, "t"), (10, "+10"), (28, "+28"), (40, "+40")],
+                [(21, "21"), (5, "5"), (0, "0"), (-5, "−5"), (-21, "−21")])
+text(px0 + pw / 2, 546, "frames", 10.6, fill=C["muted"], anchor="middle")
 # annotate the zoom
-rect(X(-8) - 122, Y(4) - 47, 120, 32, "#FFFFFF", "#FFFFFF", 0, 3, opacity=0.9)
-text(X(-8) - 4, Y(4) - 34, "hidden box", 10.4, "bold", C["red"][1], "end")
-text(X(-8) - 4, Y(4) - 21, "|dt| ≤ 8, |dr|, |dc| ≤ 4", 10.2, fill=C["red"][1], anchor="end")
+rect(X(-8) - 126, Y(4) - 47, 124, 32, "#FFFFFF", "#FFFFFF", 0, 3, opacity=0.9)
+text(X(-8) - 4, Y(4) - 34, "hidden box", 10.8, "bold", C["red"][1], "end")
+text(X(-8) - 4, Y(4) - 21, "|dt| ≤ 8, |dr|, |dc| ≤ 4", 10.6, fill=C["red"][1], anchor="end")
 line(X(-8) - 2, Y(4) - 18, X(-5), Y(4) - 1, C["red"][1], 1)
 
-# c: rows x columns at frame t
-cs, cyc = 176, 592  # square side, top
-ccx = px0 + cs / 2
-sxy = cs / 94
+# c: rows x columns at frame t: the field, the window in it
+text(px0, 584, "c  In frame t: the window, and the whole field around it", 12, "bold")
+rect(px0, 594, pw, 212, C["pink"][0], C["pink"][1], 1.2, 0, opacity=0.55)
+cs, cyc = 170, 612  # the window's side and top
+wx = px0 + 18
+ccx = wx + cs / 2
+sxy = cs / 102
 P = lambda r, c: (ccx + c * sxy, cyc + cs / 2 - r * sxy)  # noqa: E731
-text(px0, cyc - 8, "c  Rows × columns in frame t (no past or future branch here)", 12, "bold")
-x0, y0 = P(47, -47)
-rect(x0, y0, cs, cs, "#F7F8FA", "#B8C0CA", 1, 0)
-x1, y1 = P(22, -22)
-rect(x1, y1, 44 * sxy, 44 * sxy, C["green"][0], C["green"][1], 1, 0)
+rect(wx, cyc, cs, cs, "#F7F8FA", "#B8C0CA", 1, 0)
+x1, y1 = P(21, -21)
+rect(x1, y1, 42 * sxy, 42 * sxy, C["green"][0], C["green"][1], 1, 0)
 for hwid in (8, 16, 32):
     xa, ya = P(hwid, -hwid)
     rect(xa, ya, 2 * hwid * sxy, 2 * hwid * sxy, "none", C["orange"][1], 1.3, 0, "4 3")
 xb, yb = P(4, -4)
 rect(xb, yb, 8 * sxy, 8 * sxy, "url(#hatch)", C["red"][1], 1.4, 0)
 cx_, cy_ = P(0, 0)
-add(f'<circle cx="{cx_:.1f}" cy="{cy_:.1f}" r="2.4" fill="{C["ink"]}"/>')
+add(f'<circle cx="{cx_:.1f}" cy="{cy_:.1f}" r="2.2" fill="{C["ink"]}"/>')
 for (dxa, dya), lab in (((0, -1), "↑"), ((0, 1), "↓"), ((-1, 0), "←"), ((1, 0), "→")):
-    text(cx_ + dxa * 30, cy_ + dya * 30 + 4, lab, 13, "bold", C["green"][1], "middle")
-xr = x0 + cs + 14
-for i, ln in enumerate([("green", "four half-plane views ↑ ↓ ← →"), ("green", "together: every pixel outside"),
-                        ("green", "the box, up to 22 px away"), ("orange", "dashed: pool squares of half-"),
-                        ("orange", "width 8, 16, 32 px; also the"), ("orange", "whole window, minus the box")]):
-    text(xr, cyc + 30 + i * 16 + (8 if i > 2 else 0), ln[1], 10.4, fill=C[ln[0]][1])
+    text(cx_ + dxa * 26, cy_ + dya * 26 + 4, lab, 13, "bold", C["green"][1], "middle")
+xr = wx + cs + 14
+for i, (col, ln) in enumerate([("green", "four half-plane views:"), ("green", "all pixels outside the"), ("green", "box, up to 21 px away"),
+                               ("orange", "dashed: pool squares,"), ("orange", "and the whole window"),
+                               ("pink", "pink: the whole field;"), ("pink", "its quiet pixels give"), ("pink", "depth, shift, focus and"), ("pink", "slow brightness")]):
+    text(xr, cyc + 14 + i * 16.5 + (7 if i > 2 else 0) + (7 if i > 4 else 0), ln, 11.2, "bold" if i > 4 else "normal", C[col][1])
+text(px0 + pw / 2, 800, "the field: up to 800 × 1280 px, not to scale", 10.8, fill=C["pink"][1], anchor="middle")
 
 # legend
-ly = 792
 items = [("blue", "past and future branches"), ("green", "half-plane branches"), ("orange", "pooled features"),
-         ("purple", "the pixel's own long window"), ("red", "hidden: never seen")]
+         ("purple", "the pixel’s own long window"), ("pink", "changes shared by the field"), ("red", "hidden: never seen")]
 for i, (col, lab) in enumerate(items):
-    xx, yy = px0 + (i % 2) * 190, ly + (i // 2) * 19
+    xx, yy = px0 + (i % 2) * 190, 832 + (i // 2) * 20
     if col == "red":
         rect(xx, yy - 10, 14, 11, "url(#hatch)", C["red"][1], 1.1, 0)
     else:
         rect(xx, yy - 10, 14, 11, C[col][0], C[col][1], 1.1, 0)
-    text(xx + 20, yy, lab, 10.8)
+    text(xx + 20, yy, lab, 11.4)
 
 # ---------------------------------------------------------------- training strip
-rect(20, 866, W - 40, 156, "#FAFBFC", "#B8C0CA", 1.1, 8)
-text(36, 890, "Training", 14, "bold")
+rect(20, 1004, W - 40, 150, "#FAFBFC", "#B8C0CA", 1.1, 8)
+text(36, 1027, "Training", 14, "bold")
 tl = [
-    "Mean loss: Σ w (y − F0)² / photon variance at M. It is minimized by the conditional mean, so the baseline is unbiased at any brightness "
-    "(a robust likelihood on skewed low counts is not).",
-    "Noise loss: 0.1 × Gaussian negative log-likelihood of movie − activity around F0 (held fixed), so σ² learns the actual spread around the baseline.",
-    "Targets: simulated windows (real trials as templates, with fast brightness changes and realistic low counts) → the true baseline; "
-    "real windows → movie − GIAnT's activity, no loss within 2 s of a trial's ends (to be re-exported: GIAnT under-fits activity, GIAnT-MATLAB#56).",
-    "Deep arm (S4): from v6r, pretrained 3000 steps on simulations, then fine-tuned 1700 steps on half real, half simulated windows (event mask 0.5); "
-    "up/down flips only; half of the simulated windows end or start at a trial edge.",
-    "Shipped weights: WiSE-FT 0.5, the mean of the pretrained weights (step 0) and the average of fine-tuning steps 800–1700. "
-    "On held-out mice it beats the control on every simulated kind; real data are re-tested after the re-export.",
+    "Windows (second stage): 40% real recordings, 35% GFP recordings with injected events, 25% simulated trials rendered from the recordings’ own geometry and statistics.",
+    "Targets: the known baseline where events are injected or simulated; movie − GIAnT’s activity in real recordings, without the active pixels and the 2 s at a trial’s ends.",
+    "+ New for “depth”: synchronous bursts and up-states with diffuse spillover count as activity; laser, blood, row and depth changes count as F0; real moments with many sources active at once are left out.",
+    "Loss: squared error over the photon variance at M (minimized by the conditional mean, so F0 is unbiased at any brightness) + 0.1 × Gaussian negative log-likelihood for σ².",
+    "Started from v1 trained further with very bright objects, which never had SVD time courses; then 1,639 + 1,346 steps, 5.6 h on Code Ocean.",
 ]
 for i, ln in enumerate(tl):
-    text(36, 912 + i * 21, ln, 11.6)
+    b = ln.startswith("+ ")
+    text(36, 1049 + i * 21, ln[2:] if b else ln, 12, "bold" if b else "normal", C["pink"][1] if b else None)
 add("</svg>")
-open(OUT, "w", encoding="utf-8").write("\n".join(out))
+Path(OUT).write_text("\n".join(out), encoding="utf-8")
 print("wrote", OUT)
