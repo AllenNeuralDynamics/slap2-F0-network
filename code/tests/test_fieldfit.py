@@ -318,7 +318,8 @@ def test_train_from_a_network_with_half_planes(tmp_path, capsys):
     with pytest.raises((SystemExit, ValueError, RuntimeError)):
         main(args + ["--out", str(tmp_path / "no"), "--init", first] + ARGS + MODEL)
     capsys.readouterr()
-    main(args + ["--out", str(tmp_path / "new"), "--init", first, "--init_drop", "--norm_channels"] + ARGS + MODEL)
+    main(args + ["--out", str(tmp_path / "new"), "--init", first, "--init_drop", "--norm_channels", "--virtual_growth", "1",
+          "--virtual_depth", "1", "--virtual_brightness"] + ARGS + MODEL)
     assert "left out" in capsys.readouterr().out
     ck, was = (torch.load(p, weights_only=False) for p in (tmp_path / "new" / "last.pt", first))
     assert ck["config"]["field_fit"] and ck["window"]["field_fit"] and not ck["config"]["shared_change"]

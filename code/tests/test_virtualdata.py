@@ -395,6 +395,9 @@ def test_scene_from_the_arguments():
 
     assert scene_config(Args(virtual_fast=True)) == SceneConfig()
     assert scene_config(Args(virtual_fast=True, virtual_bright=0.0, virtual_bright_peak="x")) == SceneConfig()
+    assert scene_config(Args(virtual_growth=0.5)) == SceneConfig(growth_prob=0.5)
+    with pytest.raises(SystemExit, match="virtual_growth"):
+        scene_config(Args(virtual_growth=2))
     s = scene_config(Args(virtual_fast=False, virtual_bright=0.25, virtual_bright_peak="50,500"))
     assert s.fast_global_sd == 0 and s.bright_prob == 0.25 and s.bright_peak == (50.0, 500.0)
     for bad in ({"virtual_bright": 1.5}, {"virtual_bright": 0.2, "virtual_bright_peak": "500,50"},

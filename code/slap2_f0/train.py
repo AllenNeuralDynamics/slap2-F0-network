@@ -1388,6 +1388,11 @@ def scene_config(args) -> SceneConfig:
         kw["depth_prob"] = share
     if getattr(args, "virtual_brightness", False):
         kw.update(BRIGHTNESS)
+    share = float(getattr(args, "virtual_growth", 0.0))
+    if not 0 <= share <= 1:
+        raise SystemExit(f"--virtual_growth {share}: a share, 0 to 1")
+    if share > 0:
+        kw["growth_prob"] = share
     return SceneConfig(**kw)
 
 
@@ -2535,6 +2540,9 @@ def add_arguments(p) -> None:
     p.add_argument("--virtual_brightness", action="store_true",
                    help="virtual kind: also activity-free brightness changes over seconds: the laser's power, blood, and "
                         "the laser's line through its lens (train.BRIGHTNESS)")
+    p.add_argument("--virtual_growth", type=float, default=0.0,
+                   help="virtual kind: share of the trials in which single small structures grow or shrink, as spines do "
+                        "(virtual.growing_spots, SceneConfig.growth_prob)")
     p.add_argument("--virtual_tau_s", type=float, default=None,
                    help="virtual kind: the events' decay time constant, s, in place of the recording's (SILo's tau_s "
                         "in event_statistics.json, else 0.024), e.g. 0.153 for iGluSnFR4s events on 4f templates")

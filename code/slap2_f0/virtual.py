@@ -313,6 +313,14 @@ class SceneConfig:
     rows_size: tuple = (0.03, 0.2)
     rows_px: tuple = (10.0, 30.0)
     rows_tau_s: tuple = (3.0, 30.0)
+    # single small structures that change by themselves, as spines that grow or shrink (``growing_spots``), in
+    # growth_prob of the trials: how many, how much of their brightness (log-uniform; a third of them lose it), how long
+    # a change takes, and their width (the SD of a Gaussian, px)
+    growth_prob: float = 0.0
+    growth_n: tuple = (10, 40)
+    growth_size: tuple = (0.05, 0.5)
+    growth_s: tuple = (1.0, 8.0)
+    growth_px: tuple = (0.8, 1.8)
 
 
 def brightness_changes(shape: Sequence[int], n: int, frame_hz: float, cfg: SceneConfig, rng: np.random.Generator) -> list:
@@ -335,6 +343,28 @@ def brightness_changes(shape: Sequence[int], n: int, frame_hz: float, cfg: Scene
         tau = np.exp(rng.uniform(*np.log(cfg.rows_tau_s))) * frame_hz
         size = np.exp(rng.uniform(*np.log(cfg.rows_size)))
         out.append((np.broadcast_to(band[:, None], tuple(shape)), _ou(n, np.array([tau]), np.array([size]), rng)[0]))
+    return out
+
+
+def growing_spots(tissue: np.ndarray, n: int, frame_hz: float, cfg: SceneConfig, rng: np.random.Generator) -> list:
+    """Small structures that grow or shrink, each for good (``SceneConfig.growth_n`` ...), as ``(image, course)`` pairs
+    like ``brightness_changes``: at the brighter pixels of the tissue, in up to four groups of one time course each."""
+    bright = np.flatnonzero(tissue >= np.percentile(tissue, 60))
+    k, t = int(rng.integers(cfg.growth_n[0], cfg.growth_n[1] + 1)), np.arange(n) / frame_hz
+    group, out = rng.integers(0, 4, k), []
+    rows, cols = np.unravel_index(rng.choice(bright, k), tissue.shape)
+    size = np.exp(rng.uniform(*np.log(cfg.growth_size), k)) * np.where(rng.random(k) < 1 / 3, -1.0, 1.0)
+    width = rng.uniform(*cfg.growth_px, k)
+    for g in np.unique(group):
+        image = np.zeros(tissue.shape, np.float32)
+        for i in np.flatnonzero(group == g):
+            w = int(np.ceil(4 * width[i]))
+            r = np.arange(max(rows[i] - w, 0), min(rows[i] + w + 1, tissue.shape[0]))
+            c = np.arange(max(cols[i] - w, 0), min(cols[i] + w + 1, tissue.shape[1]))
+            image[r[:, None], c] += size[i] * np.exp(-((r[:, None] - rows[i]) ** 2 + (c - cols[i]) ** 2) / (2 * width[i] ** 2))
+        dur = np.exp(rng.uniform(*np.log(cfg.growth_s)))
+        course = 1 / (1 + np.exp(-np.clip((t - rng.uniform(0, t[-1])) / (dur / 6), -50, 50)))
+        out.append((np.clip(image, -0.7, 1.0), course - course.mean()))
     return out
 
 
@@ -471,6 +501,10 @@ def draw_scene(engine: FrameEngine, tissue: np.ndarray, cfg: SceneConfig, frame_
     added = [] if depth is None else [(np.asarray(depth[0], np.float32), np.asarray(depth[1], np.float64))]
     if cfg.laser_sd > 0 or cfg.blood_prob > 0 or cfg.rows_prob > 0:
         added += brightness_changes(tissue.shape, n, frame_hz, cfg, rng.spawn(1)[0])  # leaves rng where it was
+    if cfg.growth_prob > 0:
+        own = rng.spawn(1)[0]
+        if own.random() < cfg.growth_prob:
+            added += growing_spots(tissue, n, frame_hz, cfg, own)
     for image, course in added:
         line = engine.line_course(course[None])[0].astype(np.float32)
         if image is None:
