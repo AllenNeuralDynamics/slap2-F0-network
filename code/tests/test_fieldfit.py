@@ -100,6 +100,27 @@ def test_a_pixels_own_values_do_not_enter_its_fit(made, monkeypatch):
     assert max(np.abs(p - q).max() for p, q in zip(a.pixels(*far), b.pixels(*far))) > 1e-3
 
 
+def test_one_value_hardly_reaches_its_neighbours(made):
+    """The network reads other pixels' fits some frames away: a pixel's value in one frame changes them by less than a
+    thousandth of its own change (more only where a bin comes to lie on the other side of the slow level)."""
+    fit, movie = made["fit"], made["movie"].copy()
+    y, x = np.unravel_index(fit.px[len(fit.px) // 2], fit.shape)
+    movie[240, y, x] += made["mean"][y, x]
+    r, c = np.nonzero(fit.valid)
+    moved = np.abs(fit.solve(fit.sums(movie)).factor(r, c, 0, T) - made["change"].factor(r, c, 0, T))
+    moved = moved[np.abs(np.arange(T) - 240) >= 9]
+    assert np.sqrt((moved ** 2).mean()) < 1e-3 and moved.max() < 1e-2
+
+
+def test_a_ring_with_all_its_data(made):
+    """Pixels that are missing elsewhere do not change what the fit takes out around a cell that has all its data."""
+    fit, movie = made["fit"], made["movie"].copy()
+    movie[100:300, :, 60:] = np.nan
+    r, c = (v.ravel() for v in np.mgrid[20:50, 6:20])
+    a, b = (ch.pixels(r, c, 130, 270)[1] for ch in (made["change"], fit.solve(fit.sums(movie))))
+    assert np.abs((a - a.mean(0)) - (b - b.mean(0))).max() < 0.02
+
+
 def test_the_level_below_shared_activity():
     """The slow level follows a change of the light, up or down, and stays below up-states that the field shares."""
     t = np.arange(900) / 10  # bins of 8 frames, 10 per second

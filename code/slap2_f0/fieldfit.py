@@ -19,7 +19,10 @@ activity it is 0.5%, and in sensor recordings it is mostly the glutamate of sync
 **Blind spot**: the field is cut into tiles of ``TILE`` px, and each tile has a fit of its own without the pixels in it
 and within ``MARGIN`` px around it; the brightness around a pixel leaves out the 3 x 3 cells (of ``CELL`` px) about it.
 So nothing within ``MARGIN`` px of a pixel, at any frame, enters its fit: neither its noise and events nor the growth of
-the spine it lies on. (The gates and the maps come from the whole trial, like the network's other maps.)
+the spine it lies on. (The gates and the maps come from the whole trial, like the network's other maps.) The network
+also reads its neighbours, divided by fits of their own, at least a blind window away in time; a pixel's value is one of
+hundreds of pixels and frames in their slow brightness. Doubling one value changes those fits by up to 0.006% (GFP
+recordings), where the photon noise of a pixel is 30% and more, so this tells the network nothing.
 
 The fit is made of sums over the field that can be added up from blocks of frames (``FieldFit.summing``)."""
 
@@ -61,7 +64,7 @@ LIMITS = (0.5, 2.0)
 """The fit's factor stays within these, as the network's own correction does (``ModelConfig.max_log_correction``)."""
 FIELDS = FIT_FIELDS
 """What a window carries (``Change.window``)."""
-VERSION = 2
+VERSION = 3
 """Raised when the fit of the same trial changes: a cache of older ones is then not used."""
 
 
@@ -306,12 +309,17 @@ class FieldFit:
         num = ring(sums.num.astype(np.float64).reshape((nb,) + self.grid))
         den = ring(sums.den.astype(np.float64).reshape((nb,) + self.grid))
         images = ring(self._cell_images.astype(np.float64)).reshape(N_IMAGES, -1)
-        coef = course.copy()  # what the fit has taken out already, in each frame, in units of the images
+        # what the fit has taken out already: the mean over a bin's frames, in units of the images, times as many frames
+        # as the ring around the cell has data for
+        coef = course.copy()
         coef[:, :, 0] = (course[:, :, 0] + quick) / max(self.level, 1e-300)
-        coef *= share[:, None]
-        binned = np.zeros((len(coef), nb, N_IMAGES))
+        binned, there = np.zeros((len(coef), nb, N_IMAGES)), np.zeros((nb, 1))
+        _add_bins(there, share[:, None], 0)
         for v, c in zip(binned, coef):
-            _add_bins(v, c, 0)
+            _add_bins(v, c * share[:, None], 0)
+        binned /= np.maximum(there, 1e-9)
+        full = ring(np.asarray(self._cell_den.sum(1), np.float64).reshape(self.grid)).reshape(-1)
+        frames = np.where(full > 1e-9 * max(full.max(), 1e-300), den.reshape(nb, -1) / np.maximum(full, 1e-300), 0.0)
         out = np.zeros((nb, self.grid[0] * self.grid[1]))
         num, den = num.reshape(nb, -1), den.reshape(nb, -1)
         per = TILE // CELL
@@ -319,7 +327,7 @@ class FieldFit:
             at = (np.arange(a, min(a + per, self.grid[0]))[:, None] * self.grid[1]
                   + np.arange(b, min(b + per, self.grid[1]))).reshape(-1)
             v = pull[j][:, None]
-            left, weight = (late(v * a, 0) for a in (num[:, at] - binned[j] @ images[:, at], den[:, at]))
+            left, weight = (late(v * a, 0) for a in (num[:, at] - binned[j] @ images[:, at] * frames[:, at], den[:, at]))
             out[:, at] = left / (np.maximum(weight, 0) + DRAW)
         out -= out.mean(0)
         return out.reshape((nb,) + self.grid).astype(np.float32)
