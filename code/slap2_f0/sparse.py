@@ -396,7 +396,7 @@ class SharedSums:
         self.basis = basis[:, pr, pc][None]
         self.mi = torch.nan_to_num(plan.maps[0][:, :, 0] / plan.scale)[:, px.at(pr, pc)]
         self.n = t(got["shared_n"])[pr, pc][None]
-        self.slow = t(sf.slow(rhs, gram)) if sf.kind == "depth" else None  # (frames, 2)
+        self.slow = t(sf.slow_of(rhs, gram)) if sf.kind == "depth" else None  # (frames, 2)
 
     def frames_per_pass(self, room: float) -> int:
         """Frames at a time for ``room`` bytes: the integral images, and some 12 values per image and output pixel."""

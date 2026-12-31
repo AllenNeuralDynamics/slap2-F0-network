@@ -4230,7 +4230,7 @@ Why: `iGluSnFR4f_80Hz_v2` takes part of synchronous activity into F0, because th
 
 - **The image** is the stack's (`code/run --mode depth_images`, from the trial tables), corrected by the recording's other trials: the part of their stored modes that looks like the stack's image is a change of depth, and every pixel's regression on it follows from the stored weights. The result is drawn to the stack's image by the photon noise.
 - **Brightness only slowly.** The network gets the field's brightness averaged over 0.5 and 2 s (Gaussian SD), no longer the frame's. On GFP the field's brightness changes by 0.4 to 0.5% per octave between 0.3 and 10 s, alike in both imaging paths (the laser). What quiet pixels share faster than that is activity in sensor recordings.
-- A recording without a stack gets no depth change. Brightness, shift and focus stay.
+- A recording without a stack gets no depth change. Brightness, shift and focus stay. The same holds where a run does not find the images: `code/run` looks for them in every data asset mounted as `*depth_images*`, and a prediction says when a trial has none.
 
 *On held-out GFP* (890919, 895958; 8-frame means) the fit with this image explains 2.06% of the variance against 2.40% with v2's modes; of single frames 1.23% against 1.21%. *At synchronous moments* of two held-out sensor recordings, percent of the level at the sources:
 

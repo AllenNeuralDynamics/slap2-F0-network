@@ -37,7 +37,7 @@ pytestmark = pytest.mark.skipif(BASH is None, reason="needs bash")
 def _train(tmp_path, *args, sleep=0, **more):
     """Run code/run in train mode with two stages in a folder of its own: (result, seconds, the stub's calls)."""
     root = tmp_path / "capsule"
-    (root / "data").mkdir(parents=True)
+    (root / "data").mkdir(parents=True, exist_ok=True)
     stub = tmp_path / "bin"
     stub.mkdir(parents=True, exist_ok=True)
     for name in ("python3", "nvidia-smi"):
@@ -59,6 +59,20 @@ def test_no_limits_runs_both_stages(tmp_path):
     res, _, calls, _ = _train(tmp_path)
     assert res.returncode == 0, res.stdout + res.stderr
     assert len(calls) == 2 and "results/train" in calls[0] and "results/finetune" in calls[1]
+
+
+def test_attached_depth_images_are_found(tmp_path):
+    """Data assets with depth images are given to every command; folders that are named already stay."""
+    data = tmp_path / "capsule" / "data"
+    for name in ("s9_depth_images_v1", "s9_depth_images_eval_v1", "other"):
+        (data / name).mkdir(parents=True)
+    res, _, calls, _ = _train(tmp_path)
+    assert res.returncode == 0 and len(calls) == 2
+    line = next(x for x in res.stdout.splitlines() if x.startswith("depth images: "))
+    assert line.count("/s9_depth_images_") == 2 and "other" not in line
+    res = _train(tmp_path / "more", SLAP2_F0_DEPTH="/somewhere")[0]
+    assert "depth images: /somewhere" in res.stdout
+    assert "depth images: none attached" in _train(tmp_path / "none")[0].stdout
 
 
 @pytest.mark.parametrize("flag", ["--min_cpus", "--min_memory_gb"])

@@ -176,6 +176,35 @@ def test_replaced_images_are_read_again(tmp_path, monkeypatch):
     np.testing.assert_allclose(di.depth_maps(files[0])["depth_rel"], again["depth_rel"], rtol=1e-5)
 
 
+def test_pixels_without_weights_are_not_measured(tmp_path):
+    """Where a trial's modes have no weights it does not count, neither as a response of zero nor in the fit of its
+    modes: the others say the same as without it."""
+    files = [f for f, _, _ in session(tmp_path)]
+    gone = (slice(10, 20), slice(15, 30))
+    first = di.depth_maps(files[0], names=("depth_rel", "depth_n"))
+    for f in files[1:3]:
+        with h5py.File(f, "r+") as h:
+            w = np.swapaxes(h["svd/weight"][:], -1, -2)
+            w[(slice(None), 1) + gone] = np.nan  # one of its modes
+            h["svd/weight"][...] = np.swapaxes(w, -1, -2)
+    di._CACHE.clear(), di._MAPS.clear(), sm._CACHE.clear()
+    got = di.depth_maps(files[0], names=("depth_rel", "depth_n"))
+    inner = np.zeros((R, C), bool)
+    inner[12:18, 17:28] = True
+    np.testing.assert_array_equal(got["depth_n"][inner], first["depth_n"][inner] - 2)
+    np.testing.assert_array_equal(got["depth_n"][25:], first["depth_n"][25:])
+    left = {k: np.sqrt(np.mean((v["depth_rel"] - REL)[inner] ** 2)) for k, v in (("first", first), ("got", got))}
+    assert left["got"] < 1.6 * left["first"]
+
+
+def test_a_flat_image_leaves_the_brightness(tmp_path):
+    """A stack in which nothing changes with depth: the brightness is still found."""
+    fn, _, b = session(tmp_path, n=1)[0]
+    di.write_image(Path(str(fn).replace("_REGSTATS-80Hz.h5", di.SUFFIX)), np.zeros((1, R, C), np.float32), z=1.0)
+    got = di.brightness_course(fn)
+    assert len(got) == BINS and np.corrcoef(got, b)[0, 1] > 0.8
+
+
 def test_images_from_a_stack(tmp_path, monkeypatch):
     """``depth_images.depth_image`` finds a trial in the reference stack and takes the slope there."""
     depth = pytest.importorskip("giant_python.registration.depth")

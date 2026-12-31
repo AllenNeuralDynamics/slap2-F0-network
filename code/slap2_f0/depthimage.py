@@ -46,7 +46,7 @@ FLOOR = 0.05
 """Added to the stack's planes before their ratio is taken, as a share of their median: dark pixels have no response."""
 LIMIT = 1.0
 """Largest ``depth_rel``: a change by the whole brightness per micrometre."""
-VERSION = 1
+VERSION = 2
 """Of what is kept on disk: raise it when it changes."""
 CACHE_SIZE, CACHE_MAPS = 4, 8
 _CACHE: "OrderedDict[tuple, Learned]" = OrderedDict()
@@ -209,13 +209,14 @@ def _learn(e: dict, images: dict, channel: int) -> dict:
         wv = np.nan_to_num(_on_canvas(maps["n_valid"], e["shape"]))
         pooled = np.stack([v for k in ("mean", "fast_skew_rel") for v in canvas(maps[k], s, wv)])
         total = pooled if total is None else total + pooled
-        modes = None
+        modes = known = None
         if w is not None and u is not None and np.isfinite(w).any():
             got = [canvas(a.astype(np.float64), s) for a in w[:N_STORED]]
-            modes = np.stack([np.where(n > 0.5, x / np.maximum(n, SUPPORT), 0.0) for x, n in got])
+            known = np.all([n > 0.5 for _, n in got], 0)  # a pixel without weights did not stay the same: not measured
+            modes = np.stack([np.where(known, x / np.maximum(n, SUPPORT), 0.0) for x, n in got])
         slope = None if images[str(f)] is None else ratio(*canvas(_fit_to(read_image(images[str(f)], channel),
                                                                           maps["mean"].shape), s))
-        trials.append((ratio(*canvas(maps["sigma8_ph"], s)), modes, None if u is None else u[:N_STORED], slope))
+        trials.append((ratio(*canvas(maps["sigma8_ph"], s)), modes, None if u is None else u[:N_STORED], slope, known))
     mean, skew = ratio(total[0], total[1]), ratio(total[2], total[3])
     px = np.flatnonzero(np.isfinite(mean) & (np.nan_to_num(mean) > 0))
     n = len(trials)
@@ -223,11 +224,11 @@ def _learn(e: dict, images: dict, channel: int) -> dict:
            "noise": np.zeros((n, px.size), np.float32), "sums": np.zeros((n, 2, px.size), np.float32),
            "gram": np.zeros((n, 2, 2)), "starts": np.zeros(n + 1, np.int64)}
     courses = []
-    for i, (sigma, modes, u, slope) in enumerate(trials):
+    for i, (sigma, modes, u, slope, known) in enumerate(trials):
         if slope is not None:
             out["slope"][i] = np.clip(slope.reshape(-1)[px], -LIMIT, LIMIT)
         if modes is not None and px.size:
-            ok = np.isfinite(mean) & (np.nan_to_num(mean) > 0) & np.isfinite(sigma) & (np.nan_to_num(sigma) > 0)
+            ok = known & np.isfinite(mean) & (np.nan_to_num(mean) > 0) & np.isfinite(sigma) & (np.nan_to_num(sigma) > 0)
             if slope is not None:
                 ok &= np.isfinite(slope)
             use = quiet((skew,), ok)
@@ -237,7 +238,8 @@ def _learn(e: dict, images: dict, channel: int) -> dict:
                                             [np.where(ok, np.nan_to_num(m * np.clip(slope, -LIMIT, LIMIT)), 0.0)]))[:, use]
             w = 1.0 / (8 * sigma[use] ** 2 + (MODEL_ERROR * mean[use]) ** 2)
             size = np.sqrt((x * x * w).sum(1))
-            if use.sum() > 100 and (size > 0).all():
+            if use.sum() > 100 and size[0] > 0:
+                size[size <= 0] = 1.0  # an image that is zero everywhere (no change with depth) gets no share
                 x /= size[:, None]
                 part = np.linalg.solve((x * w) @ x.T + 1e-6 * np.eye(len(x)), (x * w) @ modes[:, use].T) / size[:, None]
                 q = np.stack([part[4] if len(part) > 4 else np.zeros(part.shape[1]), part[0]])  # each mode's depth and

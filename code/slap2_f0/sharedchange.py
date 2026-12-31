@@ -125,7 +125,7 @@ class SharedField:
         self.shape, self.scale = mean.shape, float(scale)
         self.basis = (images / scale).astype(np.float32)
         self.weight = (w * scale ** 2).astype(np.float32)
-        self._slow_of: Optional[tuple] = None  # sums and what ``slow`` makes of them
+        self._slow_of: list = []  # the last sums and what ``slow`` makes of them
         self.n = np.nan_to_num(np.asarray(maps["depth_n" if kind == "depth" else "others_n"], np.float64)).astype(np.float32)
         self._level = 1.0 / size[0] if size[0] > 0 else 0.0  # a brightness of one, as a fraction of the mean image
         self.px = np.flatnonzero(use)
@@ -199,6 +199,15 @@ class SharedField:
                 out[:, k] = smoothed(value, gram[:, 0, 0], sd)
         return out
 
+    def slow_of(self, rhs: np.ndarray, gram: np.ndarray) -> np.ndarray:
+        """``slow``, once for the windows or the parts of a field that come with the same sums (the same arrays): those
+        of the last few are kept, as the two trials of a pair take turns."""
+        for r, g, out in self._slow_of:
+            if r is rhs and g is gram:
+                return out
+        self._slow_of = [(rhs, gram, self.slow(rhs, gram))] + self._slow_of[:3]
+        return self._slow_of[0][2]
+
     def window(self, box, rhs: np.ndarray, gram: np.ndarray, t0: int, nt: int, slow: Optional[np.ndarray] = None) -> dict:
         """What a window carries (``FIELDS``): the images, weights and trial counts at ``box`` ``(r0, r1, c0, c1)`` of
         the grid (0 beyond it), and the sums ``rhs`` and ``gram`` of the trial's frames at its frames ``t0`` to
@@ -218,10 +227,8 @@ class SharedField:
                "shared_slow": np.zeros((nt, len(SLOW_FRAMES)), np.float32)}
         a, b = max(t0, 0), min(t0 + nt, len(rhs))
         if a < b:
-            if slow is None:  # once for the windows of a trial, which come with the same sums
-                if self._slow_of is None or self._slow_of[0] is not rhs or self._slow_of[1] is not gram:
-                    self._slow_of = (rhs, gram, self.slow(rhs, gram))
-                slow = self._slow_of[2]
+            if slow is None:
+                slow = self.slow_of(rhs, gram)
             out["shared_slow"][a - t0:b - t0] = slow[a:b]
             out["shared_rhs"][a - t0:b - t0], out["shared_gram"][a - t0:b - t0] = rhs[a:b], gram[a:b]
         return out
@@ -273,6 +280,8 @@ def trial_field(tr, maps: Optional[dict], kind: str = "modes") -> SharedField:
     if missing:
         raise ValueError(f"this model fits the changes that the field shares (shared_change): the trial's maps lack "
                          f"{', '.join(missing)}")
+    if kind == "depth" and not np.isfinite(maps["depth_rel"]).any():
+        print("this trial has no image of the change with depth (code/depth_images.py): the network does without it", flush=True)
     return SharedField(maps, np.where(tr.valid, tr.mean_image, np.nan), tr.scale, kind=kind)
 
 

@@ -760,6 +760,28 @@ def test_synchronous_designs():
     assert np.all(np.diff(on[src == 3]) >= 0)
 
 
+def test_diffuse_activity_comes_from_the_whole_field(tmp_path):
+    """The windows get the diffuse activity of sources beyond them, also for a network without shared changes."""
+    from slap2_f0.data import WindowConfig
+    from slap2_f0.virtual import DiffuseConfig
+
+    fl, _ = write_field(tmp_path / SESSION / "orig")
+    cfg = WindowConfig(out_frames=16, out_px=6, t_reach=8, s_reach=3, edge_frac=0.0)
+    kept = {}
+    for name, d in (("none", None), ("diffuse", DiffuseConfig())):
+        ds = gi.GFPInjectDataset([fl], cfg, gi.InjectConfig(edge_px=1.0, label_factor=1.0, diffuse=d), length=2, seed=0,
+                                 rule="recnegerr", map_names=("slow_rel", "var_ph"))
+        draw = ds.draw_injection
+
+        def seen(*args, keep_all=False, name=name, draw=draw, **kw):
+            kept[name] = keep_all
+            return draw(*args, keep_all=keep_all, **kw)
+
+        ds.draw_injection = seen
+        assert np.isfinite(ds[0]["weight"]).all()
+    assert kept == {"none": False, "diffuse": True}
+
+
 def test_injected_events_with_a_diffuse_part(tmp_path):
     """The tissue around the sources, and the whole field, brighten with them; the truth's sources are the same."""
     from slap2_f0.virtual import DiffuseConfig

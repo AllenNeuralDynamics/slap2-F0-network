@@ -129,6 +129,9 @@
 #   ./run --mode depth_images [--giant_python_ref dev] [--datasets all] [--layout_jobs 0]
 #   Results in results/depth_images/<session>/<stem>_DEPTHIMAGE-80Hz.h5; one
 #   data asset for all sessions, named to train as --depth_images <folder>.
+#   Every mode finds the images of data assets mounted as *depth_images*
+#   (or the folders in SLAP2_F0_DEPTH) by itself: attach them to predict or
+#   evaluate such a network.
 #
 # gfp_copies: injected copies of a GFP control recording, the training data
 # of the kind `gfp`. For every attached GFP recording (/data/<session>) the
@@ -363,6 +366,11 @@ if [[ -z "$giant_python_ref" ]]; then
 fi
 
 DATA=$ROOT/data
+if [[ -z "${SLAP2_F0_DEPTH:-}" ]]; then  # attached depth images, for a network that uses them (depthimage.ENV)
+    depth_dirs=$(find "$DATA/" -maxdepth 1 -name '*depth_images*' 2>/dev/null | sort | paste -sd: -)
+    [[ -n "$depth_dirs" ]] && export SLAP2_F0_DEPTH="$depth_dirs"
+fi
+echo "depth images: ${SLAP2_F0_DEPTH:-none attached}"
 RESULTS=$ROOT/results
 SCRATCH=$ROOT/scratch
 WORK_ROOT=$RESULTS/_work

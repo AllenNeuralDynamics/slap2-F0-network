@@ -581,6 +581,22 @@ def kind_data(args, shares: dict, train_files: list[Path], val_files: list[Path]
             "found": found, "templates": templates}
 
 
+def _statistics_in_use(shares: dict | None, kd: dict | None, found: dict | None, train_files: list,
+                       val_files: list) -> list:
+    """The statistics files of the trials that this run's windows come from: of the training trials only those of the
+    kinds of ``shares`` (None: all of them), and the validation trials."""
+    if not found:
+        return []
+    use = [str(f) for f in val_files]
+    if shares is None or "real" in shares:
+        use += [str(f) for f in train_files]
+    if shares and "gfp" in shares:
+        use += [str(f) for f in kd["gfp_train"] + kd["gfp_val"]]
+    if shares and "virtual" in shares:
+        use += list(kd["templates"])
+    return [found[k]["file"] for k in dict.fromkeys(use) if k in found]
+
+
 def _window_mu_loss(b, mu, region) -> torch.Tensor:
     """The mean loss of each window of a batch (``_losses``' first term per
     window; NaN for a window without loss weight)."""
@@ -1624,7 +1640,7 @@ def train(args) -> None:
         files = train_files + val_files
         secs = seconds_by_session(train_files)
     if mcfg.shared_change and mcfg.shared_images == "depth":
-        print(depthimage.coverage([r["file"] for r in (found or {}).values()]
+        print(depthimage.coverage(_statistics_in_use(shares, kd, found, train_files, val_files)
                                   + [f.stats for f in inj_train + inj_val]), flush=True)
     # on the trials that are kept: one left out above (no statistics file, no noise statistics) needs no mask.
     # Validation keeps movie - activity, so its scores compare across runs

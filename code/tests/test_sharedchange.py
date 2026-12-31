@@ -451,6 +451,18 @@ def test_depth_in_place_of_the_modes():
     assert not plain.any()
 
 
+def test_the_slow_brightness_is_made_once_for_a_pair(monkeypatch):
+    """The windows of a trial and of its pair take turns with their sums; each one's brightness is computed once."""
+    movie, maps, mean, *_ = depth_field()
+    sf = sc.SharedField(maps, mean, SCALE, kind="depth")
+    sums, calls, slow = [sf.sums(movie), sf.sums(1.1 * movie)], [], sf.slow
+    monkeypatch.setattr(sf, "slow", lambda *a: calls.append(0) or slow(*a))
+    for t in (0, 10, 20):
+        for rhs, gram in sums:
+            np.testing.assert_array_equal(sf.window((0, 8, 0, 8), rhs, gram, t, 5)["shared_slow"], slow(rhs, gram)[t:t + 5])
+    assert len(calls) == 2
+
+
 def test_a_field_without_a_stack():
     """Without a response to depth the network still gets brightness, shift and focus."""
     movie, maps, mean, _, _ = depth_field()
@@ -611,3 +623,16 @@ def test_train_with_depth(tmp_path, capsys):
     ck = torch.load(out / "last.pt", weights_only=False)
     assert ck["config"]["shared_images"] == ck["window"]["shared_images"] == "depth"
     assert ck["model"]["head_shared.weight"].abs().max() > 0
+
+
+def test_statistics_in_use():
+    """The report of the depth images counts the trials that the run draws from, not all that were paired."""
+    from slap2_f0.train import _statistics_in_use
+
+    found = {k: {"file": f"{k}_stats"} for k in ("a", "b", "v", "g", "h")}
+    kd = {"gfp_train": ["g"], "gfp_val": ["h"], "templates": {"b": None, "v": None}}
+    use = lambda shares: _statistics_in_use(shares, kd, found, ["a", "b"], ["v"])  # noqa: E731
+    assert use(None) == use({"real": 1.0}) == ["v_stats", "a_stats", "b_stats"]
+    assert use({"virtual": 1.0}) == ["v_stats", "b_stats"]
+    assert use({"gfp": 0.5, "gfpinj": 0.5}) == ["v_stats", "g_stats", "h_stats"]
+    assert _statistics_in_use(None, None, None, ["a"], []) == []

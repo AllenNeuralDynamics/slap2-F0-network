@@ -1267,8 +1267,9 @@ class GFPInjectDataset(Dataset):
                                                  for k in self.map_names)
 
     def _whole_field(self) -> bool:
-        """Whether a trial's whole field is rendered, not only the window's box."""
-        return self._full_svd() or self.cfg.shared_change
+        """Whether a trial's whole field is rendered, not only the window's box: diffuse activity (``InjectConfig.diffuse``)
+        reaches the box from sources anywhere in the field."""
+        return self._full_svd() or self.cfg.shared_change or self.inject.diffuse is not None
 
     def _shared_field(self, i: int, inj: Injection, rng: np.random.Generator) -> SharedField:
         """The images and weights of the fit of the field's shared changes (``sharedchange``) of field ``i`` with the
