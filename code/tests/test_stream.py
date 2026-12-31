@@ -85,7 +85,7 @@ def _active(cfg: ModelConfig) -> tuple[SlabBlindSpotNet, WindowConfig]:
                 torch.nn.init.normal_(layer.weight, std=0.2)
                 torch.nn.init.normal_(layer.bias, std=0.1)
     for head in [model.head_mu, model.head_var, model.head_mix] + ([model.head_edge] if model.head_edge else []) + (
-            [model.head_shared] if model.head_shared else []):
+            [model.head_shared] if model.head_shared else []) + ([model.head_fit] if model.head_fit else []):
         torch.nn.init.normal_(head.weight, std=0.3)
     s_reach = max(cfg.spatial_reach, 14) if cfg.stats_width else cfg.spatial_reach
     wcfg = WindowConfig(out_frames=16, out_px=8, t_reach=cfg.gap + 1 + cfg.temporal_reach, s_reach=s_reach)

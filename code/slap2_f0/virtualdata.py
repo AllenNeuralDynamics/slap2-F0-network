@@ -56,7 +56,8 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from .data import SessionShares, WindowConfig, _dilate_time, drop_others, frame_emphasis
+from . import fieldfit
+from .data import SessionShares, WindowConfig, _dilate_time, drop_others, drops, frame_emphasis
 from .depthimage import recording_depth
 from .io import _path_id, _scalar, motion_steps, subpixel_blur, unpublished
 from .othertrials import MODES, SVD as OTHERS_SVD, is_others, quiet, recording_modes, top_modes
@@ -623,7 +624,8 @@ def _shared_changes(tp: VirtualTemplate, made: dict, added: Optional[np.ndarray]
     so with the photon noise of as many; and, with ``sources``, ``field``: the images and weights of the fit of the
     field's shared changes (``sharedchange.SharedField``), without most of the sources and without the pixels that
     are active in the recording. With ``images_of`` "depth" its image is the recording's response to depth, somewhere
-    between the one that the scene was made with and the stack's: their difference is how far such an image is off."""
+    between the one that the scene was made with and the stack's: their difference is how far such an image is off.
+    "fit": with the same image, the fit that is made before the network (``fieldfit.FieldFit``)."""
     shape = tp.mean.shape
     rec = tp.field_maps()
     per = tp.model.own + tp.model.spill  # raw units per photon event of the tissue
@@ -664,14 +666,15 @@ def _shared_changes(tp: VirtualTemplate, made: dict, added: Optional[np.ndarray]
     if sources is not None:
         g = gains_at(curves, np.nan_to_num(mean))
         var = mean * (g["g2"] * tp.geometry["var_q"] + 2 * g["c2"] * tp.geometry["var_qa"])
-        if images_of == "depth":
+        if images_of in ("depth", "fit"):
             d, share = tp.depth(), rng.random()
             maps["depth_rel"] = np.full(shape, np.nan) if d is None else np.where(
                 d["known"], d["rel"] + share * (d["stack"] - d["rel"]), np.nan)
             maps["depth_n"] = np.where(np.isfinite(maps["depth_rel"]), 1.0 + n, 0.0)
-        out["field"] = SharedField({**maps, "var_ph": var, "fast_skew_rel": rec["fast_skew_rel"],
-                                    "others_fast_skew_rel": rec["others_fast_skew_rel"]}, mean, tp.scale, known,
-                                   kind=images_of)
+        maps = {**maps, "var_ph": var, "fast_skew_rel": rec["fast_skew_rel"],
+                "others_fast_skew_rel": rec["others_fast_skew_rel"]}
+        out["field"] = (fieldfit.FieldFit(maps, mean, known) if images_of == "fit"
+                        else SharedField(maps, mean, tp.scale, known, kind=images_of))
     return out
 
 
@@ -775,8 +778,10 @@ class VirtualWindowDataset(Dataset):
         added = self._bright(tp, group, (r0 + c.s_reach, r0 + c.s_reach + c.out_px,
                                          c0 + c.s_reach, c0 + c.s_reach + c.out_px))
         trial = virtual_trial(tp, (r0, r0 + ns, c0, c0 + ns), self.scene, self.events, rng, map_names=self._trial_names,
-                              frame_varfac=c.frame_varfac, added=added, shared=c.shared_change,
-                              shared_images=c.shared_images)
+                              frame_varfac=c.frame_varfac, added=added, shared=c.shared_change or c.field_fit,
+                              shared_images="fit" if c.field_fit else c.shared_images)
+        if c.field_fit and trial["shared"] is not None:
+            trial["shared"] = fieldfit.Fits(*trial["shared"])
         trial["box"] = (r0, r0 + ns, c0, c0 + ns)
         trial["bright"] = added is not None
         self._last = (group, (tp, trial))
@@ -856,6 +861,10 @@ class VirtualWindowDataset(Dataset):
             else:
                 sf, *sums = trial["shared"]
                 fields = sf.window(trial["box"], *sums, t0, nt, alone=sf.slow_of(*sums, depth=False))
+        if c.field_fit:
+            ns = c.out_px + 2 * c.s_reach
+            fields = (fieldfit.empty_window(ns, ns, nt, np.float16) if trial["shared"] is None else
+                      trial["shared"].get(not drops(c.others_drop, (self.seed, idx))).window(trial["box"], t0, nt, np.float16))
         fields = drop_others({**fields, **{k: planes[k] for k in others}}, c.others_drop, (self.seed, idx))
         planes.update({k: fields.pop(k) for k in others})
         if self.flip != "none":

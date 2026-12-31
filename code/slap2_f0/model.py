@@ -108,6 +108,11 @@ taken as they are (no gradient through these inputs; the weights learn
 through the fusion's weighted features), and the first layers' new columns
 start at 0.
 
+**The field's changes fitted first** (``field_fit``): what the whole field's quiet pixels say about depth, shift, focus,
+stretch and slow brightness is taken out of the movie before the network and put back into its outputs (``fieldfit``), so
+the network estimates only each pixel's own change. The fit leaves a pixel's surroundings out at every frame, and nothing
+in the network sees the output frame then (no box, no half-planes, no pooled features).
+
 **Changes shared by the whole field** (``shared_change``, box model): the time courses of the field's brightness, of the
 modes that the recording's other trials share, and of a shift and a change of focus, fitted in every frame to all quiet
 pixels of the field outside the pixel's own box, times the pixel's own weights in them (``shared_features``). They are
@@ -137,6 +142,9 @@ import torch.nn.functional as F
 import torch.utils.checkpoint
 
 from . import lowrate
+from .fieldfit import FIELDS as FIT_FIELDS
+from .fieldfit import MAPS as FIT_MAPS
+from .fieldfit import factor as fit_factor
 from .sharedchange import GROUPS as SHARED_GROUPS
 from .sharedchange import IMAGES as SHARED_IMAGES
 from .sharedchange import maps_of as shared_maps_of
@@ -288,6 +296,11 @@ class ModelConfig:
     # "modes": the other trials' three modes beside brightness and shift; "depth": the pixels' response to depth
     # (``depthimage``) in their place, and the field's brightness as slow changes only (``sharedchange.SLOW_FRAMES``)
     shared_images: str = "modes"
+    # the changes that the field shares are fitted before the network and taken out (``fieldfit``): the network reads
+    # the movie divided by the fit, its outputs are multiplied by it, and the fit's two parts (motion, slow brightness)
+    # at the output voxels are inputs of the fusion and terms of the correction with a gate each, which start at 0.
+    # Nothing then needs to see the output frame: without ``box_radius`` the blind spot is the slab
+    field_fit: bool = False
     # the slow variance and the shared modes of the statistics encoder from the recording's other trials
     # (``othertrials``) instead of the trial's own, which hold the noise of the frames to predict
     others_maps: bool = False
@@ -295,6 +308,9 @@ class ModelConfig:
     def __post_init__(self):
         if self.shared_images not in SHARED_IMAGES:
             raise ValueError(f"shared_images must be one of {', '.join(SHARED_IMAGES)}, not {self.shared_images!r}")
+        if self.field_fit and self.shared_change:
+            raise ValueError("field_fit takes the changes that the field shares out before the network; shared_change "
+                             "would fit them again to what is left")
         if self.others_maps and self.session_maps:
             raise ValueError("others_maps leaves the trial's own noise out of the slow variance and the shared modes; "
                              "session_maps would bring it back: the session's means hold the trial itself")
@@ -326,12 +342,13 @@ class ModelConfig:
     @property
     def reads_maps(self) -> bool:
         """Whether prediction needs the trial's statistics file (``input_maps``)."""
-        return bool(self.stats_width or self.shared_change)
+        return bool(self.stats_width or self.shared_change or self.field_fit)
 
     def input_maps(self) -> tuple[str, ...]:
         """The maps of a trial that prediction reads: the encoder's (``needed_maps``) and those of the fit of the
-        changes that the field shares (``sharedchange.maps_of``)."""
-        return tuple(dict.fromkeys(self.needed_maps() + (shared_maps_of(self.shared_images) if self.shared_change else ())))
+        changes that the field shares (``sharedchange.maps_of``, ``fieldfit.MAPS``)."""
+        return tuple(dict.fromkeys(self.needed_maps() + (shared_maps_of(self.shared_images) if self.shared_change else ())
+                                   + (FIT_MAPS if self.field_fit else ())))
 
     def map_of(self, name: str) -> str:
         """The map that the statistics encoder reads as ``name``: with ``others_maps`` the other trials' for the slow
@@ -466,6 +483,10 @@ class ModelConfig:
     def n_shared(self) -> int:
         return N_SHARED if self.shared_change else 0
 
+    @property
+    def n_fit(self) -> int:
+        return len(FIT_FIELDS) if self.field_fit else 0
+
     def fusion_inputs(self) -> list[tuple[str, int]]:
         """The first fusion layer's input channels, in order: (name, count),
         counts of 0 for parts the model does not have. ``train.load_compatible``
@@ -475,7 +496,7 @@ class ModelConfig:
                 ("half_planes", 4 * self.hp_width if box else 0), ("pooled", self.n_pool),
                 ("motion", self.n_motion), ("edge", self.n_edge), ("stats", self.stats_width),
                 ("pooled_weighted", self.n_pool_weighted), ("pooled_quiet", self.n_pool_quiet),
-                ("subpixel", self.n_subpixel), ("shared", self.n_shared)]
+                ("subpixel", self.n_subpixel), ("shared", self.n_shared), ("fit", self.n_fit)]
 
 
 def _residual(x: torch.Tensor, alpha: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
@@ -1105,6 +1126,11 @@ class SlabBlindSpotNet(nn.Module):
             with torch.no_grad():
                 self.head_shared.bias.copy_(torch.tensor(
                     SHARED_START_DEPTH if self.cfg.shared_images == "depth" else SHARED_START))
+        # the gates of the fit's two parts (field_fit): how much more or less than the fit a pixel follows them
+        self.head_fit = nn.Conv3d(w, len(FIT_FIELDS), 1) if self.cfg.field_fit else None
+        if self.head_fit is not None:
+            nn.init.zeros_(self.head_fit.weight)
+            nn.init.zeros_(self.head_fit.bias)
         self.log_floor = nn.Parameter(torch.tensor(0.0))  # variance floor, counts^2
 
     def _features(self, x, wm, wv, n, gs):
@@ -1140,23 +1166,25 @@ class SlabBlindSpotNet(nn.Module):
 
     def forward(self, x: torch.Tensor, scale: torch.Tensor | None = None, gain: torch.Tensor | None = None,
                 region: tuple[slice, slice, slice] | None = None, aux: bool = False,
-                stats: torch.Tensor | None = None, subpixel: torch.Tensor | None = None, shared: dict | None = None):
+                stats: torch.Tensor | None = None, subpixel: torch.Tensor | None = None, shared: dict | None = None,
+                fit: dict | None = None):
         """x: (B, n_inputs, T, H, W) from ``make_inputs``; stats: (B, n_stats,
         H, W) from ``make_stats``, for a model with a statistics encoder
         (``stats_width``) and ignored by one without; subpixel: (B, T, 2)
         frame-level subpixel blur for ``subpixel_features``; shared: the fields of the window for
-        ``shared_change`` (``shared_features``; None: a field of which nothing is known); scale (B,) the trial
+        ``shared_change`` (``shared_features``; None: a field of which nothing is known); fit: the window's
+        ``fieldfit.FIELDS``, each (B, T, H, W), for ``field_fit`` (None: no change); scale (B,) the trial
         scale the inputs were divided by; gain (B,) the trial's variance/mean
         ratio in counts; region (frames, rows, cols) limits the output to that
         part of the window (training needs only the loss region, and the
         pointwise layers then run only there). Returns mu and var, each (B, T',
         H', W'), in units of the trial scale, and with aux=True a dict with the
         window mean, the base and the mix."""
-        return self.head(self.parts(x, scale, gain, region, stats, subpixel, shared), aux)
+        return self.head(self.parts(x, scale, gain, region, stats, subpixel, shared, fit), aux)
 
     def parts(self, x: torch.Tensor, scale: torch.Tensor | None = None, gain: torch.Tensor | None = None,
               region: tuple[slice, slice, slice] | None = None, stats: torch.Tensor | None = None,
-              subpixel: torch.Tensor | None = None, shared: dict | None = None) -> dict:
+              subpixel: torch.Tensor | None = None, shared: dict | None = None, fit: dict | None = None) -> dict:
         """Everything the pointwise fusion layers get, on the region: the past
         and future branches (hp, hf), the window statistics (wm, wv, n), the
         same-frame context (extra: half-planes, pooled and motion features),
@@ -1169,6 +1197,14 @@ class SlabBlindSpotNet(nn.Module):
         g = torch.full((B,), 10.0, device=x.device) if gain is None else gain.to(x.device).float()
         T = x.shape[2]
         sel = None if region is None else (slice(None), slice(None)) + tuple(region)
+        by = fitted = None
+        if self.cfg.field_fit:  # the movie without the changes that the field shares
+            fitted = (x.new_zeros((B, len(FIT_FIELDS)) + x.shape[2:]) if fit is None
+                      else torch.stack([fit[k].to(x.device).float() for k in FIT_FIELDS], 1))
+            by = fit_factor(fitted[:, 0], fitted[:, 1])
+            x = torch.cat([(x[:, :1] / by[:, None]).to(x.dtype), x[:, 1:]], 1)
+            if sel is not None:
+                fitted, by = fitted[sel], by[(slice(None),) + tuple(region)]
         ctx = None
         if self.stats is not None:
             if stats is None:
@@ -1261,7 +1297,7 @@ class SlabBlindSpotNet(nn.Module):
                 ctx = ctx[(slice(None), slice(None)) + tuple(region[1:])]
         return {"hp": hp, "hf": hf, "wm": wm, "wv": wv, "n": n, "extra": extra, "edge": edge, "gates": gates,
                 "x": x, "s": s, "g": g, "ctx": ctx, "pooled_w": pooled_w, "pooled_q": pooled_q, "subpixel": sub,
-                "shared": shf}
+                "shared": shf, "fit": fitted, "by": by}
 
     def head(self, p: dict, aux: bool = False):
         """mu and var (and with aux the window mean, base and mix) from ``parts``."""
@@ -1279,6 +1315,8 @@ class SlabBlindSpotNet(nn.Module):
             tail.append(p["subpixel"].expand(-1, -1, hp.shape[2], hp.shape[3], hp.shape[4]))
         if p.get("shared") is not None:
             tail.append(p["shared"])
+        if p.get("fit") is not None:
+            tail.append(fit_inputs(p["fit"]))
         # in the order of ModelConfig.fusion_inputs (load_compatible matches columns by it)
         h = self.fuse(torch.cat([hp, hf, feats] + [e.to(hp.dtype) for e in extra + edge + tail], 1))
         for i, b in enumerate(self.fuse_more or ()):
@@ -1296,12 +1334,21 @@ class SlabBlindSpotNet(nn.Module):
             c_var = c_var + gt[:, 0] * e[:, 2] + gt[:, 1] * e[:, 3]
         if self.head_shared is not None:
             c_mu = c_mu + shared_correction(self.head_shared(h), p["shared"])
+        if self.head_fit is not None:
+            c_mu = c_mu + (self.head_fit(h).float() * p["fit"]).sum(1)
         mu = base * torch.exp(soft_cap(c_mu, self.cfg.max_log_correction))
+        if p.get("by") is not None:  # with the changes that the field shares
+            mu, wm, base = mu * p["by"], wm * p["by"], base * p["by"]
         var = (gs * mu + self.log_floor.exp() / s.view(-1, 1, 1, 1) ** 2) * \
             torch.exp(soft_cap(c_var, self.cfg.max_log_var))
         if aux:
             return mu, var, {"window_mean": wm, "base": base, "mix": mix}
         return mu, var
+
+
+def fit_inputs(fit: torch.Tensor) -> torch.Tensor:
+    """The fit's parts as the fusion reads them: in units of 10%, a common size of the motion's."""
+    return (fit * 10).clamp(-5, 5)
 
 
 def config_from_dict(d: dict) -> ModelConfig:

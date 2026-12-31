@@ -109,12 +109,12 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from .data import SessionShares, WindowConfig, drop_others, frame_emphasis
+from . import fieldfit
+from .data import SessionShares, WindowConfig, drop_others, drops, frame_emphasis
 from .io import _discard_masked_varfac, motion_steps, read_pages_direct, subpixel_blur, unpublished
 from .rawsim import FrameEngine, PhotonModel, read_layout
 from .othertrials import SVD as OTHERS_SVD, is_others
 from .regmaps import SESSION
-from .sharedchange import FIELDS as SHARED_FIELDS
 from .sharedchange import SharedField, flip_window, maps_of
 from .virtual import DiffuseConfig, diffuse_part
 from .trialmaps import (COUNT_MAPS, GEOMETRY, MAPS, SVD_BIN, SVD_BIN_VALID, SVD_MAPS, _regression_weights,
@@ -1271,15 +1271,17 @@ class GFPInjectDataset(Dataset):
     def _whole_field(self) -> bool:
         """Whether a trial's whole field is rendered, not only the window's box: diffuse activity (``InjectConfig.diffuse``)
         reaches the box from sources anywhere in the field."""
-        return self._full_svd() or self.cfg.shared_change or self.inject.diffuse is not None
+        return self._full_svd() or self.cfg.shared_change or self.cfg.field_fit or self.inject.diffuse is not None
 
-    def _shared_field(self, i: int, inj: Injection, rng: np.random.Generator) -> SharedField:
+    def _shared_field(self, i: int, inj: Injection, rng: np.random.Generator) -> SharedField | fieldfit.FieldFit:
         """The images and weights of the fit of the field's shared changes (``sharedchange``) of field ``i`` with the
         sources of ``inj``, known ones left out as a recording's active pixels are (``KNOWN_SOURCES`` of them)."""
         fl, summ, _, _, _ = self._field(i)
         shape = tuple(int(v) for v in summ["shape"])
         mean = np.where(np.asarray(summ["valid"], bool), np.asarray(summ["mean_image"]), np.nan)
         known = inj.select(rng.random(len(inj.positions)) < KNOWN_SOURCES)
+        if self.cfg.field_fit:
+            return fieldfit.FieldFit(read_maps(fl.stats, fieldfit.MAPS, fl.channel), mean, support_mask(known, (0, shape[0], 0, shape[1])))
         return SharedField(read_maps(fl.stats, maps_of(self.cfg.shared_images), fl.channel), mean, float(summ["scale"]),
                            support_mask(known, (0, shape[0], 0, shape[1])), kind=self.cfg.shared_images)
 
@@ -1314,12 +1316,15 @@ class GFPInjectDataset(Dataset):
         full, shared = self._full_svd(), {}
         if self._whole_field():  # the whole field's events and movie: the shared modes are estimated again on them,
             # and the changes that the field shares are fitted to them
-            sf = self._shared_field(i, inj, rng.spawn(1)[0]) if self.cfg.shared_change else None
+            sf = (self._shared_field(i, inj, rng.spawn(1)[0]) if self.cfg.shared_change or self.cfg.field_fit
+                  else None)
             gone = np.asarray(summ["discard"], bool)
             sums = {} if sf is None else {k: sf.summing(len(gone), gone) for k in ("inj",) + ("orig",) * self.pairs}
             ev, raw, svd_full = render_field(fl, layout, box, inj, self.inject, rng, model, (R, C), int(summ["n_ch"]),
                                              curves, svd=full, see={k: v.add for k, v in sums.items()})
             shared = {{"inj": "", "orig": "pair_"}[k]: (sf,) + v.done() for k, v in sums.items()}
+            if self.cfg.field_fit:
+                shared = {k: fieldfit.Fits(*v) for k, v in shared.items()}
         else:
             ev = render_events(fl, layout, box, inj, self.inject, rng, model)
             raw = _read_box(Path(fl.movie), int(summ["n_ch"]), fl.channel, box, (R, C))
@@ -1576,7 +1581,11 @@ class GFPInjectDataset(Dataset):
         planes.update({k: np.asarray(tr["maps_inj"][k], np.float32) for k in self.map_names})
         planes.update({f"pair_{k}": np.asarray(tr["maps_orig"][k], np.float32) for k in self.map_names})
         fields = {}  # of the changes that the field shares: not planes alone
-        for p, (sf, rhs, gram) in tr["shared"].items():
+        for p, made in tr["shared"].items():
+            if c.field_fit:
+                fields[p] = made.get(not drops(c.others_drop, (self.seed, idx))).window(tr["box"], t0, nt, np.float16)
+                continue
+            sf, rhs, gram = made
             fields[p] = sf.window(tr["box"], rhs, gram, t0, nt, alone=sf.slow_of(rhs, gram, depth=False))
         others = [k for k in self.map_names if is_others(k)]
         for p in ("", "pair_"):  # in some windows as in a recording of one trial, both versions alike
@@ -1631,7 +1640,7 @@ class GFPInjectDataset(Dataset):
             for k in ("mean_image", "var_map") + self.map_names:
                 item[f"pair_{k}"] = torch.from_numpy(np.asarray(planes[f"pair_{k}"], np.float32))
         for p, v in fields.items():
-            item.update({p + k: torch.from_numpy(v[k]) for k in SHARED_FIELDS})
+            item.update({p + k: torch.from_numpy(a) for k, a in v.items()})
         return item
 
 

@@ -13,6 +13,8 @@ and writes DIR/<stem>_BASELINE-80Hz.h5:
                frame, the orientation of SiLo's movie. NaN outside the valid
                pixels.
     sd         the same for the network's noise SD (unless --no-sd)
+    components the parts of the baseline that the whole field shares, for a
+               network that fits them first (``fieldfit.read_components``)
     attrs      checkpoint, step, gain, scale, n_discarded, motion_discards,
                focus_loss_thresh, focus_z_thresh, seconds, ...; the
                checkpoint's indicator, decay time constant (s), blind window
@@ -55,6 +57,8 @@ import h5py
 import numpy as np
 import torch
 
+from .fieldfit import GROUP as COMPONENTS
+from .fieldfit import IMAGES as FIT_IMAGES
 from .checkpoints import RELEASED, baseline_attrs, describe_indicator
 from .io import _discard_masked_varfac, read_pages_direct, subpixel_blur
 from .predict import host_memory_gb, load_checkpoint, movie_gain, predict_trial, prepare, tile_frames, valid_index
@@ -403,10 +407,11 @@ def extend_through_cuts(tr: "ArrayTrial", moco: Path, stem: str, trial_table, fr
 
 
 def write_baseline(dest: Path, mu: np.ndarray, sd: np.ndarray | None, rows: np.ndarray, cols: np.ndarray,
-                   shape: tuple, attrs: dict) -> float:
+                   shape: tuple, attrs: dict, parts: dict | None = None) -> float:
     """Write <stem>_BASELINE-80Hz.h5 from the values at the valid pixels (float16,
     frame x N) through a .part file; returns the seconds taken (a worker
-    process runs it with --async_write)."""
+    process runs it with --async_write). ``parts``: the arrays of the fit made
+    before the network (``fieldfit.Change.arrays``)."""
     t0 = time.time()
     T, R, C = shape
     slab_t = min(256, max(1, T))
@@ -431,6 +436,11 @@ def write_baseline(dest: Path, mu: np.ndarray, sd: np.ndarray | None, rows: np.n
                 s.fill(np.nan)
                 s[:, rows, cols] = sd[a:b]
                 ds_s[a:b] = s.transpose(0, 2, 1)
+        for k, v in (parts or {}).items():
+            f.create_dataset(f"{COMPONENTS}/{k}", data=v, **(dict(compression="gzip", compression_opts=1, shuffle=True)
+                                                             if v.ndim and v.size else {}))
+        if parts:
+            f[COMPONENTS].attrs["images"] = list(FIT_IMAGES)
         f.attrs.update(attrs)
     tmp.replace(dest)
     return time.time() - t0
@@ -693,7 +703,7 @@ def run(args: argparse.Namespace) -> None:
             if model.cfg.reads_maps:  # on the registered grid, which is the trial's own here
                 found = read_maps(moco / f"{stem}_REGSTATS-80Hz.h5", model.cfg.input_maps(), args.channel - 1)
                 maps = {k: v.astype(np.float32) for k, v in found.items()}
-            own = prep.get("own")
+            own, kept = prep.get("own"), {}
             if sp is not None:
                 mu, var = sp.predict(tr, st, rows, cols, movie=movie, masked=True, maps=maps)
                 tile = sp.chunk
@@ -702,11 +712,13 @@ def run(args: argparse.Namespace) -> None:
                 tile = args.out_frames if args.out_frames > 0 else tile_frames(
                     model, wcfg, movie.shape[0], device, amp_dtype, wcfg.out_px)
                 mu, var = predict_trial(model, wcfg, tr, st, device, amp_dtype, tile, None, args.batch, rows, cols,
-                                        maps)
+                                        maps, keep=kept)
             t3 = time.time()
+            change = kept.get("change") if sp is None else sp.change
             if own is not None:  # the trial's own frames of a movie that ran on through the cuts
                 mu, var = mu[own[0]:own[1]], var[own[0]:own[1]]
                 movie, discard = movie[own[0]:own[1]], discard[own[0]:own[1]]
+                change = None if change is None else change.part(*own)
             if prep["added_var"] is not None and args.sd:  # the other channel's noise: SILo adds it itself
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore", RuntimeWarning)  # pixels without a value
@@ -732,7 +744,7 @@ def run(args: argparse.Namespace) -> None:
             del mu
             sd16 = np.sqrt(np.maximum(var, 0)).astype(np.float16) if args.sd else None
             del var
-            job = (dest, mu16, sd16, rows, cols, shape, attrs)
+            job = (dest, mu16, sd16, rows, cols, shape, attrs, None if change is None else change.arrays())
             del mu16, sd16
             msg = (f"{stem}: {T} frames, {R}x{C}, {int(valid.sum())} valid px, {int(discard.sum())} discarded; "
                    f"load {attrs['seconds_load']:.0f} s, stats {attrs['seconds_stats']:.0f} s, "

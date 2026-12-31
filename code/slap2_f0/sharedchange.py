@@ -23,6 +23,9 @@ import numpy as np
 
 from .othertrials import MODES, quiet
 
+FIT_FIELDS = ("fit_motion", "fit_slow")
+"""What a window carries of the fit that is made before the network (``fieldfit``)."""
+
 IMAGES = ("modes", "depth")
 """What stands between brightness and shift: the other trials' three modes, or the pixels' response to depth
 (``depthimage``; ``ModelConfig.shared_images``). With ``depth`` the group's second and third image are 0, and the
@@ -304,8 +307,8 @@ def empty_window(rows: int, cols: int, nt: int) -> dict:
             "shared_slow": np.zeros((nt, len(SLOW_FRAMES)), np.float32)}
 
 
-PLANES = ("shared_basis", "shared_weight", "shared_n")
-"""The fields that are images: a loader that flips a window flips them too."""
+PLANES = ("shared_basis", "shared_weight", "shared_n") + FIT_FIELDS
+"""The fields that are images (or a movie: ``fieldfit``): a loader that flips a window flips them too."""
 
 
 def without_others(fields: dict, prefix: str = "") -> dict:

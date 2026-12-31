@@ -56,9 +56,11 @@ import torch
 import torch.nn.functional as F
 
 from . import lowrate
+from .fieldfit import factor as fit_factor
+from .fieldfit import trial_fit
 from .sharedchange import trial_field
 from .model import (SHARED_START, SOFTPLUS_ONE, STATS_REACH, SlabBlindSpotNet, _pooled_ctx, _residual, blind_window_stats,
-                    edge_features, make_inputs, make_stats_from_maps, motion_features, normalised_channels,
+                    edge_features, fit_inputs, make_inputs, make_stats_from_maps, motion_features, normalised_channels,
                     pooled_features, pooled_frames, quiet_pool_weights, soft_cap)
 from .predict import _is_oom, host_memory_gb, tile_origins
 
@@ -853,10 +855,14 @@ class StreamPredictor:
         if cfg.shared_change and not self.sparse:
             raise ValueError("the stream engine takes the changes that the field shares (ModelConfig.shared_change) only "
                              "with sparse=True (--sparse)")
+        if cfg.field_fit and not self.sparse:
+            raise ValueError("the stream engine takes the fit of the field's changes (ModelConfig.field_fit) only with "
+                             "sparse=True (--sparse)")
         if cfg.stats_width and maps is None:
             raise ValueError("this model reads the trial's maps (stats_width): pass maps (regmaps.export_maps)")
         self._valid = np.asarray(tr.valid, bool)
         self._discard = np.asarray(tr.discard, bool)
+        given = movie is not None and masked and movie.dtype == np.float32
         if movie is None:
             movie, masked = tr._f["movie"][tr.channel], False  # an HDF5 dataset or an array
         if not masked:  # NaN where predict_trial reads NaN: pixels not valid, discarded frames
@@ -870,6 +876,12 @@ class StreamPredictor:
         if cfg.shared_change:  # the changes that the field shares: the fit's sums of every frame
             sf = trial_field(tr, maps, cfg.shared_images)
             self._shared = (sf, *sf.sums(movie))
+        self.change = None  # the fit made before the network (kept for the caller: its courses are results too)
+        if cfg.field_fit:
+            self.change = trial_fit(tr, maps, movie)
+            if given:  # the caller's movie stays as it is
+                movie = movie.copy()
+            self.change.divide(movie)
         sub_np = getattr(tr, "subpixel", None)
         if sub_np is None:
             sub_np = np.zeros((T, 2), np.float32)
@@ -1366,6 +1378,10 @@ class StreamPredictor:
                     tail.append(self._sub_t[:, out_t:t1, None].expand(-1, -1, k1 - k0))
                 if sh_p is not None:
                     tail.append(sh_p[:, :, k0:k1])
+                fit_k = None
+                if self.change is not None:
+                    fit_k = torch.stack([tt(q) for q in self.change.pixels(rr[k0:k1], cc[k0:k1], out_t, t1)])  # (2, n, P)
+                    tail.append(fit_inputs(fit_k))
                 fgb_k = (None if fuse_gb is None
                          else [(g_i[:, k0:k1], b_i[:, k0:k1]) for g_i, b_i in fuse_gb])
                 if getattr(cfg, "frame_varfac", False):
@@ -1383,7 +1399,7 @@ class StreamPredictor:
                         None if gst_p is None else gst_p[:, :, k0:k1],
                         [w[:, k0:k1] for w in ws_p], x_piece,
                         scale.float(), gain.float(), tail=tail, fuse_gb=fgb_k,
-                        shared=None if sh_p is None else sh_p[:n_sh, :, k0:k1])
+                        shared=None if sh_p is None else sh_p[:n_sh, :, k0:k1], fit=fit_k)
                 mus.append(mu.float().cpu().numpy())
                 vars_.append(var.float().cpu().numpy())
             mu_out[out_t:t1, px] = np.concatenate(mus, 1) * s
@@ -1419,12 +1435,13 @@ class StreamPredictor:
                     store[a:j + shift] = g
         return store
 
-    def _head_cl(self, hp, hf, extra, edge, gates, ws, x, s, g, tail=(), fuse_gb=None, shared=None):
+    def _head_cl(self, hp, hf, extra, edge, gates, ws, x, s, g, tail=(), fuse_gb=None, shared=None, fit=None):
         """``SlabBlindSpotNet.head`` on flat pixels, channels last: the same
         features (the model's ``_features``) and layers (its 1 x 1 x 1 weights
         as matrix products). hp, hf (C, n, P); extra, edge (C', n, P); gates
         (2, n, P); ws = window mean, variance, count (n, P); x (1, 5, n, P, 1)
-        inputs at the voxels; s, g (1,); shared (6, n, P): the changes that the field shares. Returns mu and var (n, P), scale units."""
+        inputs at the voxels; s, g (1,); shared (6, n, P): the changes that the field shares; fit (2, n, P): those that were
+        taken out before (``fieldfit``). Returns mu and var (n, P), scale units."""
         m, cfg = self.m, self.cfg
         gs = (g / s).view(-1, 1, 1, 1)
         wm, wv, nn_ = (a[None, :, :, None] for a in ws)
@@ -1449,7 +1466,11 @@ class StreamPredictor:
             c_var = c_var + gt[0] * e[..., 2] + gt[1] * e[..., 3]
         if m.head_shared is not None:
             c_mu = c_mu + (_lin(h, m.head_shared).float() * shared.permute(1, 2, 0)).sum(-1)
+        if fit is not None:
+            c_mu = c_mu + (_lin(h, m.head_fit).float() * fit.permute(1, 2, 0)).sum(-1)
         mu = base * torch.exp(soft_cap(c_mu, cfg.max_log_correction))
+        if fit is not None:
+            mu = mu * fit_factor(fit[0], fit[1])
         var = (gs[0, 0] * mu + m.log_floor.exp() / s.view(-1, 1) ** 2) * torch.exp(soft_cap(c_var, cfg.max_log_var))
         return mu, var
 

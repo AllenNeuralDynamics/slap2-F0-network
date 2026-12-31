@@ -66,6 +66,7 @@ from .data import WindowConfig
 from .io import TrialFile, list_trials
 from .model import SlabBlindSpotNet, config_from_dict, make_inputs, make_stats_from_maps
 from .regmaps import export_maps, find_statistics
+from .fieldfit import trial_fit
 from .sharedchange import trial_field
 from .stats import load_stats
 from .train import averaged_checkpoint, silo_baseline
@@ -356,14 +357,15 @@ def tile_frames(model: SlabBlindSpotNet, wcfg: WindowConfig, T: int, device: tor
 @torch.no_grad()
 def predict_trial(model: SlabBlindSpotNet, wcfg: WindowConfig, tr: TrialFile, st: dict, device: torch.device,
                   amp_dtype=None, out_frames: int = 0, out_px: int | None = None, batch: int = 1,
-                  rows: np.ndarray | None = None, cols: np.ndarray | None = None, maps: dict | None = None
-                  ) -> tuple[np.ndarray, np.ndarray]:
+                  rows: np.ndarray | None = None, cols: np.ndarray | None = None, maps: dict | None = None,
+                  keep: dict | None = None) -> tuple[np.ndarray, np.ndarray]:
     """Baseline and noise variance of the whole trial at its valid pixels:
     (frame, N) float32 in counts and counts^2. out_frames 0 = as long as fits
     (``tile_frames``); a tile that runs out of GPU memory is split in two in
     time (a batch of tiles is first split into single tiles). ``maps``: the
     trial's registration maps on its grid (``regmaps.export_maps``), which a
-    model with a statistics encoder reads."""
+    model with a statistics encoder reads. ``keep``: a dict that is given the
+    fit made before the network (``change``, ``fieldfit.Change`` or None)."""
     if model.cfg.reads_maps and maps is None:
         raise ValueError("this model reads the trial's maps: pass maps (regmaps.export_maps)")
     if rows is None or cols is None:
@@ -414,6 +416,9 @@ def predict_trial(model: SlabBlindSpotNet, wcfg: WindowConfig, tr: TrialFile, st
             m[tr.discard[a:a + 256]] = np.nan
             sums.append(sf.sums(m))
         shared = (sf, *(np.concatenate(q) for q in zip(*sums)))
+    change = trial_fit(tr, maps) if model.cfg.field_fit else None  # those that are taken out before the network
+    if keep is not None:
+        keep["change"] = change
     use_fvf = bool(getattr(model.cfg, "frame_varfac", False))
     has_3d_vf = use_fvf and bool(getattr(tr, "has_frame_varfac", False))
     for r0, cs in tile_origins(index >= 0, op):  # one band of rows at a time: each compressed chunk is read about twice
@@ -462,6 +467,11 @@ def predict_trial(model: SlabBlindSpotNet, wcfg: WindowConfig, tr: TrialFile, st
                     got = [shared[0].window((r0 - sR, r0 - sR + ns, c0 - sR, c0 - sR + ns), *shared[1:], t0 - tR,
                                             nf + 2 * tR) for t0, _, c0 in chunk]
                     field = {k[len("shared_"):]: torch.from_numpy(np.stack([g[k] for g in got])).to(device) for k in got[0]}
+                fitted = None
+                if change is not None:
+                    got = [change.window((r0 - sR, r0 - sR + ns, c0 - sR, c0 - sR + ns), t0 - tR, nf + 2 * tR)
+                           for t0, _, c0 in chunk]
+                    fitted = {k: torch.from_numpy(np.stack([g[k] for g in got])).to(device) for k in got[0]}
                 x = make_inputs(torch.from_numpy(movie).to(device), mean_t,
                                 torch.from_numpy(vf_np).to(device), scale,
                                 torch.from_numpy(np.stack([sp(var_p, c0) for *_, c0 in chunk])).to(device), gain,
@@ -469,14 +479,14 @@ def predict_trial(model: SlabBlindSpotNet, wcfg: WindowConfig, tr: TrialFile, st
                 del movie, vf_np
                 region = (slice(tR, tR + nf), slice(sR, sR + op), slice(sR, sR + op))
                 with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
-                    mu, var = model(x, scale, gain, region, stats=stats, subpixel=sub_in, shared=field)
+                    mu, var = model(x, scale, gain, region, stats=stats, subpixel=sub_in, shared=field, fit=fitted)
                 return (mu.float() * s).cpu().numpy(), (var.float() * s * s).cpu().numpy()
             except (torch.OutOfMemoryError, RuntimeError) as e:
                 if not _is_oom(e):
                     raise
             # retry outside the except block: the exception's traceback holds the
             # failed pass's tensors, so memory is only freed once it is gone
-            x = mu = var = stats = sub_in = field = None
+            x = mu = var = stats = sub_in = field = fitted = None
             torch.cuda.empty_cache()
             if len(chunk) > 1:
                 h = len(chunk) // 2

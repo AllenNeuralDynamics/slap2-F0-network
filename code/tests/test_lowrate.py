@@ -78,7 +78,8 @@ def test_blocks_and_interpolation():
 
 @pytest.mark.parametrize("sparse", [False, True])
 @pytest.mark.parametrize("kind, change", [("box", {}), ("s8", {}), ("s8", {"hp_full_res_blocks": 0}),
-                                          ("s8", {"hp_full_res_blocks": 0, "arm_rate": 1}), ("s8", {"arm_rate": 2})])
+                                          ("s8", {"hp_full_res_blocks": 0, "arm_rate": 1}), ("s8", {"arm_rate": 2}),
+                                          ("fit", {"arm_rate": 2})])
 def test_predictors_agree(trial, kind, change, sparse):  # noqa: F811
     """The stream engine on the whole trial gives the training windows' values (predict_trial), also with all of the
     half-plane branches at half resolution."""
@@ -94,8 +95,9 @@ def test_predictors_agree(trial, kind, change, sparse):  # noqa: F811
         return
     mu_b, var_b, _ = _run(trial, model, wcfg, sparse=sparse, chunk=7)
     assert mu_b.shape == mu_a.shape
-    np.testing.assert_allclose(mu_b, mu_a, rtol=3e-5, atol=3e-5)
-    np.testing.assert_allclose(var_b, var_a, rtol=3e-5, atol=3e-5)
+    tol = 1e-4 if kind == "fit" else 3e-5
+    np.testing.assert_allclose(mu_b, mu_a, rtol=tol, atol=tol)
+    np.testing.assert_allclose(var_b, var_a, rtol=tol, atol=tol)
 
 
 def test_tiles_start_on_the_trials_blocks(trial):  # noqa: F811
