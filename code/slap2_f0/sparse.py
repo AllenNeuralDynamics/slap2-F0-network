@@ -31,7 +31,7 @@ import torch
 import torch.nn.functional as F
 
 from . import lowrate
-from .model import _pooled_ctx, make_inputs, shared_solution
+from .model import _pooled_ctx, make_inputs, shared_solution, with_slow
 from .stream import (_apply_mod_cl, _causal_block_from, _gelu_cat, _lin, _mod_pair_cl, _ModPair, _sym_block_from,
                      _SymBlockCL)
 
@@ -396,6 +396,7 @@ class SharedSums:
         self.basis = basis[:, pr, pc][None]
         self.mi = torch.nan_to_num(plan.maps[0][:, :, 0] / plan.scale)[:, px.at(pr, pc)]
         self.n = t(got["shared_n"])[pr, pc][None]
+        self.slow = t(sf.slow(rhs, gram)) if sf.kind == "depth" else None  # (frames, 2)
 
     def frames_per_pass(self, room: float) -> int:
         """Frames at a time for ``room`` bytes: the integral images, and some 12 values per image and output pixel."""
@@ -413,8 +414,11 @@ class SharedSums:
         d = torch.nan_to_num(x - torch.nan_to_num(plan.maps[0][0, :, 0] / plan.scale)).double()
         own = torch.stack([self.box._sums(d * w)[0].float() for w in self.weighted])[None]  # (1, images, frames, pixels)
         with torch.autocast(device_type=d.device.type, enabled=False):
-            return shared_solution(self._sum(self.rhs, a, b), self._sum(self.gram, a, b), self.gram0, own, self.own_gram,
-                                   self.basis, self.mi, self.n)[0]
+            out = shared_solution(self._sum(self.rhs, a, b), self._sum(self.gram, a, b), self.gram0, own, self.own_gram,
+                                  self.basis, self.mi, self.n)
+            if self.slow is not None:
+                out = with_slow(out, self._sum(self.slow, f0, f1), self.mi > 0)
+            return out[0]
 
 
 class _ListInput:

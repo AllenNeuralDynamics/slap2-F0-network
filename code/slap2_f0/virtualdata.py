@@ -47,7 +47,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Iterable, Optional, Sequence
 
@@ -57,18 +57,19 @@ import torch
 from torch.utils.data import Dataset
 
 from .data import SessionShares, WindowConfig, _dilate_time, drop_others, frame_emphasis
+from .depthimage import recording_depth
 from .io import _path_id, _scalar, motion_steps, subpixel_blur, unpublished
 from .othertrials import MODES, SVD as OTHERS_SVD, is_others, quiet, recording_modes, top_modes
 from .rawsim import FrameEngine, PhotonModel, read_layout
 from .regmaps import SESSION, STATS_NAME
 from .sessionmaps import SQUARED, base_name, is_session
-from .sharedchange import MAPS as SHARED_MAPS
 from .sharedchange import SharedField, basis_images, empty_window, flip_window
 from .trialmaps import (GEOMETRY, MAPS, SVD_BIN, SVD_MAPS, gain_curves, gains_at, moments, read_maps,
                         shared_modes_from_bins, stored_svd_geometry, svd_geometry_from_engine, trial_maps)
-from .virtual import (EventConfig, EventStats, SceneConfig, bright_object, draw_scene, draw_sources, labeled_pixels,
+from .virtual import (EventConfig, EventStats, SceneConfig, bright_object, depth_steps, draw_scene, draw_sources, labeled_pixels,
                       labeled_threshold, mode_courses, render, tissue_rate)
 
+FIELD_MAPS = ("fast_skew_rel", "others_fast_skew_rel", "sigma8_ph")
 LAYOUT_NAME = re.compile(r"^(?P<stem>.+)_F0LAYOUT\.h5$")
 
 
@@ -330,11 +331,22 @@ class VirtualTemplate:
     shared: dict = field(default_factory=dict)
 
     def field_maps(self) -> dict:
-        """The recording's maps for the fit of the changes that the field shares (``sharedchange.MAPS``) and
-        ``sigma8_ph``, the photon SD of an 8-frame mean (read once and kept)."""
+        """The recording's maps ``FIELD_MAPS`` (read once and kept): which pixels are quiet, for the fit of the
+        changes that the field shares, and ``sigma8_ph``, the photon SD of an 8-frame mean."""
         if "maps" not in self.shared:
-            self.shared["maps"] = read_maps(self.stats_file, SHARED_MAPS + ("sigma8_ph",), self.channel)
+            self.shared["maps"] = read_maps(self.stats_file, FIELD_MAPS, self.channel)
         return self.shared["maps"]
+
+    def depth(self) -> Optional[dict]:
+        """The recording's own changes with depth (``depthimage.recording_depth``), None without a stack: ``rel`` and
+        ``stack``, limited to ``MODE_LIMIT`` and 0 where they are not known."""
+        if "depth" not in self.shared:
+            found = recording_depth(self.stats_file, self.channel)
+            if found is not None:
+                found = {**found, **{k: np.clip(np.nan_to_num(found[k]), -MODE_LIMIT, MODE_LIMIT).astype(np.float32)
+                                     for k in ("rel", "stack")}, "known": np.isfinite(found["rel"])}
+            self.shared["depth"] = found
+        return self.shared["depth"]
 
     def modes(self) -> Optional[tuple]:
         """The changes that the recording's pixels share (``othertrials.recording_modes``) as fractions of the
@@ -404,7 +416,8 @@ class VirtualTemplate:
 
 def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, events: EventConfig,
                   rng: np.random.Generator, map_names: Sequence[str] = MAPS,
-                  frame_varfac: bool = False, added: Optional[np.ndarray] = None, shared: bool = False) -> dict:
+                  frame_varfac: bool = False, added: Optional[np.ndarray] = None, shared: bool = False,
+                  shared_images: str = "modes") -> dict:
     """One virtual trial at the pixels of ``box`` (rows ``r0:r1`` and columns
     ``c0:c1`` of the registered grid; it may reach beyond the grid).
     ``added``: photon events per sample on the registered grid to add to the
@@ -412,7 +425,8 @@ def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, e
     is as bright as labeled pixels are; the sources sit where they would
     without it, and those inside it have events of the same dF/F.
     ``shared``: also ``shared``, the fit of the changes that the field shares
-    (``sharedchange``: its ``SharedField`` and the sums of every frame).
+    (``sharedchange``: its ``SharedField`` with the images ``shared_images``
+    and the sums of every frame).
 
     Returns
     -------
@@ -474,18 +488,32 @@ def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, e
 
     tissue = on_area(field)
     origin = (area[0], area[2])
-    own = rng.spawn(1)[0] if shared or from_others or scene.mode_prob > 0 else None  # leaves the other draws as they are
+    # leaves the other draws as they are
+    own = rng.spawn(1)[0] if shared or from_others or scene.mode_prob > 0 or scene.depth_prob > 0 else None
     modes = None
     if scene.mode_prob > 0 and own.random() < scene.mode_prob and tp.modes() is not None:
         rel, courses = tp.modes()
         modes = (np.stack([on_area(m) for m in rel]), mode_courses(courses, eng._all_lines.size, tp.frame_hz, scene, own))
-    made = draw_scene(eng, tissue, scene, tp.frame_hz, rng, modes)
-    sources = []
+    depth = None
+    if scene.depth_prob > 0 and own.random() < scene.depth_prob and tp.depth() is not None:
+        z = mode_courses([c[:, None] for c in tp.depth()["courses"]], eng._all_lines.size, tp.frame_hz,
+                         replace(scene, mode_size=(1.0, 1.0)), own)[0]
+        depth = (on_area(tp.depth()["rel"]), z * np.exp(own.uniform(*np.log(scene.depth_size))))
+    made = draw_scene(eng, tissue, scene, tp.frame_hz, rng, modes, depth)
+    sources, halos, glow = [], [], None
     if tp.events is not None:
         act = draw_sources(eng, tissue, origin, tp.events, events, tp.line_period_s, rng,
                            labeled=_crop(tp.labeled, area, False),
                            place_by=None if added is None else on_area(tp.tissue))
         sources = act["sources"]
+        halos, glow = act.get("halos", []), act.get("glow")
+        if depth is not None and act["shared"].size and own.random() < scene.depth_with_events:
+            # onsets count from the first line of the samples' cycles, frames from theirs
+            first = (float(eng._all_lines[0]) - (eng.cycle0 * eng.p + 1)) * tp.line_period_s
+            z = depth_steps(act["shared"], float(np.std(depth[1])), eng._all_lines.size, tp.frame_hz, first, scene, own)
+            made["images"] = np.concatenate([made["images"], (tissue * depth[0])[None].astype(np.float32)])
+            made["courses"] = list(made["courses"]) + [eng.line_course(z[None])[0].astype(np.float32)]
+            made["drift"] = np.vstack([made["drift"], z[None]])
         support = np.zeros(shape, dtype=bool)
         for src in sources:  # the pixels inside a footprint: above a tenth of its peak
             peak = float(src.footprint.max())
@@ -498,8 +526,8 @@ def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, e
         out["support"] = _crop(support, box, False)
         out["sources"] = len(sources)
     out["subpixel"] = subpixel_blur(eng.motion[:, 0], eng.motion[:, 1], ~eng.moved)
-    got = render(eng, tp.model, made["images"], origin, made["courses"], sources, made["residual"], rng,
-                 keep_samples=True, sub_box=inner, return_movie_sums=whole)
+    got = render(eng, tp.model, made["images"], origin, made["courses"], sources + halos, made["residual"], rng,
+                 keep_samples=True, sub_box=inner, return_movie_sums=whole, diffuse=glow)
     # as in an exported trial (mask/valid), a pixel without data in most of the frames shows none at all
     hidden_inner = ~_crop(tp.valid, inner, False)
     if hidden_inner.any():
@@ -517,7 +545,7 @@ def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, e
     maps = trial_maps(got["movie"], crop_geometry, curves, None, names=non_svd)
     movie_sums = got.pop("movie_sums", None)
     if shared or from_others:
-        found = _shared_changes(tp, made, added, area, curves, own, sources if shared else None)
+        found = _shared_changes(tp, made, added, area, curves, own, sources if shared else None, shared_images)
         maps.update({k: _crop(v, inner) for k, v in found["maps"].items() if k in from_others})
         if "others_slow_rel" in from_others:
             # over the other trials of the recording: the change itself, without the photon noise of this trial's
@@ -586,13 +614,14 @@ OTHER_TRIALS = (1, 12)
 
 
 def _shared_changes(tp: VirtualTemplate, made: dict, added: Optional[np.ndarray], area: Sequence[int], curves: dict,
-                    rng: np.random.Generator, sources: Optional[list]) -> dict:
+                    rng: np.random.Generator, sources: Optional[list], images_of: str = "modes") -> dict:
     """What the other trials of its recording would say about a virtual trial (``othertrials``), on the registered
     grid: ``maps`` with the modes that its scene's shared changes have (drift, the fields, the recording's modes and
     the residual motion, each as large in the other trials as here up to a random factor), measured in ``n`` trials,
     so with the photon noise of as many; and, with ``sources``, ``field``: the images and weights of the fit of the
     field's shared changes (``sharedchange.SharedField``), without most of the sources and without the pixels that
-    are active in the recording."""
+    are active in the recording. With ``images_of`` "depth" its image is the recording's response to depth, somewhere
+    between the one that the scene was made with and the stack's: their difference is how far such an image is off."""
     shape = tp.mean.shape
     rec = tp.field_maps()
     per = tp.model.own + tp.model.spill  # raw units per photon event of the tissue
@@ -633,8 +662,14 @@ def _shared_changes(tp: VirtualTemplate, made: dict, added: Optional[np.ndarray]
     if sources is not None:
         g = gains_at(curves, np.nan_to_num(mean))
         var = mean * (g["g2"] * tp.geometry["var_q"] + 2 * g["c2"] * tp.geometry["var_qa"])
+        if images_of == "depth":
+            d, share = tp.depth(), rng.random()
+            maps["depth_rel"] = np.full(shape, np.nan) if d is None else np.where(
+                d["known"], d["rel"] + share * (d["stack"] - d["rel"]), np.nan)
+            maps["depth_n"] = np.where(np.isfinite(maps["depth_rel"]), 1.0 + n, 0.0)
         out["field"] = SharedField({**maps, "var_ph": var, "fast_skew_rel": rec["fast_skew_rel"],
-                                    "others_fast_skew_rel": rec["others_fast_skew_rel"]}, mean, tp.scale, known)
+                                    "others_fast_skew_rel": rec["others_fast_skew_rel"]}, mean, tp.scale, known,
+                                   kind=images_of)
     return out
 
 
@@ -738,7 +773,8 @@ class VirtualWindowDataset(Dataset):
         added = self._bright(tp, group, (r0 + c.s_reach, r0 + c.s_reach + c.out_px,
                                          c0 + c.s_reach, c0 + c.s_reach + c.out_px))
         trial = virtual_trial(tp, (r0, r0 + ns, c0, c0 + ns), self.scene, self.events, rng, map_names=self._trial_names,
-                              frame_varfac=c.frame_varfac, added=added, shared=c.shared_change)
+                              frame_varfac=c.frame_varfac, added=added, shared=c.shared_change,
+                              shared_images=c.shared_images)
         trial["box"] = (r0, r0 + ns, c0, c0 + ns)
         trial["bright"] = added is not None
         self._last = (group, (tp, trial))

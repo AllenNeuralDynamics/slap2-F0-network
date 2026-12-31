@@ -123,6 +123,13 @@
 #   dev a673714 (#82: layout version 4, registrations with or without
 #   online compensation).
 #
+# depth_images: how each pixel of a trial changes with depth, from the reference
+# stacks in the sessions' trial tables (code/depth_images.py): for training
+# with --shared_images depth. For every registered session under /data.
+#   ./run --mode depth_images [--giant_python_ref dev] [--datasets all] [--layout_jobs 0]
+#   Results in results/depth_images/<session>/<stem>_DEPTHIMAGE-80Hz.h5; one
+#   data asset for all sessions, named to train as --depth_images <folder>.
+#
 # gfp_copies: injected copies of a GFP control recording, the training data
 # of the kind `gfp`. For every attached GFP recording (/data/<session>) the
 # original is registered with online compensation, and for each copy events
@@ -340,7 +347,7 @@ if [[ -n "$f0_ref" && -z "${F0_BOOTSTRAPPED:-}" ]]; then
 fi
 
 if [[ -z "$giant_python_ref" ]]; then
-    if [[ "$mode" == "predict_registered" || "$mode" == "injection_eval" ]]; then
+    if [[ "$mode" == "predict_registered" || "$mode" == "injection_eval" || "$mode" == "depth_images" ]]; then
         giant_python_ref=dev
     elif [[ "$mode" == "layout" ]]; then
         giant_python_ref=a673714  # dev with #82: layout version 4 (online compensation)
@@ -498,7 +505,7 @@ elif [[ "$mode" == "disktest" ]]; then
     rmdir "$RESULTS/_disktest"
     df -BG /root/capsule/results | tee -a "$RESULTS/logs/disktest.txt"
     exit 0
-elif [[ "$mode" == "register" || "$mode" == "predict_registered" || "$mode" == "layout" || "$mode" == "gfp_copies" || "$mode" == "qc_inject" || "$mode" == "injection_eval" ]]; then
+elif [[ "$mode" == "register" || "$mode" == "predict_registered" || "$mode" == "layout" || "$mode" == "gfp_copies" || "$mode" == "qc_inject" || "$mode" == "injection_eval" || "$mode" == "depth_images" ]]; then
     within_limit nvidia-smi 2>&1 | tee "$RESULTS/logs/nvidia-smi.txt" || true
     work="$WORK_ROOT/${mode}_env"
     rm -rf "$work" && mkdir -p "$work"
@@ -544,6 +551,11 @@ elif [[ "$mode" == "register" || "$mode" == "predict_registered" || "$mode" == "
             "$DATA" "$RESULTS/layout" --sessions "$datasets" --jobs "$layout_jobs" --threads "$layout_threads" \
             2>&1 | tee "$RESULTS/logs/layout.log"
         status="${PIPESTATUS[0]}"
+    elif [[ "$mode" == "depth_images" ]]; then
+        PYTHONPATH="$pypath" within_limit python3 -u "$CODE/depth_images.py" \
+            "$DATA" "$RESULTS/depth_images" --sessions "$datasets" --jobs "$layout_jobs" \
+            2>&1 | tee "$RESULTS/logs/depth_images.log"
+        status="${PIPESTATUS[0]}"
     elif [[ "$mode" == "gfp_copies" ]]; then
         # the whole recording, or its first gfp_max_trials trials (max_duration_s, the export mode's limit, is
         # not applied). No --scratch: the work goes to results/gfp_copies/_work, on the results disk, and is
@@ -585,7 +597,7 @@ elif [[ "$mode" == "register" || "$mode" == "predict_registered" || "$mode" == "
     kill "$monitor" 2>/dev/null
     exit "$status"
 elif [[ "$mode" != "export" ]]; then
-    echo "Unknown mode: $mode (use export, register, predict_registered, layout, gfp_copies, qc_inject, injection_eval, train, eval, predict, probe, bench, stats, disktest or selfcheck)"
+    echo "Unknown mode: $mode (use export, register, predict_registered, layout, depth_images, gfp_copies, qc_inject, injection_eval, train, eval, predict, probe, bench, stats, disktest or selfcheck)"
     exit 2
 fi
 

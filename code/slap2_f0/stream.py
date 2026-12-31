@@ -868,7 +868,7 @@ class StreamPredictor:
         T, R, C = movie.shape
         self._shared = None
         if cfg.shared_change:  # the changes that the field shares: the fit's sums of every frame
-            sf = trial_field(tr, maps)
+            sf = trial_field(tr, maps, cfg.shared_images)
             self._shared = (sf, *sf.sums(movie))
         sub_np = getattr(tr, "subpixel", None)
         if sub_np is None:

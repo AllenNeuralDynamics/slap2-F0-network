@@ -23,16 +23,45 @@ import numpy as np
 
 from .othertrials import MODES, quiet
 
+IMAGES = ("modes", "depth")
+"""What stands between brightness and shift: the other trials' three modes, or the pixels' response to depth
+(``depthimage``; ``ModelConfig.shared_images``). With ``depth`` the group's second and third image are 0, and the
+network gets the field's brightness as slow changes only (``SLOW_FRAMES``)."""
+
 GROUPS = ((0, 1), (1, 1 + len(MODES)), (1 + len(MODES), 4 + len(MODES)))
 """The images' groups: brightness, modes, shift and focus."""
 N_BASIS = GROUPS[-1][1]
 MAPS = ("var_ph", "fast_skew_rel", "others_fast_skew_rel") + MODES + ("others_n",)
 """The maps of a trial (``trialmaps.read_maps``) that a ``SharedField`` is made of."""
+DEPTH_MAPS = ("var_ph", "fast_skew_rel", "others_fast_skew_rel", "depth_rel", "depth_n")
+"""The same with the response to depth."""
+SLOW_FRAMES = (40, 160)
+"""SDs (frames; 0.5 and 2 s) of the Gaussians over which the field's brightness is averaged with ``depth``. Without
+activity (GFP) the brightness of a field changes by 0.5% over 0.3 to 10 s, alike in both imaging paths (the laser), and
+blood changes it by several percent over seconds; what quiet pixels share faster than that in sensor recordings is
+synchronous activity."""
 MODEL_ERROR = 0.05
 """What the fit leaves at a pixel beyond photon noise, as a share of its brightness: it keeps a few very bright pixels
 from deciding the field's time courses."""
-FIELDS = ("shared_basis", "shared_weight", "shared_n", "shared_rhs", "shared_gram", "shared_gram0")
+FIELDS = ("shared_basis", "shared_weight", "shared_n", "shared_rhs", "shared_gram", "shared_gram0", "shared_slow")
 """What a window carries (``SharedField.window``)."""
+
+
+def maps_of(images: str) -> tuple:
+    """The maps of a trial that a ``SharedField`` with ``images`` is made of."""
+    if images not in IMAGES:
+        raise ValueError(f"shared images must be one of {', '.join(IMAGES)}, not {images!r}")
+    return DEPTH_MAPS if images == "depth" else MAPS
+
+
+def smoothed(values: np.ndarray, weights: np.ndarray, sd: float) -> np.ndarray:
+    """``values`` averaged over time with a Gaussian of ``sd`` samples and the weights ``weights`` (0: no data); 0 where
+    there is none within reach."""
+    from scipy import ndimage
+
+    f = lambda a: ndimage.gaussian_filter1d(np.asarray(a, np.float64), sd, mode="constant", truncate=4.0)  # noqa: E731
+    w = f(weights)
+    return np.where(w > 0, f(np.nan_to_num(values) * weights) / np.maximum(w, 1e-300), 0.0)
 
 
 def basis_images(mean: np.ndarray, modes: Optional[np.ndarray]) -> np.ndarray:
@@ -69,16 +98,25 @@ class SharedField:
         The trial's scale (``io.TrialFile.scale``): the fields are in units of it, as the network's inputs.
     exclude : ndarray of bool, optional
         Pixels to leave out besides those that are not quiet: known sources, in simulated and injected trials.
+    kind : str
+        ``modes`` or ``depth`` (``IMAGES``).
     """
 
-    def __init__(self, maps: dict, mean: np.ndarray, scale: float, exclude: Optional[np.ndarray] = None):
+    def __init__(self, maps: dict, mean: np.ndarray, scale: float, exclude: Optional[np.ndarray] = None,
+                 kind: str = "modes"):
+        maps_of(kind)
+        self.kind = kind
         mean = np.asarray(mean, np.float64)
         var = np.asarray(maps["var_ph"], np.float64)
         ok = np.isfinite(mean) & (np.nan_to_num(mean) > 0) & np.isfinite(var) & (np.nan_to_num(var) > 0)
         use = quiet((maps["fast_skew_rel"], maps["others_fast_skew_rel"]), ok)
         if exclude is not None:
             use &= ~np.asarray(exclude, bool)
-        images = basis_images(mean, np.stack([maps[k] for k in MODES]))
+        if kind == "depth":
+            change = np.asarray(maps["depth_rel"], np.float64) * mean
+            images = basis_images(mean, np.stack([change, np.zeros_like(change), np.zeros_like(change)]))
+        else:
+            images = basis_images(mean, np.stack([maps[k] for k in MODES]))
         w = np.zeros(mean.shape)
         w[use] = 1.0 / (var[use] + (MODEL_ERROR * mean[use]) ** 2)
         size = np.sqrt((w * images * images).sum((1, 2)))  # each image has a photon noise of one per frame
@@ -87,7 +125,8 @@ class SharedField:
         self.shape, self.scale = mean.shape, float(scale)
         self.basis = (images / scale).astype(np.float32)
         self.weight = (w * scale ** 2).astype(np.float32)
-        self.n = np.nan_to_num(np.asarray(maps["others_n"], np.float64)).astype(np.float32)
+        self.n = np.nan_to_num(np.asarray(maps["depth_n" if kind == "depth" else "others_n"], np.float64)).astype(np.float32)
+        self._level = 1.0 / size[0] if size[0] > 0 else 0.0  # a brightness of one, as a fraction of the mean image
         self.px = np.flatnonzero(use)
         at = images.reshape(N_BASIS, -1)[:, self.px]
         wat = w.reshape(-1)[self.px] * at
@@ -147,10 +186,23 @@ class SharedField:
             rhs[a:a + block], gram[a:a + block] = self.sums_at(x)
         return rhs, gram
 
-    def window(self, box, rhs: np.ndarray, gram: np.ndarray, t0: int, nt: int) -> dict:
+    def slow(self, rhs: np.ndarray, gram: np.ndarray) -> np.ndarray:
+        """The field's brightness in each frame, as a fraction of its mean, averaged over ``SLOW_FRAMES``: ``(frames,
+        2)`` from the sums of the trial's frames (zeros for ``modes``). A pixel's own box is not taken out: it is some
+        1e-5 of what is averaged."""
+        out = np.zeros((len(rhs), len(SLOW_FRAMES)), np.float32)
+        if self.kind == "depth" and len(rhs):
+            g = gram.astype(np.float64) + 1e-3 * np.eye(N_BASIS)
+            value = self._level * np.linalg.solve(g, rhs.astype(np.float64)[..., None])[:, 0, 0]
+            for k, sd in enumerate(SLOW_FRAMES):
+                out[:, k] = smoothed(value, gram[:, 0, 0], sd)
+        return out
+
+    def window(self, box, rhs: np.ndarray, gram: np.ndarray, t0: int, nt: int, slow: Optional[np.ndarray] = None) -> dict:
         """What a window carries (``FIELDS``): the images, weights and trial counts at ``box`` ``(r0, r1, c0, c1)`` of
         the grid (0 beyond it), and the sums ``rhs`` and ``gram`` of the trial's frames at its frames ``t0`` to
-        ``t0 + nt - 1`` (0 beyond the trial)."""
+        ``t0 + nt - 1`` (0 beyond the trial); ``slow``: the brightness of the same frames as ``slow`` gives it, for
+        sums that are only a part of the trial's."""
         def crop(a):
             r0, r1, c0, c1 = (int(v) for v in box)
             out = np.zeros(a.shape[:-2] + (r1 - r0, c1 - c0), np.float32)
@@ -161,9 +213,11 @@ class SharedField:
 
         out = {"shared_basis": crop(self.basis), "shared_weight": crop(self.weight), "shared_n": crop(self.n),
                "shared_rhs": np.zeros((nt, N_BASIS), np.float32),
-               "shared_gram": np.zeros((nt, N_BASIS, N_BASIS), np.float32), "shared_gram0": self.gram0.copy()}
+               "shared_gram": np.zeros((nt, N_BASIS, N_BASIS), np.float32), "shared_gram0": self.gram0.copy(),
+               "shared_slow": np.zeros((nt, len(SLOW_FRAMES)), np.float32)}
         a, b = max(t0, 0), min(t0 + nt, len(rhs))
         if a < b:
+            out["shared_slow"][a - t0:b - t0] = (self.slow(rhs, gram) if slow is None else slow)[a:b]
             out["shared_rhs"][a - t0:b - t0], out["shared_gram"][a - t0:b - t0] = rhs[a:b], gram[a:b]
         return out
 
@@ -207,14 +261,14 @@ class FieldSums:
         return rhs, f._square(self.pairs)
 
 
-def trial_field(tr, maps: Optional[dict]) -> SharedField:
-    """A trial's ``SharedField`` for prediction: ``tr`` as ``io.TrialFile`` gives the trial, ``maps`` with ``MAPS`` on
-    its grid."""
-    missing = [k for k in MAPS if maps is None or k not in maps]
+def trial_field(tr, maps: Optional[dict], kind: str = "modes") -> SharedField:
+    """A trial's ``SharedField`` for prediction: ``tr`` as ``io.TrialFile`` gives the trial, ``maps`` with ``maps_of(kind)``
+    on its grid."""
+    missing = [k for k in maps_of(kind) if maps is None or k not in maps]
     if missing:
         raise ValueError(f"this model fits the changes that the field shares (shared_change): the trial's maps lack "
                          f"{', '.join(missing)}")
-    return SharedField(maps, np.where(tr.valid, tr.mean_image, np.nan), tr.scale)
+    return SharedField(maps, np.where(tr.valid, tr.mean_image, np.nan), tr.scale, kind=kind)
 
 
 def empty_window(rows: int, cols: int, nt: int) -> dict:
@@ -222,7 +276,8 @@ def empty_window(rows: int, cols: int, nt: int) -> dict:
     return {"shared_basis": np.zeros((N_BASIS, rows, cols), np.float32),
             "shared_weight": np.zeros((rows, cols), np.float32), "shared_n": np.zeros((rows, cols), np.float32),
             "shared_rhs": np.zeros((nt, N_BASIS), np.float32), "shared_gram": np.zeros((nt, N_BASIS, N_BASIS), np.float32),
-            "shared_gram0": np.zeros((N_BASIS, N_BASIS), np.float32)}
+            "shared_gram0": np.zeros((N_BASIS, N_BASIS), np.float32),
+            "shared_slow": np.zeros((nt, len(SLOW_FRAMES)), np.float32)}
 
 
 PLANES = ("shared_basis", "shared_weight", "shared_n")
@@ -231,7 +286,7 @@ PLANES = ("shared_basis", "shared_weight", "shared_n")
 
 def without_others(fields: dict, prefix: str = "") -> dict:
     """A window's fields as in a recording of one trial: without the modes of the other trials (and with every map
-    ``others_...`` among them NaN)."""
+    ``others_...`` among them NaN); with ``depth`` images as in a recording without a reference stack."""
     out = dict(fields)
     a, b = GROUPS[1]
     for k in ("shared_basis", "shared_rhs", "shared_gram", "shared_gram0", "shared_n"):

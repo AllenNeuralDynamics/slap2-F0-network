@@ -119,7 +119,7 @@ from torch.utils.data import Dataset
 from .io import TrialFile
 from .regmaps import export_maps
 from .sharedchange import FIELDS as SHARED_FIELDS
-from .sharedchange import MAPS as SHARED_MAPS
+from .sharedchange import SLOW_FRAMES, maps_of, smoothed
 from .sharedchange import N_BASIS, SharedField, empty_window, flip_window, without_others
 from .simulate import SimConfig, Template, draw, window
 from .trialmaps import MAPS
@@ -162,6 +162,10 @@ class WindowConfig:
     step_weight: float = 0.0
     # the fields of the changes that the whole field shares (``sharedchange.FIELDS``), from the whole field's frames
     shared_change: bool = False
+    shared_images: str = "modes"  # the images of that fit (``sharedchange.IMAGES``)
+    # with activity_mask: no loss on the whole field in frames in which many sources are active at once, where quiet
+    # pixels brighten too (``TrialFile.synchronous``)
+    mask_synchrony: bool = False
     # training windows: the share whose maps from the recording's other trials (``othertrials``) are left out, as in a
     # recording of one trial (``sharedchange.without_others``)
     others_drop: float = 0.0
@@ -262,6 +266,7 @@ class WindowDataset(Dataset):
         self._tpl: dict[str, Template] = {}
         self._maps: dict[str, dict] = {}
         self._fields: dict[str, SharedField] = {}
+        self._slows: dict[str, np.ndarray] = {}
         if cfg.shared_change and self.regstats is None:
             raise ValueError("shared_change: the fit over the field needs the trials' statistics files (regstats)")
 
@@ -279,6 +284,7 @@ class WindowDataset(Dataset):
             self._tpl.pop(old, None)  # a template refers to its trial
             self._maps.pop(old, None)
             self._fields.pop(old, None)
+            self._slows.pop(old, None)
             otf.close()
         return tf
 
@@ -295,7 +301,8 @@ class WindowDataset(Dataset):
         nt, ns = c.out_frames + 2 * c.t_reach, c.out_px + 2 * c.s_reach
         if fn not in self._fields:
             mean = np.where(tr.valid, tr.mean_image, np.nan)
-            self._fields[fn] = SharedField(export_maps(self.regstats[fn], SHARED_MAPS), mean, tr.scale)
+            self._fields[fn] = SharedField(export_maps(self.regstats[fn], maps_of(c.shared_images)), mean, tr.scale,
+                                           kind=c.shared_images)
         sf = self._fields[fn]
         a, b = max(t0 + c.t_reach - 3, 0), min(t0 + c.t_reach + c.out_frames + 4, tr.n_frames)
         rhs, gram = np.zeros((0, N_BASIS), np.float32), np.zeros((0, N_BASIS, N_BASIS), np.float32)
@@ -303,7 +310,24 @@ class WindowDataset(Dataset):
             movie = tr._f["movie"][tr.channel, a:b]
             movie[tr.discard[a:b]] = np.nan
             rhs, gram = sf.sums(movie)
-        return sf.window((r0, r0 + ns, c0, c0 + ns), rhs, gram, t0 - a, nt)
+        slow = self._slow(fn)[a:b] if c.shared_images == "depth" and a < b else None
+        return sf.window((r0, r0 + ns, c0, c0 + ns), rhs, gram, t0 - a, nt, slow)
+
+    def _slow(self, fn: str) -> np.ndarray:
+        """The field's slow brightness in every frame of a trial (``SharedField.slow``), from its statistics file: the
+        window reads only its own frames of the field."""
+        if fn not in self._slows:
+            from .depthimage import brightness_course
+
+            rec, tr = self.regstats[fn], self._trial(fn)
+            v = brightness_course(rec["file"], int(rec["channel"]))
+            out = np.zeros((tr.n_frames, len(SLOW_FRAMES)), np.float32)
+            if v.size > 1:
+                t = (np.arange(tr.n_frames) - 3.5) / 8
+                for k, sd in enumerate(SLOW_FRAMES):
+                    out[:, k] = np.interp(t, np.arange(v.size), smoothed(v, np.ones(v.size), sd / 8))
+            self._slows[fn] = out
+        return self._slows[fn]
 
     def _template(self, fn: str) -> Template:
         if fn not in self._tpl:
@@ -388,6 +412,10 @@ class WindowDataset(Dataset):
                     weight[(tt < e) | (tt >= tr.n_frames - e)] = 0
                 if masked:  # samples a source may be active in: no loss
                     weight *= ~p.activity_mask
+                    if c.mask_synchrony:
+                        a, b = max(t0, 0), min(t0 + nt, tr.n_frames)
+                        if a < b:
+                            weight[a - t0:b - t0][tr.synchronous(c.mask_widen_tau)[a:b]] = 0
                     if c.mask_support:
                         weight *= ~support.astype(bool)[None]
                 if c.event_mask > 0 and not exact:
