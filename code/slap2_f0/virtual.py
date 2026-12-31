@@ -190,12 +190,13 @@ def render(engine: FrameEngine, model: PhotonModel, images: np.ndarray, origin: 
             mean[rows] = model.expected(rate, nxt, background, rows)
         return engine.register(engine.pixel_sums(mean, slots), sub_box=sub_box)
 
+    active = len(sources) > 0 or diffuse is not None
     out["truth"] = expected_frames(rate, True)
     samples = model.draw(rate, nxt, rng)
-    quiet_sums = engine.pixel_sums(samples, slots if len(sources) or not return_movie_sums else None)
+    quiet_sums = engine.pixel_sums(samples, slots if active or not return_movie_sums else None)
     out["quiet"] = engine.register(quiet_sums, sub_box=sub_box)
     per_sample = [float(rate.mean()), 0.0]
-    if len(sources):
+    if active:
         del quiet_sums
         rate = np.zeros_like(rate)
         for src in sources:
@@ -485,7 +486,7 @@ def draw_scene(engine: FrameEngine, tissue: np.ndarray, cfg: SceneConfig, frame_
     for sd, tau in ((cfg.motion_sd_px, cfg.motion_tau_s), (cfg.slow_motion_sd_px, cfg.slow_motion_tau_s)):
         if sd[1] > 0:
             taus_m = np.exp(rng.uniform(*np.log(tau), 2)) * frame_hz
-            part = rest * _ou(n, taus_m, rng.uniform(*sd, 2), rng).T
+            part = (1.0 if modes is None else rest) * _ou(n, taus_m, rng.uniform(*sd, 2), rng).T  # depth holds none of it
             residual = part if residual is None else residual + part
     return {"images": np.stack(images), "courses": courses, "residual": residual, "drift": drift}
 
@@ -588,7 +589,7 @@ class DiffuseConfig:
 
     near: tuple = (0.0, 0.3)  # of a source's dF/F, that of the tissue beside it (per trial, uniform)
     near_px: tuple = (3.0, 6.0)  # it falls off exponentially with the distance (per trial, uniform)
-    far: tuple = (0.0, 0.35)  # of the mean dF/F of all sources, that of the whole field (per trial, uniform)
+    far: tuple = (0.0, 0.2)  # of the mean dF/F of all sources, that of the whole field (per trial, uniform)
     limit: float = 4.0  # largest dF/F of a source that counts
 
 
@@ -675,7 +676,7 @@ class EventConfig:
     upstate_prob: float = 0.0
     upstate_hz: tuple = (0.3, 1.5)
     upstate_s: tuple = (0.1, 0.5)
-    upstate_rate_hz: tuple = (8.0, 30.0)
+    upstate_rate_hz: tuple = (5.0, 25.0)
     # the activity beyond the sources (``diffuse_part``)
     diffuse: "Optional[DiffuseConfig]" = None
     # sub-threshold events below SILo's 6-SD detection limit (absent from event_statistics.json):

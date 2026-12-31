@@ -4221,3 +4221,30 @@ Settings of the indicator: `--gap 46 --event_margin 46`, `--mask_widen_tau 3` (t
 - **Sources with only small events are missed with either network.** GIAnT-Python's search for source positions loses them, not the baseline: it keeps a localized event from 6 SDs of the filtered movie on, a cut set on iGluSnFR4f. The filter for the slower decay averages more photons, so noise reaches 6 SDs about ten times less often than with iGluSnFR4f's filter, and the cut is stricter than it needs to be: most small events stay below it (median strength at size 1: 3.7 and 4.9 SDs on the two paths of one field).
 
 **Adopted (2026-12-30, the user: "adopt and release"):** released as `iGluSnFR4s_80Hz_v1`, for iGluSnFR4s recordings only. `iGluSnFR4f_80Hz_v2` stays the default name of `slap2-f0 checkpoint`. The release file ran through `giant silo`'s prediction step, which records the indicator in the baseline files and warns for a recording of another one.
+
+### Depth in place of the modes (2026-12-30)
+
+Why: `iGluSnFR4f_80Hz_v2` takes part of synchronous activity into F0, because the three modes that it gets from the other trials hold activity (Kort's recordings; "Shared changes as an input"). The modes stand mostly for change of depth. The reference stack shows how a pixel changes with depth and cannot hold the recording's activity.
+
+**The input** (`--shared_images depth`, `depthimage.py`, `sharedchange.SharedField(kind="depth")`). In the fit of each frame over the quiet pixels one image, a pixel's change per micrometre of depth, takes the place of the three modes. The depth of a frame is what this fit finds; no depth trace is read.
+
+- **The image** is the stack's (`code/run --mode depth_images`, from the trial tables), corrected by the recording's other trials: the part of their stored modes that looks like the stack's image is a change of depth, and every pixel's regression on it follows from the stored weights. The result is drawn to the stack's image by the photon noise.
+- **Brightness only slowly.** The network gets the field's brightness averaged over 0.5 and 2 s (Gaussian SD), no longer the frame's. On GFP the field's brightness changes by 0.4 to 0.5% per octave between 0.3 and 10 s, alike in both imaging paths (the laser). What quiet pixels share faster than that is activity in sensor recordings.
+- A recording without a stack gets no depth change. Brightness, shift and focus stay.
+
+*On held-out GFP* (890919, 895958; 8-frame means) the fit with this image explains 2.06% of the variance against 2.40% with v2's modes; of single frames 1.23% against 1.21%. *At synchronous moments* of two held-out sensor recordings, percent of the level at the sources:
+
+| | activity | v2's modes read | the depth image reads | the frame's brightness reads |
+|---|---|---|---|---|
+| 810196 | 12 | 9.1 | 0.13 | 4.6 |
+| 829704 | 3.8 | 2.5 | 1.1 (it really moved) | 0.9 |
+
+### Synchronous activity in the training (2026-12-30)
+
+When many sources are active at once, the tissue between them brightens as well: 3 to 5 px from a source by 20 to 28% as much as the source, at 5 to 8 px by 5 to 11%, at 8 to 12 px by 2 to 6%, and far from all sources by 2 to 5% of its brightness (810196 and 829704). Single sources reach about 10 px. This is activity (spillover, dim synapses, light from out of focus), but in all trainings so far the simulated events ended at the sources, so any brightening between them was baseline. Changes:
+
+- **`--diffuse`** (virtual and injected trials): brightening around every source and over the field, in proportion to the sources' activity (`virtual.DiffuseConfig`, drawn per trial, from none to somewhat above what was measured). It belongs to the activity, not to the truth of F0.
+- **`--sync_upstates`**: half of the synchronous virtual trials have up-states (0.1 to 0.5 s long, 5 to 25 events per second in each source that joins), as in slow-wave sleep; in the others the shared onsets spread over 3 to 50 ms. Injected GFP trials have the designs `bursts` and `upstates` for this.
+- **`--virtual_brightness`**: activity-free changes of brightness, so that not every shared change is activity: the laser's power (up to 1%, 0.3 to 10 s), blood (steps of 2 to 20% over 1 to 10 s, blotchy) and the laser's line through its lens (a band of rows, up to 20%).
+- **`--virtual_depth`**: that share of the virtual trials changes with depth as their recording does, with the courses of its trials. In half of the synchronous ones the tissue also moves at the shared onsets: movement and activity often come together.
+- **`--mask_synchrony`** (real windows): no loss on the whole field in frames in which many sources are active at once (`TrialFile.synchronous`). There the target of the pixels between sources holds their activity.

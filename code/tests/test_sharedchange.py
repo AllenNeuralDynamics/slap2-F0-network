@@ -7,7 +7,7 @@ import torch
 from scipy import ndimage
 
 from slap2_f0 import sharedchange as sc
-from slap2_f0.model import (N_SHARED, SHARED_START, ModelConfig, SlabBlindSpotNet, make_inputs, make_stats_from_maps,
+from slap2_f0.model import (N_SHARED, SHARED_START, SHARED_START_DEPTH, ModelConfig, SlabBlindSpotNet, make_inputs, make_stats_from_maps,
                             shared_features)
 from slap2_f0.train import load_compatible
 
@@ -37,9 +37,9 @@ def field(seed=0, sizes=(0.04, 0.05, 0.03), noise=True, step=None):
     return movie.astype(np.float32), maps, mean, true, a
 
 
-def window(movie, maps, mean, box, t0=0, nt=T, field_movie=None, dtype=torch.float64):
+def window(movie, maps, mean, box, t0=0, nt=T, field_movie=None, dtype=torch.float64, kind="modes"):
     """The window's inputs and fields, the sums made from ``field_movie`` (default ``movie``)."""
-    sf = sc.SharedField(maps, mean, SCALE)
+    sf = sc.SharedField(maps, mean, SCALE, kind=kind)
     w = sf.window(box, *sf.sums(movie if field_movie is None else field_movie), t0, nt)
     shared = {k[len("shared_"):]: torch.from_numpy(v)[None].to(dtype) for k, v in w.items()}
     r0, r1, c0, c1 = box
@@ -407,3 +407,204 @@ def test_train_with_every_option(tmp_path):
     ck = torch.load(out / "last.pt", weights_only=False)
     assert ck["config"]["shared_change"] and ck["config"]["others_maps"] and ck["window"]["shared_change"]
     assert ck["model"]["head_shared.weight"].abs().max() > 0  # the gates learn
+
+
+def depth_field(seed=0, noise=True):
+    """A field that changes with depth (fast) and in brightness (slowly, and by single frames): movie, maps, mean image,
+    the pixels' change per unit of depth, and the courses (depth, slow brightness, that of single frames)."""
+    movie, maps, mean, _, _ = field(seed, sizes=(0.0, 0.0, 0.0), noise=noise)
+    g = np.random.default_rng(seed + 50)
+    a = ndimage.gaussian_filter(g.standard_normal((R, C)), 3.0)
+    rel = np.where(np.isfinite(mean), 0.2 * a / a.std(), np.nan)
+    z, slow, quick = 0.3 * g.standard_normal(T), 0.05 * np.sin(np.arange(T) / 20), 0.1 * (np.arange(T) % 15 == 7)
+    movie = movie + mean * (z[:, None, None] * rel + (slow + quick)[:, None, None])
+    maps = {**maps, "depth_rel": rel, "depth_n": np.where(np.isfinite(mean), 6.0, 0.0)}
+    return movie.astype(np.float32), maps, mean, rel, (z, slow, quick)
+
+
+def test_depth_in_place_of_the_modes():
+    """The fit finds the change with depth; the brightness comes averaged over 0.5 and 2 s in place of the frame's; the
+    sums of a part of the trial take the whole trial's."""
+    movie, maps, mean, rel, (z, slow, quick) = depth_field()
+    box = (10, 30, 20, 40)
+    x, shared = window(movie, maps, mean, box, kind="depth")
+    f = shared_features(x, shared, 0, T, 1, slice(None), slice(None), "depth")[0].numpy()
+    want = z[:, None, None] * rel[10:30, 20:40]
+    assert np.corrcoef(f[1].ravel(), want.ravel())[0, 1] > 0.95 and np.std(f[1]) == pytest.approx(np.std(want), rel=0.1)
+    b = slow + quick
+    b = b - b.mean()
+    for k, sd in ((0, 40), (3, 160)):
+        np.testing.assert_allclose(f[k], np.broadcast_to(f[k][:, :1, :1], f[k].shape))  # one value per frame
+        got = f[k][:, 0, 0] - f[k][:, 0, 0].mean()
+        smooth = sc.smoothed(b, np.ones(T), sd)
+        assert np.abs(got - (smooth - smooth.mean())).max() < 0.01
+        assert np.abs(np.diff(f[k][:, 0, 0])).max() < 0.005  # not the bright single frames
+    sf = sc.SharedField(maps, mean, SCALE, kind="depth")
+    rhs, gram = sf.sums(movie)
+    w, part = sf.window(box, rhs, gram, 20, 16), sf.window(box, rhs[20:36], gram[20:36], 0, 16, sf.slow(rhs, gram)[20:36])
+    for k in sc.FIELDS:
+        np.testing.assert_allclose(part[k], w[k], err_msg=k)
+    assert set(sc.maps_of("depth")) - set(sc.maps_of("modes")) == {"depth_rel", "depth_n"}
+    with pytest.raises(ValueError, match="shared images"):
+        sc.SharedField(maps, mean, SCALE, kind="other")
+    plain = window(movie, maps, mean, box)[1]["slow"]  # the modes' network does not get it
+    assert not plain.any()
+
+
+def test_a_field_without_a_stack():
+    """Without a response to depth the network still gets brightness, shift and focus."""
+    movie, maps, mean, _, _ = depth_field()
+    maps = {**maps, "depth_rel": np.full((R, C), np.nan), "depth_n": np.zeros((R, C))}
+    x, shared = window(movie, maps, mean, (10, 30, 20, 40), kind="depth")
+    f = shared_features(x, shared, 0, T, 1, slice(None), slice(None), "depth")
+    assert torch.isfinite(f).all() and not f[0, 1].any() and f[0, 0].any() and f[0, 2].any()
+    assert sc.maps_of("depth") == sc.DEPTH_MAPS and "depth_rel" in ModelConfig(
+        **KW, shared_change=True, shared_images="depth").input_maps()
+    with pytest.raises(ValueError, match="shared_images"):
+        ModelConfig(**KW, shared_change=True, shared_images="planes")
+
+
+def test_the_network_with_depth():
+    """It starts as the baseline times the changes with the gates of ``SHARED_START_DEPTH``, and a pixel's box in the
+    hidden frames does not reach its baseline through the field's sums."""
+    movie, maps, mean, *_ = depth_field()
+    box = (10, 30, 20, 40)
+    x, shared = window(movie, maps, mean, box, kind="depth")
+    old, new = nets(shared_images="depth")
+    np.testing.assert_allclose(new.head_shared.bias.detach().numpy(), SHARED_START_DEPTH)
+    m = {k: torch.full((1, 20, 20), 0.5, dtype=torch.float64) for k in dict.fromkeys(old.cfg.needed_maps() + new.cfg.needed_maps())}
+    mi = torch.from_numpy(mean[10:30, 20:40])[None]
+    a, c = run(old, x, m, mi), run(new, x, m, mi, shared)
+    f = shared_features(x, shared, 0, T, 1, slice(None), slice(None), "depth")
+    want = (torch.tensor(SHARED_START_DEPTH).view(-1, 1, 1, 1) * f[0, :6]).sum(0).double()
+    small = (torch.log(a[0][0] / x[0, 2]).abs() < 0.3) & (want.abs() < 0.05)
+    ratio = torch.log(c[0] / a[0])[0]
+    assert small.sum() > 100 and np.corrcoef(ratio[small], want[small])[0, 1] > 0.95
+    for p in new.parameters():
+        torch.nn.init.normal_(p, std=0.2)
+    base = run(new, x, m, mi, shared)
+    other = movie.copy()
+    other[30, 19:22, 29:32] += 500
+    x2, shared2 = window(other, maps, mean, box, kind="depth")
+    for u, v in zip(base, run(new, x2, m, mi, shared2)):
+        d = torch.log(v / u)[0].abs()
+        assert d[30, 10, 10] < 1e-3 and d[30].max() > 0.05
+
+
+def with_images(root, stems):
+    """Depth images beside the statistics files of ``stems``."""
+    from slap2_f0.depthimage import SUFFIX, write_image
+
+    for k, stem in enumerate(stems):
+        with h5py.File(root / f"{stem}_REGSTATS-80Hz.h5", "r") as f:
+            shape = f["maps/mean"].shape[:0:-1]
+        a = ndimage.gaussian_filter(np.random.default_rng(3).standard_normal(shape), 1.5)
+        write_image(root / f"{stem}{SUFFIX}", (0.2 * a / a.std())[None].astype(np.float32), z=0.0)
+
+
+def test_training_windows_with_depth(tmp_path):
+    """The windows of the real, the injected and the virtual kind carry the response to depth and the slow brightness;
+    the virtual trials change with depth and with the laser, blood and rows; their activity has a diffuse part."""
+    from slap2_f0 import gfpinject as gi
+    from slap2_f0.data import WindowConfig, WindowDataset
+    from slap2_f0.stats import load_stats
+    from slap2_f0.train import BRIGHTNESS, UPSTATES
+    from slap2_f0.virtual import DiffuseConfig, EventConfig, SceneConfig
+    from slap2_f0.virtualdata import VirtualWindowDataset
+    from test_gfpinject import SESSION, write_field
+    from test_mixdata import BOX
+    from test_mixdata import write_trial as export
+    from test_virtualdata import events_record
+
+    root = tmp_path / "reg" / SESSION / "motion_correction"
+    fields = [write_field(root, stem=f"E1T{k}DMD1", seed=k) for k in (4, 5, 6)]
+    with_images(root, [f"E1T{k}DMD1" for k in (4, 5, 6)])
+    names = ("slow_rel", "var_ph", "others_slow_rel")
+    cfg = WindowConfig(out_frames=16, out_px=6, t_reach=8, s_reach=3, edge_frac=0.0, shared_change=True,
+                       shared_images="depth", mask_synchrony=True, activity_mask=True)
+    inj = gi.GFPInjectDataset([f for f, _ in fields], cfg, gi.InjectConfig(
+        edge_px=1.0, label_factor=1.0, diffuse=DiffuseConfig(), designs={
+            k: {**v, "n_sources": 3} for k, v in gi.read_designs("bursts,upstates").items()}), length=4,
+        seed=0, per_trial=2, rule="recnegerr", map_names=names, pairs=True, flip="both")
+    vir = VirtualWindowDataset([(f.layout, f.stats, events_record()) for f, _ in fields], cfg, length=4, seed=0,
+                               per_trial=2, scene=SceneConfig(depth_prob=1.0, **{**BRIGHTNESS, "blood_prob": 1.0, "rows_prob": 1.0}),
+                               events=EventConfig(sync_prob=1.0, diffuse=DiffuseConfig(), **UPSTATES), map_names=names)
+    fn = export(tmp_path / "exp" / "Path1" / "trial_004.h5", np.nan_to_num(np.nanmean(fields[0][1], 0), nan=1.0))
+    found = {str(fn): {"file": fields[0][0].stats, "channel": 0, "box": list(BOX), "r": 1.0, "scale": 1.0}}
+    real = WindowDataset([fn], cfg, load_stats([fn]), length=4, seed=0, regstats=found, map_names=names)
+    for ds, prefixes in ((inj, ("", "pair_")), (vir, ("",)), (real, ("",))):
+        for i in range(2):
+            it = ds[i]
+            for p in prefixes:
+                w = {k: it[p + k] for k in sc.FIELDS}
+                assert all(torch.isfinite(v).all() for v in w.values())
+                assert w["shared_basis"][1].abs().max() > 0 and not w["shared_basis"][2:4].any()
+                assert w["shared_slow"].shape == (32, 2) and w["shared_slow"].abs().max() > 0
+
+
+def test_a_virtual_trials_depth_and_activity(tmp_path):
+    """The truth holds the change with depth and brightness, the activity its diffuse part, and the network's image is
+    the recording's response."""
+    from slap2_f0.virtual import DiffuseConfig, EventConfig, SceneConfig
+    from slap2_f0.virtualdata import VirtualTemplate, virtual_trial
+    from test_gfpinject import SESSION, write_field
+    from test_virtualdata import events_record
+
+    root = tmp_path / "reg" / SESSION / "motion_correction"
+    f = [write_field(root, stem=f"E1T{k}DMD1", seed=k)[0] for k in (4, 5)][0]
+    with_images(root, ["E1T4DMD1", "E1T5DMD1"])
+    tp, box = VirtualTemplate.load(f.layout, f.stats, 0, events_record()), (2, 18, 3, 19)
+    still = dict(bleach=0.0, global_sd=0.0, field_sd=0.0, fast_global_sd=0.0, fast_field_sd=0.0, slow_motion_sd_px=(0.0, 0.0))
+    none = EventConfig(density_factor=(0.0, 0.0))
+
+    def made(scene, events, seed=3, **kw):
+        return virtual_trial(tp, box, scene, events, np.random.default_rng(seed), shared=True, shared_images="depth", **kw)
+
+    a, b = made(SceneConfig(**still), none), made(SceneConfig(depth_prob=1.0, depth_size=(3.0, 3.0), **still), none)
+    rel, known = tp.depth()["rel"][2:18, 3:19], tp.depth()["known"][2:18, 3:19]
+    ok = np.isfinite(a["truth"]).all(0) & np.isfinite(b["truth"]).all(0) & known
+    change = b["truth"][:, ok] / a["truth"][:, ok] - 1  # the same trial but for the depth
+    first = np.linalg.svd(change - change.mean(0), full_matrices=False)[2][0]
+    assert abs(np.corrcoef(first, rel[ok])[0, 1]) > 0.9 and np.std(change) > 1e-3
+    assert np.abs(b["shared"][0].basis[1]).max() > 0
+    # the diffuse part belongs to the activity
+    dense = dict(density_factor=(3.0, 3.0), sync_prob=1.0, sync_share=(1.0, 1.0))
+    plain = made(SceneConfig(**still), EventConfig(**dense))
+    more = made(SceneConfig(**still), EventConfig(**dense, diffuse=DiffuseConfig(near=(0.3, 0.3), far=(0.3, 0.3))))
+    assert np.nansum(more["activity"]) > 1.2 * np.nansum(plain["activity"]) > 0
+
+
+def test_train_with_depth(tmp_path):
+    """A run on real, injected and virtual windows with every option of the depth network; the injected fields' images in
+    a folder of their own; the checkpoint names its images."""
+    from slap2_f0.cli import main
+    from slap2_f0.depthimage import SUFFIX
+    from test_gfpinject import SESSION, write_field
+    from test_mixdata import MODEL, SESSIONS, make_data
+
+    data, reg, lays, _ = make_data(tmp_path, gfp=False)
+    for f in sorted(reg.rglob("*_REGSTATS-80Hz.h5")):
+        with h5py.File(f, "r+") as h:
+            h["maps/sigma8_ph"] = np.full(h["maps/mean"].shape, 2.0, np.float32)
+        with_images(f.parent, [f.name[:-len("_REGSTATS-80Hz.h5")]])
+    root, store = tmp_path / "gfpreg" / SESSION / "motion_correction", tmp_path / "images" / SESSION
+    store.mkdir(parents=True)
+    for t in (4, 5):
+        write_field(root, stem=f"E1T{t}DMD1", seed=t)
+        with_images(root, [f"E1T{t}DMD1"])
+        (root / f"E1T{t}DMD1{SUFFIX}").rename(store / f"E1T{t}DMD1{SUFFIX}")
+    out = tmp_path / "out"
+    args = ["train", str(data), "--out", str(out), "--shares", "real=0.4,gfpinj=0.3,virtual=0.3", "--regstats",
+            f"{reg},{tmp_path / 'gfpreg'}", "--layouts", str(lays), "--gfpinj_root", str(tmp_path / "gfpreg"),
+            "--gfpinj_holdout", "5", "--gfpinj_discards", "recnegerr", "--val_sessions", SESSIONS[3], "--stats_width", "4",
+            "--steps", "3", "--val_every", "3", "--device", "cpu", "--activity_mask", "--mask_synchrony", "--box_radius", "1",
+            "--hp_width", "4", "--hp_temporal_dilations", "1", "--hp_spatial_dilations", "1", "--shared_change",
+            "--others_maps", "--others_drop", "0.3", "--shared_images", "depth", "--gfpinj_designs", "base,bursts,upstates",
+            "--gfpinj_design_weights", "bursts=2", "--diffuse", "--sync_upstates", "--sync_prob", "0.6", "--virtual_depth",
+            "0.8", "--virtual_brightness"] + MODEL
+    with pytest.raises(SystemExit, match="depth_images"):
+        main(args + ["--depth_images", str(tmp_path / "nowhere")])
+    main(args + ["--depth_images", str(tmp_path / "images")])
+    ck = torch.load(out / "last.pt", weights_only=False)
+    assert ck["config"]["shared_images"] == ck["window"]["shared_images"] == "depth"
+    assert ck["model"]["head_shared.weight"].abs().max() > 0

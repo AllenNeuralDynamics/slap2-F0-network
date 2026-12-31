@@ -166,7 +166,7 @@ class TrialFile:
     def __init__(self, path: str | Path, channel: int = 0):
         self.path = Path(path)
         self.channel = channel
-        self._active_share: Optional[np.ndarray] = None
+        self._active_share = None  # synchronous()
         self._f = h5py.File(self.path, "r")
         self.n_channels, self.n_frames, self.n_rows, self.n_cols = self._f["movie"].shape
         self.attrs = {k: _scalar(v) for k, v in self._f.attrs.items()}

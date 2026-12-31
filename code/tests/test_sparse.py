@@ -36,9 +36,10 @@ def _masked_model(kind: str) -> tuple[SlabBlindSpotNet, WindowConfig]:
         cfg = ModelConfig(**{**asdict(_model("slab")[0].cfg), "mask_branch_inputs": True})
     elif kind == "shared":
         cfg = ModelConfig(**{**asdict(cfg), "hp_shared": True})
-    elif kind in ("field", "field_only"):  # the changes that the whole field shares; the maps of the other trials
-        cfg = ModelConfig(**{**asdict(_model("stats_all" if kind == "field" else "box")[0].cfg), "pool_to_arms": False,
-                             "mask_branch_inputs": True, "shared_change": True, "others_maps": kind == "field"})
+    elif kind in ("field", "field_only", "field_depth"):  # the changes that the whole field shares; the maps of the other trials
+        cfg = ModelConfig(**{**asdict(_model("box" if kind == "field_only" else "stats_all")[0].cfg), "pool_to_arms": False,
+                             "mask_branch_inputs": True, "shared_change": True, "others_maps": kind != "field_only",
+                             "shared_images": "depth" if kind == "field_depth" else "modes"})
     elif kind == "full_resolution":
         cfg = ModelConfig(**{**asdict(cfg), "full_res_blocks": 3, "hp_full_res_blocks": 2, "downsample": 1})
     elif kind == "wide":  # several layers per resolution with growing dilations, as the released networks
@@ -49,7 +50,7 @@ def _masked_model(kind: str) -> tuple[SlabBlindSpotNet, WindowConfig]:
 
 
 KINDS = ["slab", "box", "shared", "wide", "full_resolution", "edge_motion", "stats_all", "s8", "s8_radius_0", "field",
-         "field_only"]
+         "field_only", "field_depth"]
 
 
 @pytest.fixture

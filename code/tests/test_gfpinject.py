@@ -743,3 +743,39 @@ def test_loader_copy_statistics_describe_its_movie(tmp_path):
     with h5py.File(root / "base" / "injection_truth.h5", "r+") as f:
         del f.attrs["settings"]
     assert tool.make_copy(root, "base", "E1T4DMD1", "_plain", gi.InjectConfig(), 0)["events"] == inj.source.size
+
+
+def test_synchronous_designs():
+    """bursts: a share of the sources at each shared onset, with a spread; upstates: many events while a state lasts."""
+    period, cfg = 1e-4, gi.InjectConfig()
+    both = gi.read_designs("bursts,upstates")
+    assert not set(both) & set(gi.read_designs(""))  # by name only
+    src, on, _ = gi.draw_events(40, 1, 600_000, period, both["bursts"], cfg, np.random.default_rng(2))
+    t = np.sort(on) * period
+    counts = np.histogram(t, np.arange(0, 60, 0.05))[0]
+    assert counts.max() >= 15 and np.median(counts) <= 3  # many of the 40 sources within 50 ms
+    src, on, _ = gi.draw_events(40, 1, 600_000, period, both["upstates"], cfg, np.random.default_rng(2))
+    counts = np.histogram(on * period, np.arange(0, 60, 0.1))[0]
+    assert counts.max() > 25 and np.median(counts) < 6 and (on <= 600_000 - cfg.edge_s / period).all()
+    assert np.all(np.diff(on[src == 3]) >= 0)
+
+
+def test_injected_events_with_a_diffuse_part(tmp_path):
+    """The tissue around the sources, and the whole field, brighten with them; the truth's sources are the same."""
+    from slap2_f0.virtual import DiffuseConfig
+
+    fl, _ = write_field(tmp_path / SESSION / "orig")
+    layout, box, inj = read_layout(fl.layout), (0, 20, 0, 24), injection(1)
+    got = {}
+    for name, d in (("none", None), ("near", DiffuseConfig(near=(0.3, 0.3), far=(0.0, 0.0))),
+                    ("far", DiffuseConfig(near=(0.0, 0.0), far=(0.2, 0.2)))):
+        got[name] = gi.render_events(fl, layout, box, inj, gi.InjectConfig(diffuse=d), np.random.default_rng(5))["mean_frames"]
+    r, c = np.mgrid[0:20, 0:24]
+    away = np.hypot(r - 8.3, c - 7.6)
+    total = {k: np.nansum(v, 0) for k, v in got.items()}
+    ok = np.isfinite(got["none"]).any(0)
+    beside, far = ok & (away > 5) & (away < 8), ok & (away > 12)
+    assert total["none"][beside].max() < 3e-3 * total["none"].max() and not total["none"][far].any()
+    assert (total["near"] - total["none"])[beside].min() > 0 and total["near"][far].max() < 0.1 * total["near"][beside].max()
+    assert total["far"][far].min() > 0
+    np.testing.assert_array_equal(np.isfinite(got["none"]), np.isfinite(got["far"]))
