@@ -4281,8 +4281,10 @@ v1 takes up less activity than v2, but hardly follows changes with depth.
 | | path 1, v1 | path 1, v2 | path 2, v1 | path 2, v2 |
 |---|---|---|---|---|
 | signal at active pixels, busy against calm frames, % | 35.8 | 35.8 | 24.4 | 24.4 |
-| F0 there, % | 7.2 | 17.1 | 5.8 | 12.9 |
-| share of the 0.4 to 3 Hz signal at active pixels that F0 follows, % | 25 | 55 | 28 | 61 |
-| the same at quiet pixels, % | 33 | 75 | 36 | 74 |
+| F0 there, % | 7.7 | 18.6 | 5.2 | 11.7 |
+| share of the 0.4 to 3 Hz signal at active pixels that F0 follows, % | 26 | 59 | 25 | 55 |
+| the same at quiet pixels, % | 36 | 81 | 34 | 72 |
 
-This is what Kort reported: with v2, more than half of the slow waves is taken for baseline. Part of the signal at quiet pixels may be a real change of brightness, so the share is an upper bound of the error there.
+This is what Kort reported: with v2, more than half of the slow waves is taken for baseline. Part of the signal at quiet pixels may be a real change of brightness, so the share is an upper bound of the error there. `WISC_TEST_REC_3` says the same (21 trials, 62.5 to 69.5 min): 33 and 30% with v1, 62 and 53% with v2.
+
+**The end of a REM-like episode** (`WISC_TEST_REC_3`, the same trials; quiet pixels, 1-s means): in the episode the signal is 25 and 16% below the level after it, and F0 of both networks lies within 0.7% of the signal in it and after it. Within the three trials in which the brightness comes back, F0 follows 42 to 77% (path 1) and 16 to 58% (path 2) of the 1-s changes with v1, 83 to 90% and 49 to 75% with v2.
