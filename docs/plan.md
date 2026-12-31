@@ -4403,9 +4403,18 @@ F0 = mean image x (1 + motion + slow brightness) x own change
 
 Not separable: what brightens all pixels alike is brightness by definition (bleaching and laser power look the same; if all spines grow, about 7% of it goes to the field); size, expression and steady glutamate of one spine have the same shape; shared light with periods of about 2 to 5 s lies between the slow and the fast part.
 
-**Growth.** The networks so far do not follow a spine that grows: of known growth of single spines within a trial (15 to 45%, 60 per field) F0 of v2 follows 4%, that of `depth` 6% (6 and 9% with synchronous events and depth changes added). No training data showed any. `--virtual_growth 0.5`: in that share of the simulated trials single small structures grow or shrink.
+**Growth.** The networks so far do not follow a spine that grows: of known growth of single spines within a trial (15 to 45%, 60 per field) F0 of v2 follows 4%, that of `depth` 6% (6 and 9% with synchronous events and depth changes added). No training data showed any. `--virtual_growth 0.5`: in that share of the simulated trials 20 to 120 single small structures grow or shrink. They lie on the pixels that the recording images: at first they were drawn over the whole grid, of which a recording with many small regions images some 5%, and 0.1 to 0.4% of a training window's lit pixels changed, with this 16% (04dbaee; a training without it was stopped after an hour).
 
-**The training** (`fit`, code eec0249): warm start from `depth` with `--init_drop` (the parts that this network lacks are left out) and `--field_fit --norm_channels --virtual_growth 0.5`, otherwise as `depth`. Criteria, set before it:
+**Fast shared brightness: light or activity?** (the user's question, 2026-12-31) Light changes every pixel by the same fraction, synchronous activity the synapses more than the tissue between them. So the active spots' brightness beyond that of the quiet tissue (A) holds no light, and what of the quiet tissue's fast brightness (q) goes along with A is activity. Tested by frequency band, with what two halves of the field share as signal (scripts: scratch `sync/`):
+
+- In `WISC_TEST_REC_2` q and A go together (0.4 to 5 Hz, correlation without photon noise 0.7 to 1.2). If F0 took all of q it would follow 45 / 29% of the active spots' slow waves (path 1 / 2), with the part that goes along with A taken out 9 / 1%, as now (q left out) none by this route.
+- On GFP they are unrelated, and q is mostly not shared by the two paths above 0.4 Hz (correlation -0.5 to 0.4; below it 0.5 to 0.85), so little of it is the laser.
+- With weaker synchronous events (the sets with known truth, 10% at the sources) F0 would rise by 2.9% with all of q and by 1.5% with the split; with the pixels of the actual sources in A 2.2 and 0.7%. If the sources' course were known without noise nothing would be left (-0.02%): the photon noise of the active pixels is the limit.
+- In return F0 would get 50 to 60% of the fast light changes (its error there falls from 1.6 to 0.8% of the level).
+
+So q stays outside F0. The split belongs after source extraction, as two courses beside F0. The network itself cannot use the cue for fast changes: it does not see the output frame.
+
+**The training** (`fit`, code 04dbaee): warm start from `depth` with `--init_drop` (the parts that this network lacks are left out) and `--field_fit --norm_channels --virtual_growth 0.5`, otherwise as `depth`. Criteria, set before it:
 
 | | `depth` | to pass |
 |---|---|---|
