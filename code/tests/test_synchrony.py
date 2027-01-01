@@ -42,14 +42,16 @@ def scene():
     return mean, spots, np.where(spots, 1.0, np.clip(0.4 + 0.15 * texture(4, 1.5), 0.05, None))
 
 
-def write(folder, k, size=0.06, light=0.1, shift=0.05, depth=None):
-    """A trial's statistics file with its three strongest shared courses: activity (bursts), slow light and motion, a shift
-    of the field or a change of its depth with the response ``depth``."""
+def write(folder, k, size=0.06, light=0.1, shift=0.05, depth=None, flicker=0.0):
+    """A trial's statistics file with its three strongest shared courses: activity (bursts), light (slow, and ``flicker``
+    from bin to bin) and motion, a shift of the field or a change of its depth with the response ``depth``."""
     mean, spots, follows = scene()
     g = np.random.default_rng(100 + k)
     t = np.arange(BINS)
     burst = ndimage.gaussian_filter1d((g.random(BINS) < 0.05).astype(float), 1.5)
     u = np.stack([size * burst / burst.std(), light * np.sin(2 * np.pi * (t / BINS + g.random())), shift * g.standard_normal(BINS)])
+    if flicker:
+        u[1] += flicker * g.standard_normal(BINS)
     u -= u.mean(1, keepdims=True)
     images = np.stack([mean * follows, mean, np.gradient(mean, axis=0) if depth is None else mean * depth])
     x = np.einsum("kt,krc->trc", u, images) + NOISE * g.standard_normal((BINS, R, C))
@@ -89,6 +91,14 @@ def test_the_other_trials_tell_what_follows_activity(tmp_path):
     forget()
     np.testing.assert_allclose(read_maps(files[0], ("sync_rel",), 0)["sync_rel"], got["sync_rel"], atol=1e-6)
     assert np.nanmax(np.abs(read_maps(files[1], ("sync_rel",), 0)["sync_rel"] - other)) > 0.01
+
+
+def test_fast_light_does_not_count_as_activity(tmp_path):
+    """Light that flickers as much as the spots change leaves the map as it is: no pixel follows activity by more."""
+    files = [write(tmp_path / "a", k, flicker=0.06) for k in range(1, 9)]
+    got = read_maps(files[0], ("sync_rel",), 0)["sync_rel"]
+    r, scale = compare(got, files)
+    assert r > 0.7 and scale == pytest.approx(1, abs=0.15), (r, scale)
 
 
 def test_a_trial_does_not_enter_its_map_by_the_others_depth(tmp_path):

@@ -10,10 +10,10 @@ courses that its pixels share (``svd``, 8-frame bins) and every pixel's weight i
 
 1. what goes with the response to depth, a shift and a change of focus is taken out of the weights (fitted to the quiet
    pixels together with the mean image; the response to depth is learned without the trial that the map is for, too);
-2. the course of the **active spots** is their mean (the ``ACTIVE`` most skewed of the brighter pixels that are not
-   quiet), without what is slower than ``SLOW_BINS``: light is mostly slow, and what is learned fast holds slowly too;
-3. a pixel's product with it, over that of the spots' with themselves, is how far it follows them: 1 as the spots do, 0
-   not at all.
+2. the course of the activity is the mean of the **active spots** (the ``ACTIVE`` most skewed of the brighter pixels that
+   are not quiet) less that of the quiet pixels: light, which both have alike, is not in it. What is slower than
+   ``SLOW_BINS`` is left out, too: light is mostly slow, and what is learned fast holds slowly too;
+3. a pixel's product with it, over that of the spots, is how far it follows them: 1 as the spots do, 0 not at all.
 
 The sums of the trials are pooled, averaged over ``SMOOTH_PX`` without the spots, and each pixel is **drawn to the field's
 mean** by its noise, which is what the even and the odd trials do not share. The map is NaN (the fit then does without)
@@ -50,7 +50,7 @@ MIN_TRIALS, MIN_R, MIN_SD = 4, 0.4, 0.02
 least SD of the spots' course (relative change)."""
 CAP = 0.9
 """Pixels brighter than this quantile of the quiet ones weigh no more than it: else some of a cell body decide alone."""
-VERSION = 2
+VERSION = 3
 """Of what is kept on disk: raise it when it changes."""
 CACHE_SIZE, CACHE_MAPS = 4, 8
 _CACHE: "OrderedDict[tuple, Followed]" = OrderedDict()
@@ -200,11 +200,13 @@ def _depths(c: Followed, channel: int, own: int):
 
 
 def _products(c: Followed, depths) -> tuple:
-    """Each trial's ``sums`` ``(trials, pixels)``, a pixel's product with the spots' course (0: no data), ``seen``, which
-    pixels have one, and ``power`` ``(trials,)``, that of the spots' with themselves. ``depths``: the trials' response
-    to depth, None for a trial that is left out."""
+    """Each trial's ``sums`` ``(trials, pixels)``, a pixel's product with the activity's course (0: no data), ``seen``,
+    which pixels have one, ``power`` ``(trials,)``, that of the spots' mean with it (0: the trial does not count), and
+    ``change`` ``(trials,)``, that of the spots' mean with itself. ``depths``: the trials' response to depth, None for a
+    trial that is left out."""
     n, m = len(c.files), c.mean
-    sums, seen, power = np.zeros((n, c.px.size), np.float32), np.zeros((n, c.px.size), bool), np.zeros(n)
+    sums, seen = np.zeros((n, c.px.size), np.float32), np.zeros((n, c.px.size), bool)
+    power, change = np.zeros(n), np.zeros(n)
     for i, depth in enumerate(depths):
         here = c.known[i]
         use, act = c.quiet & here, c.spots & here
@@ -217,17 +219,19 @@ def _products(c: Followed, depths) -> tuple:
         a = images[:, use] * c.per[use]
         part = np.linalg.solve(a @ images[:, use].T + 1e-6 * np.eye(len(images)), a @ y[:, use].T)
         rel = (y - part[1:].T @ images[1:]) / m  # without the motion; the brightness stays in
-        k = c.fast[i] @ np.average(rel[:, act], axis=1, weights=c.weight[act])
-        sums[i], seen[i] = np.where(here, k @ rel, 0.0), here
-        power[i] = float(np.average((k @ rel)[act], weights=c.weight[act]))
-    return sums, seen, power
+        spots, still = (np.average(rel[:, w], axis=1, weights=c.weight[w]) for w in (act, use))
+        k = c.fast[i] @ (spots - still)  # light cancels: it changes both by the same fraction
+        if k @ spots > 0:
+            sums[i], seen[i] = np.where(here, k @ rel, 0.0), here
+            power[i], change[i] = k @ spots, spots @ c.fast[i] @ spots
+    return sums, seen, power, change
 
 
 def _mean_of(c: Followed, products: tuple, rest: np.ndarray) -> tuple:
     """The map of the trials ``rest`` at the pixels ``c.px`` and its weight, from their ``_products``."""
     from scipy.ndimage import gaussian_filter
 
-    sums, seen, power = (v[rest] for v in products)
+    sums, seen, power = (v[rest] for v in products[:3])
     power = power @ seen.astype(np.float64)
     canvas = tuple(v + 2 * c.pad for v in c.shape)
     w = np.where(c.spots, 0.0, c.weight.astype(np.float64) * power)  # a trial counts as the activity that it has
@@ -244,9 +248,8 @@ def _mean_of(c: Followed, products: tuple, rest: np.ndarray) -> tuple:
 def _best(c: Followed, products: tuple) -> Optional[np.ndarray]:
     """The map of the trials that have ``products``, drawn to the field's mean by its noise; None where they do not tell
     it."""
-    power = products[2]
-    rest = np.flatnonzero(power > 0)
-    if len(rest) < MIN_TRIALS or power[rest].sum() < MIN_SD ** 2 * c.bins[rest].sum():
+    rest = np.flatnonzero(products[2] > 0)
+    if len(rest) < MIN_TRIALS or products[3][rest].sum() < MIN_SD ** 2 * c.bins[rest].sum():
         return None
     full, w = _mean_of(c, products, rest)
     one, two = (_mean_of(c, products, r)[0] for r in (rest[::2], rest[1::2]))
