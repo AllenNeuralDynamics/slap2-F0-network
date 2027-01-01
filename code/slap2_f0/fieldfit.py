@@ -64,8 +64,8 @@ SLOW = 80.0
 """SD (frames; 1 s) of the Gaussian that slow brightness is smoothed with (``slowly``)."""
 LOW, ROUNDS = 0.2, 12
 """The weight of values above the slow level, beside 1 - ``LOW`` for those below (``lower_level``), and how often the
-two are found from each other. With ``SLOW`` 40 and 0.5 (a plain average) the fit followed 13% of the slow waves of a
-sleeping mouse at active pixels, with these 2.8%; known changes of brightness 97 and 95%; what it explains of GFP
+two are found from each other. With ``SLOW`` 40 and 0.5 (a plain average) the fit followed 13% of the slow waves of
+a recording at active pixels, with these 2.8%; known changes of brightness 97 and 95%; what it explains of GFP
 recordings 20.1 and 19.7% (docs/plan.md)."""
 NEAR_PX = 12.0
 """SD (px) of the Gaussian that the brightness around a pixel is averaged with."""

@@ -311,7 +311,7 @@ class SceneConfig:
     # activity-free changes of brightness over fractions of a second to seconds, with sources and all: the laser's
     # power (both paths of GFP recordings share 0.4 to 0.5% per octave between 0.3 and 10 s; laser_sd is the largest
     # SD); blood, in blood_prob of the trials one to three steps by blood_size of the brightness over blood_s, blotchy
-    # over blood_px to a varying degree (Kort's sleeping mouse: 5 to 8% within 10 s when it wakes); and the laser's
+    # over blood_px to a varying degree (an external recording: 5 to 8% within 10 s); and the laser's
     # line through its Powell lens, in rows_prob of the trials: a band of rows with a Gaussian profile (SD rows_px)
     # that slowly changes by up to rows_size (one path of the same recording: 30%)
     laser_sd: float = 0.0
