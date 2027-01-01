@@ -1,5 +1,6 @@
 """How each pixel changes with depth (``depthimage``): the stack's image, corrected by the recording's other trials."""
 
+import os
 import sys
 from pathlib import Path
 
@@ -176,7 +177,8 @@ def test_replaced_images_are_read_again(tmp_path, monkeypatch):
 
 def test_images_changed_in_place(tmp_path):
     """A file changed in place leaves its folder's time as it was: the keys in memory see it all the same, for images
-    made beforehand and for those in registration's own files, also where such a file had none before."""
+    made beforehand and for those in registration's own files, also where such a file had none before (here within one
+    tick of the clock: with the same time as before)."""
     files = [f for f, _, _ in session(tmp_path)]
     folder, states = files[1].parent, [di.images_state(files)]
     first, when = di.depth_maps(files[0])["depth_rel"], folder.stat().st_mtime_ns
@@ -189,9 +191,10 @@ def test_images_changed_in_place(tmp_path):
     with h5py.File(saved, "w") as f:
         f["aData"] = 0
     states.append(di.images_state(files))
-    when = folder.stat().st_mtime_ns
+    when, same = folder.stat().st_mtime_ns, saved.stat().st_mtime_ns
     with h5py.File(saved, "r+") as f:
         f[di.PLANES] = np.zeros((4, 5, 1, 3))
+    os.utime(saved, ns=(same, same))
     assert folder.stat().st_mtime_ns == when
     states.append(di.images_state(files))
     assert len(set(states)) == 4 and states[-1] == di.images_state(files)

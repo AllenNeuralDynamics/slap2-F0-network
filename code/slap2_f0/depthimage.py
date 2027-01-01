@@ -169,10 +169,19 @@ def _time(path) -> Optional[int]:
         return None
 
 
+def _state(path) -> Optional[tuple]:
+    """When ``path`` last changed and its size: two writes within one tick of the clock leave the same time."""
+    try:
+        s = os.stat(path)
+        return s.st_mtime_ns, s.st_size
+    except OSError:
+        return None
+
+
 def images_state(files) -> tuple:
     """Another value once an image of ``files`` is added, replaced, removed or written in place: for keys in memory."""
     folders = _folder_times(files)
-    return folders, tuple(map(_time, _candidates(tuple(map(str, files)), folders)))
+    return folders, tuple(map(_state, _candidates(tuple(map(str, files)), folders)))
 
 
 def coverage(stats_files) -> str:
