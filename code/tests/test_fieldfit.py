@@ -660,16 +660,18 @@ def test_baseline_files_hold_the_components(tmp_path, cuts):
     common = ["predict-registered", str(moco), "--ckpt", str(ck), "--device", "cpu", "--out_frames", "48", "--motion_discards",
               "recnegerr", "--files", "E1T1DMD1_REGISTERED"] + ["--through_cuts"] * cuts
     made = []
-    for name, more in (("tiles", []), ("stream", ["--fast", "--sparse"])):
+    for name, more in (("tiles", []), ("stream", ["--fast", "--sparse", "--files", "DMD1_REGISTERED"]), ("inline", ["--engine", "stream", "--sparse"])):
         main(common + ["--out", str(tmp_path / name)] + more)
         file = tmp_path / name / "E1T1DMD1_BASELINE-80Hz.h5"
         with h5py.File(file, "r") as f:
             b = f["baseline"][()].transpose(0, 2, 1).astype(np.float32)
             assert list(f["components"].attrs["images"]) == list(ff.IMAGES)
         made.append((b, ff.read_components(file)))
-    (b, ch), (b2, ch2) = made
-    np.testing.assert_allclose(b2, b, rtol=2e-3, equal_nan=True)
-    np.testing.assert_allclose(ch2.course, ch.course, atol=1e-3 * max(np.abs(ch.course).max(), 1e-6))
+    assert (tmp_path / "stream" / "E1T2DMD1_BASELINE-80Hz.h5").exists()  # every trial, by two writers
+    b, ch = made[0]
+    for b2, ch2 in made[1:]:
+        np.testing.assert_allclose(b2, b, rtol=2e-3, equal_nan=True)
+        np.testing.assert_allclose(ch2.course, ch.course, atol=1e-3 * max(np.abs(ch.course).max(), 1e-6))
     assert ch.n == len(b) and set(ch.courses()) == {"field", "fast"} | set(ff.IMAGES[1:])
     assert all(v.shape == (len(b),) for v in ch.courses().values())
     r, c = np.nonzero(ch.fit.valid)

@@ -4492,6 +4492,16 @@ A window takes about a quarter of the time. `fit2` starts from `fit`'s last weig
 
   The layers' timers overlap, so their sum can exceed the step. Files are read and written beside the network; no trial but the first waited for them. On the L40S the held-out GFP sets (24 minutes, two paths, four sets) take 30.5 minutes, v2 30.2: there the layers are quick (2.0 s per path and trial, v2 4.3), and the rest of the step takes up the gain. That rest is the fit: making it, dividing it out of the movie and multiplying it back run on the CPU (about 3 of 9 s for a trial of 1482 frames and 16 thousand pixels on the 4060 Ti). On the T4 up to 35 s per trial could still be saved there, until reading and writing the files (about 50 s) set the pace. An earlier version of this line gave these two times as the T4's.
 
+  Since then (8d905bc and the commit after it, 2027-01-01) the workers that prepare a trial make the fit too, the GPU divides and multiplies by it, and two workers write. The same ten trial-paths on the T4, seconds:
+
+  | | v2 | `fit`, before | `fit`, now |
+  |---|---|---|---|
+  | network step per trial, both paths (mean of the last four) | 108.5 | 82.5 | 47 |
+  | until the first trial's network step starts, and the step's own setup | 55 + 165 | 54 + 195 | 163 + 8 |
+  | the whole prediction, five trials | 798 | 699 | 442 |
+
+  After the setup the GPU waits for no file. The fit is the same bit for bit, F0 to float16 rounding (at most 0.1% in any value, no shift of the mean). On the 4060 Ti four trial-paths of a GFP recording (1482 frames, 16 thousand pixels) take 70 s in place of 106 s. What is left of the setup is the image of the synchronous activity, made once per path from the statistics of the other trials.
+
 - **What is left of slow waves in F0 comes with the motion**, and part of it is motion. In `WISC_TEST_REC_3` the depth was fitted from the green and from the red channel alone. Path 1: both give the same course (correlation 0.93 slower than 2 s, 0.85 between 0.2 and 2 s), and in the busiest 5% of the frames both move by -0.10 um: the tissue moves with the activity. Path 2: in those frames only green moves (+0.042, red -0.010), and between 0.2 and 2 s the two are unrelated: there a part of the activity is read as a change of depth.
 
 **How much of the fitted motion F0 keeps.** The fit alone follows 94 to 95% of the known changes, the network's gates take 12 to 15% of it back, at all speeds. They start at 1 and fall through the whole first stage to 0.80. What the movies say (regression of the movie on the fit's motion, which the movie's own pixel does not enter):
@@ -4567,3 +4577,42 @@ With v2 the traces of the sources are all but independent of each other, as Kort
 - **`fitc` is the candidate**, by the rule that F0 is rather a little low than high. More training of this kind is not worth its hours.
 
 **Released as `iGluSnFR4f_80Hz_v3`** (2027-01-01, the user's decision): `fitc`, sha256 c4ce6623..., the current network for iGluSnFR4f in place of `iGluSnFR4f_80Hz_v2`.
+
+### What the network adds to the fit, and its window (2027-01-01)
+
+**The fit alone against the network** (`fitc`, released as `iGluSnFR4f_80Hz_v3`). "Fit alone": mean image x fit. "Fit + median": also times each pixel's running median over 4 s of 8-frame means, the kind of baseline that SILo makes without a network.
+
+| | mean image | fit alone | fit + median | `fitc` | v2 |
+|---|---|---|---|---|---|
+| F0 at known sources of a copy of 847983, % too high (median), activity 1 to 3% of the level (n = 188) | 1.8 | 1.8 | -4.6 | -0.5 | 0.9 |
+| activity 3 to 10% (309) | 5.5 | 5.5 | -2.2 | -2.3 | -1.0 |
+| activity 10 to 30% (320) | 15.5 | 15.5 | 1.1 | -3.7 | -3.0 |
+| activity above 30% (181) | 50.0 | 50.0 | 4.4 | 0.8 | 8.0 |
+| signal over F0 at active pixels in calm moments, `WISC_TEST_REC_2`, path 1 / 2, % (0: right) | -11.0 / -7.6 | -10.8 / -7.5 | 5.3 / 12.5 | 1.0 / -1.7 | 1.7 / -1.1 |
+| the same, `WISC_TEST_REC_3` | -8.6 / -6.3 | -7.4 / -5.8 | 16.3 / 11.1 | -1.7 / 0.0 | -1.3 / -0.4 |
+| held-out GFP, brighter half of the pixels, 8-frame error, 890919 / 895958 | 100.42 / 100.26 | 97.98 / 98.14 | (sees the frame itself) | 98.16 / 98.22 | 98.36 / 98.22 |
+| the same with each trial's level set right | 100.41 / 100.26 | 97.97 / 98.14 | | 97.91 / 98.00 | 98.34 / 98.22 |
+| truth minus F0 there | 0.1 / 0.1% | 0.0 / 0.0% | 3.6 / 4.1% | 1.8 / 1.8% | 0.4 / 0.3% |
+| known change with depth / of brightness followed | 0 / 0% | 95 / 95% | 95 / 99% | 89 / 82% | 80 / 88% |
+| sources found in the copy of 847983, of 219 (none false) | | 142 | 140 | 142 | 140 |
+
+(847983 was among the GFP recordings of the training; the others were not.)
+
+- **The network's work is the level of active pixels.** The mean image holds the activity, and the fit does not take it out: F0 is too high by as much as the source is active. The network brings this to within 4%.
+- **Where nothing is active it adds next to nothing**: 0.06 to 0.14 points of error with the level set right, against the 2.1 to 2.4 points of the fit, and it puts F0 1.8% too low. It follows known changes less than the fit does.
+- **Which sources are found does not depend on it** (one recording with injected events).
+- **A running median is no replacement**: with few photons the median lies below the mean, by 2 to 5% on GFP and 5 to 17% in the sensor recordings, where the photons are fewer.
+
+**The window in time.** It was taken over from the networks before: frames 9 to about 270 (3.3 s) on each side of the output frame. No other length was trained for the networks that fit the field first. What can be tested without a training: the frames further away than K are hidden (blocks of 32 frames, seven trial-paths; the fit and the maps stay those of the whole trial).
+
+| frames seen on each side, K | 16 | 32 | 64 | 128 | all |
+|---|---|---|---|---|---|
+| held-out GFP (3), 8-frame error with the level set right (fit alone 97.67) | 98.01 | 97.87 | 97.75 | 97.66 | 97.60 |
+| F0 against that with all frames, mean: GFP | +0.5% | +0.1% | -0.1% | 0.0% | 0 |
+| sensor recordings (4; brighter half of the pixels) | +2.6% | +1.2% | +0.1% | -0.1% | 0 |
+| the same, RMS: GFP | 2.7% | 2.1% | 1.5% | 0.9% | 0 |
+| sensor recordings | 7.0% | 5.0% | 3.3% | 2.0% | 0 |
+
+- The level is settled with 64 frames (0.8 s) on each side. Further frames make F0 less noisy, by less with each doubling (0.14, 0.12, 0.09, 0.06 points), so twice the window would bring a few hundredths of a point.
+- The mean image and the maps come from the whole trial, and the fit sees all frames: the window only concerns what a pixel does by itself.
+- The network was trained with all frames, so a network trained with a short window may do better than these numbers.

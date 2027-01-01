@@ -34,6 +34,7 @@ The fit is made of sums over the field that can be added up from blocks of frame
 
 from __future__ import annotations
 
+import copy
 from typing import Iterable, Optional, Sequence
 
 import numpy as np
@@ -81,6 +82,16 @@ FIELDS = FIT_FIELDS
 """What a window carries (``Change.window``)."""
 VERSION = 6
 """Raised when the fit of the same trial changes: a cache of older ones is then not used."""
+
+
+def _each(run, items: Sequence, threads: int = 1) -> list:
+    """``[run(i) for i in items]``, with more than one thread for work that lets others run (numpy, scipy)."""
+    if threads <= 1 or len(items) < 2:
+        return [run(i) for i in items]
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(min(threads, len(items))) as pool:
+        return list(pool.map(run, items))
 
 
 def _smooth(a: np.ndarray, sd: float, axis: int = 0) -> np.ndarray:
@@ -134,13 +145,15 @@ def _local(value: np.ndarray, weight: np.ndarray, sd: float) -> np.ndarray:
     return two(np.nan_to_num(value) * w) / np.maximum(two(w), 1e-12)
 
 
-def _between_bins(value: np.ndarray, a: int, b: int) -> np.ndarray:
-    """``value`` ``(bins, ...)`` at the frames ``a`` to ``b - 1``: between the bins' centres, constant beyond them."""
+def _between_bins(value: np.ndarray, a: int, b: int, columns: Optional[np.ndarray] = None) -> np.ndarray:
+    """``value`` ``(bins, ...)`` at the frames ``a`` to ``b - 1``: between the bins' centres, constant beyond them;
+    ``columns``: of these columns of ``value`` ``(bins, columns)`` only."""
     nb = len(value)
     at = np.clip((np.arange(a, b) - (BIN - 1) / 2) / BIN, 0, nb - 1)
     i = np.minimum(at.astype(int), max(nb - 2, 0))
     f = (at - i).astype(np.float32).reshape((-1,) + (1,) * (value.ndim - 1))
     v = value[i[0]:min(i[-1] + 2, nb)]
+    v = v if columns is None else v[:, columns]
     return v[i - i[0]] * (1 - f) + v[np.minimum(i + 1, nb - 1) - i[0]] * f
 
 
@@ -259,11 +272,16 @@ class FieldFit:
         """The sums of a trial of ``n`` frames, given some frames at a time; ``skip`` ``(n,)``: frames without data."""
         return Sums(self, n, skip)
 
-    def sums(self, movie: np.ndarray, block: int = 256) -> "Sums":
-        """The sums of ``movie`` ``(frames, rows, cols)``: the whole field, NaN where there is no data."""
+    def sums(self, movie, block: int = 256) -> "Sums":
+        """The sums of ``movie`` ``(frames, rows, cols)``: the whole field, NaN where there is no data (or a
+        ``ValidMovie``)."""
         out = self.summing(movie.shape[0])
+        px = np.unravel_index(self.px, self.shape) if isinstance(movie, ValidMovie) else None
         for a in range(0, movie.shape[0], block):
-            out.add(a, movie[a:a + block])
+            if px is None:
+                out.add(a, movie[a:a + block])
+            else:
+                out.add_pixels(a, movie[(slice(a, a + block),) + px].T)
         return out
 
     def sums_of_pixels(self, chunks: Iterable, n: int) -> tuple:
@@ -275,9 +293,10 @@ class FieldFit:
         return out.done()
 
     # ------------------------------------------------------------------ the fit
-    def solve(self, sums: "Sums", others: bool = True) -> "Change":
+    def solve(self, sums: "Sums", others: bool = True, threads: int = 1) -> "Change":
         """The fit of a trial from its sums (``Change``); ``others`` False: as for a recording of one trial, without the
-        two images that come from the other trials: the change with depth and synchronous activity."""
+        two images that come from the other trials: the change with depth and synchronous activity. ``threads``: the
+        result is the same with any number."""
         n = len(sums.count)
         none = self.px.size == 0 or n == 0 or not self.known[0]
         use = self.known.copy()
@@ -310,15 +329,18 @@ class FieldFit:
                              (len(cj), n, last, 2)).copy() if sync else None
         if len(some):
             g = self._square(pairs[some])
-            for j in range(len(cj)):
+
+            def without(j):  # the tile j
                 a = g - self._gram_near[j]
-                for t, pairs in sums.lost[j]:  # those among them that the tile leaves out anyway
+                for t, lost in sums.lost[j]:  # those among them that the tile leaves out anyway
                     here = np.isin(t, some)
-                    np.add.at(a, np.searchsorted(some, t[here]), self._square(pairs[here].astype(np.float64)))
+                    np.add.at(a, np.searchsorted(some, t[here]), self._square(lost[here].astype(np.float64)))
                 c, a = a[:, k, SYNC], a[:, ks][:, :, ks] + eye
                 cj[j, some] = np.linalg.solve(a, (whole[some] - sums.near[j, some][:, ks])[..., None])[..., 0]
                 if sync:
                     up[j, some] = takes(a, c)
+
+            _each(without, range(len(cj)), threads)
         active = None
         if sync:  # as far as the halves agree on it; the rest goes back to where it is without this image
             both = [half(h, ks)[:, last:] for h in (0, 1)]
@@ -342,7 +364,7 @@ class FieldFit:
         course[:, :, 0] = field
         if sync:
             course[:, :, SYNC] = active[:, :, 0]
-        near = self._around(sums, course, quick, pull)
+        near = self._around(sums, course, quick, pull, threads)
         gate = np.full((2, N_IMAGES), np.nan)
         gate[:, k] = [np.diag(q) for q in gates]
         if sync:
@@ -364,7 +386,7 @@ class FieldFit:
             out[some] = np.linalg.solve(gram + eye, y[some][..., None])[..., 0]
         return out
 
-    def _around(self, sums: "Sums", course: np.ndarray, quick: np.ndarray, pull: np.ndarray) -> np.ndarray:
+    def _around(self, sums: "Sums", course: np.ndarray, quick: np.ndarray, pull: np.ndarray, threads: int = 1) -> np.ndarray:
         """The slow brightness around each cell beside the field's, ``(bins, cell rows, cell cols)``: of the quiet
         pixels outside the 3 x 3 cells about it, after the rest of the fit, as the cell's own tile has it, and mostly
         from the bins in which the field is at its lower level (``pull`` ``(tiles, bins)``)."""
@@ -377,8 +399,8 @@ class FieldFit:
         ring = lambda a: two(a, whole) - two(a, hole)  # noqa: E731
         t = np.exp(-0.5 * (np.arange(-int(4 * st + 0.5), int(4 * st + 0.5) + 1) / st) ** 2)
         late = lambda a, axis: correlate1d(a, t, axis=axis, mode="constant")  # noqa: E731
-        num = ring(sums.num.astype(np.float64).reshape((nb,) + self.grid))
-        den = ring(sums.den.astype(np.float64).reshape((nb,) + self.grid))
+        flat = lambda a: ring(a.astype(np.float64).reshape((nb,) + self.grid)).reshape(nb, -1)  # noqa: E731
+        num, den = _each(flat, (sums.num, sums.den), threads)
         # what the fit has taken out already: the mean over a bin's frames, in units of the images, times the images of the
         # pixels around the cell that have data (those that lack it may go with the motion in another way)
         coef = course.copy()
@@ -389,18 +411,27 @@ class FieldFit:
             v += _binned((c * seen[:, None]).T, 0).T
         binned /= np.maximum(there, 1.0)
         out = np.zeros((nb, self.grid[0] * self.grid[1]))
-        num, den = num.reshape(nb, -1), den.reshape(nb, -1)
         per = TILE // CELL
         cells = [(np.arange(a, min(a + per, self.grid[0]))[:, None] * self.grid[1]
                   + np.arange(b, min(b + per, self.grid[1]))).reshape(-1) for a, b in self.corner // CELL]
-        for i in np.flatnonzero(self.known[:N_IMAGES]):
-            image = ring(sums.images[i].astype(np.float64).reshape((nb,) + self.grid)).reshape(nb, -1)
-            for j, at in enumerate(cells):
-                num[:, at] -= binned[j, :, i, None] * image[:, at]
-        for j, at in enumerate(cells):
-            v = pull[j][:, None]
+        images = np.flatnonzero(self.known[:N_IMAGES])
+        for some in (images[a:a + max(threads, 1)] for a in range(0, len(images), max(threads, 1))):  # some at a time: memory
+            rings = _each(lambda i: flat(sums.images[i]), some, threads)
+
+            def less(j):
+                at, left = cells[j], num[:, cells[j]]
+                for i, image in zip(some, rings):
+                    left -= binned[j, :, i, None] * image[:, at]
+                num[:, at] = left
+
+            _each(less, range(len(cells)), threads)
+
+        def level(j):
+            at, v = cells[j], pull[j][:, None]
             left, weight = (late(v * a[:, at], 0) for a in (num, den))
             out[:, at] = left / (np.maximum(weight, 0) + DRAW)
+
+        _each(level, range(len(cells)), threads)
         out -= out.mean(0)
         return out.reshape((nb,) + self.grid).astype(np.float32)
 
@@ -550,7 +581,7 @@ class Change:
 
     def _near_at(self, cells: np.ndarray, a: int, b: int) -> np.ndarray:
         """``near`` at frames ``a`` to ``b - 1`` of the flat cell numbers ``cells``: between the bins' centres."""
-        return _between_bins(self.near.reshape(len(self.near), -1)[:, cells], a + self.first, b + self.first)
+        return _between_bins(self.near.reshape(len(self.near), -1), a + self.first, b + self.first, cells)
 
     def pixels(self, rows: np.ndarray, cols: np.ndarray, a: int, b: int) -> tuple:
         """``motion`` and ``slow`` ``(frames a to b - 1, pixels)`` at pixels of the grid; 0 where one is not valid."""
@@ -600,6 +631,11 @@ class Change:
             b = min(a + 512, self.n)
             movie[a:b, rows, cols] /= self.factor(rows, cols, a, b)
 
+    def light(self) -> "Change":
+        """The same without what only the fit itself needs: to be sent to another process."""
+        return Change(Grid(*(getattr(self.fit, k) for k in Grid.KEYS)), self.course, self.near, self.fast, self.gate, self.halves,
+                      self.first)
+
 
 def factor(motion, slow):
     """1 + the two parts of the fit, within ``LIMITS``; arrays or tensors."""
@@ -607,9 +643,53 @@ def factor(motion, slow):
     return f.clamp(*LIMITS) if hasattr(f, "clamp") else np.clip(f, *LIMITS)
 
 
-def trial_fit(tr, maps: Optional[dict], movie=None, block: int = 256) -> Change:
+class ValidMovie:
+    """A trial's movie at its valid pixels alone, ``values`` ``(frames, pixels)`` in the order of ``np.nonzero(valid)``: a
+    field's rectangle holds ten times as many. ``movie[a:b, rows, cols]`` with valid pixels reads it as the whole movie."""
+
+    def __init__(self, movie, valid: np.ndarray, discard: Optional[np.ndarray] = None, threads: int = 1, block: int = 64):
+        """``movie`` ``(frames, rows, cols)``, an array or a file's dataset; frames ``discard`` become NaN."""
+        self.shape = tuple(movie.shape)
+        self.rows, self.cols = np.nonzero(valid)
+        self.index = np.full(valid.shape, -1, np.int64)
+        self.index[self.rows, self.cols] = np.arange(len(self.rows))
+        self.values = np.empty((self.shape[0], len(self.rows)), np.float32)
+        at = np.flatnonzero(valid)
+
+        def some(a):
+            part = np.asarray(movie[a:a + block])
+            out = self.values[a:a + block]
+            if part.dtype == np.float32:
+                np.take(part.reshape(len(part), -1), at, axis=1, out=out, mode="clip")
+            else:
+                out[...] = part.reshape(len(part), -1)[:, at]
+
+        _each(some, range(0, self.shape[0], block), threads if isinstance(movie, np.ndarray) else 1)
+        if discard is not None and np.any(discard):
+            self.values[np.asarray(discard, bool)] = np.nan
+
+    def without(self, discard: np.ndarray) -> "ValidMovie":
+        """The same with NaN on the frames ``discard``, in values of its own; itself where they hold no data."""
+        discard = np.asarray(discard, bool)
+        if not np.isfinite(self.values[discard]).any():
+            return self
+        out = copy.copy(self)
+        out.values = self.values.copy()
+        out.values[discard] = np.nan
+        return out
+
+    def __getitem__(self, at) -> np.ndarray:
+        frames, rows, cols = at
+        k = self.index[rows, cols]
+        if len(k) and k[-1] - k[0] == len(k) - 1 and np.all(np.diff(k) == 1):  # side by side: a view
+            return self.values[frames, k[0]:k[-1] + 1]
+        return self.values[frames][:, k]
+
+
+def trial_fit(tr, maps: Optional[dict], movie=None, block: int = 256, threads: int = 1) -> Change:
     """A trial's fit for prediction: ``tr`` as ``io.TrialFile`` gives the trial, ``maps`` with ``MAPS`` on its grid;
-    ``movie`` ``(frames, rows, cols)`` if it is in memory, NaN on discarded frames, else read from ``tr``."""
+    ``movie`` ``(frames, rows, cols)`` if it is in memory (or a ``ValidMovie``), NaN on discarded frames, else read
+    from ``tr``."""
     missing = [k for k in MAPS if maps is None or k not in maps]
     if missing:
         raise ValueError(f"this model fits the changes that the field shares (field_fit): the trial's maps lack {', '.join(missing)}")
@@ -617,11 +697,11 @@ def trial_fit(tr, maps: Optional[dict], movie=None, block: int = 256) -> Change:
         print("this trial has no image of the change with depth (code/depth_images.py): the fit does without it", flush=True)
     fit = FieldFit(maps, np.where(tr.valid, tr.mean_image, np.nan))
     if movie is not None:
-        return fit.solve(fit.sums(movie, block))
+        return fit.solve(fit.sums(movie, block), threads=threads)
     sums = fit.summing(tr.n_frames, tr.discard)
     for a in range(0, tr.n_frames, block):
         sums.add(a, tr._f["movie"][tr.channel, a:a + block])
-    return fit.solve(sums)
+    return fit.solve(sums, threads=threads)
 
 
 def empty_window(rows: int, cols: int, nt: int, dtype=np.float32) -> dict:

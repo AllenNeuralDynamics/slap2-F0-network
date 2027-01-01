@@ -47,8 +47,11 @@ outputs agree with the reference to float16 rounding, not bit for bit.
 
 from __future__ import annotations
 
+import copy
 import importlib.util
+import os
 import sys
+import time
 from dataclasses import dataclass
 
 import numpy as np
@@ -56,8 +59,8 @@ import torch
 import torch.nn.functional as F
 
 from . import lowrate
+from .fieldfit import BIN, CELL, SYNC, ValidMovie, trial_fit
 from .fieldfit import factor as fit_factor
-from .fieldfit import trial_fit
 from .sharedchange import trial_field
 from .model import (SHARED_START, SOFTPLUS_ONE, STATS_REACH, SlabBlindSpotNet, _pooled_ctx, _residual, blind_window_stats,
                     edge_features, fit_inputs, make_inputs, make_stats_from_maps, motion_features, normalised_channels,
@@ -700,6 +703,47 @@ def _half_plane_cl(br, x, ctx: torch.Tensor | None = None):
     return h, low
 
 
+def fit_threads(share: int = 1) -> int:
+    """Threads for the fit of the field's changes (``fieldfit``) where ``share`` processes use this machine's cores."""
+    return max(1, min(8, (os.cpu_count() or 1) // max(share, 1)))
+
+
+class FitParts:
+    """``fieldfit.Change.pixels`` on the device, for the pixels ``rows``, ``cols``."""
+
+    def __init__(self, change, rows: np.ndarray, cols: np.ndarray, device: torch.device):
+        fit, self.change, self.device = change.fit, change, device
+        tile = fit.tile[rows, cols]
+        to = lambda a: torch.from_numpy(np.ascontiguousarray(a)).to(device)  # noqa: E731
+        self.known, self.tile = to((tile >= 0).astype(np.float32)), to(np.maximum(tile, 0).astype(np.int64))
+        self.rel = to(fit.rel[1:SYNC][:, rows, cols].T)[:, :, None]
+        self.cell = to((rows // CELL).astype(np.int64) * fit.grid[1] + cols // CELL)
+        self.near = change.near.reshape(len(change.near), -1)
+        self._of = None, None
+
+    def _frames(self, a: int, b: int) -> tuple:
+        """The tiles' courses, and the two bins about each frame of the brightness around the cells, with their shares."""
+        if self._of[0] != (a, b):
+            to = lambda q: torch.from_numpy(np.ascontiguousarray(q)).to(self.device)  # noqa: E731
+            nb, first = len(self.near), self.change.first
+            at = np.clip((np.arange(a + first, b + first) - (BIN - 1) / 2) / BIN, 0, nb - 1)  # as fieldfit._between_bins
+            i = np.minimum(at.astype(int), max(nb - 2, 0))
+            near = self.near[i[0]:min(i[-1] + 2, nb)]
+            self._of = (a, b), (to(self.change.course[:, a:b, :SYNC]), to(near), to(i - i[0]),
+                                to(np.minimum(i + 1, nb - 1) - i[0]), to((at - i).astype(np.float32))[:, None])
+        return self._of[1]
+
+    def __call__(self, k0: int, k1: int, a: int, b: int) -> torch.Tensor:
+        """``motion`` and ``slow`` of the pixels ``k0`` to ``k1 - 1`` at frames ``a`` to ``b - 1``: (2, frames, pixels)."""
+        if not len(self.change.course):
+            return torch.zeros((2, b - a, k1 - k0), device=self.device)
+        course, near, i, j, f = self._frames(a, b)
+        c, near = course[self.tile[k0:k1]], near[:, self.cell[k0:k1]]  # (pixels, frames, images); (bins, pixels)
+        motion = torch.bmm(c[:, :, 1:], self.rel[k0:k1])[:, :, 0].T
+        slow = c[:, :, 0].T + (near[i] * (1 - f) + near[j] * f)
+        return torch.stack([motion, slow]) * self.known[k0:k1]
+
+
 class StreamPredictor:
     """``predict.predict_trial``'s baselines by streaming (module docstring)."""
 
@@ -837,7 +881,7 @@ class StreamPredictor:
     # ----------------------------------------------------------- predict
     @torch.no_grad()
     def predict(self, tr, st, rows: np.ndarray, cols: np.ndarray, movie: np.ndarray | None = None,
-                masked: bool = False, maps: dict | None = None):
+                masked: bool = False, maps: dict | None = None, change=None):
         """Baseline and noise variance at the valid pixels (rows, cols): (frame,
         N) float32 in counts and counts^2, as ``predict.predict_trial``.
         ``movie`` (frame, row, col) in counts with NaN where not valid or
@@ -845,7 +889,9 @@ class StreamPredictor:
         at every pixel that is not valid and on every discarded frame (as
         ``registered.load_registered`` makes it), so it is used as it is;
         otherwise a masked copy is made. ``maps``: registration maps for models
-        with ``stats_width > 0``."""
+        with ``stats_width > 0``. Models that fit the field's changes first
+        (``field_fit``) also take the movie as a ``fieldfit.ValidMovie``, and its
+        fit as ``change`` if that is made already (``fieldfit.trial_fit``)."""
         cfg, w = self.cfg, self.w
         dev = self.device
         check_supported(cfg, w)
@@ -862,10 +908,19 @@ class StreamPredictor:
             raise ValueError("this model reads the trial's maps (stats_width): pass maps (regmaps.export_maps)")
         self._valid = np.asarray(tr.valid, bool)
         self._discard = np.asarray(tr.discard, bool)
-        given = movie is not None and masked and movie.dtype == np.float32
-        if movie is None:
+        if movie is None and cfg.field_fit:
+            movie, masked = tr._f["movie"][tr.channel], False
+        if cfg.field_fit:  # the valid pixels are all that is read of the movie from here on
+            threads = fit_threads()
+            if not isinstance(movie, ValidMovie):
+                movie = ValidMovie(movie, self._valid, None if masked else self._discard, threads)
+            elif not masked:
+                movie = movie.without(self._discard)
+        elif movie is None:
             movie, masked = tr._f["movie"][tr.channel], False  # an HDF5 dataset or an array
-        if not masked:  # NaN where predict_trial reads NaN: pixels not valid, discarded frames
+        if cfg.field_fit:
+            pass
+        elif not masked:  # NaN where predict_trial reads NaN: pixels not valid, discarded frames
             movie = np.array(movie, np.float32)
             movie[:, ~self._valid] = np.nan
             movie[self._discard] = np.nan
@@ -878,10 +933,10 @@ class StreamPredictor:
             self._shared = (sf, *sf.sums(movie))
         self.change = None  # the fit made before the network (kept for the caller: its courses are results too)
         if cfg.field_fit:
-            self.change = trial_fit(tr, maps, movie)
-            if given:  # the caller's movie stays as it is
-                movie = movie.copy()
-            self.change.divide(movie)
+            t0 = time.time()
+            self.change = trial_fit(tr, maps, movie, threads=threads) if change is None else change
+            fit_s = time.time() - t0
+            movie = self._divided(movie)
         sub_np = getattr(tr, "subpixel", None)
         if sub_np is None:
             sub_np = np.zeros((T, 2), np.float32)
@@ -918,7 +973,8 @@ class StreamPredictor:
         gain = torch.full((1,), float(st["gain"]), device=dev)
         mu_out = np.full((T, len(rows)), np.nan, np.float32)
         var_out = np.full((T, len(rows)), np.nan, np.float32)
-        tim = {"future": 0.0, "past": 0.0, "same_frame": 0.0, "fusion": 0.0, "inputs": 0.0, "n_rects": len(rects),
+        tim = {} if not cfg.field_fit else {"fit": fit_s, "divide": time.time() - t0 - fit_s}
+        tim |= {"future": 0.0, "past": 0.0, "same_frame": 0.0, "fusion": 0.0, "inputs": 0.0, "n_rects": len(rects),
                "rect_px": [r.area for r in rects], "max_px": max_px, "chunks": [], "oom_retries": 0, "host_splits": 0}
         try:
             queue = list(rects)
@@ -986,6 +1042,18 @@ class StreamPredictor:
             self._rect_ram_tot = self._rect_host_budget = None
             self._rect_host_used = 0
 
+    def _divided(self, movie: ValidMovie) -> ValidMovie:
+        """The movie divided by the fit, with values of its own: the caller's stay as they are."""
+        out, parts = copy.copy(movie), FitParts(self.change, movie.rows, movie.cols, self.device)
+        out.values = np.empty_like(movie.values)
+        for a in range(0, movie.shape[0], 256):
+            v = torch.from_numpy(movie.values[a:a + 256]).to(self.device, copy=True)
+            for k in range(0, v.shape[1], self.pixel_block):
+                part = v[:, k:k + self.pixel_block]
+                part /= fit_factor(*parts(k, k + part.shape[1], a, a + v.shape[0]))
+            out.values[a:a + 256] = v.cpu().numpy()
+        return out
+
     def _split_by_valid(self, rects: list[Rect]) -> list[Rect]:
         """Halve rectangles until each one's states between chunks, and the maps worked out for all of its area,
         fit a quarter of the free GPU memory each."""
@@ -1041,7 +1109,6 @@ class StreamPredictor:
         (2) the future branch backwards; (3) the past branch and the four
         half-plane branches forwards over the same input chunks, both carried
         in state (no halo), and the fusion as their outputs become available."""
-        import time
         cfg, w = self.cfg, self.w
         dev = self.device
         T = movie.shape[0]
@@ -1285,6 +1352,7 @@ class StreamPredictor:
                 fuse_gb = [layer(ctx_4d)[0, :, :, 0].permute(1, 0).unsqueeze(0).chunk(2, -1)
                            for layer in self.m.fuse_mod.layers]
         del r_ctx
+        parts = None if self.change is None else FitParts(self.change, rr, cc, dev)
         pend_p, pend_h = None, [None] * len(hps)  # outputs from frame out_t on
         got_p = 0 if past is not None else T  # past outputs for frames < got_p are in pend_p (or fused)
         got_h = [-R] * len(hps)  # half-plane streams start at frame -R
@@ -1379,8 +1447,8 @@ class StreamPredictor:
                 if sh_p is not None:
                     tail.append(sh_p[:, :, k0:k1])
                 fit_k = None
-                if self.change is not None:
-                    fit_k = torch.stack([tt(q) for q in self.change.pixels(rr[k0:k1], cc[k0:k1], out_t, t1)])  # (2, n, P)
+                if parts is not None:
+                    fit_k = parts(k0, k1, out_t, t1)  # (2, n, P)
                     tail.append(fit_inputs(fit_k))
                 fgb_k = (None if fuse_gb is None
                          else [(g_i[:, k0:k1], b_i[:, k0:k1]) for g_i, b_i in fuse_gb])
@@ -1478,7 +1546,6 @@ class StreamPredictor:
         """One rectangle in chunks of L frames: the future branch backwards
         (kept at the output pixels), then the past branch forwards with the
         same-frame parts and the fusion; fills mu_out and var_out at px."""
-        import time
         cfg, w = self.cfg, self.w
         dev = self.device
         T = movie.shape[0]
@@ -1582,7 +1649,6 @@ class StreamPredictor:
               r_stats=None, r_ctx=None, r_wq=None):
         """mu and var (frames, N) in scale units for output frames t0..t1 of one
         rectangle, given the past and future branches there (C, frames, N)."""
-        import time
         cfg, w = self.cfg, self.w
         dev = self.device
         n = t1 - t0
