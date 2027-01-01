@@ -1524,7 +1524,15 @@ def gfpinj_set(fields, cfg, seed, n, flip, args, inject, map_names, out, equal, 
                             max_open=getattr(args, "max_open", 32),
                             through_cuts=getattr(args, "through_cuts", False), spots=spots,
                             spot_frac=getattr(args, "gfpinj_spot_frac", 0.0),
-                            spot_weight=getattr(args, "gfpinj_spot_weight", 1.0))
+                            spot_weight=getattr(args, "gfpinj_spot_weight", 1.0),
+                            places=getattr(args, "places", 1) if train else 1)
+
+
+def lr_share(step: int, steps: int, warm: int, time_share: float = 0.0) -> float:
+    """The learning rate at a step over the largest: up over ``warm`` steps, then along a cosine to a tenth at the last of
+    ``steps``, or where ``time_share`` of the time since the first step (--lr_by_time) is further along, as far as that."""
+    done = min(1.0, max(step / steps, time_share))
+    return min(1.0, (step + 1) / warm) * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * done)))
 
 
 def _save_whole(obj, path: Path) -> None:
@@ -1725,8 +1733,12 @@ def train(args) -> None:
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     scaler = torch.amp.GradScaler("cuda", enabled=amp_dtype == torch.float16)
     warm = min(1000, max(1, args.steps // 5))
-    sched = torch.optim.lr_scheduler.LambdaLR(
-        opt, lambda s: min(1.0, (s + 1) / warm) * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * min(1.0, s / args.steps)))))
+    by_time = bool(getattr(args, "lr_by_time", False))
+    if by_time and not args.max_hours > 0:
+        raise SystemExit("--lr_by_time needs --max_hours")
+    started = []  # when the first step ended
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: lr_share(
+        s, args.steps, warm, (time.time() - started[0]) / max(t0 + 3600 * args.max_hours - started[0], 1.0) if by_time and started else 0.0))
 
     sim = sim_config(args) if args.data in ("sim", "mix") and shares is None else None
     frac = args.sim_frac if args.data == "mix" and shares is None else 1.0
@@ -1775,15 +1787,15 @@ def train(args) -> None:
         # scores, which would no longer compare with those of runs without the option
         scene_val = replace(scene_cfg, bright_prob=0.0)
 
-        def virtual_set(fl, cfg, seed, n, per_trial, flip, events_cfg=ev_cfg, scene=scene_val):
+        def virtual_set(fl, cfg, seed, n, per_trial, flip, events_cfg=ev_cfg, scene=scene_val, places=1):
             """Windows of virtual trials rendered from these trials' templates (None without any)."""
             have = [f for f in fl if str(f) in kd["templates"]]
             if not have:
                 return None
             return VirtualWindowDataset([kd["templates"][str(f)] for f in have], cfg, length=n, seed=seed,
                                         scene=scene, events=events_cfg, per_trial=per_trial, flip=flip,
-                                        map_names=map_names,
-                                        groups=by_session(range(len(have)), have) if equal else None)
+                                        map_names=map_names, max_open=min(getattr(args, "max_open", 32), 8),
+                                        groups=by_session(range(len(have)), have) if equal else None, places=places)
 
         weights = None
         if getattr(args, "real_share", ""):
@@ -1805,7 +1817,8 @@ def train(args) -> None:
             if "virtual" in shares:
                 parts["virtual"] = virtual_set(
                     fl, cfg, seed + 2, n, args.per_trial, flip,
-                    events_cfg=ev_cfg if train else EventConfig(**kin_kw), scene=scene_cfg if train else scene_val)
+                    events_cfg=ev_cfg if train else EventConfig(**kin_kw), scene=scene_cfg if train else scene_val,
+                    places=getattr(args, "places", 1) if train else 1)
             if "gfpinj" in shares:
                 parts["gfpinj"] = gfpinj_set(inj_train, cfg, seed + 3, n, flip, args, inj_cfg, map_names, out,
                                              equal, train=train)
@@ -2038,6 +2051,8 @@ def train(args) -> None:
             opt.zero_grad(set_to_none=True)
             lr_step = sched.get_last_lr()[0]  # the rate this step used
             prof.before_val(step)
+            if not started:
+                started.append(time.time())
             sched.step()
             with torch.no_grad():
                 if anchor is not None:  # --l2sp: back toward the initial weights by lr x l2sp of the distance
@@ -2583,6 +2598,9 @@ def add_arguments(p) -> None:
                         "open, least recently used first out; 0 = no limit")
     p.add_argument("--steps", type=int, default=20000)
     p.add_argument("--max_hours", type=float, default=0.0, help="stop (and validate, save) after this long; 0 = no limit")
+    p.add_argument("--lr_by_time", action="store_true",
+                   help="the learning rate falls to its end by --max_hours, or by --steps where that comes first: for a run whose "
+                        "steps per hour are not known. Without it a run that ends by its time ends at a higher rate")
     p.add_argument("--lr", type=float, default=2e-4)
     p.add_argument("--data", choices=["sim", "real", "mix"], default="sim",
                    help="train on simulated windows (true baseline), real residuals or a mix (--sim_frac)")
@@ -2651,6 +2669,10 @@ def add_arguments(p) -> None:
     p.add_argument("--gfpinj_edge_s", type=float, default=0.25,
                    help="gfpinj kind: no onsets this close to a trial's ends, s (4s: 0.6, at least the blind window)")
     p.add_argument("--gfpinj_per_trial", type=int, default=4, help="gfpinj kind: windows cut from one rendered trial")
+    p.add_argument("--places", type=int, default=1,
+                   help="virtual and gfpinj kinds: the places of its field that a rendered training trial's windows are cut from, "
+                        "in turn. Where the whole field is rendered (--field_fit, --shared_change) further places cost little: "
+                        "with 3, and three times as many windows per trial, a window takes less than half the time")
     p.add_argument("--gfpinj_discards", choices=["focus", "recnegerr"], default="focus",
                    help="gfpinj kind: frames discarded as SILo discards them (focus: its default since December 2026)")
     p.add_argument("--pair_w_mu", type=float, default=0.0,

@@ -127,7 +127,7 @@ def tissue_rate(image: np.ndarray, model: PhotonModel) -> np.ndarray:
 def render(engine: FrameEngine, model: PhotonModel, images: np.ndarray, origin: Sequence[int], courses=None,
            sources: Sequence[Source] = (), residual: Optional[np.ndarray] = None,
            rng: Optional[np.random.Generator] = None, keep_samples: bool = False,
-           sub_box: tuple[int, int, int, int] | None = None,
+           sub_box: "tuple[int, int, int, int] | list | None" = None,
            return_movie_sums: bool = False, diffuse: "Optional[Diffuse]" = None) -> dict:
     """The movies of one virtual trial.
 
@@ -157,6 +157,9 @@ def render(engine: FrameEngine, model: PhotonModel, images: np.ndarray, origin: 
     diffuse : Diffuse, optional
         Activity beyond the sources, a share of the baseline's light (``diffuse_part``).
     rng : numpy.random.Generator, optional
+    sub_box : tuple or list of tuples, optional
+        The part of the engine's box, ``(r0, r1, c0, c1)`` on the registered grid, that the movies show; of a list of
+        them each movie is a list, one per box.
     keep_samples : bool
         Also return the raw samples of all photons, which the trial's
         summary maps need (``trialmaps.gain_curves``).
@@ -177,7 +180,9 @@ def render(engine: FrameEngine, model: PhotonModel, images: np.ndarray, origin: 
     nxt = engine.photon_next
     rate = np.maximum(engine.tissue_series(images, origin, courses, motion), 0.0)
     out = {"moved": engine.moved.copy()}
-    slots = None if sub_box is None else engine.slots_of(sub_box)  # the ones the frames of the box need
+    boxes = list(sub_box) if isinstance(sub_box, list) else [sub_box]
+    slots = None if sub_box is None else np.any([engine.slots_of(b) for b in boxes], 0)  # the ones their frames need
+    form = lambda sums: [engine.register(sums, sub_box=b) for b in boxes]  # noqa: E731
 
     def expected_frames(rate, background):
         """The frames of ``sub_box`` without photon noise."""
@@ -187,13 +192,13 @@ def render(engine: FrameEngine, model: PhotonModel, images: np.ndarray, origin: 
             rows = np.flatnonzero(slots)
             mean = np.zeros(rate.shape, dtype=np.float32)
             mean[rows] = model.expected(rate, nxt, background, rows)
-        return engine.register(engine.pixel_sums(mean, slots), sub_box=sub_box)
+        return form(engine.pixel_sums(mean, slots))
 
     active = len(sources) > 0 or diffuse is not None
     out["truth"] = expected_frames(rate, True)
     samples = model.draw(rate, nxt, rng)
     quiet_sums = engine.pixel_sums(samples, slots if active or not return_movie_sums else None)
-    out["quiet"] = engine.register(quiet_sums, sub_box=sub_box)
+    out["quiet"] = form(quiet_sums)
     per_sample = [float(rate.mean()), 0.0]
     if active:
         del quiet_sums
@@ -205,11 +210,13 @@ def render(engine: FrameEngine, model: PhotonModel, images: np.ndarray, origin: 
         out["activity"] = expected_frames(rate, False)
         samples += model.draw(rate, nxt, rng, background=False)
         movie_sums = engine.pixel_sums(samples, None if return_movie_sums else slots)
-        out["movie"] = engine.register(movie_sums, sub_box=sub_box)
+        out["movie"] = form(movie_sums)
     else:
         movie_sums = quiet_sums
-        out["movie"] = out["quiet"].copy()
-        out["activity"] = np.where(np.isfinite(out["quiet"]), np.float32(0), np.float32(np.nan))
+        out["movie"] = [a.copy() for a in out["quiet"]]
+        out["activity"] = [np.where(np.isfinite(a), np.float32(0), np.float32(np.nan)) for a in out["quiet"]]
+    if not isinstance(sub_box, list):
+        out.update({k: out[k][0] for k in ("movie", "quiet", "truth", "activity")})
     out["events_per_sample"] = tuple(per_sample)
     if return_movie_sums:
         out["movie_sums"] = movie_sums

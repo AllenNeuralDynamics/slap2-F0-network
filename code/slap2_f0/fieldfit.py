@@ -115,12 +115,15 @@ def lower_level(value: np.ndarray, weight: np.ndarray, sd: float, low: Optional[
     return level, pull
 
 
-def _add_bins(out: np.ndarray, value: np.ndarray, t0: int) -> None:
-    """``value`` ``(frames from t0 on, ...)`` added to the bins of ``BIN`` frames ``out``."""
-    b = np.arange(t0, t0 + len(value)) // BIN
-    if len(b):
-        first = np.flatnonzero(np.diff(b, prepend=b[0] - 1))
-        out[b[first]] += np.add.reduceat(value, first, axis=0)
+def _binned(value: np.ndarray, t0: int) -> np.ndarray:
+    """``value`` ``(pixels, frames from t0 on)`` summed over the bins of ``BIN`` frames, from the one with ``t0`` on."""
+    n, lead = value.shape[1], t0 % BIN
+    nb = -(-(lead + n) // BIN)
+    if lead or n % BIN:  # the first and the last bin have fewer frames here
+        full = np.zeros((len(value), nb * BIN), value.dtype)
+        full[:, lead:lead + n] = value
+        value = full
+    return value.reshape(len(value), nb, BIN).sum(2)
 
 
 def _local(value: np.ndarray, weight: np.ndarray, sd: float) -> np.ndarray:
@@ -246,7 +249,8 @@ class FieldFit:
         cell = (r // CELL) * self.grid[1] + c // CELL
         to = lambda v: csr_matrix((v.astype(np.float32), (cell, np.arange(len(cell)))),  # noqa: E731
                                   shape=(self.grid[0] * self.grid[1], len(cell)))
-        self._cell_num, self._cell_den = to(w_px * self.mean), to(w_px * self.mean.astype(np.float64) ** 2)
+        self._cell = cell
+        self._cell_num, self._cell_den = ((w_px * v).astype(np.float32) for v in (self.mean, self.mean.astype(np.float64) ** 2))
         self._cell_images = np.asarray(to(w_px * self.mean) @ i_px[:N_IMAGES].T.astype(np.float32)).T.reshape((N_IMAGES,) + self.grid)
 
     def _square(self, pairs: np.ndarray) -> np.ndarray:
@@ -328,8 +332,8 @@ class FieldFit:
         best = fast @ gates[0].T + slow @ gates[1].T
         nb = sums.num.shape[0]
         seen, value = np.zeros((nb, 1)), np.zeros((nb, len(cj)))
-        _add_bins(seen, w[:, None], 0)
-        _add_bins(value, (cj[:, :, 0] * w).T * self.level, 0)
+        seen += _binned(w[None], 0).T
+        value += _binned(cj[:, :, 0] * w, 0).T * self.level
         level, pull = lower_level((value / np.maximum(seen, 1)).T, seen[:, 0], SLOW / BIN)
         field = _between_bins(level.T, 0, n).T
         field -= (field * w).sum(1, keepdims=True) / w.sum()
@@ -370,11 +374,11 @@ class FieldFit:
         coef = course.copy()
         coef[:, :, 0] = (course[:, :, 0] + quick) / max(self.level, 1e-300)
         binned, there = np.zeros((len(coef), nb, N_IMAGES)), np.zeros((nb, 1))
-        _add_bins(there, share[:, None], 0)
+        there += _binned(share[None], 0).T
         for v, c in zip(binned, coef):
-            _add_bins(v, c * share[:, None], 0)
+            v += _binned((c * share[:, None]).T, 0).T
         binned /= np.maximum(there, 1e-9)
-        full = ring(np.asarray(self._cell_den.sum(1), np.float64).reshape(self.grid)).reshape(-1)
+        full = ring(np.bincount(self._cell, self._cell_den, self.grid[0] * self.grid[1]).reshape(self.grid)).reshape(-1)
         frames = np.where(full > 1e-9 * max(full.max(), 1e-300), den.reshape(nb, -1) / np.maximum(full, 1e-300), 0.0)
         out = np.zeros((nb, self.grid[0] * self.grid[1]))
         num, den = num.reshape(nb, -1), den.reshape(nb, -1)
@@ -430,9 +434,16 @@ class Sums:
                     self.lost[j].append((t + t0, gone[:, t].T.astype(np.float32) @ pairs[k]))
         self.pairs[at] += pairs.sum(0) if whole else ok.T.astype(np.float32) @ pairs
         self.count[at] += ok.sum(0)
-        cells = (f._cell_num, f._cell_den) if p1 - p0 == f.px.size else (f._cell_num[:, p0:p1], f._cell_den[:, p0:p1])
-        for a, v in zip((self.num, self.den), (cells[0] @ d, cells[1] @ ok.astype(np.float32))):
-            _add_bins(a, np.asarray(v).T, t0)
+        if not d.size:
+            return
+        from scipy.sparse import csr_matrix
+
+        there, row = np.unique(f._cell[p0:p1], return_inverse=True)  # the cells that these pixels lie in
+        b0 = t0 // BIN
+        for a, w, v in ((self.num, f._cell_num, d), (self.den, f._cell_den, ok.astype(np.float32))):
+            cells = csr_matrix((w[p0:p1], (row, np.arange(p1 - p0))), shape=(there.size, p1 - p0))
+            new = (cells @ _binned(v, t0)).T
+            a[np.ix_(np.arange(b0, b0 + len(new)), there)] += new
 
     def done(self) -> tuple:
         """The sums themselves, as a tuple (as ``sharedchange.FieldSums.done``)."""

@@ -39,18 +39,19 @@ def scene():
     for r, c in zip(g.integers(6, R - 6, 14), g.integers(6, C - 6, 14)):
         spots[r - 2:r + 3, c - 2:c + 3] = True
         mean[r - 2:r + 3, c - 2:c + 3] = 120.0
-    return mean, spots, np.where(spots, 1.0, np.clip(0.4 + 0.15 * texture(3, 1.5), 0.05, None))
+    return mean, spots, np.where(spots, 1.0, np.clip(0.4 + 0.15 * texture(4, 1.5), 0.05, None))
 
 
-def write(folder, k, size=0.06, light=0.1, shift=0.05):
-    """A trial's statistics file with its three strongest shared courses: activity (bursts), slow light and motion."""
+def write(folder, k, size=0.06, light=0.1, shift=0.05, depth=None):
+    """A trial's statistics file with its three strongest shared courses: activity (bursts), slow light and motion, a shift
+    of the field or a change of its depth with the response ``depth``."""
     mean, spots, follows = scene()
     g = np.random.default_rng(100 + k)
     t = np.arange(BINS)
     burst = ndimage.gaussian_filter1d((g.random(BINS) < 0.05).astype(float), 1.5)
     u = np.stack([size * burst / burst.std(), light * np.sin(2 * np.pi * (t / BINS + g.random())), shift * g.standard_normal(BINS)])
     u -= u.mean(1, keepdims=True)
-    images = np.stack([mean * follows, mean, np.gradient(mean, axis=0)])
+    images = np.stack([mean * follows, mean, np.gradient(mean, axis=0) if depth is None else mean * depth])
     x = np.einsum("kt,krc->trc", u, images) + NOISE * g.standard_normal((BINS, R, C))
     a, s, b = np.linalg.svd((x - x.mean(0)).reshape(BINS, -1), full_matrices=False)
     maps = {"mean": mean, "n_valid": np.full((R, C), 8.0 * BINS), "sigma8_ph": np.full((R, C), NOISE),
@@ -90,6 +91,26 @@ def test_the_other_trials_tell_what_follows_activity(tmp_path):
     assert np.nanmax(np.abs(read_maps(files[1], ("sync_rel",), 0)["sync_rel"] - other)) > 0.01
 
 
+def test_a_trial_does_not_enter_its_map_by_the_others_depth(tmp_path):
+    """The trials' responses to depth are learned from each other's courses: for a trial's map, without its own."""
+    depth = ndimage.gaussian_filter(np.random.default_rng(3).standard_normal((R, C)), 1.5)  # as with_images draws it
+    files = [write(tmp_path / "a", k, shift=0.3, depth=0.2 * depth / depth.std()) for k in range(1, 9)]
+    with_images(tmp_path / "a", [f.name[:-len("_REGSTATS-80Hz.h5")] for f in files])
+
+    def both():
+        forget()
+        return [read_maps(f, ("sync_rel",), 0)["sync_rel"] for f in files[:2]]
+    own, other = both()
+    r, scale = compare(own, files)
+    assert r > 0.7, (r, scale)
+    with h5py.File(files[0], "r+") as f:
+        f["svd/weight"][...] = f["svd/weight"][()] * (1 + 3 * texture(9, 1.5).T)
+        f["svd/time_courses"][...] = f["svd/time_courses"][()][..., ::-1]
+    changed = both()
+    np.testing.assert_allclose(changed[0], own, atol=1e-6)
+    assert np.nanmax(np.abs(changed[1] - other)) > 0.01
+
+
 def test_there_is_no_map_where_nothing_tells_it(tmp_path):
     """Too few other trials, or none of the spots' activity: NaN, and the fit does without."""
     few = [write(tmp_path / "few", k) for k in range(1, sy.MIN_TRIALS + 1)]
@@ -102,18 +123,24 @@ def test_there_is_no_map_where_nothing_tells_it(tmp_path):
 
 
 def test_kept_on_disk(tmp_path, monkeypatch):
-    """With a cache folder the sums are made once, and again when a file changes or gets its image of depth."""
+    """With a cache folder what the trials have is read once, and a trial's map made once, and again when one of them gets
+    its image of depth; all of it again when a statistics file changes."""
     files = [write(tmp_path / "a", k) for k in range(1, 7)]
     monkeypatch.setenv("SLAP2_F0_CACHE", str(tmp_path / "cache"))
     made = []
-    monkeypatch.setattr(sy, "_learn", lambda *a, of=sy._learn: made.append(1) or of(*a))
+    for name in ("_learn", "_products"):
+        monkeypatch.setattr(sy, name, lambda *a, name=name, of=getattr(sy, name): made.append(name) or of(*a))
 
     def read():
         forget()
         return sy.sync_maps(files[2])["sync_rel"]
     a, b = read(), read()
     np.testing.assert_array_equal(a, b)
-    assert len(made) == 1
+    assert made == ["_learn", "_products"]
     with_images(tmp_path / "a", [f.name[:-len("_REGSTATS-80Hz.h5")] for f in files])
     read()
-    assert len(made) == 2
+    assert made[2:] == ["_products"]
+    with h5py.File(files[0], "r+") as f:
+        f["svd/weight"][...] = f["svd/weight"][()] * 1.5
+    read()
+    assert made[3:] == ["_learn", "_products"]

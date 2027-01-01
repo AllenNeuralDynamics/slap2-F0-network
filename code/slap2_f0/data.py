@@ -552,6 +552,21 @@ STEP_PX = (0.3, 0.7)
 half of the steps are below 0.16 px, 1% above 0.7 px and 0.1% above 1 px."""
 
 
+class Lit:
+    """A movie ``(frames, rows, cols)`` of which only the pixels with data are kept in memory; a slice of frames of it is an
+    array, NaN at the others. A tenth of a rendered window's pixels have data where a recording images narrow regions."""
+
+    def __init__(self, movie: np.ndarray):
+        self.shape, self.has = movie.shape, np.isfinite(movie).any(0)
+        self.values = movie[:, self.has]
+
+    def __getitem__(self, frames: slice) -> np.ndarray:
+        part = self.values[frames]
+        out = np.full((len(part),) + self.shape[1:], np.nan, self.values.dtype)
+        out[:, self.has] = part
+        return out
+
+
 def frame_emphasis(steps: np.ndarray | None, t0: int, nt: int, weight: float) -> np.ndarray:
     """Loss factor of a window's frames t0..t0+nt-1 of a trial: 1, and 1 + ``weight`` where the sample moved by
     ``STEP_PX[1]`` px between frames near it (``io.motion_steps``), up to twice that for larger steps. It depends on

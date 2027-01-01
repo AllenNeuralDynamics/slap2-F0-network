@@ -132,7 +132,7 @@ def test_windows_near_false_sources(tmp_path):
     assert set(np.unique(plain[0]["weight"])) <= {0.0, 1.0} and off[0]["weight"].max() == 1
     steps = gi.GFPInjectDataset([fl], replace(cfg, step_weight=3.0), inj, **kw)
     a, b = plain[1]["weight"], steps[1]["weight"]
-    assert torch.equal(a > 0, b > 0) and (b >= a).all() and len(steps._trial(0)["steps"]) == N_FRAMES
+    assert torch.equal(a > 0, b > 0) and (b >= a).all() and len(steps._trial(0)[0]["steps"]) == N_FRAMES
 
 
 def test_training_with_every_emphasis(tmp_path, capsys):

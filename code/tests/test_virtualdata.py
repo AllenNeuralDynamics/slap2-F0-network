@@ -247,10 +247,10 @@ def test_dataset_items(tmp_path):
     loose = WindowConfig(out_frames=32, out_px=6, t_reach=8, s_reach=3, sim_event_weight=1.0, min_valid_fraction=0.4)
     quiet = VirtualWindowDataset(files, strict, length=12, seed=7, per_trial=12, flip="none")
     free = VirtualWindowDataset(files, loose, length=12, seed=7, per_trial=12, flip="none")
-    trial = quiet._trial(0)[1]
-    assert np.isfinite(trial["movie"][:, 3:9, 3:9]).mean() > 0.9  # a box with data
-    trial["activity"][:N_FRAMES // 2] = 1e6
-    trial["activity"][N_FRAMES // 2:] = 0
+    (trial,) = quiet._trial(0)[1]
+    assert np.isfinite(trial["movie"][:][:, 3:9, 3:9]).mean() > 0.9  # a box with data
+    trial["activity"].values[:N_FRAMES // 2] = 1e6
+    trial["activity"].values[N_FRAMES // 2:] = 0
     kept, moved = [], []
     for i in range(12):
         a, b = quiet[i], free[i]
@@ -351,7 +351,7 @@ def test_bright_objects(tmp_path):
         a, b, c = plain[i], off[i], some[i]
         for k in a:
             np.testing.assert_array_equal(a[k].numpy(), b[k].numpy(), err_msg=k)
-        if some._last[1][1]["bright"]:
+        if some._last[1][1][0]["bright"]:
             changed += 1
             assert c["mean_image"].nan_to_num().max() > a["mean_image"].nan_to_num().max()
         else:

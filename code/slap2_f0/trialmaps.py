@@ -80,6 +80,10 @@ GEOMETRY = ("var_q", "var_qa", "slow_q", "slow_qa", "fast_q", "fast_qa", "fast_q
 registration only."""
 
 
+MOMENTS = ("n_valid", "mean", "var", "zero_share", "n_blocks", "slow_var", "n_fast", "fast_var", "fast_m3")
+"""What ``moments`` gives."""
+
+
 def moments(movie: np.ndarray) -> dict:
     """The moments of a movie ``(frames, rows, cols)``, NaN where a pixel
     has no data in a frame.
@@ -101,6 +105,15 @@ def moments(movie: np.ndarray) -> dict:
     movie = np.asarray(movie)
     n_t = movie.shape[0]
     valid = np.isfinite(movie)
+    some = valid.any(0)
+    if some.mean() < 0.9:  # only the pixels with data: most of a window's may have none
+        part = moments(movie[:, some][:, :, None]) if some.any() else {}
+        out = {}
+        for k in MOMENTS:
+            out[k] = np.zeros(some.shape, np.int64) if k.startswith("n_") else np.full(some.shape, np.nan)
+            if part:
+                out[k][some] = part[k][:, 0]
+        return out
     x = np.where(valid, movie, 0.0).astype(np.float64)
     n = valid.sum(0)
     nn = np.maximum(n, 1)

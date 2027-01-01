@@ -1,6 +1,6 @@
 """The changes that a field's pixels share, taken out before the network (``fieldfit``, ``ModelConfig.field_fit``)."""
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 
 import h5py
 import numpy as np
@@ -445,6 +445,24 @@ def test_training_windows_carry_the_fit(tmp_path, monkeypatch):
                               per_trial=2, rule="recnegerr", map_names=names, pairs=True, flip="both")
     vir = VirtualWindowDataset([(f.layout, f.stats) for f, _ in fields], cfg, length=4, seed=0, per_trial=2,
                                scene=SceneConfig(depth_prob=1.0), events=EventConfig(), map_names=names)
+    # several places of a rendered field: the windows of the first as without others, the rest elsewhere in it, one fit
+    many = [gi.GFPInjectDataset([f for f, _ in fields], cfg, gi.InjectConfig(edge_px=1.0, label_factor=1.0), length=6, seed=0,
+                                per_trial=6, rule="recnegerr", map_names=names, pairs=True, flip="both", places=3),
+            VirtualWindowDataset([(f.layout, f.stats) for f, _ in fields], cfg, length=6, seed=0, per_trial=6, places=3,
+                                 scene=SceneConfig(depth_prob=1.0), events=EventConfig(), map_names=names)]
+    for ds, one in zip(many, (inj, vir)):
+        for k, v in one[0].items():
+            torch.testing.assert_close(ds[0][k], v, equal_nan=True, msg=k)
+        trials = ds._trial(0) if ds is many[0] else ds._trial(0)[1]
+        assert len(trials) == 3 and len({t["box"] for t in trials}) > 1
+        for i in range(6):
+            t, mean = trials[i % 3], ds[i]["mean_image"].nan_to_num()
+            own = np.nan_to_num(t["mean_inj"] if ds is many[0] else t["maps"]["mean"]).astype(np.float32)
+            assert any(np.allclose(mean, np.flip(own, ax)) for ax in ((), 0, 1, (0, 1)))
+            assert trials[0]["shared"] is t["shared"]
+    with pytest.raises(ValueError, match="whole field"):
+        gi.GFPInjectDataset([fields[0][0]], replace(cfg, field_fit=False), gi.InjectConfig(svd="fixed"), length=2, places=2,
+                            rule="recnegerr", map_names=("slow_rel",))[0]
     fn = str(export(tmp_path / "exp" / "Path1" / "trial_004.h5", np.nan_to_num(np.nanmean(fields[0][1], 0), nan=1.0)))
     found = {fn: {"file": fields[0][0].stats, "channel": 0, "box": list(BOX), "r": 1.0, "scale": 1.0}}
     real = lambda **kw: WindowDataset([fn], cfg, load_stats([fn]), length=4, seed=0, regstats=found, map_names=names, **kw)  # noqa: E731
@@ -510,7 +528,8 @@ def test_train_from_a_network_with_half_planes(tmp_path, capsys):
         main(args + ["--out", str(tmp_path / "no"), "--init", first] + ARGS + MODEL)
     capsys.readouterr()
     main(args + ["--out", str(tmp_path / "new"), "--init", first, "--init_drop", "--norm_channels", "--virtual_growth", "1",
-          "--virtual_depth", "1", "--virtual_brightness"] + ARGS + MODEL)
+          "--virtual_depth", "1", "--virtual_brightness", "--places", "2", "--per_trial", "4", "--gfpinj_per_trial", "4",
+          "--lr_by_time", "--max_hours", "1"] + ARGS + MODEL)
     assert "left out" in capsys.readouterr().out
     ck, was = (torch.load(p, weights_only=False) for p in (tmp_path / "new" / "last.pt", first))
     assert ck["config"]["field_fit"] and ck["window"]["field_fit"] and not ck["config"]["shared_change"]

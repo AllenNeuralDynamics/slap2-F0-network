@@ -57,7 +57,7 @@ import torch
 from torch.utils.data import Dataset
 
 from . import fieldfit
-from .data import SessionShares, WindowConfig, _dilate_time, drop_others, drops, frame_emphasis
+from .data import Lit, SessionShares, WindowConfig, _dilate_time, drop_others, drops, frame_emphasis
 from .depthimage import recording_depth
 from .io import _path_id, _scalar, motion_steps, subpixel_blur, unpublished
 from .othertrials import MODES, SVD as OTHERS_SVD, is_others, quiet, recording_modes, top_modes
@@ -262,19 +262,24 @@ def attach_event_stats(raw: dict, events: bool = True) -> tuple:
 def fill_missing(image: np.ndarray) -> np.ndarray:
     """``image`` with its NaN pixels filled from their valid neighbours,
     outwards (0 if nothing is valid)."""
-    out = np.array(image, dtype=np.float64)
-    for _ in range(max(out.shape)):
-        bad = ~np.isfinite(out)
-        if not bad.any() or bad.all():
+    wide = image.shape[1] + 2
+    flat = np.pad(image.astype(np.float64), 1, constant_values=np.nan).reshape(-1)  # row by row
+    out = flat.reshape(-1, wide)
+    around = np.array([dr * wide + dc for dr in (-1, 0, 1) for dc in (-1, 0, 1)])
+    inside = np.zeros(out.shape, bool)
+    inside[1:-1, 1:-1] = True
+    empty = (inside & ~np.isfinite(out)).reshape(-1)
+    new = np.flatnonzero((inside & np.isfinite(out)).reshape(-1))
+    for _ in range(max(image.shape)):  # the empty pixels beside those that were filled last
+        at = np.unique(new[:, None] + around)
+        new = at[empty[at]]
+        if not new.size:
             break
-        pad = np.pad(out, 1, constant_values=np.nan)
-        near = np.stack([pad[1 + dr:1 + dr + out.shape[0], 1 + dc:1 + dc + out.shape[1]]
-                         for dr in (-1, 0, 1) for dc in (-1, 0, 1)])
+        near = flat[around[:, None] + new]
         ok = np.isfinite(near)
-        n = ok.sum(0)
-        mean = np.where(ok, near, 0).sum(0) / np.maximum(n, 1)
-        out[bad & (n > 0)] = mean[bad & (n > 0)]
-    return np.nan_to_num(out)
+        flat[new] = np.where(ok, near, 0).sum(0) / np.maximum(ok.sum(0), 1)
+        empty[new] = False
+    return np.nan_to_num(out[1:-1, 1:-1])
 
 
 def _crop(a: np.ndarray, box: Sequence[int], fill=np.nan) -> np.ndarray:
@@ -415,12 +420,15 @@ class VirtualTemplate:
                    labeled_limit=float(limit), stats_file=str(stats_file), channel=int(channel))
 
 
-def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, events: EventConfig,
-                  rng: np.random.Generator, map_names: Sequence[str] = MAPS,
-                  frame_varfac: bool = False, added: Optional[np.ndarray] = None, shared: bool = False,
-                  shared_images: str = "modes") -> dict:
-    """One virtual trial at the pixels of ``box`` (rows ``r0:r1`` and columns
-    ``c0:c1`` of the registered grid; it may reach beyond the grid).
+def virtual_trials(tp: VirtualTemplate, boxes: Sequence[Sequence[int]], scene: SceneConfig, events: EventConfig,
+                   rng: np.random.Generator, map_names: Sequence[str] = MAPS,
+                   frame_varfac: bool = False, added: Optional[np.ndarray] = None, shared: bool = False,
+                   shared_images: str = "modes") -> list:
+    """One virtual trial at the pixels of each of ``boxes`` (rows ``r0:r1``
+    and columns ``c0:c1`` of the registered grid; they may reach beyond the
+    grid): one scene, drawn and turned into photons once. Several boxes need
+    what is rendered over the whole field (``shared``, modes or diffuse
+    activity).
     ``added``: photon events per sample on the registered grid to add to the
     template's tissue (``bright_object``). It counts as labeled where the sum
     is as bright as labeled pixels are; the sources sit where they would
@@ -431,7 +439,7 @@ def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, e
 
     Returns
     -------
-    dict
+    list of dict
         ``movie``, ``quiet``, ``truth``, ``activity``: ``(frames, rows,
         cols)`` float32 in raw units, NaN where the registered movie has no
         data, at pixels that are not valid (as an exported trial shows only
@@ -445,43 +453,52 @@ def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, e
         margin), gives NaN movies and maps.
     """
     shape = tp.mean.shape
-    inner = (max(box[0], 0), min(box[1], shape[0]), max(box[2], 0), min(box[3], shape[1]))
-    size = (box[1] - box[0], box[3] - box[2])
-    out = {"sources": 0, "labeled": _crop(tp.labeled, box, False), "valid": _crop(tp.valid, box, False),
-           "varfac": _crop(tp.varfac, box), "support": np.zeros(size, dtype=bool),
-           "subpixel": np.zeros((tp.n_frames, 2), dtype=np.float32)}
+    boxes = [tuple(int(v) for v in b) for b in boxes]
     map_tuple = tuple(map_names)
-
-    def nothing():
-        """The result of a box without data."""
-        blank = np.full((tp.n_frames,) + size, np.nan, dtype=np.float32)
-        out.update({k: blank.copy() for k in ("movie", "quiet", "truth", "activity")})
-        if frame_varfac:
-            out["frame_varfac"] = np.zeros((tp.n_frames,) + size, dtype=np.float32)
-        out["maps"] = {k: np.full(size, np.nan) for k in map_tuple + ("mean", "var")}
-        out["mean_act"] = np.full(size, np.nan)
-        out["shared"] = None
-        return out
-
-    if inner[0] >= inner[1] or inner[2] >= inner[3]:
-        return nothing()
-    probe_eng = FrameEngine(tp.layout, inner, upstream=tp.model.reach)
-    if probe_eng.slots.size == 0:  # on the grid, but no raster pixel shows there
-        return nothing()
-    field = tp.tissue
-    if added is not None:
-        field = tp.tissue + added
-        lit = tp.valid & (added > 0) & (np.nan_to_num(tp.mean) + added * (tp.model.own + tp.model.spill)
-                                        > tp.labeled_limit)
-        out["labeled"] = _crop(tp.labeled | lit, box, False)
     svd_needed = any(k in SVD_MAPS for k in map_tuple)
     from_others = tuple(k for k in map_tuple if is_others(k))
     # modes are a property of the whole field: from a part of it the network would see other ones than in prediction;
     # diffuse activity reaches the window from sources anywhere in the field
     whole = (svd_needed or shared or any(k in MODES or k in OTHERS_SVD for k in from_others)
              or (tp.events is not None and events.diffuse is not None))
-    render_box = (0, shape[0], 0, shape[1]) if whole else inner
-    eng = probe_eng if render_box == inner else FrameEngine(tp.layout, render_box, upstream=tp.model.reach)
+    if len(boxes) > 1 and not whole:
+        raise ValueError("several boxes of a virtual trial need what is rendered over the whole field")
+    outs, inners = [], []
+    for box in boxes:
+        size = (box[1] - box[0], box[3] - box[2])
+        inners.append((max(box[0], 0), min(box[1], shape[0]), max(box[2], 0), min(box[3], shape[1])))
+        outs.append({"sources": 0, "labeled": _crop(tp.labeled, box, False), "valid": _crop(tp.valid, box, False),
+                     "varfac": _crop(tp.varfac, box), "support": np.zeros(size, dtype=bool),
+                     "subpixel": np.zeros((tp.n_frames, 2), dtype=np.float32)})
+
+    def nothing(k):
+        """The result of a box without data."""
+        out, size = outs[k], outs[k]["support"].shape
+        blank = np.full((tp.n_frames,) + size, np.nan, dtype=np.float32)
+        out.update({n: blank.copy() for n in ("movie", "quiet", "truth", "activity")})
+        if frame_varfac:
+            out["frame_varfac"] = np.zeros((tp.n_frames,) + size, dtype=np.float32)
+        out["maps"] = {n: np.full(size, np.nan) for n in map_tuple + ("mean", "var")}
+        out["mean_act"] = np.full(size, np.nan)
+        out["shared"] = None
+
+    shown = [k for k, b in enumerate(inners) if b[0] < b[1] and b[2] < b[3]]
+    if shown:
+        render_box = (0, shape[0], 0, shape[1]) if whole else inners[0]
+        eng = FrameEngine(tp.layout, render_box, upstream=tp.model.reach)
+        # on the grid, but no raster pixel shows there: no data
+        shown = [k for k in shown if (eng.slots_of(inners[k]).any() if whole else eng.slots.size)]
+    for k in set(range(len(boxes))) - set(shown):
+        nothing(k)
+    if not shown:
+        return outs
+    field = tp.tissue
+    if added is not None:
+        field = tp.tissue + added
+        lit = tp.valid & (added > 0) & (np.nan_to_num(tp.mean) + added * (tp.model.own + tp.model.spill)
+                                        > tp.labeled_limit)
+        for k in shown:
+            outs[k]["labeled"] = _crop(tp.labeled | lit, boxes[k], False)
     area = eng.tissue_area()
     pad = max(0, -area[0], -area[2], area[1] - shape[0], area[3] - shape[1])
 
@@ -526,11 +543,56 @@ def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, e
             rows, cols = rows + src.origin[0], cols + src.origin[1]
             ok = (rows >= 0) & (rows < shape[0]) & (cols >= 0) & (cols < shape[1])
             support[rows[ok], cols[ok]] = True
-        out["support"] = _crop(support, box, False)
-        out["sources"] = len(sources)
-    out["subpixel"] = subpixel_blur(eng.motion[:, 0], eng.motion[:, 1], ~eng.moved)
-    got = render(eng, tp.model, made["images"], origin, made["courses"], sources, made["residual"], rng,
-                 keep_samples=True, sub_box=inner, return_movie_sums=whole, diffuse=diffuse)
+        for k in shown:
+            outs[k].update(support=_crop(support, boxes[k], False), sources=len(sources))
+    subpixel = subpixel_blur(eng.motion[:, 0], eng.motion[:, 1], ~eng.moved)
+    drawn = render(eng, tp.model, made["images"], origin, made["courses"], sources, made["residual"], rng,
+                   keep_samples=True, sub_box=[inners[k] for k in shown], return_movie_sums=whole, diffuse=diffuse)
+    movie_sums = drawn.pop("movie_sums", None)
+    curves = gain_curves(drawn.pop("samples"), eng.photon_next)
+    found = None
+    if shared or from_others:
+        found = _shared_changes(tp, made, added, area, curves, own, sources if shared else None, shared_images)
+        if shared:
+            sf = found["field"]
+            fitted = (sf,) + sf.sums_of_pixels(((part, v) for part, v, _ in eng._at_pixels(sf.px, movie_sums)), tp.n_frames)
+            for k in shown:
+                outs[k]["shared"] = fitted
+    if svd_needed:
+        hidden_full = ~_crop(tp.valid, render_box, False)
+        mu_full, bins_full, cnt_full = eng.register_8bins(movie_sums, hidden_full)
+        if not tp.svd_geometry:
+            tp.svd_geometry = svd_geometry_from_engine(eng, tp.valid)
+        svd_geo = {k: (_crop(v, render_box) if isinstance(v, np.ndarray) else v)
+                   for k, v in tp.svd_geometry.items()}
+        g_full = gains_at(curves, np.nan_to_num(mu_full))
+        full_geo = {k: _crop(v, render_box) for k in ("var_q", "var_qa") for v in (tp.geometry[k],)}
+        svd_maps = shared_modes_from_bins(bins_full, cnt_full, mu_full, g_full, full_geo, svd_geo)
+        del mu_full, bins_full, cnt_full
+    del movie_sums
+    for at, k in enumerate(shown):
+        out, box, inner = outs[k], boxes[k], inners[k]
+        out["subpixel"] = subpixel
+        got = {n: drawn[n][at] for n in ("movie", "quiet", "truth", "activity")}
+        for n in got:
+            drawn[n][at] = None
+        _at_box(tp, eng, render_box, out, box, inner, got, curves, map_tuple, found, own, svd_maps if svd_needed else None,
+                frame_varfac)
+    return outs
+
+
+def virtual_trial(tp: VirtualTemplate, box: Sequence[int], *args, **kwargs) -> dict:
+    """``virtual_trials`` at one box."""
+    return virtual_trials(tp, [box], *args, **kwargs)[0]
+
+
+def _at_box(tp: VirtualTemplate, eng: FrameEngine, render_box: Sequence[int], out: dict, box: Sequence[int], inner: Sequence[int],
+            got: dict, curves: dict, map_tuple: tuple, found: Optional[dict], own: Optional[np.random.Generator],
+            svd_maps: Optional[dict], frame_varfac: bool) -> None:
+    """What ``virtual_trials`` gives of one box, into ``out``: ``got`` its movies on ``inner``, the part of the box on
+    the grid, ``found`` what the recording's other trials say, ``svd_maps`` the shared modes of ``render_box``."""
+    size = (box[1] - box[0], box[3] - box[2])
+    from_others = tuple(k for k in map_tuple if is_others(k))
     # as in an exported trial (mask/valid), a pixel without data in most of the frames shows none at all
     hidden_inner = ~_crop(tp.valid, inner, False)
     if hidden_inner.any():
@@ -542,13 +604,10 @@ def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, e
         if hidden_inner.any():
             fvf_in[:, hidden_inner] = 0.0
         fvf_in[~np.isfinite(got["movie"])] = 0.0
-    curves = gain_curves(got.pop("samples"), eng.photon_next)
     non_svd = tuple(k for k in map_tuple if k not in SVD_MAPS and not is_others(k))
     crop_geometry = {k: _crop(v, inner) for k, v in tp.geometry.items()}
     maps = trial_maps(got["movie"], crop_geometry, curves, None, names=non_svd)
-    movie_sums = got.pop("movie_sums", None)
-    if shared or from_others:
-        found = _shared_changes(tp, made, added, area, curves, own, sources if shared else None, shared_images)
+    if from_others:
         maps.update({k: _crop(v, inner) for k, v in found["maps"].items() if k in from_others})
         if "others_slow_rel" in from_others:
             # over the other trials of the recording: the change itself, without the photon noise of this trial's
@@ -557,28 +616,12 @@ def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, e
             noise = np.sqrt(2 / np.maximum(maps["n_blocks"] * found["n"], 1))
             maps["others_slow_rel"] = np.where(np.isfinite(maps["slow_rel"]), still * np.exp(own.normal(0, 0.25))
                                                + noise * own.standard_normal(noise.shape), np.nan)
-        if shared:
-            sf = found["field"]
-            out["shared"] = (sf,) + sf.sums_of_pixels(((part, v) for part, v, _ in eng._at_pixels(sf.px, movie_sums)),
-                                                      tp.n_frames)
-    if svd_needed:
-        hidden_full = ~_crop(tp.valid, render_box, False)
-        mu_full, bins_full, cnt_full = eng.register_8bins(movie_sums, hidden_full)
-        del movie_sums
-        if not tp.svd_geometry:
-            tp.svd_geometry = svd_geometry_from_engine(eng, tp.valid)
-        svd_geo = {k: (_crop(v, render_box) if isinstance(v, np.ndarray) else v)
-                   for k, v in tp.svd_geometry.items()}
-        g_full = gains_at(curves, np.nan_to_num(mu_full))
-        full_geo = {k: _crop(v, render_box) for k in ("var_q", "var_qa") for v in (tp.geometry[k],)}
-        svd_maps = shared_modes_from_bins(bins_full, cnt_full, mu_full, g_full, full_geo, svd_geo)
-        del mu_full, bins_full, cnt_full
+    if svd_maps is not None:
         sl2 = (slice(inner[0] - render_box[0], inner[1] - render_box[0]),
                slice(inner[2] - render_box[2], inner[3] - render_box[2]))
         for k in SVD_MAPS:
             if k in map_tuple:
                 maps[k] = svd_maps[k][sl2].copy()
-        del svd_maps
     has = np.isfinite(got["movie"])  # the mean of the activity over the frames with data, once per trial
     count = has.sum(0)
     mean_act = np.where(has, got["activity"], 0).sum(0, dtype=np.float64) / np.maximum(count, 1)
@@ -605,7 +648,6 @@ def virtual_trial(tp: VirtualTemplate, box: Sequence[int], scene: SceneConfig, e
             full[place[1:]] = maps[k]
             out["maps"][k] = full
     out["mean_act"] = out["maps"].pop("mean_act")
-    return out
 
 
 MODE_LIMIT = 0.5
@@ -710,6 +752,9 @@ class VirtualWindowDataset(Dataset):
         How the baseline and the activity are drawn.
     per_trial : int
         Items cut from one virtual trial.
+    places : int
+        The places of its field that a virtual trial's items are cut from, in turn: most of a trial's time goes into
+        its whole field where ``virtual_trials`` renders that, which several need.
     flip : str
         "rows" (default), "both" or "none", as ``data.WindowDataset``.
     max_open : int
@@ -725,7 +770,7 @@ class VirtualWindowDataset(Dataset):
     def __init__(self, templates, cfg: WindowConfig, length: int = 10000, seed: int = 0,
                  scene: Optional[SceneConfig] = None, events: Optional[EventConfig] = None, per_trial: int = 3,
                  flip: str = "rows", max_open: int = 8, channel: int = 0, groups: Optional[dict] = None,
-                 group_weights: Optional[dict] = None, map_names: Sequence[str] = MAPS):
+                 group_weights: Optional[dict] = None, map_names: Sequence[str] = MAPS, places: int = 1):
         self.templates = [tuple(t) for t in templates]
         if not self.templates:
             raise ValueError("no templates")
@@ -735,6 +780,7 @@ class VirtualWindowDataset(Dataset):
         self.scene = scene or SceneConfig()
         self.events = events or EventConfig()
         self.per_trial, self.flip, self.max_open, self.channel = max(int(per_trial), 1), flip, int(max_open), channel
+        self.places = max(int(places), 1)
         self.map_names = tuple(map_names)
         # the trial's own maps that are rendered: the requested ones and the bases of the session's (a virtual trial
         # is a session of one trial: its session maps are its own, ``session_plane``)
@@ -765,9 +811,10 @@ class VirtualWindowDataset(Dataset):
         return self._loaded[i]
 
     def _trial(self, group: int):
-        """The virtual trial that the items of ``group`` share."""
+        """The virtual trial that the items of ``group`` share: its template, and the trial at each place."""
         if self._last[0] == group:
             return self._last[1]
+        self._last = (None, None)  # its memory first
         rng = np.random.default_rng((self.seed, group, 0))
         c = self.cfg
         ns = c.out_px + 2 * c.s_reach
@@ -775,17 +822,23 @@ class VirtualWindowDataset(Dataset):
                             else self._shares.draw(rng))
         rows, cols = np.nonzero(tp.valid)  # centred on a valid pixel, where the data are
         k = int(rng.integers(rows.size))
-        r0, c0 = int(rows[k]) - ns // 2, int(cols[k]) - ns // 2
+        at = [k] + [int(v) for v in np.random.default_rng((self.seed, group, 3)).integers(rows.size, size=self.places - 1)]
+        boxes = [(r, r + ns, q, q + ns) for r, q in ((int(rows[v]) - ns // 2, int(cols[v]) - ns // 2) for v in at)]
+        r0, _, c0, _ = boxes[0]
         added = self._bright(tp, group, (r0 + c.s_reach, r0 + c.s_reach + c.out_px,
                                          c0 + c.s_reach, c0 + c.s_reach + c.out_px))
-        trial = virtual_trial(tp, (r0, r0 + ns, c0, c0 + ns), self.scene, self.events, rng, map_names=self._trial_names,
-                              frame_varfac=c.frame_varfac, added=added, shared=c.shared_change or c.field_fit,
-                              shared_images="fit" if c.field_fit else c.shared_images)
-        if c.field_fit and trial["shared"] is not None:
-            trial["shared"] = fieldfit.Fits(*trial["shared"])
-        trial["box"] = (r0, r0 + ns, c0, c0 + ns)
-        trial["bright"] = added is not None
-        self._last = (group, (tp, trial))
+        trials = virtual_trials(tp, boxes, self.scene, self.events, rng, map_names=self._trial_names,
+                                frame_varfac=c.frame_varfac, added=added, shared=c.shared_change or c.field_fit,
+                                shared_images="fit" if c.field_fit else c.shared_images)
+        fits = next((t["shared"] for t in trials if t["shared"] is not None), None) if c.field_fit else None
+        fits = None if fits is None else fieldfit.Fits(*fits)  # one of the field, for all its places
+        for trial, box in zip(trials, boxes):
+            if trial.get("shared") is not None and fits is not None:
+                trial["shared"] = fits
+            trial.update({k: Lit(trial[k]) for k in ("movie", "quiet", "truth", "activity")})
+            trial["box"] = box
+            trial["bright"] = added is not None and bool((_crop(added, box, 0.0) > 0).any())
+        self._last = (group, (tp, trials))
         return self._last[1]
 
     def _bright(self, tp: VirtualTemplate, group: int, core: Sequence[int]) -> Optional[np.ndarray]:
@@ -804,7 +857,8 @@ class VirtualWindowDataset(Dataset):
 
     def __getitem__(self, idx: int) -> dict:
         c = self.cfg
-        tp, trial = self._trial(idx // self.per_trial)
+        tp, trials = self._trial(idx // self.per_trial)
+        trial = trials[idx % self.per_trial % self.places]
         rng = np.random.default_rng((self.seed, idx, 1))
         nt = c.out_frames + 2 * c.t_reach
         n = tp.n_frames
