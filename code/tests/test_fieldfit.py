@@ -393,6 +393,38 @@ def test_the_network_multiplies_what_was_taken_out():
     assert fit_inputs(torch.tensor([3.0, 0.01])).tolist() == pytest.approx([5.0, 0.1])
 
 
+def test_a_constant_on_the_motion_gate(tmp_path):
+    """average --motion_gate_add A: F0 times exp(A * motion), everything else as it was; only for networks with the gates."""
+    from slap2_f0.average import add_to_motion_gate
+    from slap2_f0.cli import main
+
+    net = nets()
+    for m in (net.head_mu, net.head_fit):
+        torch.nn.init.normal_(m.weight, std=0.05)
+    g = torch.Generator().manual_seed(1)
+    mean = 20 + 10 * torch.rand(1, 24, 24, generator=g, dtype=torch.float64)
+    movie = mean[:, None] * (1 + 0.1 * torch.randn(1, 30, 24, 24, generator=g, dtype=torch.float64))
+    fit = {k: 0.1 * torch.randn(1, 30, 24, 24, generator=g, dtype=torch.float64) for k in ff.FIELDS}
+    ck = {"model": net.state_dict(), "config": asdict(net.cfg), "window": {}, "step": 7}
+    torch.save(ck, tmp_path / "a.pt")
+    main(["average", str(tmp_path / "b.pt"), str(tmp_path / "a.pt"), "--motion_gate_add", "0.1"])
+    new = torch.load(tmp_path / "b.pt", weights_only=True)
+    assert new["motion_gate_add"] == 0.1 and new["averaged"][0]["step"] == 7
+    assert [k for k, v in new["model"].items() if not torch.equal(v, ck["model"][k])] == ["head_fit.bias"]
+    with torch.no_grad():
+        mu = call(net, movie, mean, fit)[0]
+        net.load_state_dict(new["model"])
+        want = mu * torch.exp(0.1 * fit["fit_motion"]).to(mu)  # but for the soft cap of large corrections
+        torch.testing.assert_close(call(net, movie, mean, fit)[0], want, rtol=2e-4, atol=0)
+        assert (want / mu - 1).abs().max() > 0.02
+    for state, add in (({"head_mu.bias": torch.zeros(1)}, 0.1), (new["model"], float("nan"))):
+        with pytest.raises(ValueError):
+            add_to_motion_gate(state, add)
+    torch.save({**ck, "model": {k: v for k, v in ck["model"].items() if not k.startswith("head_fit")}}, tmp_path / "c.pt")
+    with pytest.raises(SystemExit, match="no gates"):
+        main(["average", str(tmp_path / "d.pt"), str(tmp_path / "c.pt"), "--motion_gate_add", "0.1"])
+
+
 def test_a_warm_start_leaves_out_what_the_network_lacks():
     """``load_compatible(drop=True)`` from a network with pooled inputs in its branches and more statistics: those columns
     are left out by name in every first layer, and refused without ``drop``."""
