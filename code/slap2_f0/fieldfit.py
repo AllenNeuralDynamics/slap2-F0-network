@@ -53,7 +53,7 @@ The course of synchronous activity comes from this one alone, so from how neighb
 in one part of the field (a few rows, a vessel) does not look like it."""
 FINE_PX = 12.0
 """SD (px) of that average. With the whole map in its place, known changes of light in a band of rows or a patch came out
-with errors of 48 to 60% of their size, with this one as without any image (35 to 50%)."""
+with errors of 48 to 60% of their size, with this one 37 to 51%, without any image 35 to 51%."""
 MAPS = ("var_ph", "fast_skew_rel", "others_fast_skew_rel", "depth_rel", "sync_rel")
 """The maps of a trial (``trialmaps.read_maps``) that a ``FieldFit`` is made of."""
 TILE, MARGIN = 16, 4
