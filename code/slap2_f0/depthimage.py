@@ -111,8 +111,8 @@ def _image_folders(stats_file) -> list:
 
 
 @lru_cache(maxsize=4096)
-def _saved_planes(path: str, _time: int) -> bool:
-    """Whether a file of registration has the stack's images of a trial that lies well in it."""
+def _saved_planes(path: str, _seen: Optional[tuple]) -> bool:
+    """Whether a file of registration has the stack's images of a trial that lies well in it; ``_seen``: its ``_state``."""
     try:
         with h5py.File(path, "r") as f:
             return PLANES in f and float(np.ravel(f["stackDepth/placementCorr"][()])[0]) >= MIN_CORR
@@ -133,11 +133,9 @@ def image_file(stats_file) -> Optional[Path]:
         return made
     for name in SAVED:
         p = Path(stats_file).with_name(m["stem"] + name)
-        try:
-            if _saved_planes(str(p), p.stat().st_mtime_ns):
-                return p
-        except OSError:
-            continue
+        seen = _state(p)
+        if seen is not None and _saved_planes(str(p), seen):
+            return p
     return None
 
 
@@ -236,8 +234,8 @@ class Learned:
 
         images = [image_file(f) for f in files]
         e = _session(files, channel)
-        key = (tuple(e["files"]), int(channel), tuple(os.stat(f).st_mtime_ns for f in e["files"]),
-               tuple(None if i is None else (str(i), i.stat().st_mtime_ns) for i in images))
+        key = (tuple(e["files"]), int(channel), tuple(map(_state, e["files"])),
+               tuple(None if i is None else (str(i), _state(i)) for i in images))
         if key in _CACHE:
             _CACHE.move_to_end(key)
             return _CACHE[key]
@@ -413,7 +411,7 @@ def depth_maps(stats_file, names: Sequence[str] = NAMES, channel: int = 0, files
         shape = _read(own, ("mean",), channel)["mean"].shape
         found = {"depth_rel": np.full(shape, np.nan), "depth_n": np.zeros(shape)}
         return {k: found[k] for k in names}
-    key = (str(own), int(channel), tuple(map(str, files)), tuple(f.stat().st_mtime_ns for f in files),
+    key = (str(own), int(channel), tuple(map(str, files)), tuple(map(_state, files)),
            str(image), images_state(files))
     if key not in _MAPS:
         c = Learned.read(files, channel)

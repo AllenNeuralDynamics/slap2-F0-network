@@ -274,14 +274,14 @@ def _best(c: Followed, products: tuple) -> Optional[np.ndarray]:
 def sync_maps(stats_file, names: Sequence[str] = NAMES, channel: int = 0, files: Optional[Sequence] = None) -> dict:
     """``sync_rel`` (module docstring) of the trial of ``stats_file``, ``(rows, cols)`` float64 on its own grid (``files``:
     the session's statistics files, default ``sessionmaps.siblings``)."""
-    from .depthimage import _files, _on_grid, image_file, images_state
+    from .depthimage import _files, _on_grid, _state, image_file, images_state
     from .sessionmaps import _read
 
     bad = [k for k in names if k not in NAMES]
     if bad:
         raise KeyError(f"no such maps of synchronous activity: {', '.join(bad)}")
     own, files = _files(stats_file, files)
-    key = (str(own), int(channel), tuple(map(str, files)), tuple(f.stat().st_mtime_ns for f in files), images_state(files))
+    key = (str(own), int(channel), tuple(map(str, files)), tuple(map(_state, files)), images_state(files))
     if key not in _MAPS:
         c = Followed.read(files, channel)
         i = c.files.index(str(own))

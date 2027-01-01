@@ -198,6 +198,12 @@ def test_images_changed_in_place(tmp_path):
     assert folder.stat().st_mtime_ns == when
     states.append(di.images_state(files))
     assert len(set(states)) == 4 and states[-1] == di.images_state(files)
+    Path(str(files[1]).replace("_REGSTATS-80Hz.h5", di.SUFFIX)).unlink()
+    assert di.image_file(files[1]) is None  # planes, but not where the trial lies
+    with h5py.File(saved, "r+") as f:
+        f["stackDepth/placementCorr"] = np.ones(512)
+    os.utime(saved, ns=(same, same))
+    assert di.image_file(files[1]) == saved
 
 
 def test_pixels_without_weights_are_not_measured(tmp_path):
