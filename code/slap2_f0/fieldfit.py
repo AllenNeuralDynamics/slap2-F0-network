@@ -34,6 +34,7 @@ The fit is made of sums over the field that can be added up from blocks of frame
 
 from __future__ import annotations
 
+import copy
 from typing import Iterable, Optional, Sequence
 
 import numpy as np
@@ -666,6 +667,16 @@ class ValidMovie:
         _each(some, range(0, self.shape[0], block), threads if isinstance(movie, np.ndarray) else 1)
         if discard is not None and np.any(discard):
             self.values[np.asarray(discard, bool)] = np.nan
+
+    def without(self, discard: np.ndarray) -> "ValidMovie":
+        """The same with NaN on the frames ``discard``, in values of its own; itself where they hold no data."""
+        discard = np.asarray(discard, bool)
+        if not np.isfinite(self.values[discard]).any():
+            return self
+        out = copy.copy(self)
+        out.values = self.values.copy()
+        out.values[discard] = np.nan
+        return out
 
     def __getitem__(self, at) -> np.ndarray:
         frames, rows, cols = at

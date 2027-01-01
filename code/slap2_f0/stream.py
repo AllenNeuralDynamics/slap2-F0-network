@@ -914,6 +914,8 @@ class StreamPredictor:
             threads = fit_threads()
             if not isinstance(movie, ValidMovie):
                 movie = ValidMovie(movie, self._valid, None if masked else self._discard, threads)
+            elif not masked:
+                movie = movie.without(self._discard)
         elif movie is None:
             movie, masked = tr._f["movie"][tr.channel], False  # an HDF5 dataset or an array
         if cfg.field_fit:

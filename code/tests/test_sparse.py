@@ -12,6 +12,7 @@ import torch
 from slap2_f0 import sparse, stream
 from slap2_f0.cli import main
 from slap2_f0.data import WindowConfig
+from slap2_f0.fieldfit import ValidMovie
 from slap2_f0.io import TrialFile
 from slap2_f0.model import ModelConfig, SlabBlindSpotNet
 from slap2_f0.predict import predict_trial, valid_index
@@ -99,6 +100,28 @@ def test_sparse_matches_predict_trial(trial, monkeypatch, kind, fused):
         mu_r, var_r, _ = _run(trial, model, wcfg, sparse=False, chunk=chunk, max_px=max_px)
         for got, rects in ((mu_b, mu_r), (var_b, var_r)):
             np.testing.assert_allclose(got, rects, rtol=3e-6, atol=3e-6)
+
+
+def test_valid_pixels_in_place_of_the_movie(trial):
+    """A network that fits the field first takes the valid pixels alone, and a fit made before, with the same result; frames
+    that are discarded but still hold data do not enter, and the caller's values stay."""
+    model, wcfg = _masked_model("fit")
+    st, maps = load_stats([trial])[str(trial)], _synth_maps(40, 58)
+    with TrialFile(trial) as tr:
+        tr.discard = tr.discard.copy()
+        tr.discard[60:64] = True
+        rows, cols = valid_index(tr)
+        movie = tr._f["movie"][tr.channel].astype(np.float32)
+        movie[60:64] = 1e3
+        sp = StreamPredictor(model, wcfg, CPU, None, chunk=40, pixel_block=50, layout="cl", sparse=True)
+        want = sp.predict(tr, st, rows, cols, maps=maps, movie=movie)
+        fit = sp.change
+        raw = ValidMovie(movie, tr.valid)
+        for more in ({"movie": raw}, {"movie": raw.without(tr.discard), "masked": True, "change": fit}):
+            for a, b in zip(sp.predict(tr, st, rows, cols, maps=maps, **more), want):
+                np.testing.assert_array_equal(a, b)
+        assert (raw.values[60:64] == 1e3).all() and np.isfinite(want[0]).all()
+        assert raw.without(np.zeros(len(movie), bool)) is raw
 
 
 def test_per_frame_variance_factor(trial):
