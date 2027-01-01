@@ -79,7 +79,7 @@ LIMITS = (0.5, 2.0)
 """The fit's factor stays within these, as the network's own correction does (``ModelConfig.max_log_correction``)."""
 FIELDS = FIT_FIELDS
 """What a window carries (``Change.window``)."""
-VERSION = 5
+VERSION = 6
 """Raised when the fit of the same trial changes: a cache of older ones is then not used."""
 
 
@@ -243,15 +243,11 @@ class FieldFit:
                       for a, b in self.corner]
         self._gram_near = np.stack([gram(k) for k in self._near]) if len(there) else np.zeros((0, N_FIT, N_FIT))
         # the cells of the brightness around a pixel
-        from scipy.sparse import csr_matrix
-
         self.grid = tuple(-(-n // CELL) for n in self.shape)
         cell = (r // CELL) * self.grid[1] + c // CELL
-        to = lambda v: csr_matrix((v.astype(np.float32), (cell, np.arange(len(cell)))),  # noqa: E731
-                                  shape=(self.grid[0] * self.grid[1], len(cell)))
         self._cell = cell
         self._cell_num, self._cell_den = ((w_px * v).astype(np.float32) for v in (self.mean, self.mean.astype(np.float64) ** 2))
-        self._cell_images = np.asarray(to(w_px * self.mean) @ i_px[:N_IMAGES].T.astype(np.float32)).T.reshape((N_IMAGES,) + self.grid)
+        self._cell_images = (w_px * self.mean * i_px[:N_IMAGES]).astype(np.float32)  # (images, pixels)
 
     def _square(self, pairs: np.ndarray) -> np.ndarray:
         out = np.zeros((pairs.shape[0], N_FIT, N_FIT))
@@ -346,7 +342,7 @@ class FieldFit:
         course[:, :, 0] = field
         if sync:
             course[:, :, SYNC] = active[:, :, 0]
-        near = self._around(sums, course, quick, share, pull)
+        near = self._around(sums, course, quick, pull)
         gate = np.full((2, N_IMAGES), np.nan)
         gate[:, k] = [np.diag(q) for q in gates]
         if sync:
@@ -368,7 +364,7 @@ class FieldFit:
             out[some] = np.linalg.solve(gram + eye, y[some][..., None])[..., 0]
         return out
 
-    def _around(self, sums: "Sums", course: np.ndarray, quick: np.ndarray, share: np.ndarray, pull: np.ndarray) -> np.ndarray:
+    def _around(self, sums: "Sums", course: np.ndarray, quick: np.ndarray, pull: np.ndarray) -> np.ndarray:
         """The slow brightness around each cell beside the field's, ``(bins, cell rows, cell cols)``: of the quiet
         pixels outside the 3 x 3 cells about it, after the rest of the fit, as the cell's own tile has it, and mostly
         from the bins in which the field is at its lower level (``pull`` ``(tiles, bins)``)."""
@@ -383,26 +379,27 @@ class FieldFit:
         late = lambda a, axis: correlate1d(a, t, axis=axis, mode="constant")  # noqa: E731
         num = ring(sums.num.astype(np.float64).reshape((nb,) + self.grid))
         den = ring(sums.den.astype(np.float64).reshape((nb,) + self.grid))
-        images = ring(self._cell_images.astype(np.float64)).reshape(N_IMAGES, -1)
-        # what the fit has taken out already: the mean over a bin's frames, in units of the images, times as many frames
-        # as the ring around the cell has data for
+        # what the fit has taken out already: the mean over a bin's frames, in units of the images, times the images of the
+        # pixels around the cell that have data (those that lack it may go with the motion in another way)
         coef = course.copy()
         coef[:, :, 0] = (course[:, :, 0] + quick) / max(self.level, 1e-300)
-        binned, there = np.zeros((len(coef), nb, N_IMAGES)), np.zeros((nb, 1))
-        there += _binned(share[None], 0).T
+        seen = (sums.count > 0).astype(np.float64)
+        binned, there = np.zeros((len(coef), nb, N_IMAGES)), _binned(seen[None], 0).T
         for v, c in zip(binned, coef):
-            v += _binned((c * share[:, None]).T, 0).T
-        binned /= np.maximum(there, 1e-9)
-        full = ring(np.bincount(self._cell, self._cell_den, self.grid[0] * self.grid[1]).reshape(self.grid)).reshape(-1)
-        frames = np.where(full > 1e-9 * max(full.max(), 1e-300), den.reshape(nb, -1) / np.maximum(full, 1e-300), 0.0)
+            v += _binned((c * seen[:, None]).T, 0).T
+        binned /= np.maximum(there, 1.0)
         out = np.zeros((nb, self.grid[0] * self.grid[1]))
         num, den = num.reshape(nb, -1), den.reshape(nb, -1)
         per = TILE // CELL
-        for j, (a, b) in enumerate(self.corner // CELL):
-            at = (np.arange(a, min(a + per, self.grid[0]))[:, None] * self.grid[1]
-                  + np.arange(b, min(b + per, self.grid[1]))).reshape(-1)
+        cells = [(np.arange(a, min(a + per, self.grid[0]))[:, None] * self.grid[1]
+                  + np.arange(b, min(b + per, self.grid[1]))).reshape(-1) for a, b in self.corner // CELL]
+        for i in np.flatnonzero(self.known[:N_IMAGES]):
+            image = ring(sums.images[i].astype(np.float64).reshape((nb,) + self.grid)).reshape(nb, -1)
+            for j, at in enumerate(cells):
+                num[:, at] -= binned[j, :, i, None] * image[:, at]
+        for j, at in enumerate(cells):
             v = pull[j][:, None]
-            left, weight = (late(v * a, 0) for a in (num[:, at] - binned[j] @ images[:, at] * frames[:, at], den[:, at]))
+            left, weight = (late(v * a[:, at], 0) for a in (num, den))
             out[:, at] = left / (np.maximum(weight, 0) + DRAW)
         out -= out.mean(0)
         return out.reshape((nb,) + self.grid).astype(np.float32)
@@ -420,6 +417,7 @@ class Sums:
         self.count = np.zeros(n, np.int64)  # the pixels with data in each frame
         self.lost = [[] for _ in fit._near]  # per tile: frames, and the pairs of the pixels it leaves out that lack data
         self.num, self.den = (np.zeros((nb, fit.grid[0] * fit.grid[1]), np.float32) for _ in range(2))
+        self.images = np.zeros((N_IMAGES,) + self.num.shape, np.float32)  # the images of the pixels that have data
 
     def add(self, t0: int, block: np.ndarray) -> None:
         """The frames from ``t0`` on: ``block`` ``(frames, rows, cols)`` of the whole field, NaN without data."""
@@ -455,9 +453,11 @@ class Sums:
 
         there, row = np.unique(f._cell[p0:p1], return_inverse=True)  # the cells that these pixels lie in
         b0 = t0 // BIN
-        for a, w, v in ((self.num, f._cell_num, d), (self.den, f._cell_den, ok.astype(np.float32))):
+        d, ok = _binned(d, t0), _binned(ok.astype(np.float32), t0)
+        images = [(self.images[i], f._cell_images[i], ok) for i in np.flatnonzero(f.known[:N_IMAGES])]
+        for a, w, v in [(self.num, f._cell_num, d), (self.den, f._cell_den, ok)] + images:
             cells = csr_matrix((w[p0:p1], (row, np.arange(p1 - p0))), shape=(there.size, p1 - p0))
-            new = (cells @ _binned(v, t0)).T
+            new = (cells @ v).T
             a[np.ix_(np.arange(b0, b0 + len(new)), there)] += new
 
     def done(self) -> tuple:

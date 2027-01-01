@@ -277,6 +277,27 @@ def test_halves_that_lack_different_pixels_still_agree(made):
     assert share(got.pixels(rows, cols, 0, T)[0], made["motion"][:, rows, cols], w) > 0.9
 
 
+def test_motion_stays_out_of_the_slow_brightness_beside_a_gap():
+    """Where the pixels that get darker with depth have no data for a while, those around them, which get brighter, do not
+    pass for light: the motion is taken out of the brightness around a pixel with the images of the pixels that are seen."""
+    g = np.random.default_rng(3)
+    mean = 40 * np.exp(0.3 * ndimage.gaussian_filter(g.standard_normal((R, C)), 2.0) * 7)
+    rel = np.where((np.arange(R)[:, None] // 3 + np.arange(C) // 3) % 2, 0.2, -0.2)
+    maps = {"var_ph": mean * 0.5, **{k: g.normal(0, 0.05, (R, C)) for k in ("fast_skew_rel", "others_fast_skew_rel")},
+            "depth_rel": rel, "sync_rel": np.full((R, C), np.nan)}
+    z = np.sin(np.arange(T) / 50)
+    movie = (mean * (1 + z[:, None, None] * rel)).astype(np.float32)
+    fit = ff.FieldFit(maps, mean)
+    at = (np.repeat(np.arange(24, 48), 24), np.tile(np.arange(30, 54), 24), 0, T)
+    whole = fit.solve(fit.sums(movie)).pixels(*at)
+    gap = np.zeros((R, C), bool)
+    gap[20:52, 26:58] = rel[20:52, 26:58] < 0
+    movie[150:330, gap] = np.nan
+    motion, slow = fit.solve(fit.sums(movie)).pixels(*at)
+    assert np.abs(motion - whole[0]).max() < 0.02 and np.abs(whole[0]).max() > 0.15
+    assert np.abs(slow).max() < 0.015, np.abs(slow).max()
+
+
 def test_blocks_of_frames_and_pixels(made):
     """The sums added up from blocks of frames, or given pixel by pixel, are those of the whole movie; frames to skip
     are as frames without data."""
