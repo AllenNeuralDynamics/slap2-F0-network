@@ -396,6 +396,9 @@ def test_scene_from_the_arguments():
     assert scene_config(Args(virtual_fast=True)) == SceneConfig()
     assert scene_config(Args(virtual_fast=True, virtual_bright=0.0, virtual_bright_peak="x")) == SceneConfig()
     assert scene_config(Args(virtual_growth=0.5)) == SceneConfig(growth_prob=0.5)
+    assert scene_config(Args(virtual_depth=0.8, virtual_depth_error=0.6)) == SceneConfig(depth_prob=0.8, depth_image_error=0.6)
+    with pytest.raises(SystemExit, match="virtual_depth_error"):
+        scene_config(Args(virtual_depth_error=1.5))
     with pytest.raises(SystemExit, match="virtual_growth"):
         scene_config(Args(virtual_growth=2))
     s = scene_config(Args(virtual_fast=False, virtual_bright=0.25, virtual_bright_peak="50,500"))

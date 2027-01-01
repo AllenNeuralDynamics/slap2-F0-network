@@ -526,7 +526,9 @@ class Change:
         whole field as a fraction of the mean image; ``fast``, its faster brightness, and ``synchrony``, the synchronous
         activity as the relative change of the spots that show it, which the baseline does not hold; and the amplitudes
         of the motion's images, in the images' units: ``depth`` that of ``depth_rel``, ``shift_rows`` and ``shift_cols``
-        px (positive: the tissue moved to lower rows or columns)."""
+        px. Their sign is that of the image read at a pixel, not of the tissue's motion: +1 means that a pixel shows what
+        the mean image has one row or column further on, so the tissue moved by one towards row or column 0 (its row or
+        column number went down by one)."""
         mean = self.course.mean(0) if len(self.course) else np.zeros(self.course.shape[1:], np.float32)
         out = {"field": mean[:, 0], "fast": self.fast}
         return {**out, **{k: mean[:, i] * float(self.fit.unit[i]) for i, k in enumerate(IMAGES) if i}}

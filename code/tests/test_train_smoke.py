@@ -789,6 +789,25 @@ def test_ema_and_l2sp(tmp_path):
             assert torch.allclose(v, init[k], atol=1e-6), (s, k)
 
 
+def test_only_some_parameters_are_trained(tmp_path, capsys):
+    """--only trains the named parameters and leaves the others at --init's values."""
+    data = _three_sessions(tmp_path)
+    first, out = tmp_path / "first", tmp_path / "only"
+    main(["train", str(data), "--out", str(first), "--data", "sim", "--steps", "1", "--batch", "2", "--val_windows", "2"] + SMALL)
+    more = ["--data", "sim", "--steps", "2", "--batch", "2", "--val_windows", "2", "--stats_cache", str(first / "stats")] + SMALL
+    for bad in (["--only", "head_mu"], ["--only", "no_such_head", "--init", str(first / "last.pt")]):  # no --init; no such name
+        with pytest.raises(SystemExit, match="--only"):
+            main(["train", str(data), "--out", str(tmp_path / "bad")] + bad + more)
+    before = _load(first / "last.pt")["model"]
+    name = next(k for k in before if k.startswith("head")).split(".")[0]
+    main(["train", str(data), "--out", str(out), "--init", str(first / "last.pt"), "--only", name, "--lr", "1e-2"] + more)
+    assert f"--only {name}" in capsys.readouterr().out
+    after = _load(out / "last.pt")["model"]
+    same = {k: bool((after[k] == v).all()) for k, v in before.items()}
+    assert not all(v for k, v in same.items() if k.startswith(name))
+    assert all(v for k, v in same.items() if not k.startswith(name)), [k for k, v in same.items() if not v]
+
+
 def test_average_checkpoints(tmp_path):
     """average: weighted means of kept steps (globs, path=weight), loadable by evaluate;
     configurations must match."""

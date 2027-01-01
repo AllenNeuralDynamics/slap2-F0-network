@@ -552,7 +552,8 @@ def virtual_trials(tp: VirtualTemplate, boxes: Sequence[Sequence[int]], scene: S
     curves = gain_curves(drawn.pop("samples"), eng.photon_next)
     found = None
     if shared or from_others:
-        found = _shared_changes(tp, made, added, area, curves, own, sources if shared else None, shared_images)
+        found = _shared_changes(tp, made, added, area, curves, own, sources if shared else None, shared_images,
+                                scene.depth_image_error)
         if shared:
             sf = found["field"]
             fitted = (sf,) + sf.sums_of_pixels(((part, v) for part, v, _ in eng._at_pixels(sf.px, movie_sums)), tp.n_frames)
@@ -659,14 +660,16 @@ OTHER_TRIALS = (1, 12)
 
 
 def _shared_changes(tp: VirtualTemplate, made: dict, added: Optional[np.ndarray], area: Sequence[int], curves: dict,
-                    rng: np.random.Generator, sources: Optional[list], images_of: str = "modes") -> dict:
+                    rng: np.random.Generator, sources: Optional[list], images_of: str = "modes",
+                    image_error: float = 1.0) -> dict:
     """What the other trials of its recording would say about a virtual trial (``othertrials``), on the registered
     grid: ``maps`` with the modes that its scene's shared changes have (drift, the fields, the recording's modes and
     the residual motion, each as large in the other trials as here up to a random factor), measured in ``n`` trials,
     so with the photon noise of as many; and, with ``sources``, ``field``: the images and weights of the fit of the
     field's shared changes (``sharedchange.SharedField``), without most of the sources and without the pixels that
     are active in the recording. With ``images_of`` "depth" its image is the recording's response to depth, somewhere
-    between the one that the scene was made with and the stack's: their difference is how far such an image is off.
+    between the one that the scene was made with and the stack's: their difference is how far such an image is off
+    (``image_error``, the largest share of it: ``SceneConfig.depth_image_error``).
     "fit": with the same image, the fit that is made before the network (``fieldfit.FieldFit``)."""
     shape = tp.mean.shape
     rec = tp.field_maps()
@@ -709,7 +712,7 @@ def _shared_changes(tp: VirtualTemplate, made: dict, added: Optional[np.ndarray]
         g = gains_at(curves, np.nan_to_num(mean))
         var = mean * (g["g2"] * tp.geometry["var_q"] + 2 * g["c2"] * tp.geometry["var_qa"])
         if images_of in ("depth", "fit"):
-            d, share = tp.depth(), rng.random()
+            d, share = tp.depth(), image_error * rng.random()
             maps["depth_rel"] = np.full(shape, np.nan) if d is None else np.where(
                 d["known"], d["rel"] + share * (d["stack"] - d["rel"]), np.nan)
             maps["depth_n"] = np.where(np.isfinite(maps["depth_rel"]), 1.0 + n, 0.0)

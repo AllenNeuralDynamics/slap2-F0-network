@@ -643,6 +643,17 @@ def test_a_virtual_trials_depth_and_activity(tmp_path):
     first = np.linalg.svd(change - change.mean(0), full_matrices=False)[2][0]
     assert abs(np.corrcoef(first, rel[ok])[0, 1]) > 0.9 and np.std(change) > 1e-3
     assert np.abs(b["shared"][0].basis[1]).max() > 0
+    # the image that the network is given: the scene's own response, or off by up to depth_image_error of the way to the
+    # stack's, in the same trial otherwise
+    d = tp.depth()
+    d["stack"] = d["rel"] + np.nanstd(d["rel"][d["known"]]) * np.random.default_rng(0).standard_normal(d["rel"].shape)
+    agree = []
+    for error in (0.0, 0.6, 1.0):
+        sf = made(SceneConfig(depth_prob=1.0, depth_image_error=error, **still), none)["shared"][0]
+        x = sf.basis[1] / np.where(sf.basis[0] > 0, sf.basis[0], 1)
+        use = d["known"] & (sf.basis[0] > 0)
+        agree.append(np.corrcoef(x[use], d["rel"][use])[0, 1])
+    assert agree[0] > 1 - 1e-6 and agree[0] > agree[1] > agree[2], agree
     # the diffuse part belongs to the activity
     dense = dict(density_factor=(3.0, 3.0), sync_prob=1.0, sync_share=(1.0, 1.0))
     plain = made(SceneConfig(**still), EventConfig(**dense))

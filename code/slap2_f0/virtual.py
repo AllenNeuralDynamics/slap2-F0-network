@@ -304,6 +304,10 @@ class SceneConfig:
     depth_with_events: float = 0.5
     depth_step: tuple = (1.0, 4.0)
     depth_fast: float = 0.5
+    # the depth image that the network is given lies between the response that the scene was made with (0) and the
+    # stack's (1): uniform up to this share of the way. Its error takes the square of that from the motion's size: at 1
+    # a third of the image's variance and more is wrong, in GFP recordings about 11% at bright pixels (docs/plan.md)
+    depth_image_error: float = 1.0
     # activity-free changes of brightness over fractions of a second to seconds, with sources and all: the laser's
     # power (both paths of GFP recordings share 0.4 to 0.5% per octave between 0.3 and 10 s; laser_sd is the largest
     # SD); blood, in blood_prob of the trials one to three steps by blood_size of the brightness over blood_s, blotchy

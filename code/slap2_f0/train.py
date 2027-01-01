@@ -1373,6 +1373,19 @@ UPSTATES = {"upstate_prob": 0.5, "sync_spread_s": (0.003, 0.05)}
 (``EventConfig``)."""
 
 
+def keep_training(model, names: str) -> None:
+    """``--only``: trains the parameters whose names start with one of these (comma-separated); the others keep their
+    values."""
+    starts = tuple(n.strip() for n in names.split(",") if n.strip())
+    for n in starts:
+        if not any(k.startswith(n) for k, _ in model.named_parameters()):
+            raise SystemExit(f"--only {n}: no parameter's name starts with it")
+    for k, p in model.named_parameters():
+        p.requires_grad_(k.startswith(starts))
+    n = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f"--only {names}: {n:,} parameters are trained, the others stay as they are", flush=True)
+
+
 def scene_config(args) -> SceneConfig:
     """The virtual trials' scene from the arguments: with the fast brightness changes that pixels share, or without
     (--no-virtual_fast), and with very bright objects in a share of the trials (--virtual_bright)."""
@@ -1398,6 +1411,11 @@ def scene_config(args) -> SceneConfig:
         raise SystemExit(f"--virtual_depth {share}: a share, 0 to 1")
     if share > 0:
         kw["depth_prob"] = share
+    share = float(getattr(args, "virtual_depth_error", 1.0))
+    if not 0 <= share <= 1:
+        raise SystemExit(f"--virtual_depth_error {share}: a share, 0 to 1")
+    if share != 1:
+        kw["depth_image_error"] = share
     if getattr(args, "virtual_brightness", False):
         kw.update(BRIGHTNESS)
     share = float(getattr(args, "virtual_growth", 0.0))
@@ -1565,6 +1583,8 @@ def train(args) -> None:
         indicator_record(getattr(args, "indicator", "iGluSnFR4f"), getattr(args, "indicator_tau_s", 0.024), args.gap)
     except ValueError as e:
         raise SystemExit(f"--indicator/--indicator_tau_s: {e}") from e
+    if getattr(args, "only", "") and not args.init:
+        raise SystemExit("--only needs --init: the other parameters keep that checkpoint's values")
     if not (math.isfinite(args.ema) and 0 <= args.ema < 1):
         raise SystemExit(f"--ema must be a decay in [0, 1) (0: off), not {args.ema}")
     if not (math.isfinite(args.l2sp) and args.l2sp >= 0):
@@ -1725,12 +1745,14 @@ def train(args) -> None:
             print(f"--init: the checkpoint was trained for {src_ind['name']} (tau {1000 * src_ind['tau_s']:g} ms), "
                   f"this run is for {run_ind[0]} (tau {1000 * run_ind[1]:g} ms)", flush=True)
     n_params = sum(p.numel() for p in model.parameters())
+    if getattr(args, "only", ""):
+        keep_training(model, args.only)
     net = fast_model(model, device, args)  # forward passes; model for saving and the optimizer
     anchor =[p.detach().clone() for p in model.parameters()] if args.l2sp else None
     # --ema: the moving average (from the initial weights) is what validation scores and the checkpoints hold
     avg_model = copy.deepcopy(model).requires_grad_(False) if args.ema else None
     net_val = net if avg_model is None else fast_model(avg_model, device, args)
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
+    opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=args.lr, weight_decay=1e-4)
     scaler = torch.amp.GradScaler("cuda", enabled=amp_dtype == torch.float16)
     warm = min(1000, max(1, args.steps // 5))
     by_time = bool(getattr(args, "lr_by_time", False))
@@ -2564,6 +2586,10 @@ def add_arguments(p) -> None:
                    help="virtual kind: share of the trials whose tissue changes with depth as their recording's does "
                         "(depthimage.recording_depth), some of them together with synchronous activity "
                         "(SceneConfig.depth_prob); needs the trials' depth images")
+    p.add_argument("--virtual_depth_error", type=float, default=1.0,
+                   help="virtual kind, with --virtual_depth: how far the depth image that the network is given is off, as the "
+                        "largest share of the way from the scene's own response to the stack's (SceneConfig.depth_image_error). "
+                        "1 was used up to `fit2`; 0.6 has the error of GFP recordings")
     p.add_argument("--virtual_brightness", action="store_true",
                    help="virtual kind: also activity-free brightness changes over seconds: the laser's power, blood, and "
                         "the laser's line through its lens (train.BRIGHTNESS)")
@@ -2763,6 +2789,9 @@ def add_arguments(p) -> None:
     p.add_argument("--init_skip_hp", type=int, default=0, metavar="N",
                    help="leave out the first N blocks of --init's half-plane branches (this network has only the later "
                         "ones; no effect where --init has as few already)")
+    p.add_argument("--only", default="",
+                   help="train only the parameters whose names start with one of these (comma-separated), e.g. head_fit: how "
+                        "much of the field's fit counts (ModelConfig.field_fit), set anew after a training; needs --init")
     p.add_argument("--ema", type=float, default=0.0,
                    help="validate, select and save an exponential moving average of the weights, this decay per "
                         "optimizer step (0.995: a 200-step horizon), starting at the initial weights; the raw "
