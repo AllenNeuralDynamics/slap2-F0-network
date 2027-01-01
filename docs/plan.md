@@ -4478,7 +4478,7 @@ A window takes about a quarter of the time. `fit2` starts from `fit`'s last weig
 
 - **Synchronous activity stays out of F0**, the aim of this design, in the test sets and in Kort's recordings, and the events keep their size.
 - **The growth of a single spine is not followed** by any network, although half of the simulated trials of this training held growing structures. What a trial cannot tell, a recording can: between trials the mean images show it, which is where the change of a spine's size is to be measured.
-- **Sudden changes of light are followed less well.** What the whole field does within less than about 3 s is kept beside F0 (`fast`), not in it. In `WISC_TEST_REC_3`, at the end of a dimming, the signal over F0 varies by 6.0 to 6.6% (SD) within 10 s (v2 1.8%, `depth` 2.5 to 3.1%). The level before and after is right.
+- **Sudden changes of light are followed less well**, for two reasons. What the whole field does within less than about 3 s is kept beside F0 (`fast`), not in it. And a change of light need not look like one: in `WISC_TEST_REC_3` a dimming ends within 2 s, and the signal over F0 then varies by 6.0 to 6.6% (SD) within 10 s (v2 1.8%, `depth` 2.5 to 3.1%), with the right level before and after. The fit read this jump as synchronous activity (by 65 and 41% of the image `sync_rel`, the field's brightness by 3 and 4%), because it is distributed like it: the tenth of the pixels that follow synchronous activity most brightens by 36 to 45%, the tenth that follows it least by -10 to -5%. Red does the same (-13 to 38% and -2 to 27%; without 14% of green in it -14 to 30% and -1 to 20%), so it is not activity alone: what is in focus brightens and the haze between it hardly. Green alone cannot tell the two apart. A second channel without activity could.
 - **F0 is lower than with the networks before, where nothing is active**: by 1.6% on GFP, 2% in simulated trials and 4.5% at dim sites. In windows with activity it is right. The network cannot be sure that a site is silent and keeps some distance; the distance has grown from v2 to `depth` to `fit`. It makes no events smaller (the table), which is why it stays as it is (the user: rather a little low than high).
 - The time for a prediction is that of `depth` (held-out recordings on the T4: 30.5 min, v2 30.2).
 
@@ -4494,3 +4494,20 @@ A window takes about a quarter of the time. `fit2` starts from `fit`'s last weig
 | injected GFP windows / simulated trials of the training | 0.92 / 0.82 to 0.90 | 0.80 to 0.85 |
 
 So F0 keeps about 0.1 too little of it. The gate of the slow brightness is right (the movies follow 0.6 to 0.85 of it, the gate lets 0.75 to 0.8 through). It is not the error of the simulated depth images, as thought at first: with one as small as in recordings (`--virtual_depth_error 0.6`: 10% of the image's variance in place of 35%; GFP 11%) the truth per fitted motion stays 0.90. More likely are the loss, in which the many dim pixels count as much as the bright ones, and the windows whose other trials are hidden (`--others_drop 0.2`: there the fit's motion is right by 0.91 only).
+
+**The correction: a constant.** Two ways were tried, both set from training recordings only:
+
+- The gates trained again with everything else kept (`fitg`: `--only head_fit`, 198 steps, the depth image as good as a real one, no hidden trials): they did not rise, F0 then keeps 0.80 of the motion in place of 0.85 (injected GFP windows, truth 0.92).
+- 0.1 added to the gate of the motion everywhere, F0 times exp(0.1 x motion): `slap2-f0 average fitc.pt fit.pt motion_gate_add=0.1`. F0 keeps 0.95 and, in simulated trials, 0.91 (truth 0.92 and 0.82). All local tests again (`fitc`):
+
+| | `fit` | `fitc` | to pass |
+|---|---|---|---|
+| known change with depth followed (error left) | 80 (37)% | 89 (36)% | 85% |
+| known change of brightness followed (error left) | 82 (31)% | 82 (33)% | 85% |
+| slow waves that F0 follows, `WISC_TEST_REC_2`, path 1 / 2 | 0.9 / 1.0% | 1.1 / 1.1% | 10% |
+| the same, `WISC_TEST_REC_3` | 11.8 / 8.7% | 13.1 / 9.7% | 20% |
+| F0's rise at the sources, synchronous bursts / up-states | -0.11 / -0.14% | -0.10 / -0.14% | 0.5% |
+| F0's rise at sources in real synchronous moments | 1.1% | 1.2% | |
+| size of injected events, all / small ones | 1.00 / 0.85 | 1.00 / 0.85 | |
+
+With it the change with depth passes, at the cost of a little more of what comes with the motion in slow waves.

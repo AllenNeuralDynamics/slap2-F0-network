@@ -174,6 +174,29 @@ def test_replaced_images_are_read_again(tmp_path, monkeypatch):
     np.testing.assert_allclose(di.depth_maps(files[0])["depth_rel"], again["depth_rel"], rtol=1e-5)
 
 
+def test_images_changed_in_place(tmp_path):
+    """A file changed in place leaves its folder's time as it was: the keys in memory see it all the same, for images
+    made beforehand and for those in registration's own files, also where such a file had none before."""
+    files = [f for f, _, _ in session(tmp_path)]
+    folder, states = files[1].parent, [di.images_state(files)]
+    first, when = di.depth_maps(files[0])["depth_rel"], folder.stat().st_mtime_ns
+    with h5py.File(str(files[1]).replace("_REGSTATS-80Hz.h5", di.SUFFIX), "r+") as f:
+        f["slope"][...] = -2 * f["slope"][()]
+    assert folder.stat().st_mtime_ns == when
+    assert np.nanmax(np.abs(di.depth_maps(files[0])["depth_rel"] - first)) > 1e-6
+    states.append(di.images_state(files))
+    saved = Path(str(files[1]).replace("_REGSTATS-80Hz.h5", di.SAVED[0]))
+    with h5py.File(saved, "w") as f:
+        f["aData"] = 0
+    states.append(di.images_state(files))
+    when = folder.stat().st_mtime_ns
+    with h5py.File(saved, "r+") as f:
+        f[di.PLANES] = np.zeros((4, 5, 1, 3))
+    assert folder.stat().st_mtime_ns == when
+    states.append(di.images_state(files))
+    assert len(set(states)) == 4 and states[-1] == di.images_state(files)
+
+
 def test_pixels_without_weights_are_not_measured(tmp_path):
     """Where a trial's modes have no weights it does not count, neither as a response of zero nor in the fit of its
     modes: the others say the same as without it."""

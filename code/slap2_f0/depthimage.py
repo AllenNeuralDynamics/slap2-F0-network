@@ -141,17 +141,38 @@ def image_file(stats_file) -> Optional[Path]:
     return None
 
 
+@lru_cache(maxsize=256)
+def _candidates(files: tuple, _folders: tuple) -> tuple:
+    """Every file that may hold an image of ``files`` (``image_file``) and exists; ``_folders``: ``_folder_times``."""
+    from .regmaps import STATS_NAME
+
+    stems = [(f, m["stem"]) for f in files for m in [STATS_NAME.match(Path(f).name)] if m is not None]
+    found = [d / (stem + SUFFIX) for f, stem in stems for d in _image_folders(f)]
+    return tuple(str(p) for p in found + [Path(f).with_name(stem + n) for f, stem in stems for n in SAVED] if p.exists())
+
+
 def _folder_times(files) -> tuple:
-    """The folders that may hold the images of ``files`` and when each last changed: another value once an image is
-    added, replaced (``write_image``) or removed."""
+    """The folders that may hold the images of ``files`` and when each last changed: another value once a file is added,
+    replaced (``write_image``) or removed."""
     folders = {}
     for f in {Path(f).parent: f for f in files}.values():
         for d in _image_folders(f):
-            try:
-                folders[str(d)] = os.stat(d).st_mtime_ns
-            except OSError:
-                folders[str(d)] = None
-    return tuple(sorted(folders.items()))
+            folders[str(d)] = _time(d)
+    return tuple(sorted(folders.items(), key=lambda v: v[0]))
+
+
+def _time(path) -> Optional[int]:
+    """When ``path`` last changed; None: it is not there."""
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return None
+
+
+def images_state(files) -> tuple:
+    """Another value once an image of ``files`` is added, replaced, removed or written in place: for keys in memory."""
+    folders = _folder_times(files)
+    return folders, tuple(map(_time, _candidates(tuple(map(str, files)), folders)))
 
 
 def coverage(stats_files) -> str:
@@ -384,7 +405,7 @@ def depth_maps(stats_file, names: Sequence[str] = NAMES, channel: int = 0, files
         found = {"depth_rel": np.full(shape, np.nan), "depth_n": np.zeros(shape)}
         return {k: found[k] for k in names}
     key = (str(own), int(channel), tuple(map(str, files)), tuple(f.stat().st_mtime_ns for f in files),
-           str(image), image.stat().st_mtime_ns, _folder_times(files))
+           str(image), images_state(files))
     if key not in _MAPS:
         c = Learned.read(files, channel)
         i = c.files.index(str(own))
