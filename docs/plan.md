@@ -4616,3 +4616,48 @@ With v2 the traces of the sources are all but independent of each other, as Kort
 - The level is settled with 64 frames (0.8 s) on each side. Further frames make F0 less noisy, by less with each doubling (0.14, 0.12, 0.09, 0.06 points), so twice the window would bring a few hundredths of a point.
 - The mean image and the maps come from the whole trial, and the fit sees all frames: the window only concerns what a pixel does by itself.
 - The network was trained with all frames, so a network trained with a short window may do better than these numbers.
+
+### How much faster would a smaller network be? (2027-01-01)
+
+Times of `iGluSnFR4f_80Hz_v3` after the speed-up, on the T4 of the stage capsule (776270, five trials, seconds per trial, both paths together):
+
+| | s per trial |
+|---|---|
+| GPU (past branch 17.0, future branch 12.9, fusion 12.8, fit and pixel statistics 2.7, other) | 47 |
+| loading, path 1 / path 2, each in its own process | 40 / 23 |
+| writing (52 s of work, two processes) | 26 |
+
+- **With today's loading a smaller network gains at most 15%** (47 to 40 s): the process that loads path 1 is the next limit, right behind the GPU.
+- The network itself would get faster: with half the width (80 thousand weights in place of 310 thousand) the layers take 0.53 of the time, with a quarter (21 thousand) 0.35 (GeForce RTX 4060 Ti, random weights). The GPU's 47 s would become about 27 or 19 s. To see that, two loading processes per path and a third one for writing are needed (about 16 and 17 s per trial), if the capsule's memory and disk keep up.
+- Not tested: whether a smaller network is as good.
+
+### Do the predicted SDs mean the right thing? (2027-01-01)
+
+z = (movie - F0) / SD, where F0 is first scaled per pixel so that its level is right: the question here is the SD alone. (The SD describes the noise of one pixel in one frame around the true F0. It holds neither the error of F0 nor the photons of an event.)
+
+| | held-out GFP (eight trial-paths), v3 | v2 | quiet pixels of `WISC_TEST_REC_2` and `_3`, v3 | v2 |
+|---|---|---|---|---|
+| squared residual over the predicted variance (1: right) | 0.998 | 0.996 | 0.965 | 0.931 |
+| the same in fifths of the pixels, dim to bright | 0.99 to 1.00 | | 0.91 to 1.00 | 0.89 to 0.95 |
+| single pixels, 5 to 95% (GFP: no more than by chance) | 0.87 to 1.10 | | 0.75 to 1.11 | 0.73 to 1.07 |
+| single frames, 1 to 99% | 0.88 to 1.12 | | 0.77 to 1.25 | 0.75 to 1.13 |
+| beyond 2 / 3 / 4 / 5 SD, % (normal noise: 4.6 / 0.27 / 0.006 / 0.00006) | 4.6 / 1.6 / 0.59 / 0.24 | | 4.7 / 2.3 / 1.1 / 0.57 | 4.6 / 2.2 / 1.1 / 0.55 |
+| correlation of z with the next frame, 2 and 3 frames on | 0.63 / 0.26 / 0.08 | | 0.70 / 0.35 / 0.13 | the same |
+| with the neighbouring pixel | 0.34 | | 0.30 | 0.29 |
+| variance of sums over 3 x 3 pixels and 1 / 2 / 4 / 8 / 32 frames, over that of independent noise | 2.1 / 3.5 / 5.1 / 6.2 / 6.7 | | 1.9 / 3.3 / 4.9 / 6.0 / 6.7 | 1.9 / 3.2 / 4.8 / 5.8 / 6.5 |
+| variance of the sum over the whole field in a frame, over that of independent noise | 7.5 | 2.2 | 6.4 | 2.8 |
+
+At the sources of the test sets with known activity (squared residual after the known activity is taken out, over the predicted variance):
+
+| mean activity of the pixel, % of the level | pixels | predicted variance with activity over that without | quiet frames | during events |
+|---|---|---|---|---|
+| below 3 | 8028 | 1.02 | 0.98 | 1.41 |
+| 3 to 10 | 1202 | 1.09 | 0.93 | 1.49 |
+| 10 to 30 | 29 | 1.29 | 0.81 | 1.63 |
+| elsewhere | 12195 | 1.01 | 1.00 | 1.38 |
+
+- **For one pixel in one frame the SD is right**: within 0.2% in variance on GFP, 3.5% too high in the sensor recordings (9% at the dimmest pixels). It follows the changes from frame to frame (motion, photon counts) better than a constant SD per pixel, or one that only grows with F0.
+- **An SD is not a probability.** With a few photons per frame the noise is skewed: 1.6% of the samples lie beyond 3 SD, six times as many as for normal noise, and 0.24% beyond 5 SD.
+- **Sums need their own factor.** Making the frames and registering them spreads each photon over neighbouring frames and pixels, so the noise of a sum is larger than independent noise would give: in SD 1.5 times for 3 x 3 pixels in one frame, 2.5 times over 8 frames. GIAnT-Python's calibrated event strength measures this on the recording; other uses of the SD have to do it themselves.
+- **At busy sources the SD is somewhat too high**: 4% where the activity is 3 to 10% of the level, 11% where it is more, all the time and not only during events. The network takes its variance from the movie around the frame, and activity adds to it. Events at such sources get a slightly lower z, never a higher one. v2 does the same.
+- **The whole field moves together more than with v2**, because v3 leaves fast shared changes of brightness in the movie and reports them beside F0. It matters for averages over many sources, not for one.
