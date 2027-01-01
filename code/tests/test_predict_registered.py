@@ -300,6 +300,23 @@ def test_released_checkpoint_by_name(tmp_path, ckpt, monkeypatch):
     assert info["checkpoint"]["label"] == "s8_ft"
 
 
+def test_an_averaged_checkpoint(tmp_path, ckpt):
+    """--ckpt avg:...: the average is written beside the baselines, which are those of it, and the record names the file."""
+    data = tmp_path / "data"
+    make_registered(data / "giantreg_x" / "sess_1")
+    base = []
+    for name, spec in (("plain", str(ckpt)), ("avg", f"avg:{ckpt}=0.5|{ckpt}=0.5")):
+        out = tmp_path / name
+        rc = pr.main([str(data), str(out), "--ckpt", spec, "--ckpt_label", "mix", "--device", "cpu", "--out_frames", "64",
+                      "--trial_paths", "E1T1DMD1", "--scratch", str(tmp_path / f"s_{name}")])
+        assert rc == 0
+        with h5py.File(out / "sess_1" / "E1T1DMD1_BASELINE-80Hz.h5", "r") as f:
+            base.append(f["baseline"][()])
+    np.testing.assert_array_equal(base[1], base[0])
+    info = json.loads((out / "sess_1" / "run_info.json").read_text())["checkpoint"]
+    assert Path(info["path"]) == out / "mix.pt" and info["sha256"] == silo_baseline.file_sha256(out / "mix.pt")
+
+
 def test_baselines_of_the_other_cut_context_are_refused(tmp_path, ckpt):
     """slap2-f0 keeps files that are there: a run into a folder of the other --through_cuts setting stops."""
     data, out = tmp_path / "data", tmp_path / "out"

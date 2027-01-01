@@ -582,6 +582,13 @@ def main(argv=None) -> int:
     print(json.dumps(env, indent=1), flush=True)
     from slap2_f0.checkpoints import RELEASED, resolve
     name = str(args.ckpt)
+    if name.startswith("avg:"):  # an average is written first, beside the results: the records name a file and its SHA-256
+        import torch
+        from slap2_f0.average import averaged, split_specs
+        args.ckpt = args.out / f"{args.ckpt_label or 'average'}.pt"
+        args.ckpt.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(averaged(split_specs(name[4:])), args.ckpt)
+        name = str(args.ckpt)
     try:
         args.ckpt = resolve(name)  # a file as it is; a released name is fetched (and its SHA-256 checked)
     except (FileNotFoundError, OSError) as e:

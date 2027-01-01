@@ -394,9 +394,10 @@ def test_the_network_multiplies_what_was_taken_out():
 
 
 def test_a_constant_on_the_motion_gate(tmp_path):
-    """average --motion_gate_add A: F0 times exp(A * motion), everything else as it was; only for networks with the gates."""
+    """average ... motion_gate_add=A: F0 times exp(A * motion), everything else as it was; only for networks with the gates."""
     from slap2_f0.average import add_to_motion_gate
     from slap2_f0.cli import main
+    from slap2_f0.train import averaged_checkpoint
 
     net = nets()
     for m in (net.head_mu, net.head_fit):
@@ -407,7 +408,7 @@ def test_a_constant_on_the_motion_gate(tmp_path):
     fit = {k: 0.1 * torch.randn(1, 30, 24, 24, generator=g, dtype=torch.float64) for k in ff.FIELDS}
     ck = {"model": net.state_dict(), "config": asdict(net.cfg), "window": {}, "step": 7}
     torch.save(ck, tmp_path / "a.pt")
-    main(["average", str(tmp_path / "b.pt"), str(tmp_path / "a.pt"), "--motion_gate_add", "0.1"])
+    main(["average", str(tmp_path / "b.pt"), str(tmp_path / "a.pt"), "motion_gate_add=0.1"])
     new = torch.load(tmp_path / "b.pt", weights_only=True)
     assert new["motion_gate_add"] == 0.1 and new["averaged"][0]["step"] == 7
     assert [k for k, v in new["model"].items() if not torch.equal(v, ck["model"][k])] == ["head_fit.bias"]
@@ -422,7 +423,13 @@ def test_a_constant_on_the_motion_gate(tmp_path):
             add_to_motion_gate(state, add)
     torch.save({**ck, "model": {k: v for k, v in ck["model"].items() if not k.startswith("head_fit")}}, tmp_path / "c.pt")
     with pytest.raises(SystemExit, match="no gates"):
-        main(["average", str(tmp_path / "d.pt"), str(tmp_path / "c.pt"), "--motion_gate_add", "0.1"])
+        main(["average", str(tmp_path / "d.pt"), str(tmp_path / "c.pt"), "motion_gate_add=0.1"])
+    for sep in ";|":  # the same in memory
+        got = averaged_checkpoint(sep.join((str(tmp_path / "a.pt"), "motion_gate_add=0.1")))
+        assert all(torch.equal(v, new["model"][k]) for k, v in got["model"].items())
+    for bad in ("motion_gate_add=x", ""):
+        with pytest.raises(SystemExit, match="number|at least one"):
+            averaged_checkpoint(bad or "motion_gate_add=0.1")
 
 
 def test_a_warm_start_leaves_out_what_the_network_lacks():

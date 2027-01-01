@@ -115,7 +115,7 @@ from .simulate import SimConfig, excess_summary
 from .stats import load_stats
 from .trialmaps import read_maps
 from .gfpinject import GFPInjectDataset, InjectConfig, field_summary, find_fields, held_out, pair_keys, parse_holdout, parse_spots, read_designs
-from .checkpoints import agreed_indicator, indicator_of, indicator_record
+from .checkpoints import indicator_of, indicator_record
 from .virtual import DiffuseConfig, EventConfig, SceneConfig
 from .virtualdata import VirtualWindowDataset, attach_event_stats, find_templates
 
@@ -240,22 +240,10 @@ def averaged_checkpoint(spec: str) -> dict:
     the soup of fine-tuning steps 800-1700, kept every 100:
     ``avg:FT/steps/step_000000.pt=0.5;FT/steps/step_000[89]00.pt=0.05;FT/steps/step_001[0-7]00.pt=0.05``.
     The model and window settings are the first checkpoint's; all must share
-    the model configuration."""
-    from .average import average_states, parse_specs
+    the model configuration. ``motion_gate_add=A`` among them: ``average``."""
+    from .average import averaged, split_specs
 
-    parts = parse_specs([t for t in spec.split(";") if t])
-    if not parts:
-        raise SystemExit(f"avg: needs at least one checkpoint, not {spec!r}")
-    cks = [torch.load(p, map_location="cpu", weights_only=False) for p, _ in parts]
-    for (p, _), ck in zip(parts, cks):
-        if ck["config"] != cks[0]["config"]:
-            raise SystemExit(f"avg: {p} has another model configuration than {parts[0][0]}")
-    indicator = agreed_indicator(cks, [w for _, w in parts], [p for p, _ in parts])
-    state = average_states([ck["model"] for ck in cks], [w for _, w in parts])
-    tot = sum(w for _, w in parts)
-    print("averaged: " + ", ".join(f"{w / tot:.3g} x {p}" for p, w in parts), flush=True)
-    return {"model": state, "config": cks[0]["config"], "window": cks[0]["window"], "step": None,
-            "indicator": indicator}
+    return averaged(split_specs(spec))
 
 
 def quality_files(files: list[Path], args) -> list[Path]:
