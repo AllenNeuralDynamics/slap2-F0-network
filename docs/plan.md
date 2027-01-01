@@ -4492,6 +4492,16 @@ A window takes about a quarter of the time. `fit2` starts from `fit`'s last weig
 
   The layers' timers overlap, so their sum can exceed the step. Files are read and written beside the network; no trial but the first waited for them. On the L40S the held-out GFP sets (24 minutes, two paths, four sets) take 30.5 minutes, v2 30.2: there the layers are quick (2.0 s per path and trial, v2 4.3), and the rest of the step takes up the gain. That rest is the fit: making it, dividing it out of the movie and multiplying it back run on the CPU (about 3 of 9 s for a trial of 1482 frames and 16 thousand pixels on the 4060 Ti). On the T4 up to 35 s per trial could still be saved there, until reading and writing the files (about 50 s) set the pace. An earlier version of this line gave these two times as the T4's.
 
+  Since then (8d905bc and the commit after it, 2027-01-01) the workers that prepare a trial make the fit too, the GPU divides and multiplies by it, and two workers write. The same ten trial-paths on the T4, seconds:
+
+  | | v2 | `fit`, before | `fit`, now |
+  |---|---|---|---|
+  | network step per trial, both paths (mean of the last four) | 108.5 | 82.5 | 47 |
+  | until the first trial's network step starts, and the step's own setup | 55 + 165 | 54 + 195 | 163 + 8 |
+  | the whole prediction, five trials | 798 | 699 | 442 |
+
+  After the setup the GPU waits for no file. The fit is the same bit for bit, F0 to float16 rounding (at most 0.1% in any value, no shift of the mean). On the 4060 Ti four trial-paths of a GFP recording (1482 frames, 16 thousand pixels) take 70 s in place of 106 s. What is left of the setup is the image of the synchronous activity, made once per path from the statistics of the other trials.
+
 - **What is left of slow waves in F0 comes with the motion**, and part of it is motion. In `WISC_TEST_REC_3` the depth was fitted from the green and from the red channel alone. Path 1: both give the same course (correlation 0.93 slower than 2 s, 0.85 between 0.2 and 2 s), and in the busiest 5% of the frames both move by -0.10 um: the tissue moves with the activity. Path 2: in those frames only green moves (+0.042, red -0.010), and between 0.2 and 2 s the two are unrelated: there a part of the activity is read as a change of depth.
 
 **How much of the fitted motion F0 keeps.** The fit alone follows 94 to 95% of the known changes, the network's gates take 12 to 15% of it back, at all speeds. They start at 1 and fall through the whole first stage to 0.80. What the movies say (regression of the movie on the fit's motion, which the movie's own pixel does not enter):
