@@ -266,6 +266,30 @@ def test_images_from_a_stack(tmp_path, monkeypatch):
     assert not old.exists()
 
 
+def test_images_that_registration_saved(tmp_path):
+    """Without an image made beforehand, the stack's three images in the alignment file or the depth sidecar are read:
+    the channel's own, the first one's where the stack lacks it; not of a trial that lies badly in the stack."""
+    want = [di.read_image(di.image_file(write_trial(tmp_path / "a", k)[0])) for k in (1,)][0]
+    fn = write_trial(tmp_path / "b", 1, image=False)[0]
+    assert di.image_file(fn) is None
+    at = np.full((R, C), 40.0)
+    planes = np.stack([np.stack([at * (1 - s * STACK), at, at * (1 + s * STACK)]) for s in (1.0, 0.5)], 1)  # 3, channels
+    for name, corr, found in ((di.SAVED[1], 0.9, True), (di.SAVED[0], 0.1, False), (di.SAVED[0], 0.9, True)):
+        p = fn.with_name("E1T1DMD1" + name)
+        p.unlink(missing_ok=True)
+        with h5py.File(p, "w") as f:
+            f[di.PLANES] = planes.astype(np.float32).T  # MATLAB's order
+            f["stackDepth/channels"] = np.array([[1.0], [3.0]])
+            f["stackDepth/placementCorr"] = np.array([[corr]])
+        got = di.image_file(fn)
+        assert got == (p if found else fn.with_name("E1T1DMD1" + di.SAVED[1]))
+        for channel, size in ((0, 1.0), (1, 1.0), (2, 0.5)):
+            np.testing.assert_allclose(di.read_image(got, channel), size * want / 1.05, atol=1e-5)  # FLOOR in the ratio
+    assert np.isfinite(di.depth_maps(fn)["depth_rel"]).all()
+    made = di.write_image(fn.with_name("E1T1DMD1" + di.SUFFIX), STACK[None].astype(np.float32))
+    assert di.image_file(fn) == made
+
+
 def test_coverage(tmp_path):
     """Trials with an image are counted, sessions without any are named, and a run without any is refused."""
     from slap2_f0.depthimage import coverage, write_image

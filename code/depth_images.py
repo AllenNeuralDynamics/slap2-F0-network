@@ -1,6 +1,7 @@
 """The images of how each pixel of a registered trial changes with depth, from the sessions' reference stacks.
 
-Run by ``code/run --mode depth_images`` (GIAnT-Python on PYTHONPATH: its ``registration.depth``, dev since #181). For
+For registrations from before GIAnT-Python saved the stack's images itself (``stackDepth/planes``, January 2027), which
+the network reads from there. Run by ``code/run --mode depth_images`` (GIAnT-Python on PYTHONPATH). For
 every registered session found under DATA (a folder with ``trial_table.h5`` and ``motion_correction/``), each trial and
 path with a statistics file is found in the session's reference stack, which the trial table holds, and the relative
 change of the stack's brightness per micrometre at the trial's pixels is written (``slap2_f0.depthimage.write_image``)::
@@ -30,9 +31,9 @@ for _k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):  # one
 import h5py  # noqa: E402
 import numpy as np  # noqa: E402
 
+from slap2_f0.depthimage import MIN_CORR  # noqa: E402
+
 STATS = "_REGSTATS-80Hz.h5"
-MIN_CORR = 0.3
-"""Least correlation of a trial's mean image with the stack (the recordings of the f0v4 exports have 0.6 to 0.97)."""
 
 
 def depth_image(stats_file: Path, alignment_file: Path, stack, min_corr: float = MIN_CORR) -> tuple:

@@ -5,8 +5,10 @@ reference stack says by how much, but it was taken at another time, with its own
 say it too: each trial's statistics file holds the three time courses that its pixels share and every pixel's weight in
 them, and the part of these that looks like the stack's image is a change of depth. ``depth_rel`` is that response:
 
-1. **the stack's image** (``<stem>_DEPTHIMAGE-80Hz.h5``, ``write_image``): the relative change of the stack's
-   brightness per micrometre at the trial's place in it;
+1. **the stack's image**: the relative change of the stack's brightness per micrometre at the trial's place in it, from
+   the three images of the stack that GIAnT-Python's registration saves with the frames' depths (``stackDepth/planes`` of
+   the alignment file, or of the sidecar that ``giant stack-depth`` adds to older registrations), or made beforehand
+   (``<stem>_DEPTHIMAGE-80Hz.h5``, ``code/depth_images.py``, ``write_image``);
 2. **learned from the other trials**: each trial's shared modes are fitted over the field's quiet pixels with the mean
    image (brightness), the stack's image (depth), and the mean image's gradients and Laplacian (shift, focus). This
    gives each mode's share of a depth and of a brightness change, so the regression of every pixel on the two follows
@@ -29,6 +31,7 @@ from __future__ import annotations
 import hashlib
 import os
 from collections import OrderedDict
+from functools import lru_cache
 from pathlib import Path
 from typing import Optional, Sequence
 
@@ -42,6 +45,11 @@ SUFFIX = "_DEPTHIMAGE-80Hz.h5"
 ENV = "SLAP2_F0_DEPTH"
 """Folders (separated by ``os.pathsep``) that hold ``<session>/<stem>_DEPTHIMAGE-80Hz.h5`` of trials whose statistics
 files have none beside them."""
+PLANES = "stackDepth/planes"
+SAVED = ("_ALIGNMENTDATA.h5", "_STACKDEPTH-80Hz.h5")
+"""Where registration saves the stack's images, and under which endings of a trial's files: the first that has them."""
+MIN_CORR = 0.3
+"""Least correlation of a trial's mean image with the stack (the recordings of the f0v4 exports have 0.6 to 0.97)."""
 FLOOR = 0.05
 """Added to the stack's planes before their ratio is taken, as a share of their median: dark pixels have no response."""
 LIMIT = 1.0
@@ -102,14 +110,35 @@ def _image_folders(stats_file) -> list:
                          for q in (Path(root) / s, Path(root) / s / "motion_correction")]
 
 
+@lru_cache(maxsize=4096)
+def _saved_planes(path: str, _time: int) -> bool:
+    """Whether a file of registration has the stack's images of a trial that lies well in it."""
+    try:
+        with h5py.File(path, "r") as f:
+            return PLANES in f and float(np.ravel(f["stackDepth/placementCorr"][()])[0]) >= MIN_CORR
+    except (OSError, KeyError):
+        return False
+
+
 def image_file(stats_file) -> Optional[Path]:
-    """The stack's image of the trial of ``stats_file`` (``_image_folders``); None without one."""
+    """The file with the stack's image of the trial of ``stats_file``: one made beforehand (``_image_folders``), else
+    what registration saved beside the statistics file (``SAVED``); None without one."""
     from .regmaps import STATS_NAME
 
     m = STATS_NAME.match(Path(stats_file).name)
     if m is None:
         return None
-    return next((d / (m["stem"] + SUFFIX) for d in _image_folders(stats_file) if (d / (m["stem"] + SUFFIX)).exists()), None)
+    made = next((d / (m["stem"] + SUFFIX) for d in _image_folders(stats_file) if (d / (m["stem"] + SUFFIX)).exists()), None)
+    if made is not None:
+        return made
+    for name in SAVED:
+        p = Path(stats_file).with_name(m["stem"] + name)
+        try:
+            if _saved_planes(str(p), p.stat().st_mtime_ns):
+                return p
+        except OSError:
+            continue
+    return None
 
 
 def _folder_times(files) -> tuple:
@@ -136,14 +165,21 @@ def coverage(stats_files) -> str:
         got.setdefault(str(token[-1]) if token else str(Path(f).parent), []).append(image_file(f) is not None)
     have, total = sum(map(sum, got.values())), sum(map(len, got.values()))
     if not have:
-        raise SystemExit(f"depth images: none of the {total} trials has one (--depth_images, code/depth_images.py)")
+        raise SystemExit(f"depth images: none of the {total} trials has one (--depth_images, code/depth_images.py, or "
+                         "giant stack-depth)")
     none = sorted(k for k, v in got.items() if not any(v))
     return f"depth images: {have} of {total} trials" + (f"; none in {', '.join(none)}" if none else "")
 
 
 def read_image(path, channel: int = 0) -> np.ndarray:
-    """The stack's image ``(rows, cols)`` of one channel (channel 1's in a stack with fewer)."""
+    """The stack's image ``(rows, cols)`` of one channel from an ``image_file`` (the first channel's where the stack lacks
+    it)."""
     with h5py.File(path, "r") as f:
+        if PLANES in f:
+            p = np.asarray(f[PLANES][()], np.float64).T  # (below, at, above; channels, rows, cols), 1 um apart
+            have = [int(c) for c in np.ravel(f["stackDepth/channels"][()])]
+            k = have.index(channel + 1) if channel + 1 in have else 0
+            return slope_of_planes(p[2, k], p[1, k], p[0, k])
         d = f["slope"]
         return np.asarray(d[min(channel, d.shape[0] - 1)], np.float64).T
 
