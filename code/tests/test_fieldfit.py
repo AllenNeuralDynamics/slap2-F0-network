@@ -315,10 +315,19 @@ def test_fields_that_tell_nothing(made):
                made["fit"].solve(made["fit"].sums(np.full_like(made["movie"], np.nan)))):
         w = ch.window((0, 30, 0, 30), 0, 10)
         assert not any(v.any() for v in w.values()) and np.isfinite(ch.course).all()
-    alone = made["fit"].solve(made["sums"], depth=False)
+    alone = made["fit"].solve(made["sums"], others=False)
     missing = ff.FieldFit({**made["maps"], "depth_rel": np.full((R, C), np.nan)}, made["mean"])
     without = missing.solve(missing.sums(made["movie"]))
     np.testing.assert_allclose(alone.course, without.course, atol=1e-5 * np.abs(alone.course).max())
+    # a recording of one trial has no image of synchronous activity either; one that only lacks the depth image keeps it
+    sync = np.where(np.isfinite(made["mean"]), np.random.default_rng(5).normal(1, 0.5, (R, C)), np.nan)
+    both = ff.FieldFit({**made["maps"], "sync_rel": sync}, made["mean"])
+    sums = both.sums(made["movie"] * (1 + 0.2 * (np.arange(T) % 90 < 8)[:, None, None] * np.nan_to_num(sync)).astype(np.float32))
+    one = missing.solve(missing.sums(made["movie"] * (1 + 0.2 * (np.arange(T) % 90 < 8)[:, None, None]
+                                                      * np.nan_to_num(sync)).astype(np.float32)))
+    np.testing.assert_allclose(both.solve(sums, others=False).course, one.course, atol=1e-4 * np.abs(one.course).max())
+    nodepth = ff.FieldFit({**made["maps"], "depth_rel": np.full((R, C), np.nan), "sync_rel": sync}, made["mean"])
+    assert np.abs(nodepth.solve(sums).course - one.course).max() > 1e-2 * np.abs(one.course).max()
     assert not alone.course[:, :, 1].any() and made["change"].course[:, :, 1].any() and np.isnan(alone.gate[0, 1])
     pair = ff.Fits(made["fit"], made["sums"])
     assert pair.get(True) is pair.get(True) and pair.get(False) is not pair.get(True)
@@ -478,7 +487,7 @@ def test_training_windows_carry_the_fit(tmp_path, monkeypatch):
     monkeypatch.setenv("SLAP2_F0_CACHE", str(tmp_path / "cache"))
     ds = real()
     with TrialFile(fn) as tr:
-        want = {d: ff.trial_fit(tr, {**export_maps(found[fn], ff.MAPS), **({} if d else {"depth_rel": np.full(tr.valid.shape, np.nan)})})
+        want = {d: ff.trial_fit(tr, {**export_maps(found[fn], ff.MAPS), **({} if d else {k: np.full(tr.valid.shape, np.nan) for k in ("depth_rel", "sync_rel")})})
                 for d in (True, False)}
     for again in range(2):
         for d in (True, False):

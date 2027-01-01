@@ -295,8 +295,8 @@ class WindowDataset(Dataset):
             self._maps.pop(old, None)
             self._fields.pop(old, None)
             self._slows.pop(old, None)
-            for depth in (True, False):
-                self._fits.pop((old, depth), None)
+            for others in (True, False):
+                self._fits.pop((old, others), None)
             otf.close()
         return tf
 
@@ -325,16 +325,16 @@ class WindowDataset(Dataset):
         slow = np.split(self._slow(fn)[a:b], 2, 1) if c.shared_images == "depth" and a < b else ()
         return sf.window((r0, r0 + ns, c0, c0 + ns), rhs, gram, t0 - a, nt, *slow)
 
-    def _fit(self, fn: str, depth: bool) -> fieldfit.Change:
-        """The trial's fit as prediction makes it (``fieldfit``), without its image of the change with depth unless
-        ``depth``. Made once, and kept in the shared cache."""
-        if (fn, depth) in self._fits:
-            return self._fits[fn, depth]
+    def _fit(self, fn: str, others: bool) -> fieldfit.Change:
+        """The trial's fit as prediction makes it (``fieldfit``), without the images that come from the other trials
+        unless ``others``. Made once, and kept in the shared cache."""
+        if (fn, others) in self._fits:
+            return self._fits[fn, others]
         tr, d, out, path = self._trial(fn), cache_dir(), None, None
         maps = export_maps(self.regstats[fn], fieldfit.MAPS)
         if d is not None:
             st = os.stat(fn)
-            h = hashlib.sha1(repr((fieldfit.VERSION, depth, tr.channel, str(Path(fn).resolve()), st.st_size,
+            h = hashlib.sha1(repr((fieldfit.VERSION, others or "alone", tr.channel, str(Path(fn).resolve()), st.st_size,
                                    st.st_mtime_ns)).encode())
             for k in fieldfit.MAPS:  # as they are used: some come from the depth images and from the other trials
                 h.update(np.ascontiguousarray(maps[k]).tobytes())
@@ -349,10 +349,10 @@ class WindowDataset(Dataset):
             sums = fit.summing(tr.n_frames, tr.discard)
             for a in range(0, tr.n_frames, 256):
                 sums.add(a, tr._f["movie"][tr.channel, a:a + 256])
-            out = fit.solve(sums, depth)
+            out = fit.solve(sums, others)
             if path is not None:
                 publish(path, out.save)
-        self._fits[fn, depth] = out
+        self._fits[fn, others] = out
         return out
 
     def _slow(self, fn: str) -> np.ndarray:

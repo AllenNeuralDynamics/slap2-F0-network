@@ -279,13 +279,13 @@ class FieldFit:
         return out.done()
 
     # ------------------------------------------------------------------ the fit
-    def solve(self, sums: "Sums", depth: bool = True) -> "Change":
-        """The fit of a trial from its sums (``Change``); ``depth`` False: as for a recording without an image of its
-        change with depth."""
+    def solve(self, sums: "Sums", others: bool = True) -> "Change":
+        """The fit of a trial from its sums (``Change``); ``others`` False: as for a recording of one trial, without the
+        two images that come from the other trials: the change with depth and synchronous activity."""
         n = len(sums.count)
         none = self.px.size == 0 or n == 0 or not self.known[0]
         use = self.known.copy()
-        use[1] &= bool(depth)
+        use[[1, SYNC]] &= bool(others)
         sync, use[SYNC], use[FINE] = bool(use[SYNC] and use[FINE]), False, False
         k = np.flatnonzero(use)
         ks = np.append(k, FINE) if sync else k
@@ -451,15 +451,16 @@ class Sums:
 
 
 class Fits:
-    """A trial's fit with and without the image of its change with depth, each made when it is first asked for."""
+    """A trial's fit with and without the images that come from the other trials (``FieldFit.solve``), each made when it
+    is first asked for."""
 
     def __init__(self, fit: FieldFit, sums: Sums):
         self.fit, self.sums, self._made = fit, sums, {}
 
-    def get(self, depth: bool = True) -> "Change":
-        if depth not in self._made:
-            self._made[depth] = self.fit.solve(self.sums, depth)
-        return self._made[depth]
+    def get(self, others: bool = True) -> "Change":
+        if others not in self._made:
+            self._made[others] = self.fit.solve(self.sums, others)
+        return self._made[others]
 
 
 class Grid:
