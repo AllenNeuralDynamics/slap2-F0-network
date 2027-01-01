@@ -408,7 +408,7 @@ def predict_trial(model: SlabBlindSpotNet, wcfg: WindowConfig, tr: TrialFile, st
         sub_p[pt0:pt0 + T] = tr.subpixel
     shared = None
     if model.cfg.shared_change:  # the changes that the field shares: the fit's sums of every frame
-        sf, sums = trial_field(tr, maps), []
+        sf, sums = trial_field(tr, maps, model.cfg.shared_images), []
         for a in range(0, T, 256):
             m = tr._f["movie"][tr.channel, a:a + 256]
             m[tr.discard[a:a + 256]] = np.nan

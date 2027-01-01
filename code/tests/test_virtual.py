@@ -4,8 +4,9 @@ import numpy as np
 import pytest
 
 from slap2_f0.rawsim import FrameEngine, PhotonModel
-from slap2_f0.virtual import (EventConfig, EventStats, SceneConfig, Source, bright_object, draw_scene, draw_sources,
-                              event_course, labeled_pixels, labeled_threshold, mode_courses, render, tissue_rate)
+from slap2_f0.virtual import (DiffuseConfig, EventConfig, EventStats, SceneConfig, Source, bright_object,
+                              brightness_changes, depth_steps, diffuse_part, draw_scene, draw_sources, event_course,
+                              labeled_pixels, labeled_threshold, mode_courses, render, tissue_rate)
 from test_rawsim import make_layout
 
 
@@ -466,3 +467,109 @@ def test_bright_object():
     assert min(at_point) > 0.05
     again = bright_object((90, 120), (40, 60), 0.02, cfg, np.random.default_rng(0))
     np.testing.assert_array_equal(again, bright_object((90, 120), (40, 60), 0.02, cfg, np.random.default_rng(0)))
+
+
+def test_brightness_changes():
+    """The laser changes the whole field, blood in blotches by steps, the laser's line a band of rows; none by default."""
+    shape, n, hz = (80, 100), 1600, 80.0
+    assert not brightness_changes(shape, n, hz, SceneConfig(), np.random.default_rng(0))
+    laser = [brightness_changes(shape, n, hz, SceneConfig(laser_sd=0.01), np.random.default_rng(k))[0] for k in range(30)]
+    assert all(im is None and c.shape == (n,) for im, c in laser) and 0.001 < np.mean([c.std() for _, c in laser]) < 0.02
+    for k in range(5):
+        (im, c), = brightness_changes(shape, n, hz, SceneConfig(blood_prob=1.0), np.random.default_rng(k))
+        assert im.shape == shape and abs(c.mean()) < 1e-9 and 0.01 < np.ptp(c) < 0.7 and im.min() >= -1 and im.max() <= 3
+        assert np.abs(np.diff(c)).max() < 0.2 / (1.0 / 6 * 4 * hz) * 1.5 * 3  # no jumps: a second at least
+        (im, c), = brightness_changes(shape, n, hz, SceneConfig(rows_prob=1.0), np.random.default_rng(k))
+        assert np.ptp(im, axis=1).max() == 0 and np.ptp(im[:, 0]) > 0.3
+
+
+def test_depth_steps():
+    """At the shared onsets the tissue moves and comes back within seconds."""
+    z = depth_steps(np.array([3.0]), 0.1, 800, 80.0, 0.0, SceneConfig(), np.random.default_rng(1))
+    assert not z[:230].any() and 0.02 < np.abs(z).max() < 0.4 and abs(z[-1]) < 0.02 * np.abs(z).max()
+    assert not depth_steps(np.zeros(0), 0.1, 100, 80.0, 0.0, SceneConfig(), np.random.default_rng(1)).any()
+
+
+def test_a_scene_with_depth_and_brightness():
+    """The drift that the truth takes holds what the images and courses add; without the options the scene is the old."""
+    layout = moving_layout(n_frames=200)
+    eng = FrameEngine(layout, (3, 17, 3, 21), upstream=0)
+    r0, r1, c0, c1 = eng.tissue_area()
+    tissue = np.full((r1 - r0, c1 - c0), 0.4)
+    n = eng._all_lines.size
+    still = SceneConfig(bleach=0.0, global_sd=0.0, field_sd=0.0, fast_global_sd=0.0, fast_field_sd=0.0)
+    rel, z = 0.3 * np.random.default_rng(0).standard_normal(tissue.shape), np.sin(np.arange(n) / 9.0)
+    plain = draw_scene(eng, tissue, still, 80.0, np.random.default_rng(4))
+    deep = draw_scene(eng, tissue, still, 80.0, np.random.default_rng(4), None, (rel, z))
+    assert len(deep["images"]) == len(plain["images"]) + 1 and len(deep["courses"]) == len(deep["images"])
+    np.testing.assert_allclose(deep["images"][-1], tissue * rel, rtol=1e-5)
+    np.testing.assert_allclose(deep["drift"][-1], z)
+    np.testing.assert_array_equal(deep["residual"], plain["residual"])  # the other draws are the same
+
+
+def test_up_states_and_spread_onsets():
+    """Up-states: many events per second while they last, few between them; onsets with a spread."""
+    layout = moving_layout(n_frames=200)
+    layout["attrs"]["n_cycles"] = 2600
+    layout["attrs"]["total_lines"] = (2 + 2600) * 7
+    eng = FrameEngine(layout, (3, 17, 3, 21), upstream=0)
+    r0, r1, c0, c1 = eng.tissue_area()
+    tissue = np.full((r1 - r0, c1 - c0), 0.4)
+    stats = EventStats.from_record(stats_record(), labeled_pixels=41 / 0.05)
+    quiet = dict(sync_prob=1.0, sync_share=(1.0, 1.0), rate_factor=(1e-3, 1.001e-3))
+    lab = np.ones(tissue.shape, bool)
+    act = draw_sources(eng, tissue, (r0, c0), stats, EventConfig(**quiet, upstate_prob=1.0, upstate_hz=(0.3, 0.31),
+                       upstate_s=(0.4, 0.41), upstate_rate_hz=(20.0, 20.1)), 1e-3, np.random.default_rng(3), labeled=lab)
+    n, on = len(act["sources"]), act["events"][:, 1]
+    since = on[:, None] - act["shared"][None]
+    inside = ((since >= 0) & (since <= 0.41)).any(1)
+    assert n > 5 and inside.mean() > 0.95
+    assert len(on) / n / len(act["shared"]) == pytest.approx(20 * 0.405, rel=0.25)
+    for spread in (0.003, 0.04):
+        act = draw_sources(eng, tissue, (r0, c0), stats, EventConfig(**quiet, sync_rate_hz=(0.3, 0.31), sync_spread_s=(
+            spread, spread * 1.001)), 1e-3, np.random.default_rng(3), labeled=lab)
+        d = act["events"][:, 1][:, None] - act["shared"][None]
+        assert np.std(d[np.arange(len(d)), np.abs(d).argmin(1)]) == pytest.approx(spread, rel=0.25)
+
+
+def test_diffuse_part():
+    """The brightening around a source falls with the distance and ends; that of the field follows the sources' mean;
+    both are shares of the light where the sample looks, and render adds them to the activity."""
+    cfg = DiffuseConfig(near=(0.3, 0.3), near_px=(4.0, 4.0), far=(0.1, 0.1))
+    layout = moving_layout()
+    eng, model = FrameEngine(layout, (3, 17, 3, 21), upstream=0), simple_model()
+    r0, r1, c0, c1 = eng.tissue_area()
+    size, n_lines = (r1 - r0, c1 - c0), eng.n_cycles * eng.p
+    assert diffuse_part(size, (r0, c0), np.zeros((0, 2)), np.zeros((0, 50)), cfg, np.random.default_rng(0)) is None
+    course = np.zeros((2, n_lines), np.float32)
+    course[0, n_lines // 2:], course[1, 3 * n_lines // 4:] = 1.0, 9.0
+    centres = np.array([[8.0, 9.0], [60.0, 70.0]])  # the second is outside
+    part = diffuse_part(size, (r0, c0), centres, course, cfg, np.random.default_rng(0))
+    assert part._shape(np.array([0.0, 4.0, 8.0, 10.0])) == pytest.approx([0.3, 0.3 * np.exp(-1), 0.02, 0], rel=0.25)
+    assert part.courses.max() == cfg.limit  # no source counts more
+    assert 0.02 < part.far.mean() < 0.2 and part.far.min() > 0
+    # against the images themselves: the patch around the source and the field, each times its course
+    motion = eng.line_motion()
+    image = np.random.default_rng(1).uniform(0.5, 1.5, size).astype(np.float32)
+    got = part.of(eng, eng.tissue_series(image[None], (r0, c0), None, motion), motion)
+    d = np.hypot(np.arange(r0, r1)[:, None] - 8.0, np.arange(c0, c1)[None] - 9.0)
+    want = eng.tissue_series(np.stack([part._shape(d) * image, part.far * image]), (r0, c0),
+                             [part.courses[0], part.courses.mean(0)], motion)
+    assert np.abs(got - want).max() < 0.1 * want.max() and np.corrcoef(got.ravel(), want.ravel())[0, 1] > 0.995
+    assert got.sum() == pytest.approx(want.sum(), rel=0.02)
+    # a field-wide part that is steep across the field moves with the tissue
+    part.near, part.far = 0.0, np.linspace(0.0, 0.2, size[1], dtype=np.float32)[None].repeat(size[0], 0)
+    flat = np.ones(size, np.float32)
+    got = part.of(eng, eng.tissue_series(flat[None], (r0, c0), None, motion), motion)
+    want = eng.tissue_series(part.far[None], (r0, c0), [part.courses.mean(0)], motion)
+    np.testing.assert_allclose(got, want, atol=1e-5 * want.max())
+    assert np.ptp(motion, 0).max() > 0.5
+    # one source that does not change, the whole field
+    flat, only = np.full(size, 0.4, np.float32), DiffuseConfig(near=(0.0, 0.0), far=(0.1, 0.1))
+    part = diffuse_part(size, (r0, c0), centres[:1], np.ones((1, n_lines)), only, np.random.default_rng(0))
+    part.far[:] = 0.1
+    got = render(eng, model, flat[None], (r0, c0), rng=np.random.default_rng(0), diffuse=part)
+    quiet = render(eng, model, flat[None], (r0, c0), rng=np.random.default_rng(0))
+    ok = np.isfinite(got["activity"]) & np.isfinite(quiet["truth"])
+    np.testing.assert_allclose(got["activity"][ok] / quiet["truth"][ok], 0.1, rtol=0.02)
+    np.testing.assert_allclose(got["truth"][ok], quiet["truth"][ok])

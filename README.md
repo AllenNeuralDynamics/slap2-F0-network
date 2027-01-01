@@ -156,7 +156,7 @@ Older exports (without `activitySlope`) also scaled the activity by the disk-flu
 
 `slap2-f0 train <folder>` trains the slab blind-spot network on the exported trials under `<folder>`.
 
-- **Architecture** (`docs/figures/network_architecture.svg`): the deep architecture by default. Pointwise residual blocks follow every dilated block (`--branch_mlp 1`) and the fusion (`--fuse_blocks 4`), starting as the identity (`--pointwise_init zero_out`); `--fuse_blocks 0 --branch_mlp 0` gives the shallow model (v9, the S4 control). A shallow `--init` checkpoint gets the new blocks as identities, so it starts out computing what it did.
+- **Architecture** (`docs/figures/network_architecture.svg`, drawn for the arm `depth`: `--shared_images depth`; its bold lines are what differs from the released `iGluSnFR4f_80Hz_v2`): the deep architecture by default. Pointwise residual blocks follow every dilated block (`--branch_mlp 1`) and the fusion (`--fuse_blocks 4`), starting as the identity (`--pointwise_init zero_out`); `--fuse_blocks 0 --branch_mlp 0` gives the shallow model (v9, the S4 control). A shallow `--init` checkpoint gets the new blocks as identities, so it starts out computing what it did.
 
 - **Data and the three-kind curriculum (`--shares` vs legacy `--data`):**
   - **Three-kind training (`--shares`, used for `s8_ft`):** mixes windows from three complementary sources (`slap2_f0/mixdata.py`), with Stage 1 pretraining on exact-target kinds (`--shares gfp=0.4,virtual=0.6`) and Stage 2 fine-tuning on all three (`--shares real=0.5,virtual=0.25,gfp=0.25 --activity_mask --mask_support`):

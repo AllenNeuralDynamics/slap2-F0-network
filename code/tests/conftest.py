@@ -11,3 +11,4 @@ def no_shared_cache():
     os.environ.pop("SLAP2_F0_CACHE", None)
     yield
     os.environ.pop("SLAP2_F0_CACHE", None)
+    os.environ.pop("SLAP2_F0_DEPTH", None)

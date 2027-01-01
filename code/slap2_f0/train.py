@@ -97,7 +97,7 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
-from . import diskcache
+from . import depthimage, diskcache
 from .data import GFP_INJECTED, WindowConfig, WindowDataset, loss_region
 from .io import TrialFile, _scalar, filter_trials, list_trials
 from .losses import gaussian_nll, student_t_nll
@@ -107,13 +107,14 @@ from .model import (ModelConfig, SlabBlindSpotNet, blind_window_stats, config_fr
 from .regmaps import find_statistics
 from .sessionmaps import siblings
 from .sharedchange import FIELDS as SHARED_FIELDS
-from .sharedchange import MAPS as SHARED_MAPS
+from .sharedchange import IMAGES as SHARED_IMAGES
+from .sharedchange import maps_of as shared_maps_of
 from .simulate import SimConfig, excess_summary
 from .stats import load_stats
 from .trialmaps import read_maps
 from .gfpinject import GFPInjectDataset, InjectConfig, field_summary, find_fields, held_out, pair_keys, parse_holdout, parse_spots, read_designs
 from .checkpoints import agreed_indicator, indicator_of, indicator_record
-from .virtual import EventConfig, SceneConfig
+from .virtual import DiffuseConfig, EventConfig, SceneConfig
 from .virtualdata import VirtualWindowDataset, attach_event_stats, find_templates
 
 KINDS = ("real", "virtual", "gfp", "gfpinj")
@@ -578,6 +579,22 @@ def kind_data(args, shares: dict, train_files: list[Path], val_files: list[Path]
         raise SystemExit("no training files left")
     return {"train_files": train_files, "val_files": val_files, "gfp_train": gfp_train, "gfp_val": gfp_val,
             "found": found, "templates": templates}
+
+
+def _statistics_in_use(shares: dict | None, kd: dict | None, found: dict | None, train_files: list,
+                       val_files: list) -> list:
+    """The statistics files of the trials that this run's windows come from: of the training trials only those of the
+    kinds of ``shares`` (None: all of them), and the validation trials."""
+    if not found:
+        return []
+    use = [str(f) for f in val_files]
+    if shares is None or "real" in shares:
+        use += [str(f) for f in train_files]
+    if shares and "gfp" in shares:
+        use += [str(f) for f in kd["gfp_train"] + kd["gfp_val"]]
+    if shares and "virtual" in shares:
+        use += list(kd["templates"])
+    return [found[k]["file"] for k in dict.fromkeys(use) if k in found]
 
 
 def _window_mu_loss(b, mu, region) -> torch.Tensor:
@@ -1063,6 +1080,7 @@ def _model_config(args) -> ModelConfig:
     mcfg.subpixel_features = getattr(args, "subpixel_features", False)
     mcfg.arm_rate = getattr(args, "arm_rate", 1)
     mcfg.shared_change = getattr(args, "shared_change", False)
+    mcfg.shared_images = getattr(args, "shared_images", "modes")
     mcfg.others_maps = getattr(args, "others_maps", False)
     if args.hp_temporal_dilations:
         mcfg.hp_temporal_dilations = [int(d) for d in args.hp_temporal_dilations.split(",")]
@@ -1315,6 +1333,13 @@ def sim_config(args, free: bool = False) -> SimConfig:
                      focus_sd_px2=pair(args.focus_sd), local_sd_px=pair(args.local_sd))
 
 
+BRIGHTNESS = {"laser_sd": 0.01, "blood_prob": 0.3, "rows_prob": 0.15}
+"""``--virtual_brightness``: the virtual trials' activity-free brightness changes (``SceneConfig``)."""
+UPSTATES = {"upstate_prob": 0.5, "sync_spread_s": (0.003, 0.05)}
+"""``--sync_upstates``: half of the synchronous virtual trials with up-states, the others' onsets spread
+(``EventConfig``)."""
+
+
 def scene_config(args) -> SceneConfig:
     """The virtual trials' scene from the arguments: with the fast brightness changes that pixels share, or without
     (--no-virtual_fast), and with very bright objects in a share of the trials (--virtual_bright)."""
@@ -1335,6 +1360,13 @@ def scene_config(args) -> SceneConfig:
         raise SystemExit(f"--virtual_modes {share}: a share, 0 to 1")
     if share > 0:
         kw["mode_prob"] = share
+    share = float(getattr(args, "virtual_depth", 0.0))
+    if not 0 <= share <= 1:
+        raise SystemExit(f"--virtual_depth {share}: a share, 0 to 1")
+    if share > 0:
+        kw["depth_prob"] = share
+    if getattr(args, "virtual_brightness", False):
+        kw.update(BRIGHTNESS)
     return SceneConfig(**kw)
 
 
@@ -1364,6 +1396,7 @@ def gfpinj_fields(args) -> tuple:
         weights = {k: float(v) for k, _, v in (part.partition("=") for part in args.gfpinj_design_weights.split(","))
                    if k}
     cfg = InjectConfig(designs=read_designs(getattr(args, "gfpinj_designs", "")), design_weights=weights,
+                       diffuse=DiffuseConfig() if getattr(args, "diffuse", False) else None,
                        photons=getattr(args, "gfpinj_photons", "tool"), maps=getattr(args, "gfpinj_maps", "recompute"),
                        keep=float(getattr(args, "gfpinj_keep", 0.59)),
                        tau_s=float(getattr(args, "gfpinj_tau_s", 0.024)),
@@ -1468,6 +1501,11 @@ def _save_whole(obj, path: Path) -> None:
 
 
 def train(args) -> None:
+    if getattr(args, "depth_images", ""):
+        for d in _folders(args.depth_images):
+            if not Path(d).is_dir():
+                raise SystemExit(f"--depth_images: no folder {d}")
+        os.environ[depthimage.ENV] = os.pathsep.join(str(d) for d in _folders(args.depth_images))  # the workers inherit it
     vt, vr = getattr(args, "virtual_tau_s", None), getattr(args, "virtual_rise_s", None)
     for flag, v in (("--virtual_tau_s", vt), ("--virtual_rise_s", vr)):
         if v is not None and not (math.isfinite(v) and (v > 0 if flag == "--virtual_tau_s" else v >= 0)):
@@ -1560,7 +1598,7 @@ def train(args) -> None:
                         t_reach=mcfg.window_frames, s_reach=mcfg.spatial_reach,
                         w_unfitted=args.w_unfitted, real_edge_s=args.real_edge_s,
                         frame_varfac=mcfg.frame_varfac, subpixel_features=mcfg.subpixel_features,
-                        shared_change=mcfg.shared_change)
+                        shared_change=mcfg.shared_change, shared_images=mcfg.shared_images)
     # event masking only in training windows, so validation metrics stay comparable across runs
     act_mask = args.activity_mask and ("real" in shares if shares is not None else args.data != "sim")
     wcfg_train = replace(wcfg, event_mask=args.event_mask, event_margin=args.event_margin,
@@ -1569,6 +1607,7 @@ def train(args) -> None:
                          mask_widen_tau=getattr(args, "mask_widen_tau", 0.0) if act_mask else 0.0,
                          step_weight=getattr(args, "step_weight", 0.0),
                          mask_support=getattr(args, "mask_support", False) and act_mask,
+                         mask_synchrony=getattr(args, "mask_synchrony", False) and act_mask,
                          others_drop=getattr(args, "others_drop", 0.0) if mcfg.shared_change or mcfg.others_maps else 0.0)
     device = torch.device(args.device if args.device != "auto" else ("cuda" if torch.cuda.is_available() else "cpu"))
     amp_dtype = amp_type(args, device)
@@ -1600,6 +1639,9 @@ def train(args) -> None:
         train_files, val_files, found = kd["train_files"], kd["val_files"], kd["found"]
         files = train_files + val_files
         secs = seconds_by_session(train_files)
+    if mcfg.shared_change and mcfg.shared_images == "depth":
+        print(depthimage.coverage(_statistics_in_use(shares, kd, found, train_files, val_files)
+                                  + [f.stats for f in inj_train + inj_val]), flush=True)
     # on the trials that are kept: one left out above (no statistics file, no noise statistics) needs no mask.
     # Validation keeps movie - activity, so its scores compare across runs
     if wcfg_train.activity_mask:
@@ -1612,7 +1654,7 @@ def train(args) -> None:
         print(f"shared cache {shared}: started from {d}", flush=True)
     if getattr(args, "fill_cache", 0):
         fill_cache(inj_train + inj_val, getattr(args, "gfpinj_discards", "focus"), shared, found,
-                   mcfg.needed_maps() + (SHARED_MAPS if mcfg.shared_change else ()),
+                   mcfg.needed_maps() + (shared_maps_of(mcfg.shared_images) if mcfg.shared_change else ()),
                    args.fill_cache, float(getattr(args, "fill_minutes", 0.0)))
 
     model = SlabBlindSpotNet(mcfg).to(device)
@@ -1676,6 +1718,10 @@ def train(args) -> None:
             return dict(groups)
 
         ev_kw = {"sync_prob": float(getattr(args, "sync_prob", 0.0))}
+        if getattr(args, "sync_upstates", False):
+            ev_kw.update(UPSTATES)
+        if getattr(args, "diffuse", False):
+            ev_kw["diffuse"] = DiffuseConfig()
         if hasattr(EventConfig, "sub_rate_factor"):
             ev_kw["sub_rate_factor"] = tuple(float(v) for v in getattr(args, "sub_rate_factor", "0,0").split(","))
             ev_kw["sub_size_scale"] = tuple(float(v) for v in getattr(args, "sub_size_scale", "0.1,0.5").split(","))
@@ -2426,6 +2472,10 @@ def add_arguments(p) -> None:
     p.add_argument("--mask_support", action="store_true",
                    help="with --activity_mask: also zero real-window loss on footprint_support so unmasked "
                         "sub-threshold events at fitted sources do not bias the baseline; GFP and virtual keep all")
+    p.add_argument("--mask_synchrony", action="store_true",
+                   help="with --activity_mask: no real-window loss on the whole field in frames in which many sources "
+                        "are active at once (TrialFile.synchronous): the tissue between them brightens too, and nothing "
+                        "says how much of it is baseline")
     p.add_argument("--sub_rate_factor", default="0,0",
                    help="lo,hi: virtual kind sub-threshold event rate as a uniform multiple of each source's rate "
                         "(EventConfig.sub_rate_factor; 0,0 = off)")
@@ -2434,6 +2484,12 @@ def add_arguments(p) -> None:
                         "(EventConfig.sub_size_scale)")
     p.add_argument("--sync_prob", type=float, default=0.0,
                    help="virtual kind probability of shared synchronous onsets across sources (EventConfig.sync_prob)")
+    p.add_argument("--sync_upstates", action="store_true",
+                   help="virtual kind: in half of the synchronous trials the shared activity comes as up-states, in the "
+                        "others the shared onsets spread over 3 to 50 ms (train.UPSTATES)")
+    p.add_argument("--diffuse", action="store_true",
+                   help="virtual and gfpinj kinds: activity beyond the sources, around each and over the field "
+                        "(virtual.DiffuseConfig), as sensor recordings have when many sources are active at once")
     p.add_argument("--virtual_fast", action=argparse.BooleanOptionalAction, default=True,
                    help="virtual kind: also the fast brightness changes that neighbouring pixels of a recording share "
                         "(SceneConfig.fast_global_sd, fast_field_sd). "
@@ -2448,6 +2504,13 @@ def add_arguments(p) -> None:
                    help="virtual kind: share of the trials whose fast shared changes are those of their recording "
                         "(othertrials.recording_modes, which hold its motion through focus) instead of the smooth "
                         "fields of --virtual_fast (SceneConfig.mode_prob)")
+    p.add_argument("--virtual_depth", type=float, default=0.0,
+                   help="virtual kind: share of the trials whose tissue changes with depth as their recording's does "
+                        "(depthimage.recording_depth), some of them together with synchronous activity "
+                        "(SceneConfig.depth_prob); needs the trials' depth images")
+    p.add_argument("--virtual_brightness", action="store_true",
+                   help="virtual kind: also activity-free brightness changes over seconds: the laser's power, blood, and "
+                        "the laser's line through its lens (train.BRIGHTNESS)")
     p.add_argument("--virtual_tau_s", type=float, default=None,
                    help="virtual kind: the events' decay time constant, s, in place of the recording's (SILo's tau_s "
                         "in event_statistics.json, else 0.024), e.g. 0.153 for iGluSnFR4s events on 4f templates")
@@ -2723,6 +2786,13 @@ def add_arguments(p) -> None:
                    help="add the changes that the whole field shares, fitted in every frame to its quiet pixels "
                         "(sharedchange; ModelConfig.shared_change), to the fusion and, gated, to the correction. "
                         "Needs --regstats. Without a field to fit it starts out exactly as --init")
+    p.add_argument("--shared_images", choices=SHARED_IMAGES, default="modes",
+                   help="with --shared_change: the images of that fit besides brightness, shift and focus: the other "
+                        "trials' three shared modes, or the pixels' response to depth (depthimage), with the field's "
+                        "brightness given as slow changes only (ModelConfig.shared_images)")
+    p.add_argument("--depth_images", default="",
+                   help="folders (comma-separated) with the trials' depth images, <session>/<stem>_DEPTHIMAGE-80Hz.h5 "
+                        "(code/depth_images.py), for trials that have none beside their statistics files")
     p.add_argument("--others_maps", action="store_true",
                    help="the statistics encoder reads the slow variance and the shared modes of the recording's other "
                         "trials (othertrials) instead of the trial's own, which hold the noise of its frames "

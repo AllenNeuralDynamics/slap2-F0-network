@@ -115,8 +115,8 @@ from .rawsim import FrameEngine, PhotonModel, read_layout
 from .othertrials import SVD as OTHERS_SVD, is_others
 from .regmaps import SESSION
 from .sharedchange import FIELDS as SHARED_FIELDS
-from .sharedchange import MAPS as SHARED_MAPS
-from .sharedchange import SharedField, flip_window
+from .sharedchange import SharedField, flip_window, maps_of
+from .virtual import DiffuseConfig, diffuse_part
 from .trialmaps import (COUNT_MAPS, GEOMETRY, MAPS, SVD_BIN, SVD_BIN_VALID, SVD_MAPS, _regression_weights,
                         _svd_from_weight_ph, gains_at, moments, read_maps, trial_maps)
 
@@ -139,12 +139,22 @@ DESIGNS = {
 second of a source, size classes drawn alike, sources per path, their smallest distance, the share of the rate
 common to every source of the path)."""
 
+SYNCHRONOUS = {
+    "bursts": {"rate_hz": 1.0, "sizes": SIZES, "n_sources": 150, "min_separation_px": 3.0, "sync_share": 0.7,
+               "sync_join": 0.7, "sync_spread_s": 0.015},
+    "upstates": {"rate_hz": 0.5, "sizes": SIZES, "n_sources": 150, "min_separation_px": 3.0, "state_hz": 0.8,
+                 "state_s": (0.1, 0.5), "state_rate_hz": 15.0, "sync_join": 0.7},
+}
+"""Designs of synchronous activity, by name (``--gfpinj_designs``), not among those drawn by default: shared onsets with
+a spread that a share ``sync_join`` of the sources joins, and up-states (``virtual.EventConfig.upstate_prob``):
+``state_hz`` per second, ``state_s`` long, with ``state_rate_hz`` events per second in each source that joins."""
+
 FIELD_BLOCK = 128
 """Frames of a whole field held at once (a multiple of ``SVD_BIN``): a whole field of a long trial is 5-7 GB, and
 every loader worker renders its own."""
 
 DESIGN_KEYS = {"rate_hz", "sizes", "class_weights", "n_sources", "min_separation_px", "sync_share", "tau_s", "rise_s",
-               "min_interval_s", "edge_s"}
+               "min_interval_s", "edge_s", "sync_join", "sync_spread_s", "state_hz", "state_s", "state_rate_hz"}
 """What a design may set. The kinetics (``tau_s``, ``rise_s``: the indicator's decay and rise; ``min_interval_s``: a
 source's dead time between onsets; ``edge_s``: no onsets this close to the trial's ends) default to the
 ``InjectConfig``'s (``--gfpinj_tau_s`` and the like); a truth file's own ``tau_s`` and ``rise_s`` take precedence over
@@ -179,6 +189,8 @@ class InjectConfig:
     session: str = "fixed"  # how the session maps take the events (module docstring): fixed | cumulant
     placements: int = 4  # with session fixed: the source placements a session has per design
     svd: str = "full"  # the shared-mode maps: modes estimated again on the whole injected field (full) | kept (fixed)
+    # the activity beyond the sources (``virtual.diffuse_part``), drawn for each trial (None: none)
+    diffuse: Optional[DiffuseConfig] = None
 
     def __post_init__(self):
         if self.photons not in ("tool", "model"):
@@ -226,10 +238,11 @@ def read_designs(spec: str) -> dict:
             raise ValueError(f"{spec}: expected a non-empty object of designs")
         return {str(k): dict(v) for k, v in out.items()}
     names = [s.strip() for s in spec.split(",") if s.strip()]
-    unknown = [n for n in names if n not in DESIGNS]
+    known = {**DESIGNS, **SYNCHRONOUS}
+    unknown = [n for n in names if n not in known]
     if unknown:
-        raise ValueError(f"unknown designs {unknown} (known: {', '.join(DESIGNS)})")
-    return {n: dict(DESIGNS[n]) for n in names}
+        raise ValueError(f"unknown designs {unknown} (known: {', '.join(known)})")
+    return {n: dict(known[n]) for n in names}
 
 
 # ------------------------------------------------------------------ events
@@ -344,14 +357,16 @@ def draw_events(n_sources: int, first_line: float, last_line: float, line_period
     size)."""
     edge = float(design.get("edge_s", cfg.edge_s)) / line_period_s  # a design's own kinetics, else the config's
     lo, hi = float(first_line) + edge, float(last_line) - edge
-    rate = float(design.get("rate_hz", 1.0))
+    rate, states = float(design.get("rate_hz", 1.0)), float(design.get("state_hz", 0.0)) > 0
     empty = (np.zeros(0, np.int64), np.zeros(0), np.zeros(0))
-    if rate <= 0 or n_sources == 0 or hi <= lo:
+    if (rate <= 0 and not states) or n_sources == 0 or hi <= lo:
         return empty
-    mean_gap = 1.0 / rate / line_period_s
+    mean_gap = 1.0 / rate / line_period_s if rate > 0 else math.inf  # without a rate: events in up-states only
     dead = float(design.get("min_interval_s", cfg.min_interval_s)) / line_period_s
 
     def train(mean: float) -> np.ndarray:
+        if not math.isfinite(mean):
+            return np.zeros(0)
         n = int((hi - lo) / (mean + dead) * 1.5) + 20
         while True:
             gaps = rng.exponential(mean, n) + dead
@@ -363,19 +378,35 @@ def draw_events(n_sources: int, first_line: float, last_line: float, line_period
 
     share = float(design.get("sync_share", 0.0))
     common = train(mean_gap / share) if share > 0 else np.zeros(0)
+    join, spread = float(design.get("sync_join", 1.0)), float(design.get("sync_spread_s", 0.0)) / line_period_s
+    starts = lengths = np.zeros(0)
+    if states:  # up-states: a source's events in them keep no dead time
+        starts = np.sort(rng.uniform(lo, hi, rng.poisson(float(design["state_hz"]) * (hi - lo) * line_period_s)))
+        lengths = np.exp(rng.uniform(*np.log(design["state_s"]), starts.size)) / line_period_s
+        in_state = float(design["state_rate_hz"]) * line_period_s
     sizes = np.asarray(design["sizes"], np.float64)
     w = design.get("class_weights")
     p = None if w is None else np.asarray(w, np.float64) / np.sum(w)
     src, on, sz = [], [], []
     for j in range(n_sources):
         t = train(mean_gap / (1.0 - share)) if share < 1 else np.zeros(0)
-        if common.size:
+        shared = common
+        if common.size and join < 1:
+            shared = shared[rng.random(shared.size) < join]
+        if common.size and spread > 0:
+            shared = np.sort(np.clip(shared + rng.normal(0, spread, shared.size), lo, hi))
+        if shared.size:
             if t.size:  # an own onset within the dead time of a common one gives way
-                k = np.searchsorted(common, t)
-                after = np.abs(common[np.minimum(k, common.size - 1)] - t)
-                before = np.abs(t - common[np.maximum(k - 1, 0)])
+                k = np.searchsorted(shared, t)
+                after = np.abs(shared[np.minimum(k, shared.size - 1)] - t)
+                before = np.abs(t - shared[np.maximum(k - 1, 0)])
                 t = t[np.minimum(after, before) >= dead]
-            t = np.sort(np.concatenate([t, common]))
+            t = np.sort(np.concatenate([t, shared]))
+        if starts.size:
+            joined = rng.random(starts.size) < join
+            k = rng.poisson(in_state * lengths[joined])
+            more = np.repeat(starts[joined], k) + np.repeat(lengths[joined], k) * rng.random(k.sum())
+            t = np.sort(np.concatenate([t, more[more <= hi]]))
         src.append(np.full(t.size, j, np.int64))
         on.append(t)
         sz.append(sizes[rng.choice(sizes.size, t.size, p=p)])
@@ -929,7 +960,10 @@ def _event_engine(fl: Field, layout: dict, inner: Sequence[int], inj: Injection,
     if eng.slots.size == 0:  # on the grid, but no raster pixel shows there
         return None, None, None, g
     courses = traces(inj, eng, float(layout["attrs"]["line_period_s"]), cfg)
-    e = expected_counts(eng, inj, courses, cfg.photon_scale if inj.photon_scale is None else inj.photon_scale)
+    unit = cfg.photon_scale if inj.photon_scale is None else inj.photon_scale
+    e = expected_counts(eng, inj, courses, unit)
+    if cfg.diffuse is not None and len(inj):
+        e = _add_diffuse(e, fl, eng, inj, courses * unit, cfg.diffuse, rng.spawn(1)[0])
     del courses
     if cfg.photons == "tool" and not g:
         g = raw_per_photon_of(fl.stats, fl.channel)
@@ -941,6 +975,24 @@ def _event_engine(fl: Field, layout: dict, inner: Sequence[int], inj: Injection,
         mean = eng.pixel_sums(e if cfg.photons == "tool" else model.expected(
             model_rate(e, model), eng.photon_next, background=False).astype(np.float32))
     return eng, sums, mean, g
+
+
+def _add_diffuse(e: np.ndarray, fl: Field, eng: FrameEngine, inj: Injection, counts: np.ndarray, cfg: DiffuseConfig,
+                 rng: np.random.Generator) -> np.ndarray:
+    """The expected counts ``e`` with the activity beyond the sources (``virtual.diffuse_part``): the recording's mean
+    image is its tissue, ``counts`` ``(sources, lines)`` are the sources' peaks in raw counts."""
+    from .virtualdata import fill_missing
+
+    mean = np.maximum(fill_missing(read_maps(fl.stats, ("mean",), fl.channel)["mean"]), 0.0)
+    area = eng.tissue_area()
+    pad = max(0, -area[0], -area[2], area[1] - mean.shape[0], area[3] - mean.shape[1])
+    tissue = np.pad(mean, pad, mode="edge")[area[0] + pad:area[1] + pad, area[2] + pad:area[3] + pad]
+    at = np.clip(np.round(inj.positions).astype(int), 0, np.array(mean.shape) - 1)
+    level = np.maximum(mean[at[:, 0], at[:, 1]], max(float(np.median(mean[mean > 0])) if (mean > 0).any() else 1.0, 1e-6))
+    origin, motion = (area[0], area[2]), eng.line_motion()
+    part = diffuse_part(tissue.shape, origin, inj.positions, counts / level[:, None], cfg, rng)
+    e += part.of(eng, eng.tissue_series(tissue[None], origin, None, motion), motion)
+    return np.maximum(e, 0.0).astype(np.float32)
 
 
 def render_field(fl: Field, layout: dict, box: Sequence[int], inj: Injection, cfg: InjectConfig,
@@ -1217,8 +1269,9 @@ class GFPInjectDataset(Dataset):
                                                  for k in self.map_names)
 
     def _whole_field(self) -> bool:
-        """Whether a trial's whole field is rendered, not only the window's box."""
-        return self._full_svd() or self.cfg.shared_change
+        """Whether a trial's whole field is rendered, not only the window's box: diffuse activity (``InjectConfig.diffuse``)
+        reaches the box from sources anywhere in the field."""
+        return self._full_svd() or self.cfg.shared_change or self.inject.diffuse is not None
 
     def _shared_field(self, i: int, inj: Injection, rng: np.random.Generator) -> SharedField:
         """The images and weights of the fit of the field's shared changes (``sharedchange``) of field ``i`` with the
@@ -1227,8 +1280,8 @@ class GFPInjectDataset(Dataset):
         shape = tuple(int(v) for v in summ["shape"])
         mean = np.where(np.asarray(summ["valid"], bool), np.asarray(summ["mean_image"]), np.nan)
         known = inj.select(rng.random(len(inj.positions)) < KNOWN_SOURCES)
-        return SharedField(read_maps(fl.stats, SHARED_MAPS, fl.channel), mean, float(summ["scale"]),
-                           support_mask(known, (0, shape[0], 0, shape[1])))
+        return SharedField(read_maps(fl.stats, maps_of(self.cfg.shared_images), fl.channel), mean, float(summ["scale"]),
+                           support_mask(known, (0, shape[0], 0, shape[1])), kind=self.cfg.shared_images)
 
     def _others(self, fl: Field, box: Sequence[int], orig: dict, maps_inj: dict, curves: dict,
                 expected: np.ndarray) -> dict:
@@ -1524,7 +1577,7 @@ class GFPInjectDataset(Dataset):
         planes.update({f"pair_{k}": np.asarray(tr["maps_orig"][k], np.float32) for k in self.map_names})
         fields = {}  # of the changes that the field shares: not planes alone
         for p, (sf, rhs, gram) in tr["shared"].items():
-            fields[p] = sf.window(tr["box"], rhs, gram, t0, nt)
+            fields[p] = sf.window(tr["box"], rhs, gram, t0, nt, alone=sf.slow_of(rhs, gram, depth=False))
         others = [k for k in self.map_names if is_others(k)]
         for p in ("", "pair_"):  # in some windows as in a recording of one trial, both versions alike
             got = drop_others({**fields.get(p, {}), **{k: planes[p + k] for k in others}}, c.others_drop, (self.seed, idx))

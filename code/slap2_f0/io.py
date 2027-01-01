@@ -23,12 +23,19 @@ Attributes on the root group hold QC and provenance (see the export function).
 
 from __future__ import annotations
 
+import hashlib
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
 
 import h5py
 import numpy as np
+
+
+SYNC_SHARE, SYNC_TIMES, SYNC_MARGIN = 0.15, 3.0, 2
+"""What ``TrialFile.synchronous`` calls many active sources: this share of the footprints' pixels, this many times the
+trial's median share; and the frames around such moments that count as well."""
 
 
 @dataclass
@@ -159,6 +166,7 @@ class TrialFile:
     def __init__(self, path: str | Path, channel: int = 0):
         self.path = Path(path)
         self.channel = channel
+        self._active_share = None  # synchronous()
         self._f = h5py.File(self.path, "r")
         self.n_channels, self.n_frames, self.n_rows, self.n_cols = self._f["movie"].shape
         self.attrs = {k: _scalar(v) for k, v in self._f.attrs.items()}
@@ -219,6 +227,37 @@ class TrialFile:
         hz = float(self.attrs.get("alignHz", 80.0))
         extra_s = (widen_tau - float(made)) * self.activity_mask_tau_s
         return int(np.ceil((extra_s + 1 / SILO_HZ) * hz - 1e-6)) if extra_s > 0 else 0
+
+    def synchronous(self, widen_tau: float = 0.0) -> np.ndarray:
+        """The frames ``(frames,)`` in which many sources are active at once: the share of all footprints' pixels that
+        ``mask/activity`` marks is above ``SYNC_SHARE`` and ``SYNC_TIMES`` its median over the trial, or was within
+        ``SYNC_MARGIN`` frames (and ``mask_extra_frames`` before). Kept in the shared cache (``diskcache``)."""
+        from .diskcache import cache_dir, publish
+
+        if self._active_share is None:
+            kept, st = cache_dir(), os.stat(self.path)
+            if kept is not None:
+                key = hashlib.sha1(f"{self.path.resolve()}|{st.st_size}|{st.st_mtime_ns}|1".encode()).hexdigest()[:20]
+                kept = kept / "synchrony" / f"{key}.npy"
+                if kept.exists():
+                    try:
+                        self._active_share = np.load(kept)
+                    except (OSError, ValueError, EOFError):  # unreadable: made again
+                        pass
+            if self._active_share is None:
+                at, ds = np.flatnonzero(self.support & self.valid), self._f["mask/activity"]
+                share = np.zeros(self.n_frames, np.float32)
+                if at.size:
+                    for a in range(0, self.n_frames, 256):
+                        block = ds[a:a + 256]
+                        share[a:a + len(block)] = (block.reshape(len(block), -1)[:, at] > 0).mean(1)
+                self._active_share = share
+                if kept is not None:
+                    publish(kept, lambda f: np.save(f, share))
+        share = self._active_share
+        on = share > max(SYNC_SHARE, SYNC_TIMES * float(np.median(share)))
+        near = np.convolve(on, np.ones(2 * SYNC_MARGIN + 1), "same") > 0
+        return _dilate_forward(near[:, None, None], self.mask_extra_frames(widen_tau))[:, 0, 0]
 
     def read(self, t0: int, nt: int, r0: int, nr: int, c0: int, nc: int, activity_mask: bool = False,
              frame_varfac: bool = False, mask_widen_tau: float = 0.0) -> Patch:

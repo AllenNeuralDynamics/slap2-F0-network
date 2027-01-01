@@ -170,6 +170,22 @@ def test_virtual_trial_at_a_window(tmp_path):
     assert np.isnan(trial["mean_act"][~seen]).all() and np.nanmax(trial["mean_act"]) > 0
 
 
+def test_diffuse_activity_of_the_whole_field(tmp_path):
+    """A window far from every source still gets their diffuse activity: the sources are those of the whole field."""
+    from slap2_f0.virtual import DiffuseConfig
+
+    lay, stats, _ = write_files(tmp_path)
+    active = VirtualTemplate.load(lay, stats, events=events_record())
+    box, got = (12, 16, 4, 8), {}
+    for name, d in (("none", None), ("diffuse", DiffuseConfig(near=(0.0, 0.0), far=(0.2, 0.2)))):
+        got[name] = [virtual_trial(active, box, SceneConfig(), EventConfig(density_factor=(1.0, 1.0), diffuse=d),
+                                   np.random.default_rng(k)) for k in range(4)]
+    few, all_ = (np.mean([t["sources"] for t in got[k]]) for k in ("none", "diffuse"))
+    assert all_ > 1.5 * few
+    for t in got["diffuse"]:
+        assert np.nanmin(np.nanmax(t["activity"], 0)[t["valid"]]) > 0
+
+
 def reference_keys():
     return {"movie", "mean_image", "varfac", "var_map", "mean_act", "scale", "gain", "target", "noisy", "weight",
             "support", "labeled"}  # the fields of data.WindowDataset's items

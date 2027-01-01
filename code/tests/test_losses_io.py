@@ -106,3 +106,41 @@ def test_silo_baseline_matches_numpy():
             meds.append(np.nanmean(m[:, u - k // 2: u + k - k // 2, 1:4, 2:6], axis=1))
         ref[:, t_out] = np.nanmedian(np.stack(meds, 1), axis=1)
     assert np.allclose(got, ref, atol=1e-5)
+
+
+def test_synchronous_frames(tmp_path, monkeypatch):
+    """The frames in which many footprints are active at once, with a margin; kept in the shared cache; the windows give
+    the whole field no loss there."""
+    import h5py
+
+    from slap2_f0 import io
+    from slap2_f0.data import WindowConfig, WindowDataset
+    from slap2_f0.stats import load_stats
+    from test_mixdata import write_trial
+
+    rng = np.random.default_rng(0)
+    fn = write_trial(tmp_path / "s" / "Path1" / "trial_001.h5", np.full((20, 24), 40.0))
+    with h5py.File(fn, "r+") as f:
+        am, sup = np.zeros_like(f["mask/activity"][()]), np.zeros(f["mask/footprint_support"].shape, np.uint8)
+        sup[3:12, 2:12] = 1
+        am[:, 3:12, 2:12] = rng.random((len(am), 9, 10)) < 0.02  # sources alone
+        am[60:63, 3:12, 2:8] = 1  # most of them together
+        f["mask/activity"][...], f["mask/footprint_support"][...] = am, sup
+    monkeypatch.setenv("SLAP2_F0_CACHE", str(tmp_path / "cache"))
+    with io.TrialFile(fn) as tr:
+        on = tr.synchronous()
+    assert np.flatnonzero(on).tolist() == list(range(60 - io.SYNC_MARGIN, 63 + io.SYNC_MARGIN))
+    assert len(list((tmp_path / "cache" / "synchrony").glob("*.npy"))) == 1
+    with io.TrialFile(fn) as tr:
+        np.testing.assert_array_equal(tr.synchronous(), on)
+    kw = dict(out_frames=48, out_px=8, t_reach=8, s_reach=2, edge_frac=0.0, activity_mask=True)
+    st = load_stats([fn])
+    a, b = (WindowDataset([fn], WindowConfig(**kw, mask_synchrony=m), st, length=20, seed=0) for m in (False, True))
+    some = 0
+    for i in range(20):
+        wa, wb = a[i]["weight"].numpy(), b[i]["weight"].numpy()
+        gone = (wa > 0).any((1, 2)) & ~(wb > 0).any((1, 2))
+        some += gone.sum()
+        np.testing.assert_array_equal(wa[~gone], wb[~gone])
+        assert gone.sum() <= on.sum()
+    assert some > 0
