@@ -17,9 +17,10 @@ courses that its pixels share (``svd``, 8-frame bins) and every pixel's weight i
 
 The sums of the trials are pooled, averaged over ``SMOOTH_PX`` without the spots, and each pixel is **drawn to the field's
 mean** by its noise, which is what the even and the odd trials do not share. The map is NaN (the fit then does without)
-where the two do not agree (``MIN_R``), the spots hardly change together (``MIN_SD``) or fewer than ``MIN_TRIALS`` other
-trials have shared courses. Six paths of sensor recordings have correlations of 0.64 to 0.95 and changes of 3 to 8%,
-fields with GFP mostly less than 0.35 (one 0.5) and some 1%.
+where the two do not agree (``MIN_R``), the activity hardly changes (``MIN_SD``, of the same course without the light: a
+field that only flickers has none) or fewer than ``MIN_TRIALS`` other trials have shared courses. Paths of sensor
+recordings have correlations of 0.64 to 0.95 and courses with SDs of 2.8 to 7.2%, fields with GFP correlations mostly
+less than 0.35 (one 0.5) and 0.3 to 1.2%.
 
 Of the trial that the map is for, the shared courses and the weights do not enter at any step. Its averages over all
 frames do, as one of the session's: which pixels are quiet, bright and active, and how noisy, is read from the mean,
@@ -45,12 +46,12 @@ SLOW_BINS = 4.0
 """SD (bins of 8 frames) of the average that is taken off the courses: what is left is faster than some 2 s."""
 SMOOTH_PX = 1.0
 """SD (px) of the average of the pixels' values."""
-MIN_TRIALS, MIN_R, MIN_SD = 4, 0.4, 0.02
+MIN_TRIALS, MIN_R, MIN_SD = 4, 0.4, 0.015
 """Fewest other trials, the least correlation over the quiet pixels of the maps of the even and the odd ones, and the
-least SD of the spots' course (relative change)."""
+least SD of the activity's course (relative change of the spots beyond that of the quiet pixels)."""
 CAP = 0.9
 """Pixels brighter than this quantile of the quiet ones weigh no more than it: else some of a cell body decide alone."""
-VERSION = 3
+VERSION = 4
 """Of what is kept on disk: raise it when it changes."""
 CACHE_SIZE, CACHE_MAPS = 4, 8
 _CACHE: "OrderedDict[tuple, Followed]" = OrderedDict()
@@ -202,8 +203,8 @@ def _depths(c: Followed, channel: int, own: int):
 def _products(c: Followed, depths) -> tuple:
     """Each trial's ``sums`` ``(trials, pixels)``, a pixel's product with the activity's course (0: no data), ``seen``,
     which pixels have one, ``power`` ``(trials,)``, that of the spots' mean with it (0: the trial does not count), and
-    ``change`` ``(trials,)``, that of the spots' mean with itself. ``depths``: the trials' response to depth, None for a
-    trial that is left out."""
+    ``change`` ``(trials,)``, that of the activity's course with itself. ``depths``: the trials' response to depth, None
+    for a trial that is left out."""
     n, m = len(c.files), c.mean
     sums, seen = np.zeros((n, c.px.size), np.float32), np.zeros((n, c.px.size), bool)
     power, change = np.zeros(n), np.zeros(n)
@@ -220,10 +221,11 @@ def _products(c: Followed, depths) -> tuple:
         part = np.linalg.solve(a @ images[:, use].T + 1e-6 * np.eye(len(images)), a @ y[:, use].T)
         rel = (y - part[1:].T @ images[1:]) / m  # without the motion; the brightness stays in
         spots, still = (np.average(rel[:, w], axis=1, weights=c.weight[w]) for w in (act, use))
-        k = c.fast[i] @ (spots - still)  # light cancels: it changes both by the same fraction
+        course = spots - still  # light cancels: it changes both by the same fraction
+        k = c.fast[i] @ course
         if k @ spots > 0:
             sums[i], seen[i] = np.where(here, k @ rel, 0.0), here
-            power[i], change[i] = k @ spots, spots @ c.fast[i] @ spots
+            power[i], change[i] = k @ spots, k @ course
     return sums, seen, power, change
 
 

@@ -126,7 +126,8 @@ def test_there_is_no_map_where_nothing_tells_it(tmp_path):
     few = [write(tmp_path / "few", k) for k in range(1, sy.MIN_TRIALS + 1)]
     still = [write(tmp_path / "still", k, size=0.0005) for k in range(1, 9)]
     alone = write(tmp_path / "alone", 1)
-    for f in (few[0], still[0], alone):
+    light = [write(tmp_path / "light", k, size=0.005, flicker=0.06) for k in range(1, 9)]  # flickers, hardly active
+    for f in (few[0], still[0], alone, light[0]):
         assert np.isnan(read_maps(f, ("sync_rel",), 0)["sync_rel"]).all(), f
     with pytest.raises(KeyError):
         sy.sync_maps(alone, ("sync_what",))
