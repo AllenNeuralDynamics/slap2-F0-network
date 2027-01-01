@@ -13,8 +13,14 @@ baseline is the product. Two parts, both as fractions of the mean image:
 * **slow brightness**: that of the field over ``SLOW`` frames, and around each pixel over ``NEAR_PX`` pixels. It is the
   level that the brightness rises from (``lower_level``), not its average: what many synapses share comes on top of it.
 
-The field's brightness that changes faster (``Change.fast``) is given by itself and is **not** part of the fit: without
-activity it is 0.5%, and in sensor recordings it is mostly the glutamate of synchronous activity.
+Two things are estimated beside it and are **not** part of the fit:
+
+* **synchronous activity**: what goes with the image of how far each pixel follows it (``sync_rel``, ``synchrony``). Light
+  changes every pixel by the same fraction, synchronous activity the synapses more than the tissue between them. This
+  keeps the slow brightness off activity that lasts: without the image, a third to more than half of what lasts for 4 s
+  and longer would pass for light (docs/plan.md). Its course comes from how neighbouring pixels differ (``FINE_PX``) and
+  is taken out of the brightness as far as the two halves of the field agree on it;
+* the field's brightness that changes faster (``Change.fast``): without activity it is 0.5%.
 
 **Blind spot**: the field is cut into tiles of ``TILE`` px, and each tile has a fit of its own without the pixels in it
 and within ``MARGIN`` px around it; the brightness around a pixel leaves out the 3 x 3 cells (of ``CELL`` px) about it.
@@ -36,10 +42,19 @@ from .othertrials import quiet
 from .sharedchange import FIT_FIELDS, MODEL_ERROR, basis_images
 
 IMAGES = ("brightness", "depth", "shift_rows", "shift_cols", "focus", "stretch_rows", "shear_rows", "shear_cols",
-          "stretch_cols")
+          "stretch_cols", "synchrony")
 """The images of the fit; a change of brightness is the mean image itself."""
 N_IMAGES = len(IMAGES)
-MAPS = ("var_ph", "fast_skew_rel", "others_fast_skew_rel", "depth_rel")
+SYNC = N_IMAGES - 1
+"""The image of synchronous activity: the last, and the only one that is not part of the baseline."""
+FINE, N_FIT = N_IMAGES, N_IMAGES + 1
+"""One more image that only the fit has, and how many it has with it: ``sync_rel`` without its average over ``FINE_PX``.
+The course of synchronous activity comes from this one alone, so from how neighbouring pixels differ: light that changes
+in one part of the field (a few rows, a vessel) does not look like it."""
+FINE_PX = 12.0
+"""SD (px) of that average. With the whole map in its place, known changes of light in a band of rows or a patch came out
+with errors of 48 to 60% of their size, with this one as without any image (35 to 50%)."""
+MAPS = ("var_ph", "fast_skew_rel", "others_fast_skew_rel", "depth_rel", "sync_rel")
 """The maps of a trial (``trialmaps.read_maps``) that a ``FieldFit`` is made of."""
 TILE, MARGIN = 16, 4
 """Side of the tiles that share one fit, and how far around a tile its fit leaves pixels out (px)."""
@@ -64,7 +79,7 @@ LIMITS = (0.5, 2.0)
 """The fit's factor stays within these, as the network's own correction does (``ModelConfig.max_log_correction``)."""
 FIELDS = FIT_FIELDS
 """What a window carries (``Change.window``)."""
-VERSION = 3
+VERSION = 4
 """Raised when the fit of the same trial changes: a cache of older ones is then not used."""
 
 
@@ -108,6 +123,14 @@ def _add_bins(out: np.ndarray, value: np.ndarray, t0: int) -> None:
         out[b[first]] += np.add.reduceat(value, first, axis=0)
 
 
+def _local(value: np.ndarray, weight: np.ndarray, sd: float) -> np.ndarray:
+    """``value`` ``(rows, cols)`` averaged over a Gaussian of SD ``sd`` px with the weights ``weight``."""
+    w = np.where(np.isfinite(value), weight, 0.0)
+    w = w / max(w.max(), 1e-300)
+    two = lambda a: _smooth(_smooth(a, sd, 0), sd, 1)  # noqa: E731
+    return two(np.nan_to_num(value) * w) / np.maximum(two(w), 1e-12)
+
+
 def _between_bins(value: np.ndarray, a: int, b: int) -> np.ndarray:
     """``value`` ``(bins, ...)`` at the frames ``a`` to ``b - 1``: between the bins' centres, constant beyond them."""
     nb = len(value)
@@ -127,12 +150,18 @@ def _bands(c: np.ndarray, w: np.ndarray) -> tuple:
     return (c - slow) * w[:, None], slow * w[:, None]
 
 
-def _gates(a: np.ndarray, b: np.ndarray, w: np.ndarray) -> list:
-    """For the fast and the slow part of the courses: the matrix that takes the courses of the whole field to their best
-    guess, S (S + N / 2)^-1, from those of its two halves ``a`` and ``b`` ``(frames, images)``: what they share is
+def _slower(c: np.ndarray, w: np.ndarray) -> tuple:
+    """As ``_bands``, the slow part what the slow brightness could follow: averaged with a Gaussian of SD ``SLOW`` / 2."""
+    slow = _smooth(c * w[:, None], SLOW / 2, -2) / np.maximum(_smooth(w, SLOW / 2), 1e-9)[:, None]
+    return (c - slow) * w[:, None], slow * w[:, None]
+
+
+def _gates(a: np.ndarray, b: np.ndarray, w: np.ndarray, bands=_bands) -> list:
+    """For the fast and the slow part of the courses (``bands``): the matrix that takes the courses of the whole field to
+    their best guess, S (S + N / 2)^-1, from those of its two halves ``a`` and ``b`` ``(frames, images)``: what they share is
     signal (S), their differences are noise (N: of one half, twice that of the whole field)."""
     out = []
-    for x, y in zip(_bands(a, w), _bands(b, w)):
+    for x, y in zip(bands(a, w), bands(b, w)):
         x, y = x[w > 0], y[w > 0]
         n = max(len(x), 1)
         x, y = x - x.mean(0), y - y.mean(0)
@@ -172,24 +201,28 @@ class FieldFit:
         at = [np.zeros(1) if v.size == 0 else v for v in (rows, cols)]
         y, x = ((np.arange(n) - v.mean()) / max(np.ptp(v), 1) * 2 for n, v in zip(self.shape, at))
         up, side = base[-3], base[-2]
-        images = np.stack([base[0], np.nan_to_num(np.asarray(maps["depth_rel"], np.float64)) * base[0], up, side, base[-1],
-                           up * y[:, None], up * x, side * y[:, None], side * x])
+        sync = np.asarray(maps["sync_rel"], np.float64)
+        known = np.isfinite(sync) & use
+        sync = np.where(np.isfinite(sync), sync, sync[known].mean()) if known.any() else np.zeros(self.shape)
         w = np.zeros(self.shape)
         w[use] = 1.0 / (var[use] + (MODEL_ERROR * mean[use]) ** 2)
+        fine = np.where(use, sync - _local(sync, w * base[0] ** 2, FINE_PX), 0.0) if known.any() else sync
+        images = np.stack([base[0], np.nan_to_num(np.asarray(maps["depth_rel"], np.float64)) * base[0], up, side, base[-1],
+                           up * y[:, None], up * x, side * y[:, None], side * x, sync * base[0], fine * base[0]])
         size = np.sqrt((w * images * images).sum((1, 2)))
         self.known = size > 1e-9 * max(size[0], 1e-300)  # images that change nothing are left out
         images /= np.where(self.known, size, 1.0)[:, None, None]
         images[~self.known] = 0
         self.unit = np.where(self.known, 1.0 / np.where(self.known, size, 1.0), 0.0)  # an amplitude of one, in the image's units
         self.level = float(self.unit[0])  # a brightness of one, as a fraction of the mean image
-        self.rel = np.where(self.valid, images / np.where(self.valid, mean, 1.0), 0.0).astype(np.float32)
+        self.rel = np.where(self.valid, images[:N_IMAGES] / np.where(self.valid, mean, 1.0), 0.0).astype(np.float32)
         self.px = np.flatnonzero(use)
         r, c = np.unravel_index(self.px, self.shape)
         self.image = np.where(self.valid, mean, np.nan).astype(np.float32)
         self.mean = np.nan_to_num(self.image).reshape(-1)[self.px]
-        i_px, w_px = images.reshape(N_IMAGES, -1)[:, self.px], w.reshape(-1)[self.px]
+        i_px, w_px = images.reshape(N_FIT, -1)[:, self.px], w.reshape(-1)[self.px]
         self._wi = (w_px * i_px).T.astype(np.float32)  # (pixels, images)
-        self._i, self._j = np.triu_indices(N_IMAGES)
+        self._i, self._j = np.triu_indices(N_FIT)
         self._pairs = (w_px * i_px[self._i] * i_px[self._j]).T.astype(np.float32)
         gram = lambda k: self._square(self._pairs[k].sum(0, dtype=np.float64)[None])[0]  # noqa: E731
         self.gram = gram(slice(None))
@@ -205,7 +238,7 @@ class FieldFit:
         self.corner = np.stack([there // nt[1], there % nt[1]], 1) * TILE  # each tile's first row and column
         self._near = [np.flatnonzero((r >= a - MARGIN) & (r < a + TILE + MARGIN) & (c >= b - MARGIN) & (c < b + TILE + MARGIN))
                       for a, b in self.corner]
-        self._gram_near = np.stack([gram(k) for k in self._near]) if len(there) else np.zeros((0, N_IMAGES, N_IMAGES))
+        self._gram_near = np.stack([gram(k) for k in self._near]) if len(there) else np.zeros((0, N_FIT, N_FIT))
         # the cells of the brightness around a pixel
         from scipy.sparse import csr_matrix
 
@@ -214,10 +247,10 @@ class FieldFit:
         to = lambda v: csr_matrix((v.astype(np.float32), (cell, np.arange(len(cell)))),  # noqa: E731
                                   shape=(self.grid[0] * self.grid[1], len(cell)))
         self._cell_num, self._cell_den = to(w_px * self.mean), to(w_px * self.mean.astype(np.float64) ** 2)
-        self._cell_images = np.asarray(to(w_px * self.mean) @ i_px.T.astype(np.float32)).T.reshape((N_IMAGES,) + self.grid)
+        self._cell_images = np.asarray(to(w_px * self.mean) @ i_px[:N_IMAGES].T.astype(np.float32)).T.reshape((N_IMAGES,) + self.grid)
 
     def _square(self, pairs: np.ndarray) -> np.ndarray:
-        out = np.zeros((pairs.shape[0], N_IMAGES, N_IMAGES))
+        out = np.zeros((pairs.shape[0], N_FIT, N_FIT))
         out[:, self._i, self._j] = pairs
         out[:, self._j, self._i] = pairs
         return out
@@ -249,28 +282,47 @@ class FieldFit:
         none = self.px.size == 0 or n == 0 or not self.known[0]
         use = self.known.copy()
         use[1] &= bool(depth)
+        sync, use[SYNC], use[FINE] = bool(use[SYNC] and use[FINE]), False, False
         k = np.flatnonzero(use)
+        ks = np.append(k, FINE) if sync else k
         share = np.zeros(n) if none else sums.pairs[:, 0].astype(np.float64) / max(self.gram[0, 0], 1e-300)
         w = (share >= SEEN).astype(np.float64)
         if none or w.sum() < 2 * FAST:
             return Change.nothing(self, n)
-        eye, on = RIDGE * np.eye(len(k)), w > 0
-        whole = sums.half.sum(0, dtype=np.float64)[:, k]
-        at = np.ix_(k, k)
-        halves = [(sums.half[h][:, k] / np.maximum(share, SEEN)[:, None]) @ np.linalg.inv(self._gram_half[h][np.ix_(k, k)] + eye)
-                  for h in (0, 1)]
+        eye, on = RIDGE * np.eye(len(ks)), w > 0
+        whole = sums.half.sum(0, dtype=np.float64)[:, ks]
+        at, last = np.ix_(ks, ks), len(k)
+        half = lambda h, j: ((sums.half[h][:, j] / np.maximum(share, SEEN)[:, None])  # noqa: E731
+                             @ np.linalg.inv(self._gram_half[h][np.ix_(j, j)] + RIDGE * np.eye(len(j))))
+        halves = [half(h, k) for h in (0, 1)]
         gates = _gates(*halves, w)
         # each tile without its own pixels and those around it, from the pixels that have data in each frame
-        cj = (whole[None] - sums.near[:, :, k]) @ np.linalg.inv(self.gram[at][None] - self._gram_near[:, k][:, :, k] + eye)
+        gram = self.gram[at][None] - self._gram_near[:, ks][:, :, ks] + eye
+        cj = (whole[None] - sums.near[:, :, ks]) @ np.linalg.inv(gram)
+        # what the other courses take up of synchronous activity (of the fine image, of the whole one) where the fit does
+        # without it, per tile (and frame); ``c``: the products of the other images with the whole one
+        takes = lambda g, c: np.linalg.solve(g[..., :last, :last], np.stack([g[..., :last, last], c], -1))  # noqa: E731
+        up = np.broadcast_to(takes(gram, self.gram[k, SYNC][None] - self._gram_near[:, k, SYNC])[:, None],
+                             (len(cj), n, last, 2)).copy() if sync else None
         some = np.flatnonzero(on & (sums.count < self.px.size))  # frames in which quiet pixels are missing
         if len(some):
-            g = self._square(sums.pairs[some].astype(np.float64))[:, k][:, :, k] + eye
+            g = self._square(sums.pairs[some].astype(np.float64))
             for j in range(len(cj)):
-                a = g - self._gram_near[j][at]
+                a = g - self._gram_near[j]
                 for t, pairs in sums.lost[j]:  # those among them that the tile leaves out anyway
                     here = np.isin(t, some)
-                    np.add.at(a, np.searchsorted(some, t[here]), self._square(pairs[here].astype(np.float64))[:, k][:, :, k])
-                cj[j, some] = np.linalg.solve(a, (whole[some] - sums.near[j, some][:, k])[..., None])[..., 0]
+                    np.add.at(a, np.searchsorted(some, t[here]), self._square(pairs[here].astype(np.float64)))
+                c, a = a[:, k, SYNC], a[:, ks][:, :, ks] + eye
+                cj[j, some] = np.linalg.solve(a, (whole[some] - sums.near[j, some][:, ks])[..., None])[..., 0]
+                if sync:
+                    up[j, some] = takes(a, c)
+        active = None
+        if sync:  # as far as the halves agree on it; the rest goes back to where it is without this image
+            both = [half(h, ks)[:, last:] for h in (0, 1)]
+            trust = _gates(*both, w, _slower)
+            s = cj[:, :, last:] - (cj[:, :, last:] * w[:, None]).sum(1, keepdims=True) / w.sum()
+            active = sum(b * g[0, 0] for b, g in zip(_slower(s, w), trust)) * self.unit[FINE] / self.unit[SYNC]
+            cj = cj[:, :, :last] + up[..., 0] * cj[:, :, last:] - up[..., 1] * active
         cj -= (cj * w[:, None]).sum(1, keepdims=True) / w.sum()
         fast, slow = _bands(cj, w)
         best = fast @ gates[0].T + slow @ gates[1].T
@@ -285,9 +337,13 @@ class FieldFit:
         course = np.zeros((len(cj), n, N_IMAGES))
         course[:, :, k[1:]] = best[:, :, 1:]
         course[:, :, 0] = field
+        if sync:
+            course[:, :, SYNC] = active[:, :, 0]
         near = self._around(sums, course, quick, share, pull)
         gate = np.full((2, N_IMAGES), np.nan)
         gate[:, k] = [np.diag(q) for q in gates]
+        if sync:
+            gate[:, SYNC] = [g[0, 0] for g in trust]
         both = [np.zeros((n, N_IMAGES)) for _ in halves]
         for full_h, h in zip(both, halves):
             full_h[:, k] = (h - (h * w[:, None]).sum(0) / w.sum()) * w[:, None]
@@ -339,8 +395,8 @@ class Sums:
     def __init__(self, fit: FieldFit, n: int, skip: Optional[np.ndarray] = None):
         self.fit, self.skip = fit, None if skip is None else np.asarray(skip, bool)
         nb = -(-n // BIN)
-        self.half = np.zeros((2, n, N_IMAGES), np.float32)
-        self.near = np.zeros((len(fit._near), n, N_IMAGES), np.float32)
+        self.half = np.zeros((2, n, N_FIT), np.float32)
+        self.near = np.zeros((len(fit._near), n, N_FIT), np.float32)
         self.pairs = np.zeros((n, fit._pairs.shape[1]), np.float32)
         self.count = np.zeros(n, np.int64)  # the pixels with data in each frame
         self.lost = [[] for _ in fit._near]  # per tile: frames, and the pairs of the pixels it leaves out that lack data
@@ -409,10 +465,10 @@ class Grid:
 
 class Change:
     """A trial's fit: ``course`` ``(tiles, frames, N_IMAGES)``: the slow brightness of the field, then the amplitudes of
-    the other images; ``near`` the slow brightness around each cell beside it (bins of ``BIN`` frames); ``fast``
-    ``(frames,)`` the field's brightness that is faster, which is not part of the fit; ``gate`` ``(2, N_IMAGES)`` how far
-    the courses' fast and slow parts are trusted; ``halves``: the courses of the two halves of the field; ``first``: the
-    trial's frame that is the first here (``part``)."""
+    the other images, the last that of synchronous activity, which is not part of the fit; ``near`` the slow brightness
+    around each cell beside it (bins of ``BIN`` frames); ``fast`` ``(frames,)`` the field's brightness that is faster, which
+    is not part of the fit; ``gate`` ``(2, N_IMAGES)`` how far the courses' fast and slow parts are trusted; ``halves``: the
+    courses of the two halves of the field; ``first``: the trial's frame that is the first here (``part``)."""
 
     def __init__(self, fit: FieldFit, course, near, fast, gate, halves=None, first: int = 0):
         self.fit, self.course, self.near, self.fast, self.gate, self.halves = fit, course, near, fast, gate, halves
@@ -455,9 +511,10 @@ class Change:
 
     def courses(self) -> dict:
         """The trial's time courses, ``(frames,)`` each, the mean of the tiles' fits: ``field``, the slow brightness of the
-        whole field as a fraction of the mean image; ``fast``, its faster brightness, which the baseline does not hold;
-        and the amplitudes of the motion's images, in the images' units: ``depth`` that of ``depth_rel``, ``shift_rows``
-        and ``shift_cols`` px (positive: the tissue moved to lower rows or columns)."""
+        whole field as a fraction of the mean image; ``fast``, its faster brightness, and ``synchrony``, the synchronous
+        activity as the relative change of the spots that show it, which the baseline does not hold; and the amplitudes
+        of the motion's images, in the images' units: ``depth`` that of ``depth_rel``, ``shift_rows`` and ``shift_cols``
+        px (positive: the tissue moved to lower rows or columns)."""
         mean = self.course.mean(0) if len(self.course) else np.zeros(self.course.shape[1:], np.float32)
         out = {"field": mean[:, 0], "fast": self.fast}
         return {**out, **{k: mean[:, i] * float(self.fit.unit[i]) for i, k in enumerate(IMAGES) if i}}
@@ -481,7 +538,7 @@ class Change:
                 continue
             r, c = rows[k], cols[k]
             course = self.course[j, a:b]
-            out[0][:, k] = course[:, 1:] @ f.rel[1:, r, c]
+            out[0][:, k] = course[:, 1:SYNC] @ f.rel[1:SYNC, r, c]
             out[1][:, k] = course[:, :1] + self._near_at((r // CELL) * f.grid[1] + c // CELL, a, b)
         return out[0], out[1]
 

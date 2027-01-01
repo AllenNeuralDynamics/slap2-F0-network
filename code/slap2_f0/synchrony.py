@@ -1,0 +1,239 @@
+"""How far each pixel follows the synchronous activity of its field: the map ``sync_rel``.
+
+Light (blood, the laser) changes every pixel by the same fraction. Synchronous activity does not: the synapses brighten
+most, and the tissue between them by what spills over or is out of focus, here more and there less. The fit of the
+field's changes (``fieldfit``) tells the two apart by this map, for as long as the activity may last; without it,
+activity that lasts for seconds looks like light.
+
+It is learned without the movies, from the recording's **other trials**: each trial's statistics file holds the three time
+courses that its pixels share (``svd``, 8-frame bins) and every pixel's weight in them. In each trial
+
+1. what goes with the response to depth, a shift and a change of focus is taken out of the weights (fitted to the quiet
+   pixels together with the mean image);
+2. the course of the **active spots** is their mean (the ``ACTIVE`` most skewed of the brighter pixels that are not
+   quiet), without what is slower than ``SLOW_BINS``: light is mostly slow, and what is learned fast holds slowly too;
+3. a pixel's product with it, over that of the spots' with themselves, is how far it follows them: 1 as the spots do, 0
+   not at all.
+
+The sums of the trials are pooled, averaged over ``SMOOTH_PX`` without the spots, and each pixel is **drawn to the field's
+mean** by its noise, which is what the even and the odd trials do not share. The map is NaN (the fit then does without)
+where the two do not agree (``MIN_R``), the spots hardly change together (``MIN_SD``) or fewer than ``MIN_TRIALS`` other
+trials have shared courses. Six paths of sensor recordings have correlations of 0.64 to 0.95 and changes of 3 to 8%,
+fields with GFP mostly less than 0.35 (one 0.5) and some 1%."""
+
+from __future__ import annotations
+
+import hashlib
+from collections import OrderedDict
+from pathlib import Path
+from typing import Optional, Sequence
+
+import h5py
+import numpy as np
+
+from .diskcache import publish
+
+NAMES = ("sync_rel",)
+ACTIVE = 0.15
+"""Share of the brighter pixels that are taken for active spots, where they are not quiet."""
+SLOW_BINS = 4.0
+"""SD (bins of 8 frames) of the average that is taken off the courses: what is left is faster than some 2 s."""
+SMOOTH_PX = 1.0
+"""SD (px) of the average of the pixels' values."""
+MIN_TRIALS, MIN_R, MIN_SD = 4, 0.4, 0.02
+"""Fewest other trials, the least correlation over the quiet pixels of the maps of the even and the odd ones, and the
+least SD of the spots' course (relative change)."""
+CAP = 0.9
+"""Pixels brighter than this quantile of the quiet ones weigh no more than it: else some of a cell body decide alone."""
+VERSION = 1
+"""Of what is kept on disk: raise it when it changes."""
+CACHE_SIZE, CACHE_MAPS = 4, 8
+_CACHE: "OrderedDict[tuple, Followed]" = OrderedDict()
+_MAPS: "OrderedDict[tuple, np.ndarray]" = OrderedDict()
+
+
+class Followed:
+    """What each trial of a session and path says, at the pixels ``px`` of the ``sessionmaps`` canvas: ``sums`` ``(trials,
+    pixels)`` each pixel's product with the spots' course (0: no data), ``seen`` which pixels have one, ``power``
+    ``(trials,)`` that of the spots' with themselves, ``bins`` ``(trials,)`` of how many bins; ``weight``
+    ``(pixels,)`` of a relative change, ``quiet`` and ``spots`` which pixels are so."""
+
+    ARRAYS = ("px", "sums", "seen", "power", "bins", "weight", "quiet", "spots")
+
+    def __init__(self, session: dict, arrays: dict):
+        self.files = [str(f) for f in session["files"]]
+        self.shifts, self.shape, self.pad = session["shifts"], tuple(session["shape"]), int(session["pad"])
+        for k in self.ARRAYS:
+            setattr(self, k, arrays[k])
+
+    @classmethod
+    def read(cls, files: Sequence, channel: int) -> "Followed":
+        import os
+
+        from .depthimage import _folder_times
+        from .sessionmaps import _session
+
+        e = _session(files, channel)
+        seen = tuple((Path(f).name, os.stat(f).st_mtime_ns, os.stat(f).st_size) for f in e["files"])
+        key = (tuple(e["files"]), int(channel), seen, _folder_times(e["files"]))
+        if key in _CACHE:
+            _CACHE.move_to_end(key)
+            return _CACHE[key]
+        images = tuple(v for _, v in key[3])  # when the depth images changed: they are part of what is taken out
+        kept = None if e.get("kept") is None else (
+            Path(e["kept"]) / f"sync_v{VERSION}_{hashlib.sha1(repr((seen, images)).encode()).hexdigest()[:16]}.npz")
+        arrays = None
+        if kept is not None and kept.exists():
+            try:
+                with np.load(kept) as f:
+                    arrays = {k: f[k] for k in cls.ARRAYS}
+            except (OSError, ValueError, KeyError, EOFError):  # unreadable: made again
+                arrays = None
+        if arrays is None:
+            arrays = _learn(e, channel)
+            if kept is not None:
+                publish(kept, lambda f: np.savez(f, **arrays))
+        out = _CACHE[key] = cls(e, arrays)
+        while len(_CACHE) > CACHE_SIZE:
+            _CACHE.popitem(last=False)
+        return out
+
+
+def _fast(u: np.ndarray) -> np.ndarray:
+    """Courses ``(courses, bins)`` without what is slower than ``SLOW_BINS``."""
+    from scipy.ndimage import gaussian_filter1d
+
+    return u - gaussian_filter1d(u, SLOW_BINS, axis=-1, mode="nearest")
+
+
+def _learn(e: dict, channel: int) -> dict:
+    """``Followed``'s arrays of the session ``e`` (``sessionmaps._session``)."""
+    from .othertrials import N_STORED, quiet
+    from .sessionmaps import SUPPORT, _on_canvas, _read, moved
+    from .sharedchange import MODEL_ERROR, basis_images
+
+    canvas = lambda a, s, w=None: moved(_on_canvas(a, e["shape"]), s, *(() if w is None else (w,)))  # noqa: E731
+
+    def ratio(a, b):
+        with np.errstate(invalid="ignore", divide="ignore"):
+            return np.where(b > SUPPORT, a / np.maximum(b, SUPPORT), np.nan)
+
+    trials, total = [], None
+    for f in e["files"]:
+        maps, s = _read(f, ("mean", "n_valid", "fast_skew_rel", "sigma8_ph"), channel), e["shifts"][f]
+        with h5py.File(f, "r") as h:
+            g = h.get("svd")
+            w = None if g is None or "weight" not in g else np.swapaxes(np.asarray(g["weight"][channel]), -1, -2)[:N_STORED]
+            u = None if g is None or "time_courses" not in g else np.nan_to_num(
+                np.asarray(g["time_courses"][channel], np.float64))[:N_STORED]
+        wv = np.nan_to_num(_on_canvas(maps["n_valid"], e["shape"]))
+        pooled = np.stack([v for k in ("mean", "fast_skew_rel", "sigma8_ph") for v in canvas(maps[k], s, wv)])
+        total = pooled if total is None else total + pooled
+        modes = known = None
+        if w is not None and u is not None and np.isfinite(w).any():
+            got = [canvas(a.astype(np.float64), s) for a in w]
+            known = np.all([n > 0.5 for _, n in got], 0)
+            modes = np.stack([np.where(known, x / np.maximum(n, SUPPORT), 0.0) for x, n in got])
+        trials.append((f, modes, u, known))
+    mean, skew, sigma = (ratio(total[i], total[i + 1]) for i in (0, 2, 4))
+    ok = np.isfinite(mean) & (np.nan_to_num(mean) > 0) & np.isfinite(sigma) & (np.nan_to_num(sigma) > 0)
+    px, n = np.flatnonzero(ok), len(trials)
+    m = mean.reshape(-1)[px]
+    still = quiet((skew,), ok).reshape(-1)[px]
+    lit = m > np.median(m) if px.size else np.zeros(0, bool)
+    sk = skew.reshape(-1)[px]
+    bright = sk[lit & np.isfinite(sk)]
+    spots = lit & ~still & (np.nan_to_num(sk, nan=-np.inf) > (np.quantile(bright, 1 - ACTIVE) if bright.size else np.inf))
+    per = 1.0 / (8 * sigma.reshape(-1)[px] ** 2 + (MODEL_ERROR * m) ** 2)  # of a change in the movie's units
+    weight = per * m ** 2
+    if still.any():
+        weight = np.minimum(weight, np.quantile(weight[still], CAP))
+    out = {"px": px, "sums": np.zeros((n, px.size), np.float32), "seen": np.zeros((n, px.size), bool), "power": np.zeros(n),
+           "bins": np.zeros(n), "weight": weight.astype(np.float32), "quiet": still, "spots": spots}
+    if not px.size:
+        return out
+    b = basis_images(np.where(ok, mean, np.nan), None).reshape(-1, mean.size)[:, px]
+    for i, (f, modes, u, known) in enumerate(trials):
+        if modes is None:
+            continue
+        here = known.reshape(-1)[px]
+        use, act = still & here, spots & here
+        if use.sum() < 100 or act.sum() < 10:
+            continue
+        x, n_ = canvas(np.nan_to_num(_read(f, ("depth_rel",), channel)["depth_rel"]), e["shifts"][f])
+        depth = np.nan_to_num(ratio(x, n_)).reshape(-1)[px] * m
+        y = modes.reshape(len(modes), -1)[:, px]
+        images = np.stack([b[0], *b[-3:], depth])
+        size = np.sqrt((images[:, use] ** 2 * per[use]).sum(1))
+        images /= np.where(size > 0, size, 1.0)[:, None]
+        a = images[:, use] * per[use]
+        part = np.linalg.solve(a @ images[:, use].T + 1e-6 * np.eye(len(images)), a @ y[:, use].T)
+        rel = (y - part[1:].T @ images[1:]) / m  # without the motion; the brightness stays in
+        v = _fast(u[:len(rel)])
+        k = (v @ v.T) @ np.average(rel[:, act], axis=1, weights=out["weight"][act])
+        out["sums"][i], out["seen"][i] = np.where(here, k @ rel, 0.0), here
+        out["power"][i] = float(np.average((k @ rel)[act], weights=out["weight"][act]))
+        out["bins"][i] = (np.abs(u).sum(0) > 0).sum()
+    return out
+
+
+def _mean_of(c: Followed, rest: np.ndarray) -> tuple:
+    """The map of the trials ``rest`` at the pixels ``c.px`` and its weight."""
+    from scipy.ndimage import gaussian_filter
+
+    power = c.power[rest] @ c.seen[rest].astype(np.float64)
+    canvas = tuple(v + 2 * c.pad for v in c.shape)
+    w = np.where(c.spots, 0.0, c.weight.astype(np.float64) * power)  # a trial counts as the activity that it has
+    num = np.where(c.spots, 0.0, c.weight.astype(np.float64) * c.sums[rest].astype(np.float64).sum(0))
+
+    def smooth(v):
+        a = np.zeros(canvas[0] * canvas[1])
+        a[c.px] = v
+        return gaussian_filter(a.reshape(canvas), SMOOTH_PX, mode="constant").reshape(-1)[c.px]
+    num, w = smooth(num), smooth(w)
+    return np.where(w > 0, num / np.where(w > 0, w, 1.0), np.nan), w
+
+
+def _best(c: Followed, rest: np.ndarray) -> Optional[np.ndarray]:
+    """The map of the trials ``rest``, drawn to the field's mean by its noise; None where they do not tell it."""
+    rest = rest[c.power[rest] > 0]
+    if len(rest) < MIN_TRIALS or c.power[rest].sum() < MIN_SD ** 2 * c.bins[rest].sum():
+        return None
+    full, w = _mean_of(c, rest)
+    one, two = (_mean_of(c, r)[0] for r in (rest[::2], rest[1::2]))
+    use = c.quiet & np.isfinite(one) & np.isfinite(two) & np.isfinite(full) & (w > 0)
+    if use.sum() < 100:
+        return None
+    k = c.weight[use].astype(np.float64)
+    off = lambda a: a[use] - np.average(a[use], weights=k)  # noqa: E731
+    a, b, f = off(one), off(two), off(full)
+    dot = lambda x, y: float(np.average(x * y, weights=k))  # noqa: E731
+    shared, mean = dot(a, b), float(np.average(full[use], weights=k))
+    if not (mean > 0 and shared > MIN_R * np.sqrt(dot(a, a) * dot(b, b))):
+        return None
+    signal = min(shared, dot(f, f))
+    noise = max(dot(f, f) - signal, 0.0) / float(np.average(1.0 / w[use], weights=k))  # of a pixel of weight one
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.where(np.isfinite(full), mean + signal / (signal + noise / np.maximum(w, 1e-300)) * (full - mean), mean)
+
+
+def sync_maps(stats_file, names: Sequence[str] = NAMES, channel: int = 0, files: Optional[Sequence] = None) -> dict:
+    """``sync_rel`` (module docstring) of the trial of ``stats_file``, ``(rows, cols)`` float64 on its own grid (``files``:
+    the session's statistics files, default ``sessionmaps.siblings``)."""
+    from .depthimage import _files, _folder_times, _on_grid
+    from .sessionmaps import _read
+
+    bad = [k for k in names if k not in NAMES]
+    if bad:
+        raise KeyError(f"no such maps of synchronous activity: {', '.join(bad)}")
+    own, files = _files(stats_file, files)
+    key = (str(own), int(channel), tuple(map(str, files)), tuple(f.stat().st_mtime_ns for f in files), _folder_times(files))
+    if key not in _MAPS:
+        c = Followed.read(files, channel)
+        best = _best(c, np.flatnonzero(np.arange(len(c.files)) != c.files.index(str(own))))
+        _MAPS[key] = (np.full(_read(own, ("mean",), channel)["mean"].shape, np.nan) if best is None
+                      else _on_grid(c, own, channel, best)[0])
+        while len(_MAPS) > CACHE_MAPS:
+            _MAPS.popitem(last=False)
+    _MAPS.move_to_end(key)
+    return {k: _MAPS[key].copy() for k in names}

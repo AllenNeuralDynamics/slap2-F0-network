@@ -28,7 +28,7 @@ def field(seed=0, noise=True, level=40.0):
     mean[:, :4] = np.nan
     rel = np.where(np.isfinite(mean), 0.2 * d / d.std(), np.nan)
     maps = {"var_ph": mean * 0.5, "fast_skew_rel": g.normal(0, 0.05, (R, C)), "others_fast_skew_rel": g.normal(0, 0.05, (R, C)),
-            "depth_rel": rel}
+            "depth_rel": rel, "sync_rel": np.full((R, C), np.nan)}
     images = sc.basis_images(mean, None)
     z, dy = 0.3 * g.standard_normal(T), ndimage.gaussian_filter1d(g.standard_normal(T), 3) * 0.4
     motion = z[:, None, None] * rel + dy[:, None, None] * images[-3] / mean
@@ -47,6 +47,16 @@ def made():
     fit = ff.FieldFit(maps, mean)
     sums = fit.sums(movie)
     return dict(movie=movie, maps=maps, mean=mean, motion=motion, slow=slow, quick=quick, fit=fit, sums=sums, change=fit.solve(sums))
+
+
+def keep_gates(monkeypatch, gates):
+    """Every later fit has the gates of the first one (two calls where it has the image of synchronous activity)."""
+    def first(x, y, w, *bands, of=ff._gates):
+        got = [g for g in gates if g[0].shape[0] == x.shape[1]]
+        if not got:
+            gates.append(of(x, y, w, *bands))
+        return (got or gates[-1:])[0]
+    monkeypatch.setattr(ff, "_gates", first)
 
 
 def share(got, want, w):
@@ -94,7 +104,7 @@ def test_a_pixels_own_values_do_not_enter_its_fit(made, monkeypatch):
     near, whole = sums.near[j] - made["sums"].near[j], sums.half.sum(0) - made["sums"].half.sum(0)
     np.testing.assert_allclose(near, whole, atol=1e-4 * np.abs(whole).max())  # the sums without the tile are the same
     gates = []
-    monkeypatch.setattr(ff, "_gates", lambda *a, of=ff._gates: gates.append(of(*a)) or gates[0])
+    keep_gates(monkeypatch, gates)
     a, b = fit.solve(made["sums"]), fit.solve(sums)
     assert max(np.abs(p - q).max() for p, q in zip(a.pixels(*at), b.pixels(*at))) < 1e-5
     assert max(np.abs(p - q).max() for p, q in zip(a.pixels(*far), b.pixels(*far))) > 1e-3
@@ -153,7 +163,7 @@ def test_frames_that_lack_pixels(made, monkeypatch):
     other = movie.copy()
     other[(slice(None),) + own] *= np.linspace(0.6, 1.4, T)[:, None, None].astype(np.float32)
     gates = []
-    monkeypatch.setattr(ff, "_gates", lambda *a, of=ff._gates: gates.append(of(*a)) or gates[0])
+    keep_gates(monkeypatch, gates)
     p, q = fit.solve(fit.sums(movie)), fit.solve(fit.sums(other))
     size = np.abs(p.course[j]).max()
     np.testing.assert_allclose(q.course[j], p.course[j], atol=1e-4 * size)
@@ -169,6 +179,82 @@ def test_frames_that_lack_pixels(made, monkeypatch):
     movie[170:175, a:a + 3] = np.nan
     gone = fit.solve(fit.sums(np.where(alone, made["movie"], movie)))
     assert np.abs(gone.course[j]).max() < 1e-3 < 0.01 < np.abs(gone.course).max()
+
+
+def active(made, lasting=True, seed=3):
+    """The field with synchronous activity: how far each pixel follows it (``sync_rel``), and its course, which lasts for
+    2 s now and then (or comes in bursts)."""
+    g = np.random.default_rng(seed)
+    a = ndimage.gaussian_filter(g.standard_normal((R, C)), 1.2)
+    loading = np.clip(0.4 + 0.2 * a / a.std(), 0, None)
+    t = np.arange(T)
+    course = 0.2 * (ndimage.gaussian_filter1d(((t % 240) < 150).astype(float), 8) if lasting else (t % 40 == 7))
+    return loading, course, {**made["maps"], "sync_rel": np.where(np.isfinite(made["mean"]), loading, np.nan)}
+
+
+def test_synchronous_activity_is_not_light(made):
+    """Activity that lasts for seconds passes for light where the fit has no image of it; with it, it is found, does not
+    enter the baseline, and the light is followed as before, also light that changes in one part of the field."""
+    loading, course, maps = active(made)
+    mean, r, c = made["mean"], *np.nonzero(np.isfinite(made["mean"]))
+    w, both = mean[r, c], made["movie"] + (mean * loading * course[:, None, None]).astype(np.float32)
+    took, light = {}, {}
+    for name, m in (("without", made["maps"]), ("with", maps)):
+        fit = ff.FieldFit(m, mean)
+        quiet, loud = (fit.solve(fit.sums(x)) for x in (made["movie"], both))
+        a, b = (ch.pixels(r, c, 0, T)[1] for ch in (quiet, loud))
+        took[name] = share(b - a, loading[r, c] * course[:, None], w)
+        light[name] = [share(v, made["slow"][:, r, c], w) for v in (a, b)]
+    assert took["without"] > 0.25 and abs(took["with"]) < 0.05, took
+    np.testing.assert_allclose(light["with"][0], light["without"][0], atol=0.03)
+    assert light["with"][1] > 0.8, light
+    got = loud.courses()["synchrony"]
+    assert np.corrcoef(got, course)[0, 1] > 0.95 and abs(np.polyfit(course, got, 1)[0] - 1) < 0.15
+    motion = loud.pixels(r, c, 0, T)[0]
+    assert abs(share(motion, loading[r, c] * course[:, None], w)) < 0.05 and loud.gate[1, ff.SYNC] > 0.8
+    # a band of rows that brightens where the loading is high is light
+    rows = np.exp(-0.5 * ((np.arange(R) - 40) / 15.0) ** 2)
+    up = {**maps, "sync_rel": maps["sync_rel"] * (0.5 + rows[:, None])}
+    band = (0.1 * np.sin(np.arange(T) / 60))[:, None] * rows[r]
+    x = made["movie"].copy()
+    x[:, r, c] *= 1 + band.astype(np.float32)
+    got = []
+    for m in (made["maps"], up):
+        fit = ff.FieldFit(m, mean)
+        got.append(share(fit.solve(fit.sums(x)).pixels(r, c, 0, T)[1] - fit.solve(fit.sums(made["movie"])).pixels(r, c, 0, T)[1], band, w))
+    assert got[1] > 0.5 and got[1] > got[0] - 0.1, got  # 0.19 less if the whole map gave the course
+
+
+def test_a_map_that_tells_nothing_is_not_there(made):
+    """A map without a value, or the same everywhere: the fit is the one without it, to the last bit."""
+    for v in (np.nan, 0.5):
+        fit = ff.FieldFit({**made["maps"], "sync_rel": np.where(np.isfinite(made["mean"]), v, np.nan)}, made["mean"])
+        got = fit.solve(fit.sums(made["movie"]))
+        np.testing.assert_array_equal(got.course[:, :, :ff.SYNC], made["change"].course[:, :, :ff.SYNC])
+        np.testing.assert_array_equal(got.near, made["change"].near)
+        assert not got.course[:, :, ff.SYNC].any()
+
+
+def test_the_blind_spot_with_synchronous_activity(made, monkeypatch):
+    """With the image of synchronous activity too, a tile's own pixels do not enter its fit, also where pixels are
+    missing; and frames that lack pixels tell the same course."""
+    loading, course, maps = active(made)
+    fit = ff.FieldFit(maps, made["mean"])
+    movie = made["movie"] + (made["mean"] * loading * course[:, None, None]).astype(np.float32)
+    whole = fit.solve(fit.sums(movie))
+    movie[120:200, :, 50:] = np.nan
+    movie[160:180, 30:36, 38:42] = np.nan
+    j = fit.tile[33, 40]
+    a, b = fit.corner[j]
+    other = movie.copy()
+    other[:, a:a + ff.TILE, b:b + ff.TILE] *= np.linspace(0.6, 1.4, T)[:, None, None].astype(np.float32)
+    keep_gates(monkeypatch, [])
+    p, q = fit.solve(fit.sums(movie)), fit.solve(fit.sums(other))
+    size = np.abs(p.course[j]).max()
+    np.testing.assert_allclose(q.course[j], p.course[j], atol=1e-4 * size)
+    assert np.abs(q.course - p.course).max() > 0.01 * size
+    x, y = (v.course[j, 120:200, ff.SYNC] for v in (p, whole))
+    assert np.corrcoef(x, y)[0, 1] > 0.95 and abs(x.mean() - y.mean()) < 0.1 * np.ptp(y)
 
 
 def test_blocks_of_frames_and_pixels(made):

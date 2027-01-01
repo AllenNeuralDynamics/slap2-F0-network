@@ -114,6 +114,7 @@ def _synth_maps(R: int, C: int, seed: int = 9) -> dict[str, np.ndarray]:
         out[k][out["others_n"] == 0] = np.nan
     out["depth_rel"] = np.where(out["others_n"] > 0, 0.2 * g.standard_normal((R, C)), np.nan).astype(np.float32)
     out["depth_n"] = out["others_n"]
+    out["sync_rel"] = np.where(out["others_n"] > 0, np.clip(0.5 + 0.2 * g.standard_normal((R, C)), 0, None), np.nan).astype(np.float32)
     return out
 
 

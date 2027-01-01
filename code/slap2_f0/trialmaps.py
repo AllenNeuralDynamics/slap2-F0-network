@@ -176,8 +176,9 @@ def read_maps(path: Union[str, Path], names: Sequence[str], channel: int = 0,
     ``box`` (``r0, r1, c0, c1``; NaN beyond the grid). Also derives
     ``SVD_MAPS`` from ``svd/weight_ph`` and ``svd/n_bins`` when requested,
     the session's maps for names ``sess_<map>`` (``sessionmaps``), the
-    other trials' for names ``others_<map>`` (``othertrials``) and the
-    response to depth for ``depth_rel`` and ``depth_n`` (``depthimage``)."""
+    other trials' for names ``others_<map>`` (``othertrials``), the
+    response to depth for ``depth_rel`` and ``depth_n`` (``depthimage``)
+    and to synchronous activity for ``sync_rel`` (``synchrony``)."""
     out = {}
     depth = [n for n in names if n.startswith("depth_")]
     if depth:  # how each pixel changes with depth (depthimage), on this trial's grid
@@ -186,6 +187,13 @@ def read_maps(path: Union[str, Path], names: Sequence[str], channel: int = 0,
         for k, v in depth_maps(path, depth, channel).items():
             out[k] = _crop_box(v, box)
         names = [n for n in names if not n.startswith("depth_")]
+    sync = [n for n in names if n.startswith("sync_")]
+    if sync:  # how far each pixel follows synchronous activity (synchrony), on this trial's grid
+        from .synchrony import sync_maps
+
+        for k, v in sync_maps(path, sync, channel).items():
+            out[k] = _crop_box(v, box)
+        names = [n for n in names if not n.startswith("sync_")]
     others = [n for n in names if n.startswith("others_")]
     if others:  # what the recording's other trials say (othertrials), on this trial's grid
         from .othertrials import others_maps

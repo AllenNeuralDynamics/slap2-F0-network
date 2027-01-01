@@ -4412,7 +4412,26 @@ Not separable: what brightens all pixels alike is brightness by definition (blea
 - With weaker synchronous events (the sets with known truth, 10% at the sources) F0 would rise by 2.9% with all of q and by 1.5% with the split; with the pixels of the actual sources in A 2.2 and 0.7%. If the sources' course were known without noise nothing would be left (-0.02%): the photon noise of the active pixels is the limit.
 - In return F0 would get 50 to 60% of the fast light changes (its error there falls from 1.6 to 0.8% of the level).
 
-So q stays outside F0. The split belongs after source extraction, as two courses beside F0. The network itself cannot use the cue for fast changes: it does not see the output frame.
+So q stays outside F0. A split after source extraction was dropped: activity depends on F0 too nonlinearly to correct it there (the user, 2026-12-31). The network itself cannot use the cue for fast changes: it does not see the output frame.
+
+**Synchronous activity has an image of its own** (`synchrony.py`, map `sync_rel`; the fit's tenth image; the user, 2026-12-31: the light should hold the brightening that happens everywhere, without being swayed by synchronous synaptic activation). The lower level ignores bursts, but of activity that is added for 4 s the light took up 31 to 57% of its size at the spots. Pixels tell the two apart: in the Wisconsin recordings the tenth that follows least has 0.2 to 0.3 of the active spots' change, the tenth that follows most more than 1.
+
+- **How far each pixel follows** is learned from the recording's other trials, from the three shared time courses that each statistics file holds already (no movie is read): the regression of each pixel on the active spots' course faster than about 2 s, after depth, shift and focus. What is learned fast is used for activity of any duration. The even and the odd trials agree with a correlation of 0.64 to 0.95 in six paths of sensor recordings, and mostly less than 0.35 on GFP. Without agreement (0.4), with fewer than four other trials, or where the spots hardly change together (2%) there is no map, and the fit is the one without it.
+- **The course** comes from how neighbouring pixels differ: from the map without its average over 12 px. With the whole map a band of rows or a patch that changes in brightness looked like activity where the map is high: known changes of 8 to 10% came out with an error of 48 to 60% of their size. Now 41 to 51%, without any map 35 to 51%; over the whole field 13 and 12%.
+- It is taken out of the brightness as far as the two halves of the field agree on it, and given as the course `synchrony`. It is not part of F0.
+
+Without -> with the image:
+
+| trial-paths of | 4 s of activity taken for light | slow waves in the light | rise of the light in busy frames |
+|---|---|---|---|
+| `WISC_TEST_REC_2`, path 1 (4) | 57 -> 4% | 2.7 -> 0.9% | 0.2 -> -0.6% |
+| `WISC_TEST_REC_2`, path 2 (3) | 39 -> 9% | 1.8 -> 0.3% | 0.2 -> -0.6% |
+| `WISC_TEST_REC_3`, path 1 (2) | 31 -> 15% | 2.7 -> 0.6% | 0.6 -> 0.2% |
+| `WISC_TEST_REC_3`, path 2 (2) | 33 -> 20% | 3.9 -> 1.2% | 1.3 -> 0.0% |
+
+On the GFP sets (4 trials each) there is no map, and the results are the same as before. The network needs no new training for this: what it reads changes only where activity lasts.
+
+**What it does not solve:** activity that lasts at a single spine looks like growth, and the network's own part may follow it.
 
 **The training** (`fit`, code 04dbaee): warm start from `depth` with `--init_drop` (the parts that this network lacks are left out) and `--field_fit --norm_channels --virtual_growth 0.5`, otherwise as `depth`. Criteria, set before it:
 

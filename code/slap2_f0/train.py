@@ -1091,6 +1091,8 @@ def _model_config(args) -> ModelConfig:
     mcfg.shared_change = getattr(args, "shared_change", False)
     mcfg.shared_images = getattr(args, "shared_images", "modes")
     mcfg.field_fit = getattr(args, "field_fit", False)
+    if mcfg.field_fit and getattr(args, "through_cuts", False):
+        raise SystemExit("--field_fit: not with --through_cuts (the neighbouring trial's frames come without a fit of their own)")
     mcfg.others_maps = getattr(args, "others_maps", False)
     if args.hp_temporal_dilations:
         mcfg.hp_temporal_dilations = [int(d) for d in args.hp_temporal_dilations.split(",")]

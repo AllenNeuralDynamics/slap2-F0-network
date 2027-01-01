@@ -671,6 +671,7 @@ def _shared_changes(tp: VirtualTemplate, made: dict, added: Optional[np.ndarray]
             maps["depth_rel"] = np.full(shape, np.nan) if d is None else np.where(
                 d["known"], d["rel"] + share * (d["stack"] - d["rel"]), np.nan)
             maps["depth_n"] = np.where(np.isfinite(maps["depth_rel"]), 1.0 + n, 0.0)
+            maps["sync_rel"] = np.full(shape, np.nan)  # (synchrony): not simulated, the fit does without
         maps = {**maps, "var_ph": var, "fast_skew_rel": rec["fast_skew_rel"],
                 "others_fast_skew_rel": rec["others_fast_skew_rel"]}
         out["field"] = (fieldfit.FieldFit(maps, mean, known) if images_of == "fit"
