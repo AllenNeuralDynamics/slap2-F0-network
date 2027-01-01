@@ -87,7 +87,7 @@
 # attached as a data asset), GIAnT-Python's predict_baselines (what
 # `giant silo --f0-ckpt` runs) predicts every kept trial-path with SILo's
 # trial preparation; no MATLAB, no raw data.
-#   ./run --mode predict_registered --ckpt iGluSnFR4f_80Hz_v2   (a released checkpoint by name, or a file:)
+#   ./run --mode predict_registered --ckpt iGluSnFR4f_80Hz_v3   (a released checkpoint by name, or a file:)
 #   ./run --mode predict_registered --ckpt /root/capsule/data/<ckpt asset>/<file>.pt
 #         [--ckpt_label s6_ft] [--giant_python_ref <ref>] [--datasets all]
 #         [--trial_paths E1T1DMD1,...] [--out_frames 0] [--asset_ids mount=id,...]

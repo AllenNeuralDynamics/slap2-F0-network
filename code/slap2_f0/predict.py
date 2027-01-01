@@ -76,8 +76,8 @@ FRAME_RATE = 80.0  # exported trials are on an 80 Hz grid (see io.py)
 
 
 def load_checkpoint(path: str | Path, device: torch.device) -> tuple[SlabBlindSpotNet, WindowConfig, dict]:
-    """A saved checkpoint, a released one by name (``iGluSnFR4f_80Hz_v2``, ``iGluSnFR4s_80Hz_v1``,
-    ``iGluSnFR4f_80Hz_v1``, ``s8_ft``, ``s7_ft``, ``s6_ft``: downloaded once and checked, ``checkpoints.resolve``), or
+    """A saved checkpoint, a released one by name (``iGluSnFR4f_80Hz_v3``, ``iGluSnFR4s_80Hz_v1``,
+    ``iGluSnFR4f_80Hz_v2``, ``iGluSnFR4f_80Hz_v1``, ``s8_ft``, ``s7_ft``, ``s6_ft``: downloaded once and checked, ``checkpoints.resolve``), or
     ``avg:SPEC;SPEC;...``: a weighted average of checkpoints made in memory
     (``train.averaged_checkpoint``, as in ``evaluate``), e.g. a WiSE-FT blend
     of a fine-tuning run's kept steps. A file or released name is read with
