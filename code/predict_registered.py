@@ -528,7 +528,7 @@ def _same_network(path: Path, other: dict) -> bool:
     try:
         mine = torch.load(path, map_location="cpu", weights_only=False)
         a, b = mine["model"], other["model"]
-        return (a.keys() == b.keys() and all(torch.equal(a[k], b[k].to(a[k].dtype)) for k in a)
+        return (a.keys() == b.keys() and all(a[k].dtype == b[k].dtype and torch.equal(a[k], b[k]) for k in a)
                 and all(mine.get(k) == other.get(k) for k in ("config", "window", "indicator")))
     except Exception:  # not a checkpoint, or half of one
         return False

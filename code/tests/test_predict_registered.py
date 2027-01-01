@@ -326,6 +326,8 @@ def test_an_averaged_checkpoint(tmp_path, ckpt):
         assert (out / "mix.pt").stat().st_mtime_ns == kept and info["sha256"] == silo_baseline.file_sha256(out / "mix.pt")
     saved = torch.load(out / "mix.pt", map_location="cpu", weights_only=False)
     assert pr._same_network(out / "mix.pt", saved)
+    finer = {k: v.double() if v.is_floating_point() else v for k, v in saved["model"].items()}
+    assert not pr._same_network(out / "mix.pt", {**saved, "model": finer})
     assert not pr._same_network(out / "mix.pt", {**saved, "config": {**saved["config"], "gap": saved["config"]["gap"] + 1}})
 
 
