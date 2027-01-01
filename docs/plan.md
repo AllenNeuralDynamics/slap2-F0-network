@@ -4525,3 +4525,34 @@ With it the change with depth passes, at the cost of a little more of what comes
 | dF/F0 in calm moments | 0.00 / 0.03 | -0.02 / 0.02 | -0.03 / 0.01 |
 
 With v2 the traces of the sources are all but independent of each other, as Kort reported: F0 takes what they share. With `fitc` it stays in the traces. Isolated events have the same size with each. In the calm moments of path 1 the traces lie 3% below zero, so F0 is a little too high there.
+
+### Further training (2027-01-01)
+
+`fit2`: `fit` trained on from its last weights with the same recipe, about four times as long: 4372 and 3781 steps in place of 1535 and 1215, twelve windows at three places of every rendered trial (`--places`), the learning rate by the clock, the weights averaged over about a thousand steps (`--ema 0.999`; assets f0s9_fit2_s1, f0s9_fit2_s2; cd8ae25). It keeps as much of the fitted motion as `fit` did (0.84, in simulated trials 0.79), so it gets the same constant: `fit2c`.
+
+**The losses had already levelled off.** Validation, `fit` -> `fit2`: injected GFP windows 0.9707 -> 0.9705, real ones 1.1351 -> 1.1351, simulated trials 0.0064 -> 0.0061 (between 0.0060 and 0.0064 during `fit`).
+
+| | v2 | `depth` | `fitc` | `fit2c` | to pass |
+|---|---|---|---|---|---|
+| held-out GFP, 8-frame error, 890919 / 895958 | 99.27 / 98.21 | 99.43 / 98.60 | 99.39 / 98.39 | 99.15 / 98.13 | 99.43 / 98.60 |
+| truth minus F0 on the same recordings without events | 0.08 / 0.22% | 1.10 / 1.23% | 1.55 / 1.65% | 0.72 / 0.85% | 1.10 / 1.23% |
+| four local trials of each, brighter half of the pixels: 8-frame error | 98.4 / 98.2 | 98.6 / 98.5 | 98.2 / 98.2 | 98.0 / 98.0 | |
+| the same with each trial's level set right by one factor | 98.3 / 98.2 | 98.4 / 98.4 | 97.9 / 98.0 | 97.9 / 98.0 | |
+| slow waves that F0 follows, `WISC_TEST_REC_2`, path 1 / 2 | 59 / 55% | 15 / 16% | 1.2 / 1.1% | 1.7 / 1.1% | 10% |
+| the same, `WISC_TEST_REC_3` | 62 / 53% | 31 / 26% | 13.4 / 10.3% | 13.2 / 10.0% | 20% |
+| there, signal over F0 at active pixels in calm moments, mean of the four paths | -0.3% | -0.6% | -0.6% | -2.7% | |
+| F0's rise at the sources, synchronous bursts / up-states | 1.92 / 1.89% | 0.73 / 0.75% | -0.10 / -0.14% | -0.09 / -0.14% | 0.5% |
+| known change with depth followed (error left) | 80 (42)% | 87 (37)% | 89 (36)% | 88 (36)% | 85% |
+| known change of brightness followed (error left) | 88 (45)% | 88 (35)% | 82 (33)% | 75 (37)% | 85% |
+| size of injected events, all / small ones | 0.93 / 0.73 | 0.97 / 0.79 | 1.00 / 0.85 | 1.00 / 0.85 | |
+| growth of single spines followed | 4 to 6% | 6 to 9% | 3 to 6% | 3 to 5% | 50% |
+| F0's rise at sources in real synchronous moments | | 2.5% | 1.2% | 1.2% | |
+| false sources / injected sources found, of 240 | 0 / 240 | 0 / 240 | 0 / 240 | 0 / 240 | the same |
+| a copy of 847983 with dim sources: sources found, of 219 | 140 | 143 | 142 | 143 | |
+| held-out sensor mice, 8-frame error at sources against the mean image (without the constant) | -4.73% | -5.35% | -5.46% | -5.28% | |
+| target minus F0 there, all eight mice (without the constant) | -3.2% | -2.0% | -1.3% | -2.1% | |
+| truth minus F0, simulated trials without activity, at sources / with a third of the photons (without the constant) | 0.4 / 1.5% | 1.3 / 3.3% | 2.1 / 4.5% | 1.6 / 3.5% | |
+
+- **What the longer training changed is the level**: F0 is 0.8% higher on GFP and about 2% at active pixels of sensor recordings. On silent GFP that halves what F0 lacks and lowers the error; with the level set right the two have the same error, lower than that of v2 and `depth`.
+- At the active pixels the higher level is too high: in calm moments the signal lies 2.7% below F0, with `fitc` 0.6%. At the sources of eight mice F0 lies 2.1% above the target (`fit` 1.3%). And it follows known changes of brightness less.
+- **`fitc` is the candidate**, by the rule that F0 is rather a little low than high. More training of this kind is not worth its hours.
