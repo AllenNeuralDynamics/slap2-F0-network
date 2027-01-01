@@ -4511,3 +4511,16 @@ So F0 keeps about 0.1 too little of it. The gate of the slow brightness is right
 | size of injected events, all / small ones | 1.00 / 0.85 | 1.00 / 0.85 | |
 
 With it the change with depth passes, at the cost of a little more of what comes with the motion in slow waves.
+
+**Sources extracted with each F0** (`giant silo`, GIAnT-Python 0f390a8, `WISC_TEST_REC_3`, 21 trials of 20 s with slow waves, activity in channel 2; `wisc_ext/silo3_cmp.py`). The same sources (30 and 57 that all three runs found within 1.5 px), dF/F0 of the least-squares traces, medians of the sources, path 1 / 2:
+
+| | v2 | `depth` | `fitc` |
+|---|---|---|---|
+| sources found | 34 / 67 | 34 / 66 | 33 / 71 |
+| dF/F0 in synchronous moments (the 5% of frames with the highest mean of all sources) minus calm ones (lowest 30%) | 0.23 / 0.18 | 0.30 / 0.24 | 0.33 / 0.28 |
+| a source's own peaks while the others are quiet | 2.72 / 2.40 | 2.73 / 2.39 | 2.63 / 2.34 |
+| correlation with the other sources' mean, 0.4 to 3 Hz | 0.01 / 0.02 | 0.07 / 0.08 | 0.11 / 0.11 |
+| F0 in synchronous moments against calm ones | +11.5 / +8.2% | +5.8 / +3.2% | +2.2 / 0.0% |
+| dF/F0 in calm moments | 0.00 / 0.03 | -0.02 / 0.02 | -0.03 / 0.01 |
+
+With v2 the traces of the sources are all but independent of each other, as Kort reported: F0 takes what they share. With `fitc` it stays in the traces. Isolated events have the same size with each. In the calm moments of path 1 the traces lie 3% below zero, so F0 is a little too high there.
