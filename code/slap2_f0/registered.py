@@ -707,7 +707,8 @@ def run(args: argparse.Namespace) -> None:
 
     path_of = [stem[stem.rfind("DMD"):] for _, stem, _ in units]
     loaders = _Loaders(args.prefetch, path_of) if args.prefetch > 0 and units else None
-    writer = _pool(1 if args.async_write else 0)
+    writers = (2 if fits and args.prefetch > 1 else 1) if args.async_write else 0  # there a write takes longer than the network
+    writer = _pool(writers)
     prepared = {}
 
     def ahead(i):  # start preparing unit i in a worker
@@ -716,8 +717,8 @@ def run(args: argparse.Namespace) -> None:
 
     writes = []  # (future of the write's seconds, report entry, message), in unit order
 
-    def finish(block: bool):
-        while writes and (block or writes[0][0].done()):
+    def finish(left: int):  # the finished writes, and those before them, until at most ``left`` are under way
+        while writes and (len(writes) > left or writes[0][0].done()):
             fut, entry, msg = writes.pop(0)
             entry["write_s"] = fut.result()
             print(f"{msg}, write {entry['write_s']:.0f} s", flush=True)
@@ -815,10 +816,10 @@ def run(args: argparse.Namespace) -> None:
             if sp is not None:
                 entry["stream"] = {k: v for k, v in sp.timings.items() if k != "rect_px"}
                 entry["stream"]["rect_px"] = sp.timings.get("rect_px")
-            finish(block=True)  # the previous write (it overlapped this unit's prediction): one pending at most
+            finish(max(writers, 1) - 1)  # the earlier writes (they overlapped this unit's prediction): one pending per writer at most
             writes.append((writer.submit(write_baseline, *job) if writer is not None else _Done(write_baseline(*job)),
                            entry, msg))
-        finish(block=True)
+        finish(0)
     finally:
         if sp is not None:  # module-wide switches: later predictions of this process choose their own
             set_compiled(False)
