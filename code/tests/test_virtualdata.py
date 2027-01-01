@@ -247,10 +247,10 @@ def test_dataset_items(tmp_path):
     loose = WindowConfig(out_frames=32, out_px=6, t_reach=8, s_reach=3, sim_event_weight=1.0, min_valid_fraction=0.4)
     quiet = VirtualWindowDataset(files, strict, length=12, seed=7, per_trial=12, flip="none")
     free = VirtualWindowDataset(files, loose, length=12, seed=7, per_trial=12, flip="none")
-    trial = quiet._trial(0)[1]
-    assert np.isfinite(trial["movie"][:, 3:9, 3:9]).mean() > 0.9  # a box with data
-    trial["activity"][:N_FRAMES // 2] = 1e6
-    trial["activity"][N_FRAMES // 2:] = 0
+    (trial,) = quiet._trial(0)[1]
+    assert np.isfinite(trial["movie"][:][:, 3:9, 3:9]).mean() > 0.9  # a box with data
+    trial["activity"].values[:N_FRAMES // 2] = 1e6
+    trial["activity"].values[N_FRAMES // 2:] = 0
     kept, moved = [], []
     for i in range(12):
         a, b = quiet[i], free[i]
@@ -351,7 +351,7 @@ def test_bright_objects(tmp_path):
         a, b, c = plain[i], off[i], some[i]
         for k in a:
             np.testing.assert_array_equal(a[k].numpy(), b[k].numpy(), err_msg=k)
-        if some._last[1][1]["bright"]:
+        if some._last[1][1][0]["bright"]:
             changed += 1
             assert c["mean_image"].nan_to_num().max() > a["mean_image"].nan_to_num().max()
         else:
@@ -395,6 +395,12 @@ def test_scene_from_the_arguments():
 
     assert scene_config(Args(virtual_fast=True)) == SceneConfig()
     assert scene_config(Args(virtual_fast=True, virtual_bright=0.0, virtual_bright_peak="x")) == SceneConfig()
+    assert scene_config(Args(virtual_growth=0.5)) == SceneConfig(growth_prob=0.5)
+    assert scene_config(Args(virtual_depth=0.8, virtual_depth_error=0.6)) == SceneConfig(depth_prob=0.8, depth_image_error=0.6)
+    with pytest.raises(SystemExit, match="virtual_depth_error"):
+        scene_config(Args(virtual_depth_error=1.5))
+    with pytest.raises(SystemExit, match="virtual_growth"):
+        scene_config(Args(virtual_growth=2))
     s = scene_config(Args(virtual_fast=False, virtual_bright=0.25, virtual_bright_peak="50,500"))
     assert s.fast_global_sd == 0 and s.bright_prob == 0.25 and s.bright_peak == (50.0, 500.0)
     for bad in ({"virtual_bright": 1.5}, {"virtual_bright": 0.2, "virtual_bright_peak": "500,50"},

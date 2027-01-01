@@ -127,7 +127,7 @@ def tissue_rate(image: np.ndarray, model: PhotonModel) -> np.ndarray:
 def render(engine: FrameEngine, model: PhotonModel, images: np.ndarray, origin: Sequence[int], courses=None,
            sources: Sequence[Source] = (), residual: Optional[np.ndarray] = None,
            rng: Optional[np.random.Generator] = None, keep_samples: bool = False,
-           sub_box: tuple[int, int, int, int] | None = None,
+           sub_box: "tuple[int, int, int, int] | list | None" = None,
            return_movie_sums: bool = False, diffuse: "Optional[Diffuse]" = None) -> dict:
     """The movies of one virtual trial.
 
@@ -157,6 +157,9 @@ def render(engine: FrameEngine, model: PhotonModel, images: np.ndarray, origin: 
     diffuse : Diffuse, optional
         Activity beyond the sources, a share of the baseline's light (``diffuse_part``).
     rng : numpy.random.Generator, optional
+    sub_box : tuple or list of tuples, optional
+        The part of the engine's box, ``(r0, r1, c0, c1)`` on the registered grid, that the movies show; of a list of
+        them each movie is a list, one per box.
     keep_samples : bool
         Also return the raw samples of all photons, which the trial's
         summary maps need (``trialmaps.gain_curves``).
@@ -177,7 +180,9 @@ def render(engine: FrameEngine, model: PhotonModel, images: np.ndarray, origin: 
     nxt = engine.photon_next
     rate = np.maximum(engine.tissue_series(images, origin, courses, motion), 0.0)
     out = {"moved": engine.moved.copy()}
-    slots = None if sub_box is None else engine.slots_of(sub_box)  # the ones the frames of the box need
+    boxes = list(sub_box) if isinstance(sub_box, list) else [sub_box]
+    slots = None if sub_box is None else np.any([engine.slots_of(b) for b in boxes], 0)  # the ones their frames need
+    form = lambda sums: [engine.register(sums, sub_box=b) for b in boxes]  # noqa: E731
 
     def expected_frames(rate, background):
         """The frames of ``sub_box`` without photon noise."""
@@ -187,13 +192,13 @@ def render(engine: FrameEngine, model: PhotonModel, images: np.ndarray, origin: 
             rows = np.flatnonzero(slots)
             mean = np.zeros(rate.shape, dtype=np.float32)
             mean[rows] = model.expected(rate, nxt, background, rows)
-        return engine.register(engine.pixel_sums(mean, slots), sub_box=sub_box)
+        return form(engine.pixel_sums(mean, slots))
 
     active = len(sources) > 0 or diffuse is not None
     out["truth"] = expected_frames(rate, True)
     samples = model.draw(rate, nxt, rng)
     quiet_sums = engine.pixel_sums(samples, slots if active or not return_movie_sums else None)
-    out["quiet"] = engine.register(quiet_sums, sub_box=sub_box)
+    out["quiet"] = form(quiet_sums)
     per_sample = [float(rate.mean()), 0.0]
     if active:
         del quiet_sums
@@ -205,11 +210,13 @@ def render(engine: FrameEngine, model: PhotonModel, images: np.ndarray, origin: 
         out["activity"] = expected_frames(rate, False)
         samples += model.draw(rate, nxt, rng, background=False)
         movie_sums = engine.pixel_sums(samples, None if return_movie_sums else slots)
-        out["movie"] = engine.register(movie_sums, sub_box=sub_box)
+        out["movie"] = form(movie_sums)
     else:
         movie_sums = quiet_sums
-        out["movie"] = out["quiet"].copy()
-        out["activity"] = np.where(np.isfinite(out["quiet"]), np.float32(0), np.float32(np.nan))
+        out["movie"] = [a.copy() for a in out["quiet"]]
+        out["activity"] = [np.where(np.isfinite(a), np.float32(0), np.float32(np.nan)) for a in out["quiet"]]
+    if not isinstance(sub_box, list):
+        out.update({k: out[k][0] for k in ("movie", "quiet", "truth", "activity")})
     out["events_per_sample"] = tuple(per_sample)
     if return_movie_sums:
         out["movie_sums"] = movie_sums
@@ -297,6 +304,10 @@ class SceneConfig:
     depth_with_events: float = 0.5
     depth_step: tuple = (1.0, 4.0)
     depth_fast: float = 0.5
+    # the depth image that the network is given lies between the response that the scene was made with (0) and the
+    # stack's (1): uniform up to this share of the way. Its error takes the square of that from the motion's size: at 1
+    # a third of the image's variance and more is wrong, in GFP recordings about 11% at bright pixels (docs/plan.md)
+    depth_image_error: float = 1.0
     # activity-free changes of brightness over fractions of a second to seconds, with sources and all: the laser's
     # power (both paths of GFP recordings share 0.4 to 0.5% per octave between 0.3 and 10 s; laser_sd is the largest
     # SD); blood, in blood_prob of the trials one to three steps by blood_size of the brightness over blood_s, blotchy
@@ -313,6 +324,14 @@ class SceneConfig:
     rows_size: tuple = (0.03, 0.2)
     rows_px: tuple = (10.0, 30.0)
     rows_tau_s: tuple = (3.0, 30.0)
+    # single small structures that change by themselves, as spines that grow or shrink (``growing_spots``), in
+    # growth_prob of the trials: how many where the recording has data, how much of their brightness (log-uniform; a third
+    # of them lose it), how long a change takes, and their width (the SD of a Gaussian, px)
+    growth_prob: float = 0.0
+    growth_n: tuple = (20, 120)
+    growth_size: tuple = (0.05, 0.5)
+    growth_s: tuple = (1.0, 8.0)
+    growth_px: tuple = (0.8, 1.8)
 
 
 def brightness_changes(shape: Sequence[int], n: int, frame_hz: float, cfg: SceneConfig, rng: np.random.Generator) -> list:
@@ -335,6 +354,32 @@ def brightness_changes(shape: Sequence[int], n: int, frame_hz: float, cfg: Scene
         tau = np.exp(rng.uniform(*np.log(cfg.rows_tau_s))) * frame_hz
         size = np.exp(rng.uniform(*np.log(cfg.rows_size)))
         out.append((np.broadcast_to(band[:, None], tuple(shape)), _ou(n, np.array([tau]), np.array([size]), rng)[0]))
+    return out
+
+
+def growing_spots(tissue: np.ndarray, n: int, frame_hz: float, cfg: SceneConfig, rng: np.random.Generator,
+                  seen: Optional[np.ndarray] = None) -> list:
+    """Small structures that grow or shrink, each for good (``SceneConfig.growth_n`` ...), as ``(image, course)`` pairs
+    like ``brightness_changes``: at the brighter pixels of the tissue, in up to four groups of one time course each.
+    ``seen`` (bool, as ``tissue``): the pixels that the recording images, some 5% of the grid of one with many small
+    regions; the tissue beyond them is only filled in."""
+    seen = np.ones(tissue.shape, bool) if seen is None or not np.any(seen) else np.asarray(seen, bool)
+    bright = np.flatnonzero(seen & (tissue >= np.percentile(tissue[seen], 60)))
+    k, t = int(rng.integers(cfg.growth_n[0], cfg.growth_n[1] + 1)), np.arange(n) / frame_hz
+    group, out = rng.integers(0, 4, k), []
+    rows, cols = np.unravel_index(rng.choice(bright, k), tissue.shape)
+    size = np.exp(rng.uniform(*np.log(cfg.growth_size), k)) * np.where(rng.random(k) < 1 / 3, -1.0, 1.0)
+    width = rng.uniform(*cfg.growth_px, k)
+    for g in np.unique(group):
+        image = np.zeros(tissue.shape, np.float32)
+        for i in np.flatnonzero(group == g):
+            w = int(np.ceil(4 * width[i]))
+            r = np.arange(max(rows[i] - w, 0), min(rows[i] + w + 1, tissue.shape[0]))
+            c = np.arange(max(cols[i] - w, 0), min(cols[i] + w + 1, tissue.shape[1]))
+            image[r[:, None], c] += size[i] * np.exp(-((r[:, None] - rows[i]) ** 2 + (c - cols[i]) ** 2) / (2 * width[i] ** 2))
+        dur = np.exp(rng.uniform(*np.log(cfg.growth_s)))
+        course = 1 / (1 + np.exp(-np.clip((t - rng.uniform(0, t[-1])) / (dur / 6), -50, 50)))
+        out.append((np.clip(image, -0.7, 1.0), course - course.mean()))
     return out
 
 
@@ -403,7 +448,8 @@ def mode_courses(courses: Sequence[np.ndarray], n: int, frame_hz: float, cfg: Sc
 
 
 def draw_scene(engine: FrameEngine, tissue: np.ndarray, cfg: SceneConfig, frame_hz: float,
-               rng: np.random.Generator, modes: Optional[tuple] = None, depth: Optional[tuple] = None) -> dict:
+               rng: np.random.Generator, modes: Optional[tuple] = None, depth: Optional[tuple] = None,
+               seen: Optional[np.ndarray] = None) -> dict:
     """The baseline of one virtual trial: the arguments of ``render``.
 
     Parameters
@@ -423,6 +469,8 @@ def draw_scene(engine: FrameEngine, tissue: np.ndarray, cfg: SceneConfig, frame_
         A recording's change with depth, beside smaller fast brightness changes (``SceneConfig.depth_fast``): the
         image ``(rows, cols)`` as a fraction of the brightness per unit of depth, on the tissue's area, and the
         depth at the frames ``(frames of the trial,)``.
+    seen : ndarray of bool, optional
+        The pixels of ``tissue`` that the recording images (``growing_spots``).
 
     Returns
     -------
@@ -471,6 +519,10 @@ def draw_scene(engine: FrameEngine, tissue: np.ndarray, cfg: SceneConfig, frame_
     added = [] if depth is None else [(np.asarray(depth[0], np.float32), np.asarray(depth[1], np.float64))]
     if cfg.laser_sd > 0 or cfg.blood_prob > 0 or cfg.rows_prob > 0:
         added += brightness_changes(tissue.shape, n, frame_hz, cfg, rng.spawn(1)[0])  # leaves rng where it was
+    if cfg.growth_prob > 0:
+        own = rng.spawn(1)[0]
+        if own.random() < cfg.growth_prob:
+            added += growing_spots(tissue, n, frame_hz, cfg, own, seen)
     for image, course in added:
         line = engine.line_course(course[None])[0].astype(np.float32)
         if image is None:

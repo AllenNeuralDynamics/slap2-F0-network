@@ -111,6 +111,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import zipfile
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
@@ -119,10 +120,12 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
+from . import fieldfit
 from .diskcache import cache_dir, publish
 from .io import TrialFile
 from .regmaps import export_maps
 from .sharedchange import FIELDS as SHARED_FIELDS
+from .sharedchange import FIT_FIELDS
 from .sharedchange import SLOW_FRAMES, maps_of
 from .sharedchange import N_BASIS, SharedField, dropped, empty_window, flip_window
 from .simulate import SimConfig, Template, draw, window
@@ -167,6 +170,8 @@ class WindowConfig:
     # the fields of the changes that the whole field shares (``sharedchange.FIELDS``), from the whole field's frames
     shared_change: bool = False
     shared_images: str = "modes"  # the images of that fit (``sharedchange.IMAGES``)
+    # the windows' part of the fit that is made before the network (``fieldfit``), from the whole trial and field
+    field_fit: bool = False
     # with activity_mask: no loss on the whole field in frames in which many sources are active at once, where quiet
     # pixels brighten too (``TrialFile.synchronous``)
     mask_synchrony: bool = False
@@ -271,7 +276,8 @@ class WindowDataset(Dataset):
         self._maps: dict[str, dict] = {}
         self._fields: dict[str, SharedField] = {}
         self._slows: dict[str, np.ndarray] = {}
-        if cfg.shared_change and self.regstats is None:
+        self._fits: dict[tuple, fieldfit.Change] = {}
+        if (cfg.shared_change or cfg.field_fit) and self.regstats is None:
             raise ValueError("shared_change: the fit over the field needs the trials' statistics files (regstats)")
 
     def __len__(self) -> int:
@@ -289,6 +295,8 @@ class WindowDataset(Dataset):
             self._maps.pop(old, None)
             self._fields.pop(old, None)
             self._slows.pop(old, None)
+            for others in (True, False):
+                self._fits.pop((old, others), None)
             otf.close()
         return tf
 
@@ -316,6 +324,36 @@ class WindowDataset(Dataset):
             rhs, gram = sf.sums(movie)
         slow = np.split(self._slow(fn)[a:b], 2, 1) if c.shared_images == "depth" and a < b else ()
         return sf.window((r0, r0 + ns, c0, c0 + ns), rhs, gram, t0 - a, nt, *slow)
+
+    def _fit(self, fn: str, others: bool) -> fieldfit.Change:
+        """The trial's fit as prediction makes it (``fieldfit``), without the images that come from the other trials
+        unless ``others``. Made once, and kept in the shared cache."""
+        if (fn, others) in self._fits:
+            return self._fits[fn, others]
+        tr, d, out, path = self._trial(fn), cache_dir(), None, None
+        maps = export_maps(self.regstats[fn], fieldfit.MAPS)
+        if d is not None:
+            st = os.stat(fn)
+            h = hashlib.sha1(repr((fieldfit.VERSION, others or "alone", tr.channel, str(Path(fn).resolve()), st.st_size,
+                                   st.st_mtime_ns)).encode())
+            for k in fieldfit.MAPS:  # as they are used: some come from the depth images and from the other trials
+                h.update(np.ascontiguousarray(maps[k]).tobytes())
+            path = d / "fit" / f"{h.hexdigest()[:24]}.npz"
+            if path.exists():
+                try:
+                    out = fieldfit.Change.load(path)
+                except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile):  # unreadable: made again
+                    out = None
+        if out is None:
+            fit = fieldfit.FieldFit(maps, np.where(tr.valid, tr.mean_image, np.nan))
+            sums = fit.summing(tr.n_frames, tr.discard)
+            for a in range(0, tr.n_frames, 256):
+                sums.add(a, tr._f["movie"][tr.channel, a:a + 256])
+            out = fit.solve(sums, others)
+            if path is not None:
+                publish(path, out.save)
+        self._fits[fn, others] = out
+        return out
 
     def _slow(self, fn: str) -> np.ndarray:
         """The field's slow brightness in every frame of a trial as prediction has it (``SharedField.slow`` of all its
@@ -462,6 +500,10 @@ class WindowDataset(Dataset):
                         for k in self.map_names}
         if c.shared_change:
             maps.update(empty_window(ns, ns, nt) if use_sim else self._shared(fn, t0, r0, c0))
+        if c.field_fit:
+            maps.update(fieldfit.empty_window(ns, ns, nt, np.float16) if use_sim else
+                        self._fit(fn, not drops(c.others_drop, (self.seed, idx))).window((r0, r0 + ns, c0, c0 + ns), t0, nt,
+                                                                                         np.float16))
         maps = drop_others(maps, c.others_drop, (self.seed, idx))
         if self.flip != "none":
             axes = [ax for ax in ((1, 2) if self.flip == "both" else (1,)) if rng.random() < 0.5]
@@ -472,7 +514,7 @@ class WindowDataset(Dataset):
                 varfac = f3(varfac) if varfac.ndim == 3 else f2(varfac)
                 mean_image, var_map, mean_act, labeled, support = (
                     f2(a) for a in (mean_image, var_map, mean_act, labeled, support))
-                maps = {k: v if k in SHARED_FIELDS else f2(v) for k, v in flip_window(maps, axes).items()}
+                maps = {k: v if k in SHARED_FIELDS + FIT_FIELDS else f2(v) for k, v in flip_window(maps, axes).items()}
         s = np.float32(tr.scale)
         out = {
             **{k: torch.from_numpy(v) for k, v in maps.items()},
@@ -497,12 +539,32 @@ class WindowDataset(Dataset):
 def drop_others(fields: dict, share: float, seed: tuple) -> dict:
     """``fields`` of a window, in ``share`` of the windows without what the recording's other trials say
     (``sharedchange.without_others``); drawn apart from the window's other draws."""
-    return dropped(fields, share > 0 and np.random.default_rng(seed + (7,)).random() < share)
+    return dropped(fields, drops(share, seed))
+
+
+def drops(share: float, seed: tuple) -> bool:
+    """Whether the window of ``seed`` is one of the ``share`` that go without the other trials."""
+    return share > 0 and np.random.default_rng(seed + (7,)).random() < share
 
 
 STEP_PX = (0.3, 0.7)
 """Motion steps (px between frames) at which ``step_weight`` starts and has its full effect. In GFP session 847983
 half of the steps are below 0.16 px, 1% above 0.7 px and 0.1% above 1 px."""
+
+
+class Lit:
+    """A movie ``(frames, rows, cols)`` of which only the pixels with data are kept in memory; a slice of frames of it is an
+    array, NaN at the others. A tenth of a rendered window's pixels have data where a recording images narrow regions."""
+
+    def __init__(self, movie: np.ndarray):
+        self.shape, self.has = movie.shape, np.isfinite(movie).any(0)
+        self.values = movie[:, self.has]
+
+    def __getitem__(self, frames: slice) -> np.ndarray:
+        part = self.values[frames]
+        out = np.full((len(part),) + self.shape[1:], np.nan, self.values.dtype)
+        out[:, self.has] = part
+        return out
 
 
 def frame_emphasis(steps: np.ndarray | None, t0: int, nt: int, weight: float) -> np.ndarray:

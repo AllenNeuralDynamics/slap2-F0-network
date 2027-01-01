@@ -4350,3 +4350,218 @@ The network's F0 is lower than v2's everywhere: by about 1% on GFP and in sensor
 - **What F0 still takes up of synchronous activity comes through the pooled same-frame features.** They give the brightness around a pixel, up to the whole window, frame by frame. The field's brightness was made slow, this route was not. In `WISC_TEST_REC_2` (trials 78 and 84, both paths, the most active parts) F0 follows 7.8% of the slow waves, and 1.2% with the pooled features held constant.
 - **On GFP they are worth little now:** held constant, the 8-frame error rises from 96.76 to 96.92 (mean image: 100); the depth features held constant: 98.92; the half-planes: 96.78. (A branch's mean over 2.4 s holds the frames themselves, so this test flatters the held version a little.)
 - **The slow brightness is hardly used** (its gates: 0.12 and 0.15), and all gates are nearly constant in time (SD 0.00 to 0.02).
+
+
+### The field's shared changes are fitted first, the network estimates the rest (2026-12-31)
+
+Why: the `depth` network still finds the field's depth, shift and slow brightness inside the network, from half-planes, pooled same-frame features and an input fit. The pooled features are the route by which synchronous activity still reaches F0 (the table above), and the result is one F0 in which the parts cannot be told apart. The size of a spine is one of those parts. On the two held-out GFP recordings a plain fit, with nothing learned, explains as much of what is not photon noise as the best trained network (8-frame means, lit pixels, 890919 / 895958): v1 5.2 / 11.2%, v2 16.6 / 19.1%, `depth` 14.8 / 16.9%, the fit alone 19.7% (mean of both).
+
+**The model** (`--field_fit`, `fieldfit.py`, `ModelConfig.field_fit`):
+
+F0 = mean image x (1 + motion + slow brightness) x own change
+
+| part | what it means | from | how fast | in F0 |
+|---|---|---|---|---|
+| field | light of the whole field: blood, laser power, bleaching | all quiet pixels | slower than about 3 to 6 s | yes |
+| near | the same, blotchy: a vessel, uneven bleaching, a part of the laser's line | quiet pixels within about 12 px, outside the 3 x 3 cells of 4 px about the pixel | slower than about 3 to 6 s | yes |
+| motion | depth, shift (2), focus, stretch, shear and rotation (4) | all quiet pixels, with the stack's depth image | every frame | yes |
+| own | what one structure does by itself: size, expression, its own bleaching, steady glutamate at it | the network | seconds and slower | yes |
+| fast shared | brightening of the field within less than about 3 s | all quiet pixels | every frame | no, saved beside it |
+
+- The network reads the movie divided by the fit, and F0 is its output times the fit. It has no half-planes and no pooled features: only past and future outside the blind window, the maps, and the two parts of the fit at the output pixel (each with a gate, `head_fit`). 309,542 parameters (`depth`: 437,698).
+- **Blind spot.** Each tile of 16 px has a fit of its own, without the pixels in it and within 4 px around it, at all frames. The network's inputs are divided by the fits of its neighbours, at least a blind window away; doubling one value changes those by at most 0.006% (GFP recordings; photon noise of a pixel: 30% and more).
+- **Gates.** Each course is fitted from two halves of the field that share no pixel; their agreement weighs it, its slow and its fast part separately. On GFP: depth 0.70 fast and 0.97 slow, focus 0.74 and 0.82, brightness 0.36 and 0.76, stretch and shear 0.1 to 0.6.
+- **Files.** `fieldfit.read_components` gives the courses and the parts of any pixel's baseline from a baseline file.
+
+**Slow brightness is a level, not an average.** With an average over 0.5 s the fit alone followed 12.9% of the slow waves of `WISC_TEST_REC_2`, about as much as the whole `depth` network: many synapses only ever add light. `lower_level` weighs values above the level by `LOW` and those below by 1 - `LOW`. Mean over the test trials, %:
+
+| `SLOW` (frames), `LOW` | slow waves followed | GFP explained | known brightness changes followed |
+|---|---|---|---|
+| 40, 0.5 (average) | 12.9 | 20.1 | 97.4 |
+| 60, 0.1 | 4.5 | 19.6 | 95.6 |
+| 80, 0.1 | 2.6 | 19.5 | 94.8 |
+| **80, 0.2** | **2.8** | **19.7** | **95.4** |
+| 100, 0.1 | 1.6 | 19.4 | 93.9 |
+
+**Which change goes where.** One known change at a time was added to real GFP trials (8 trial-paths of the two held-out recordings), % of it found in each part of the fit:
+
+| added | field | near | motion | fast shared | left for the network, or activity |
+|---|---|---|---|---|---|
+| whole field, periods of 3 and 7 s | 69 | 2 | 0 | 28 | 2 |
+| blotches of 15 px, 4 to 10 s | 8 | 47 | 2 | -1 | 45 |
+| bands of rows, 4 to 10 s | 19 | 27 | 1 | 10 | 43 |
+| depth | 0 | 0 | 98 | 0 | 2 |
+| shift | 0 | 0 | 95 | 0 | 5 |
+| focus | 0 | 0 | 96 | 0 | 4 |
+| stretch and shear | 0 | 0 | 89 | 0 | 11 |
+| one spine in ten grows by 30% | 0 | 0 | 0 | 0 | 100 |
+| 30 spines grow, one by one | 5 | 0 | 0 | -1 | 95 |
+| 30 spines grow, all at once | 7 | 0 | 0 | -1 | 94 |
+| events at 30 spines at once | 0 | 0 | 0 | 4 | 96 |
+| the same with 10% over the whole field | 0 | 0 | 0 | 15 | 84 |
+| the same as bursts of 0.4 s | 1 | 0 | 0 | 18 | 81 |
+
+Not separable: what brightens all pixels alike is brightness by definition (bleaching and laser power look the same; if all spines grow, about 7% of it goes to the field); size, expression and steady glutamate of one spine have the same shape; shared light with periods of about 2 to 5 s lies between the slow and the fast part.
+
+**Growth.** The networks so far do not follow a spine that grows: of known growth of single spines within a trial (15 to 45%, 60 per field) F0 of v2 follows 4%, that of `depth` 6% (6 and 9% with synchronous events and depth changes added). No training data showed any. `--virtual_growth 0.5`: in that share of the simulated trials 20 to 120 single small structures grow or shrink. They lie on the pixels that the recording images: at first they were drawn over the whole grid, of which a recording with many small regions images some 5%, and 0.1 to 0.4% of a training window's lit pixels changed, with this 16% (04dbaee; a training without it was stopped after an hour).
+
+**Fast shared brightness: light or activity?** (the user's question, 2026-12-31) Light changes every pixel by the same fraction, synchronous activity the synapses more than the tissue between them. So the active spots' brightness beyond that of the quiet tissue (A) holds no light, and what of the quiet tissue's fast brightness (q) goes along with A is activity. Tested by frequency band, with what two halves of the field share as signal (scripts: scratch `sync/`):
+
+- In `WISC_TEST_REC_2` q and A go together (0.4 to 5 Hz, correlation without photon noise 0.7 to 1.2). If F0 took all of q it would follow 45 / 29% of the active spots' slow waves (path 1 / 2), with the part that goes along with A taken out 9 / 1%, as now (q left out) none by this route.
+- On GFP they are unrelated, and q is mostly not shared by the two paths above 0.4 Hz (correlation -0.5 to 0.4; below it 0.5 to 0.85), so little of it is the laser.
+- With weaker synchronous events (the sets with known truth, 10% at the sources) F0 would rise by 2.9% with all of q and by 1.5% with the split; with the pixels of the actual sources in A 2.2 and 0.7%. If the sources' course were known without noise nothing would be left (-0.02%): the photon noise of the active pixels is the limit.
+- In return F0 would get 50 to 60% of the fast light changes (its error there falls from 1.6 to 0.8% of the level).
+
+So q stays outside F0. A split after source extraction was dropped: activity depends on F0 too nonlinearly to correct it there (the user, 2026-12-31). The network itself cannot use the cue for fast changes: it does not see the output frame.
+
+**Synchronous activity has an image of its own** (`synchrony.py`, map `sync_rel`; the fit's tenth image; the user, 2026-12-31: the light should hold the brightening that happens everywhere, without being swayed by synchronous synaptic activation). The lower level ignores bursts, but of activity that is added for 4 s the light took up 31 to 57% of its size at the spots. Pixels tell the two apart: in the Wisconsin recordings the tenth that follows least has 0.2 to 0.3 of the active spots' change, the tenth that follows most more than 1.
+
+- **How far each pixel follows** is learned from the recording's other trials, from the three shared time courses that each statistics file holds already (no movie is read): the regression of each pixel on the active spots' course faster than about 2 s, after depth, shift and focus. What is learned fast is used for activity of any duration. The even and the odd trials agree with a correlation of 0.64 to 0.95 in six paths of sensor recordings, and mostly less than 0.35 on GFP. Without agreement (0.4), with fewer than four other trials, or where the activity hardly changes (an SD of 1.5% of the course below) there is no map, and the fit is the one without it.
+- **The trial's own shared courses and weights enter at no step.** At first they did by a detour: the response to depth that is taken out of the other trials was learned from all of them (Copilot's review of #119). Now it is learned without the trial that the map is for. The maps change by 1 to 8% of their SD (correlation at least 0.997), and a recording's first map takes 13 to 30 s instead of 6 to 8 s, each further one 0.3 s. The trial's averages over all frames (mean image, skewness, photon noise) do enter, as they do in the fit and the network.
+- **Fast light does not count as activity** (since 6bd2a67; Copilot's review of #119). The course that the pixels are compared with was the active spots' mean, which holds the light as well: with light that flickers as much as the spots change, the map came out at twice its size (now within 15%, a test). Now it is the spots' mean less the quiet pixels' mean, in which light cancels. In recordings the light is small beside the spots' activity: in seven paths the pattern stays (r 0.96 to 1.00), the mean at the quiet pixels falls by 0.01 to 0.09. The results hardly change: of 4 s of activity the light takes 5 / 10 / 15 / 21% in the four rows of the table below (before 4 / 9 / 14 / 19%), and F0 of `fitc` follows 1.2 / 1.1% and 13.4 / 10.3% of the slow waves (before 1.1 / 1.1% and 13.1 / 9.7%). Whether there is enough activity for a map is judged by the same course (Copilot's review of 25075ea): judged by the spots' own change, a field with light that flickers by 6% and activity of 0.5% got a map, at 1.7 times its size. Its SD is 2.8 to 7.2% in seven paths of sensor recordings and 0.3 to 1.2% in four of GFP, so the limit is 1.5%; the maps of these recordings stay as they are.
+- **Each half of the field is fitted from the pixels that it has, in every frame** (Copilot's review of 63adcd1). How far the halves agree sets how far the courses are trusted. Before, a half that lacks pixels was fitted as if it had all of them, and where one half lacks more than the other this passed for noise. In 22 trials of two recordings with slow waves, GFP and two sensor mice, 12 to 76% of the frames lack some quiet pixels, but rarely more than 5% of them, and as many in both halves: the fitted motion changes by at most 0.06% of the mean image (its SD is 3 to 10%), the trust by at most 0.01. The brightness around a pixel, too, is now what is left after the motion at the pixels that have data there (Copilot's review of bc3e76e): before, a gap of pixels that go with the motion in another way than those around them left some motion in it. In the same trials it changes by 0.002 to 0.08% of the mean image (its SD is 1 to 3%). The evaluations above and below were made without these two.
+- **The course** comes from how neighbouring pixels differ: from the map without its average over 12 px. With the whole map a band of rows or a patch that changes in brightness looked like activity where the map is high: known changes of 8 to 10% came out with an error of 48 to 60% of their size. Now 37 to 51%, without any map 35 to 51%; over the whole field 13 and 12%.
+- It is taken out of the brightness as far as the two halves of the field agree on it, and given as the course `synchrony`. It is not part of F0.
+
+Without -> with the image:
+
+| trial-paths of | 4 s of activity taken for light | slow waves in the light | rise of the light in busy frames |
+|---|---|---|---|
+| `WISC_TEST_REC_2`, path 1 (4) | 57 -> 4% | 2.7 -> 0.9% | 0.2 -> -0.6% |
+| `WISC_TEST_REC_2`, path 2 (3) | 39 -> 9% | 1.8 -> 0.3% | 0.2 -> -0.6% |
+| `WISC_TEST_REC_3`, path 1 (2) | 31 -> 15% | 2.7 -> 0.6% | 0.6 -> 0.2% |
+| `WISC_TEST_REC_3`, path 2 (2) | 33 -> 20% | 3.9 -> 1.2% | 1.3 -> 0.0% |
+
+On the GFP sets (4 trials each) there is no map, and the results are the same as before. The network needs no new training for this: what it reads changes only where activity lasts.
+
+**What it does not solve:** activity that lasts at a single spine looks like growth, and the network's own part may follow it.
+
+**The training** (`fit`, code 04dbaee): warm start from `depth` with `--init_drop` (the parts that this network lacks are left out) and `--field_fit --norm_channels --virtual_growth 0.5`, otherwise as `depth`. Criteria, set before it:
+
+| | `depth` | to pass |
+|---|---|---|
+| slow waves that F0 follows, `WISC_TEST_REC_2` / `_3` | 15 to 16 / 26 to 31% | at most 10 / 20% |
+| F0's rise at the sources in synchronous events | 0.73 to 0.75% | at most 0.5% |
+| known depth and brightness changes followed | 87, 88% | at least 85% each |
+| growth of single spines followed, within a trial | 6 to 9% | at least 50% |
+| held-out GFP, 8-frame error (100: mean image) | 99.43 / 98.60 | no higher |
+| truth minus F0 on GFP | 1.10 / 1.23% | no more |
+| false sources; injected sources found | 0; 240 of 240 | the same |
+
+**Further training** (`fit2`). In the training of `fit` the GPU waited for data 78% (stage 1) and 66% (stage 2) of the time: the injected and the simulated trials are rendered over the whole field since the field is fitted, and only one window of 102 x 102 px was used of it. Changes, none of which changes what a window holds (single items differ by less than the rounding of half precision):
+
+- `--places 3`: a rendered trial's windows are cut from three places of its field, in turn, and twelve windows are taken of each trial instead of three or four. Most of the time goes into the whole field (photons, registration, the fit's sums).
+- Steps of the rendering that took longest: the fit's sums of whole-field movies (5.5 -> 0.3 s), filling unimaged pixels (5-16 -> 0.2 s), the injected sources' expected photons only where the footprints are, the moments only at pixels with data (9% of a window in some recordings).
+- Workers keep only the pixels with data of a rendered trial, and 12 instead of 32 open trials (at the end of `fit` the host memory was 92% full).
+
+A window takes about a quarter of the time. `fit2` starts from `fit`'s last weights with the same data, losses and learning rates, for 3.6 and 3.0 h (`fit`: 2.9 and 1.9 h); `--lr_by_time` lets the learning rate fall by the clock, as the steps per hour are not known. `--ema 0.999`: a step sees two windows, and the level of F0 moved by 1 to 2% between the last checkpoints of `fit` and `depth` in all validation sets alike; validation and the checkpoints now hold an average over about a thousand steps.
+
+### Results of `fit` (2026-12-31)
+
+`fit` (assets f0s9_fit_s1, f0s9_fit_s2; the last checkpoint, stage 2 step 1215; predicted with cd8ae25, where the fit has the image of the synchronous activity) against `iGluSnFR4f_80Hz_v2` and `depth`. The criteria were set before the training.
+
+| | v2 | `depth` | `fit` | to pass | |
+|---|---|---|---|---|---|
+| slow waves that F0 follows, `WISC_TEST_REC_2`, path 1 / 2 | 59 / 55% | 15 / 16% | 0.9 / 1.0% | 10% | yes |
+| the same, `WISC_TEST_REC_3` | 62 / 53% | 31 / 26% | 11.8 / 8.7% | 20% | yes |
+| F0's rise at the sources, synchronous bursts / up-states | 1.92 / 1.89% | 0.73 / 0.75% | -0.11 / -0.14% | 0.5% | yes |
+| share of the activity beside the sources taken into F0 | 73 / 81% | 30 / 36% | -2 / -2% | | |
+| known change with depth followed (error left) | 80 (42)% | 87 (37)% | 80 (37)% | 85% | no |
+| known change of brightness followed (error left) | 88 (45)% | 88 (35)% | 82 (31)% | 85% | no |
+| size of injected events, all / small ones (1: right) | 0.93 / 0.73 | 0.97 / 0.79 | 1.00 / 0.85 | | |
+| growth of single spines followed, within a trial | 4 to 6% | 6 to 9% | 3 to 6% | 50% | no |
+| held-out GFP, 8-frame error, 890919 / 895958 (100: mean image) | 99.27 / 98.21 | 99.43 / 98.60 | 99.42 / 98.44 | 99.43 / 98.60 | yes |
+| truth minus F0 on the same recordings without events | 0.08 / 0.22% | 1.10 / 1.23% | 1.56 / 1.68% | 1.10 / 1.23% | no |
+| false sources / injected sources found, of 240 | 0 / 240 | 0 / 240 | 0 / 240 | the same | yes |
+| a copy of 847983 with dim sources: sources found, of 219 | 140 | 143 | 143 | | |
+| held-out sensor mice, 8-frame error at sources against the mean image | -4.73% | -5.35% | -5.46% | | |
+| truth minus F0, simulated trials without activity, at sources / the same with a third of the photons | 0.4 / 1.5% | 1.3 / 3.3% | 2.1 / 4.5% | | |
+| F0's rise at sources in real synchronous moments (three held-out recordings) | | 2.5% | 1.1% | | |
+
+- **Synchronous activity stays out of F0**, the aim of this design, in the test sets and in Kort's recordings, and the events keep their size.
+- **The growth of a single spine is not followed** by any network, although half of the simulated trials of this training held growing structures. What a trial cannot tell, a recording can: between trials the mean images show it, which is where the change of a spine's size is to be measured.
+- **Sudden changes of light are followed less well**, for two reasons. What the whole field does within less than about 3 s is kept beside F0 (`fast`), not in it. And a change of light need not look like one: in `WISC_TEST_REC_3` a dimming ends within 2 s, and the signal over F0 then varies by 6.0 to 6.6% (SD) within 10 s (v2 1.8%, `depth` 2.5 to 3.1%), with the right level before and after. The fit read this jump as synchronous activity (by 65 and 41% of the image `sync_rel`, the field's brightness by 3 and 4%), because it is distributed like it: the tenth of the pixels that follow synchronous activity most brightens by 36 to 45%, the tenth that follows it least by -10 to -5%. Red does the same (-13 to 38% and -2 to 27%; without 14% of green in it -14 to 30% and -1 to 20%), so it is not activity alone: what is in focus brightens and the haze between it hardly. Green alone cannot tell the two apart. A second channel without activity could.
+- **F0 is lower than with the networks before, where nothing is active**: by 1.6% on GFP, 2% in simulated trials and 4.5% at dim sites. In windows with activity it is right. The network cannot be sure that a site is silent and keeps some distance; the distance has grown from v2 to `depth` to `fit`. It makes no events smaller (the table), which is why it stays as it is (the user: rather a little low than high).
+- **Time for a prediction.** On the T4 it is a quarter shorter per trial than with v2, after a setup that runs once per imaging path. 776270_2025-01-07, E1T18 to E1T22, both paths (1933 frames; 49 and 40 thousand pixels), c88103c with `--fast --prefetch 2`, seconds in the network step:
+
+  | | v2 | `fit` |
+  |---|---|---|
+  | per trial, both paths (mean of the last four) | 108.5 | 82.5 |
+  | of it the network's layers | 113.0 | 48.0 |
+  | once per recording, both paths | 165 | 195 |
+
+  The layers' timers overlap, so their sum can exceed the step. Files are read and written beside the network; no trial but the first waited for them. On the L40S the held-out GFP sets (24 minutes, two paths, four sets) take 30.5 minutes, v2 30.2: there the layers are quick (2.0 s per path and trial, v2 4.3), and the rest of the step takes up the gain. That rest is the fit: making it, dividing it out of the movie and multiplying it back run on the CPU (about 3 of 9 s for a trial of 1482 frames and 16 thousand pixels on the 4060 Ti). On the T4 up to 35 s per trial could still be saved there, until reading and writing the files (about 50 s) set the pace. An earlier version of this line gave these two times as the T4's.
+
+- **What is left of slow waves in F0 comes with the motion**, and part of it is motion. In `WISC_TEST_REC_3` the depth was fitted from the green and from the red channel alone. Path 1: both give the same course (correlation 0.93 slower than 2 s, 0.85 between 0.2 and 2 s), and in the busiest 5% of the frames both move by -0.10 um: the tissue moves with the activity. Path 2: in those frames only green moves (+0.042, red -0.010), and between 0.2 and 2 s the two are unrelated: there a part of the activity is read as a change of depth.
+
+**How much of the fitted motion F0 keeps.** The fit alone follows 94 to 95% of the known changes, the network's gates take 12 to 15% of it back, at all speeds. They start at 1 and fall through the whole first stage to 0.80. What the movies say (regression of the movie on the fit's motion, which the movie's own pixel does not enter):
+
+| | movie per fitted motion | F0 per fitted motion |
+|---|---|---|
+| held-out GFP, brighter half / dimmer half of the pixels | 0.99 to 1.05 / 0.83 | 0.75 to 0.87 |
+| held-out and external sensor recordings | 0.84 to 1.14 (`WISC_TEST_REC_3` 1.1 to 1.6) | 0.75 to 0.87 |
+| two training recordings, one trial each (GFP 847983; 780125), brighter half | 0.74 to 1.10, mean 0.93 | 0.79 to 0.87, mean 0.82 |
+| injected GFP windows / simulated trials of the training | 0.92 / 0.82 to 0.90 | 0.80 to 0.85 |
+
+So F0 keeps about 0.1 too little of it. The gate of the slow brightness is right (the movies follow 0.6 to 0.85 of it, the gate lets 0.75 to 0.8 through). It is not the error of the simulated depth images, as thought at first: with one as small as in recordings (`--virtual_depth_error 0.6`: 10% of the image's variance in place of 35%; GFP 11%) the truth per fitted motion stays 0.90. More likely are the loss, in which the many dim pixels count as much as the bright ones, and the windows whose other trials are hidden (`--others_drop 0.2`: there the fit's motion is right by 0.91 only).
+
+**The correction: a constant.** Two ways were tried, both set from training recordings only:
+
+- The gates trained again with everything else kept (`fitg`: `--only head_fit`, 198 steps, the depth image as good as a real one, no hidden trials): they did not rise, F0 then keeps 0.80 of the motion in place of 0.85 (injected GFP windows, truth 0.92).
+- 0.1 added to the gate of the motion everywhere, F0 times exp(0.1 x motion): `slap2-f0 average fitc.pt fit.pt motion_gate_add=0.1`. F0 keeps 0.95 and, in simulated trials, 0.91 (truth 0.92 and 0.82). All local tests again (`fitc`):
+
+| | `fit` | `fitc` | to pass |
+|---|---|---|---|
+| known change with depth followed (error left) | 80 (37)% | 89 (36)% | 85% |
+| known change of brightness followed (error left) | 82 (31)% | 82 (33)% | 85% |
+| slow waves that F0 follows, `WISC_TEST_REC_2`, path 1 / 2 | 0.9 / 1.0% | 1.1 / 1.1% | 10% |
+| the same, `WISC_TEST_REC_3` | 11.8 / 8.7% | 13.1 / 9.7% | 20% |
+| F0's rise at the sources, synchronous bursts / up-states | -0.11 / -0.14% | -0.10 / -0.14% | 0.5% |
+| F0's rise at sources in real synchronous moments | 1.1% | 1.2% | |
+| size of injected events, all / small ones | 1.00 / 0.85 | 1.00 / 0.85 | |
+
+With it the change with depth passes, at the cost of a little more of what comes with the motion in slow waves.
+
+**Sources extracted with each F0** (`giant silo`, GIAnT-Python 0f390a8, `WISC_TEST_REC_3`, 21 trials of 20 s with slow waves, activity in channel 2; `wisc_ext/silo3_cmp.py`). The same sources (30 and 57 that all three runs found within 1.5 px), dF/F0 of the least-squares traces, medians of the sources, path 1 / 2:
+
+| | v2 | `depth` | `fitc` |
+|---|---|---|---|
+| sources found | 34 / 67 | 34 / 66 | 33 / 71 |
+| dF/F0 in synchronous moments (the 5% of frames with the highest mean of all sources) minus calm ones (lowest 30%) | 0.23 / 0.18 | 0.30 / 0.24 | 0.33 / 0.28 |
+| a source's own peaks while the others are quiet | 2.72 / 2.40 | 2.73 / 2.39 | 2.63 / 2.34 |
+| correlation with the other sources' mean, 0.4 to 3 Hz | 0.01 / 0.02 | 0.07 / 0.08 | 0.11 / 0.11 |
+| F0 in synchronous moments against calm ones | +11.5 / +8.2% | +5.8 / +3.2% | +2.2 / 0.0% |
+| dF/F0 in calm moments | 0.00 / 0.03 | -0.02 / 0.02 | -0.03 / 0.01 |
+
+With v2 the traces of the sources are all but independent of each other, as Kort reported: F0 takes what they share. With `fitc` it stays in the traces. Isolated events have the same size with each. In the calm moments of path 1 the traces lie 3% below zero, so F0 is a little too high there.
+
+### Further training (2027-01-01)
+
+`fit2`: `fit` trained on from its last weights with the same recipe, about four times as long: 4372 and 3781 steps in place of 1535 and 1215, twelve windows at three places of every rendered trial (`--places`), the learning rate by the clock, the weights averaged over about a thousand steps (`--ema 0.999`; assets f0s9_fit2_s1, f0s9_fit2_s2; cd8ae25). It keeps as much of the fitted motion as `fit` did (0.84, in simulated trials 0.79), so it gets the same constant: `fit2c`.
+
+**The losses had already levelled off.** Validation, `fit` -> `fit2`: injected GFP windows 0.9707 -> 0.9705, real ones 1.1351 -> 1.1351, simulated trials 0.0064 -> 0.0061 (between 0.0060 and 0.0064 during `fit`).
+
+| | v2 | `depth` | `fitc` | `fit2c` | to pass |
+|---|---|---|---|---|---|
+| held-out GFP, 8-frame error, 890919 / 895958 | 99.27 / 98.21 | 99.43 / 98.60 | 99.39 / 98.39 | 99.15 / 98.13 | 99.43 / 98.60 |
+| truth minus F0 on the same recordings without events | 0.08 / 0.22% | 1.10 / 1.23% | 1.55 / 1.65% | 0.72 / 0.85% | 1.10 / 1.23% |
+| four local trials of each, brighter half of the pixels: 8-frame error | 98.4 / 98.2 | 98.6 / 98.5 | 98.2 / 98.2 | 98.0 / 98.0 | |
+| the same with each trial's level set right by one factor | 98.3 / 98.2 | 98.4 / 98.4 | 97.9 / 98.0 | 97.9 / 98.0 | |
+| slow waves that F0 follows, `WISC_TEST_REC_2`, path 1 / 2 | 59 / 55% | 15 / 16% | 1.2 / 1.1% | 1.7 / 1.1% | 10% |
+| the same, `WISC_TEST_REC_3` | 62 / 53% | 31 / 26% | 13.4 / 10.3% | 13.2 / 10.0% | 20% |
+| there, signal over F0 at active pixels in calm moments, mean of the four paths | -0.3% | -0.6% | -0.6% | -2.7% | |
+| F0's rise at the sources, synchronous bursts / up-states | 1.92 / 1.89% | 0.73 / 0.75% | -0.10 / -0.14% | -0.09 / -0.14% | 0.5% |
+| known change with depth followed (error left) | 80 (42)% | 87 (37)% | 89 (36)% | 88 (36)% | 85% |
+| known change of brightness followed (error left) | 88 (45)% | 88 (35)% | 82 (33)% | 75 (37)% | 85% |
+| size of injected events, all / small ones | 0.93 / 0.73 | 0.97 / 0.79 | 1.00 / 0.85 | 1.00 / 0.85 | |
+| growth of single spines followed | 4 to 6% | 6 to 9% | 3 to 6% | 3 to 5% | 50% |
+| F0's rise at sources in real synchronous moments | | 2.5% | 1.2% | 1.2% | |
+| false sources / injected sources found, of 240 | 0 / 240 | 0 / 240 | 0 / 240 | 0 / 240 | the same |
+| a copy of 847983 with dim sources: sources found, of 219 | 140 | 143 | 142 | 143 | |
+| held-out sensor mice, 8-frame error at sources against the mean image (without the constant) | -4.73% | -5.35% | -5.46% | -5.28% | |
+| target minus F0 there, all eight mice (without the constant) | -3.2% | -2.0% | -1.3% | -2.1% | |
+| truth minus F0, simulated trials without activity, at sources / with a third of the photons (without the constant) | 0.4 / 1.5% | 1.3 / 3.3% | 2.1 / 4.5% | 1.6 / 3.5% | |
+
+- **What the longer training changed is the level**: F0 is 0.8% higher on GFP and about 2% at active pixels of sensor recordings. On silent GFP that halves what F0 lacks and lowers the error; with the level set right the two have the same error, lower than that of v2 and `depth`.
+- At the active pixels the higher level is too high: in calm moments the signal lies 2.7% below F0, with `fitc` 0.6%. At the sources of eight mice F0 lies 2.1% above the target (`fit` 1.3%). And it follows known changes of brightness less.
+- **`fitc` is the candidate**, by the rule that F0 is rather a little low than high. More training of this kind is not worth its hours.

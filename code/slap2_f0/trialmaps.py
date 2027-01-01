@@ -80,6 +80,10 @@ GEOMETRY = ("var_q", "var_qa", "slow_q", "slow_qa", "fast_q", "fast_qa", "fast_q
 registration only."""
 
 
+MOMENTS = ("n_valid", "mean", "var", "zero_share", "n_blocks", "slow_var", "n_fast", "fast_var", "fast_m3")
+"""What ``moments`` gives."""
+
+
 def moments(movie: np.ndarray) -> dict:
     """The moments of a movie ``(frames, rows, cols)``, NaN where a pixel
     has no data in a frame.
@@ -101,6 +105,15 @@ def moments(movie: np.ndarray) -> dict:
     movie = np.asarray(movie)
     n_t = movie.shape[0]
     valid = np.isfinite(movie)
+    some = valid.any(0)
+    if some.mean() < 0.9:  # only the pixels with data: most of a window's may have none
+        part = moments(movie[:, some][:, :, None]) if some.any() else {}
+        out = {}
+        for k in MOMENTS:
+            out[k] = np.zeros(some.shape, np.int64) if k.startswith("n_") else np.full(some.shape, np.nan)
+            if part:
+                out[k][some] = part[k][:, 0]
+        return out
     x = np.where(valid, movie, 0.0).astype(np.float64)
     n = valid.sum(0)
     nn = np.maximum(n, 1)
@@ -176,8 +189,9 @@ def read_maps(path: Union[str, Path], names: Sequence[str], channel: int = 0,
     ``box`` (``r0, r1, c0, c1``; NaN beyond the grid). Also derives
     ``SVD_MAPS`` from ``svd/weight_ph`` and ``svd/n_bins`` when requested,
     the session's maps for names ``sess_<map>`` (``sessionmaps``), the
-    other trials' for names ``others_<map>`` (``othertrials``) and the
-    response to depth for ``depth_rel`` and ``depth_n`` (``depthimage``)."""
+    other trials' for names ``others_<map>`` (``othertrials``), the
+    response to depth for ``depth_rel`` and ``depth_n`` (``depthimage``)
+    and to synchronous activity for ``sync_rel`` (``synchrony``)."""
     out = {}
     depth = [n for n in names if n.startswith("depth_")]
     if depth:  # how each pixel changes with depth (depthimage), on this trial's grid
@@ -186,6 +200,13 @@ def read_maps(path: Union[str, Path], names: Sequence[str], channel: int = 0,
         for k, v in depth_maps(path, depth, channel).items():
             out[k] = _crop_box(v, box)
         names = [n for n in names if not n.startswith("depth_")]
+    sync = [n for n in names if n.startswith("sync_")]
+    if sync:  # how far each pixel follows synchronous activity (synchrony), on this trial's grid
+        from .synchrony import sync_maps
+
+        for k, v in sync_maps(path, sync, channel).items():
+            out[k] = _crop_box(v, box)
+        names = [n for n in names if not n.startswith("sync_")]
     others = [n for n in names if n.startswith("others_")]
     if others:  # what the recording's other trials say (othertrials), on this trial's grid
         from .othertrials import others_maps

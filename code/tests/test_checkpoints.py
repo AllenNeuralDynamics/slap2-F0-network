@@ -121,3 +121,12 @@ def test_old_torch_warns_for_files_but_not_for_checked_names(fake_release, tmp_p
         with pytest.raises(Exception) as e:  # the fake release serves bytes, not a checkpoint
             load_checkpoint("tiny", torch.device("cpu"))
         assert not isinstance(e.value, UserWarning)
+
+
+def test_learning_rate_by_time():
+    """--lr_by_time: the rate is at its end when the time is, however few steps were made; without it, by the steps."""
+    from slap2_f0.train import lr_share
+
+    assert lr_share(0, 1000, 100) == pytest.approx(0.01) and lr_share(1000, 1000, 100) == pytest.approx(0.1)
+    assert lr_share(500, 1000, 100) == pytest.approx(0.55) == lr_share(500, 1000, 100, 0.3)
+    assert lr_share(500, 1000, 100, 1.0) == pytest.approx(0.1) == lr_share(500, 1000, 100, 1.2)

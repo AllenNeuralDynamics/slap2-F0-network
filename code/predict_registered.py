@@ -522,6 +522,18 @@ def stage_record(env: dict, args, results: list) -> dict:
     }
 
 
+def _same_network(path: Path, other: dict) -> bool:
+    """Whether the checkpoint file ``path`` has the weights and the settings (network, window, indicator) of ``other``."""
+    import torch
+    try:
+        mine = torch.load(path, map_location="cpu", weights_only=False)
+        a, b = mine["model"], other["model"]
+        return (a.keys() == b.keys() and all(a[k].dtype == b[k].dtype and torch.equal(a[k], b[k]) for k in a)
+                and all(mine.get(k) == other.get(k) for k in ("config", "window", "indicator")))
+    except Exception:  # not a checkpoint, or half of one
+        return False
+
+
 def main(argv=None) -> int:
     """Entry point; returns 1 if a session failed or none was found."""
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -582,6 +594,18 @@ def main(argv=None) -> int:
     print(json.dumps(env, indent=1), flush=True)
     from slap2_f0.checkpoints import RELEASED, resolve
     name = str(args.ckpt)
+    if name.startswith("avg:"):  # an average is written first, beside the results: the records name a file and its SHA-256
+        import torch
+        from slap2_f0.average import averaged, split_specs
+        args.ckpt = args.out / f"{args.ckpt_label or 'average'}.pt"
+        args.ckpt.parent.mkdir(parents=True, exist_ok=True)
+        new = averaged(split_specs(name[4:]))
+        if not args.ckpt.exists():
+            torch.save(new, args.ckpt)
+        elif not _same_network(args.ckpt, new):  # baselines that are there may name it
+            print(f"{args.ckpt} holds another network than {name}: give another --ckpt_label or folder")
+            return 1
+        name = str(args.ckpt)
     try:
         args.ckpt = resolve(name)  # a file as it is; a released name is fetched (and its SHA-256 checked)
     except (FileNotFoundError, OSError) as e:

@@ -5,7 +5,7 @@ import pytest
 
 from slap2_f0.rawsim import FrameEngine, PhotonModel
 from slap2_f0.virtual import (DiffuseConfig, EventConfig, EventStats, SceneConfig, Source, bright_object,
-                              brightness_changes, depth_steps, diffuse_part, draw_scene, draw_sources, event_course,
+                              brightness_changes, depth_steps, diffuse_part, draw_scene, draw_sources, event_course, growing_spots,
                               labeled_pixels, labeled_threshold, mode_courses, render, tissue_rate)
 from test_rawsim import make_layout
 
@@ -481,6 +481,34 @@ def test_brightness_changes():
         assert np.abs(np.diff(c)).max() < 0.2 / (1.0 / 6 * 4 * hz) * 1.5 * 3  # no jumps: a second at least
         (im, c), = brightness_changes(shape, n, hz, SceneConfig(rows_prob=1.0), np.random.default_rng(k))
         assert np.ptp(im, axis=1).max() == 0 and np.ptp(im[:, 0]) > 0.3
+
+
+def test_growing_spots():
+    """Small structures on bright pixels change for good, a third of them down; a scene has them only when asked for."""
+    tissue = np.full((80, 100), 0.1)
+    tissue[10:70, 20:85] = 1.0
+    n, hz, cfg, signs = 1600, 80.0, SceneConfig(growth_prob=1.0), []
+    for k in range(12):
+        spots = growing_spots(tissue, n, hz, cfg, np.random.default_rng(k))
+        assert 1 <= len(spots) <= 4
+        for im, c in spots:
+            assert im.shape == tissue.shape and im.dtype == np.float32 and -0.7 <= im.min() and im.max() <= 1
+            assert not im[:2].any() and not im[:, 93:].any() and abs(c.mean()) < 1e-9 and np.all(np.diff(c) >= 0)
+            assert np.ptp(c) <= 1 and np.diff(c).max() < 6 / (1.0 * hz)  # a second at least
+            signs += [im.max() > 0.04, im.min() < -0.04]
+    assert 0.5 < np.mean(signs) <= 1
+    seen = np.zeros(tissue.shape, bool)
+    seen[30:40, 5:60] = True  # a small part is imaged: there, on its brighter pixels, and nowhere else
+    for im, _ in growing_spots(tissue, n, hz, cfg, np.random.default_rng(0), seen):
+        r, c = np.nonzero(np.abs(im) == np.abs(im).max())
+        assert im.any() and seen[r, c].all() and (c >= 20).all() and not im[:22].any() and not im[48:].any()
+    eng = FrameEngine(moving_layout(n_frames=200), (3, 17, 3, 21), upstream=0)
+    r0, r1, c0, c1 = eng.tissue_area()
+    small, still = np.full((r1 - r0, c1 - c0), 0.4), dict(bleach=0.0, global_sd=0.0, field_sd=0.0, fast_global_sd=0.0, fast_field_sd=0.0)
+    plain, grown = (draw_scene(eng, small, SceneConfig(**still, growth_prob=p), 80.0, np.random.default_rng(4)) for p in (0.0, 1.0))
+    more = len(grown["images"]) - len(plain["images"])
+    assert 1 <= more <= 4 and len(grown["courses"]) == len(grown["images"]) and len(grown["drift"]) == len(plain["drift"]) + more
+    np.testing.assert_array_equal(grown["residual"], plain["residual"])  # the other draws are the same
 
 
 def test_depth_steps():

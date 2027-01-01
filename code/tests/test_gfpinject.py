@@ -290,7 +290,7 @@ def test_items_carry_both_windows(tmp_path):
         assert torch.equal(it["weight"], fin.float())
         assert (it["movie"][fin] - it["pair_movie"][fin]).min() >= -1e-3  # photons only add
         assert it["pair"] == 1.0
-    tr = ds._trial(0)
+    (tr,) = ds._trial(0)
     assert sum(float((it["movie"] - it["pair_movie"]).nan_to_num().sum()) for it in items[:4]) > 0
     # the original's maps are the statistics file's (flipped with the window), the injected ones differ where the
     # events are
@@ -648,7 +648,7 @@ def test_field_blocks_change_nothing(tmp_path, monkeypatch):
     first = None
     for block in (8, 24, 4096):
         monkeypatch.setattr(gi, "FIELD_BLOCK", block)
-        ev, raw, maps = gi.render_field(fl, layout, box, inj, cfg, np.random.default_rng(5), None, (R, C), 1, curves)
+        (ev,), (raw,), maps = gi.render_field(fl, layout, [box], inj, cfg, np.random.default_rng(5), None, (R, C), 1, curves)
         np.testing.assert_array_equal(raw, gi._crop_frames(movie, box))
         for k in ("frames", "mean_frames"):
             np.testing.assert_array_equal(ev[k], gi._crop_frames(whole[k], box), err_msg=k)

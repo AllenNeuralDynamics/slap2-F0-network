@@ -106,14 +106,16 @@ from .model import (ModelConfig, SlabBlindSpotNet, blind_window_stats, config_fr
                     make_stats_from_maps)
 from .regmaps import find_statistics
 from .sessionmaps import siblings
+from .fieldfit import MAPS as FIT_MAPS
 from .sharedchange import FIELDS as SHARED_FIELDS
+from .sharedchange import FIT_FIELDS
 from .sharedchange import IMAGES as SHARED_IMAGES
 from .sharedchange import maps_of as shared_maps_of
 from .simulate import SimConfig, excess_summary
 from .stats import load_stats
 from .trialmaps import read_maps
 from .gfpinject import GFPInjectDataset, InjectConfig, field_summary, find_fields, held_out, pair_keys, parse_holdout, parse_spots, read_designs
-from .checkpoints import agreed_indicator, indicator_of, indicator_record
+from .checkpoints import indicator_of, indicator_record
 from .virtual import DiffuseConfig, EventConfig, SceneConfig
 from .virtualdata import VirtualWindowDataset, attach_event_stats, find_templates
 
@@ -238,22 +240,10 @@ def averaged_checkpoint(spec: str) -> dict:
     the soup of fine-tuning steps 800-1700, kept every 100:
     ``avg:FT/steps/step_000000.pt=0.5;FT/steps/step_000[89]00.pt=0.05;FT/steps/step_001[0-7]00.pt=0.05``.
     The model and window settings are the first checkpoint's; all must share
-    the model configuration."""
-    from .average import average_states, parse_specs
+    the model configuration. ``motion_gate_add=A`` among them: ``average``."""
+    from .average import averaged, split_specs
 
-    parts = parse_specs([t for t in spec.split(";") if t])
-    if not parts:
-        raise SystemExit(f"avg: needs at least one checkpoint, not {spec!r}")
-    cks = [torch.load(p, map_location="cpu", weights_only=False) for p, _ in parts]
-    for (p, _), ck in zip(parts, cks):
-        if ck["config"] != cks[0]["config"]:
-            raise SystemExit(f"avg: {p} has another model configuration than {parts[0][0]}")
-    indicator = agreed_indicator(cks, [w for _, w in parts], [p for p, _ in parts])
-    state = average_states([ck["model"] for ck in cks], [w for _, w in parts])
-    tot = sum(w for _, w in parts)
-    print("averaged: " + ", ".join(f"{w / tot:.3g} x {p}" for p, w in parts), flush=True)
-    return {"model": state, "config": cks[0]["config"], "window": cks[0]["window"], "step": None,
-            "indicator": indicator}
+    return averaged(split_specs(spec))
 
 
 def quality_files(files: list[Path], args) -> list[Path]:
@@ -756,8 +746,15 @@ def _forward(model, b, device, amp_dtype, region, aux=False):
             raise SystemExit("this model takes the changes that the field shares (--shared_change): the windows need "
                              "the sums over their field (WindowConfig.shared_change)")
         shared = {k[len("shared_"):]: b[k] for k in SHARED_FIELDS}
+    fit = None
+    if getattr(cfg, "field_fit", False):
+        if any(k not in b for k in FIT_FIELDS):
+            raise SystemExit("this model reads the movie without the changes that the field shares (--field_fit): the "
+                             "windows need the fit over their field (WindowConfig.field_fit)")
+        fit = {k: b[k] for k in FIT_FIELDS}
     with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
-        out = model(x, b["scale"], b["gain"], region, aux=aux, stats=stats, subpixel=b.get("subpixel"), shared=shared)
+        out = model(x, b["scale"], b["gain"], region, aux=aux, stats=stats, subpixel=b.get("subpixel"), shared=shared,
+                    **({} if fit is None else {"fit": fit}))
     if aux:
         return b, out[0].float(), out[1].float(), out[2]
     return b, out[0].float(), out[1].float()
@@ -1081,6 +1078,9 @@ def _model_config(args) -> ModelConfig:
     mcfg.arm_rate = getattr(args, "arm_rate", 1)
     mcfg.shared_change = getattr(args, "shared_change", False)
     mcfg.shared_images = getattr(args, "shared_images", "modes")
+    mcfg.field_fit = getattr(args, "field_fit", False)
+    if mcfg.field_fit and getattr(args, "through_cuts", False):
+        raise SystemExit("--field_fit: not with --through_cuts (the neighbouring trial's frames come without a fit of their own)")
     mcfg.others_maps = getattr(args, "others_maps", False)
     if args.hp_temporal_dilations:
         mcfg.hp_temporal_dilations = [int(d) for d in args.hp_temporal_dilations.split(",")]
@@ -1138,10 +1138,11 @@ def skip_half_plane_blocks(state: dict, cfg: ModelConfig, n: int) -> dict:
     return out
 
 
-def part_columns(src: list[tuple[str, int]], dst: list[tuple[str, int]], what: str) -> list[tuple[slice, slice]]:
+def part_columns(src: list[tuple[str, int]], dst: list[tuple[str, int]], what: str, drop: bool = False
+                 ) -> list[tuple[slice, slice]]:
     """(source columns, target columns) of a layer whose input is made of
     named parts (name, count), for each part the source has; the target
-    must have each with the same size."""
+    must have each with the same size (``drop``: or not at all)."""
     def offsets(parts):  # name -> (first column, count)
         out, at = {}, 0
         for name, n in parts:
@@ -1154,20 +1155,22 @@ def part_columns(src: list[tuple[str, int]], dst: list[tuple[str, int]], what: s
         if not n:
             continue
         b, m = d[name]
+        if drop and not m:
+            continue
         if m != n:
             raise SystemExit(f"checkpoint {what} input {name} ({n} channels) does not fit the model's ({m})")
         pairs.append((slice(a, a + n), slice(b, b + n)))
     return pairs
 
 
-def fusion_columns(src: ModelConfig, dst: ModelConfig) -> list[tuple[slice, slice]]:
+def fusion_columns(src: ModelConfig, dst: ModelConfig, drop: bool = False) -> list[tuple[slice, slice]]:
     """(source columns, target columns) of the first fusion layer for each input
     part (``ModelConfig.fusion_inputs``) the source has; the target must have
     each with the same size."""
-    return part_columns(src.fusion_inputs(), dst.fusion_inputs(), "fusion")
+    return part_columns(src.fusion_inputs(), dst.fusion_inputs(), "fusion", drop)
 
 
-def branch_columns(key: str, src: ModelConfig, dst: ModelConfig) -> list[tuple[slice, slice]] | None:
+def branch_columns(key: str, src: ModelConfig, dst: ModelConfig, drop: bool = False) -> list[tuple[slice, slice]] | None:
     """As ``fusion_columns`` for the first layer of a branch (``key``: its
     weight in the state: past, future, or a half-plane trunk); None for
     other tensors."""
@@ -1177,17 +1180,28 @@ def branch_columns(key: str, src: ModelConfig, dst: ModelConfig) -> list[tuple[s
         temporal = False
     else:
         return None
-    return part_columns(src.branch_input_parts(temporal), dst.branch_input_parts(temporal), "branch")
+    return part_columns(src.branch_input_parts(temporal), dst.branch_input_parts(temporal), "branch", drop)
 
 
-def stats_columns(key: str, src: ModelConfig, dst: ModelConfig) -> list[tuple[slice, slice]] | None:
+def stats_columns(key: str, src: ModelConfig, dst: ModelConfig, drop: bool = False) -> list[tuple[slice, slice]] | None:
     """As ``fusion_columns`` for ``StatsEncoder.inp.weight``."""
     if key != "stats.inp.weight":
         return None
-    return part_columns(src.stats_input_parts(), dst.stats_input_parts(), "stats")
+    return part_columns(src.stats_input_parts(), dst.stats_input_parts(), "stats", drop)
 
 
-def load_compatible(model: torch.nn.Module, state: dict, src_config: dict | ModelConfig) -> str:
+def input_columns(key: str, cfg: ModelConfig) -> int:
+    """The input channels of a layer that ``fusion_columns``, ``branch_columns`` or ``stats_columns`` matches."""
+    if key == "fuse.0.weight":
+        parts = cfg.fusion_inputs()
+    elif key == "stats.inp.weight":
+        parts = cfg.stats_input_parts()
+    else:
+        parts = cfg.branch_input_parts(key in ("past.inp.weight", "future.inp.weight"))
+    return sum(n for _, n in parts)
+
+
+def load_compatible(model: torch.nn.Module, state: dict, src_config: dict | ModelConfig, drop: bool = False) -> str:
     """Load a checkpoint (its weights ``state`` and config ``src_config``) into
     a model that may have more parts (e.g. a slab model's weights into a box
     model): matching tensors are copied; a tensor whose input-channel axis grew
@@ -1198,8 +1212,9 @@ def load_compatible(model: torch.nn.Module, state: dict, src_config: dict | Mode
     a model with edge features), and a checkpoint part the model lacks is
     refused even when the widths agree. The branches' first layers likewise
     (``ModelConfig.branch_input_parts``): the normalised channels added to a
-    checkpoint that already reads pooled inputs sit before them. Returns a
-    summary."""
+    checkpoint that already reads pooled inputs sit before them. ``drop``: the
+    checkpoint's parts that the model lacks are left out, not refused. Returns
+    a summary."""
     own = model.state_dict()
     copied, grown, new = 0, [], []
     state = dict(state)
@@ -1214,19 +1229,25 @@ def load_compatible(model: torch.nn.Module, state: dict, src_config: dict | Mode
             if src in state and k not in state:
                 state[k] = state[src]
         state = {k: v for k, v in state.items() if not k.startswith("hp.")}
+    left = [k for k in state if k not in own] if drop else []
+    state = {k: v for k, v in state.items() if k not in left}
     for k, v in own.items():
         if k not in state:
             new.append(k)
             continue
         w = state[k]
         fits = w.dim() == v.dim() >= 2 and w.shape[0] == v.shape[0] and w.shape[2:] == v.shape[2:]
-        pairs = fusion_columns(src_config, model.cfg) if k == "fuse.0.weight" and fits else None
+        pairs = fusion_columns(src_config, model.cfg, drop) if k == "fuse.0.weight" and fits else None
         if pairs is None and fits:
-            pairs = branch_columns(k, src_config, model.cfg)
+            pairs = branch_columns(k, src_config, model.cfg, drop)
         if pairs is None and fits:
-            pairs = stats_columns(k, src_config, model.cfg)
+            pairs = stats_columns(k, src_config, model.cfg, drop)
         if pairs is not None:  # by input part, also at equal width
-            if sum(s.stop - s.start for s, _ in pairs) != w.shape[1]:
+            used, there = sum(s.stop - s.start for s, _ in pairs), w.shape[1]
+            if drop and used < there == input_columns(k, src_config):  # the columns of the parts that are left out
+                left.append(f"{there - used} columns of {k}")
+                there = used
+            if used != there:
                 raise SystemExit(f"checkpoint tensor {k} {tuple(w.shape)} does not match its config")
             nv = torch.zeros_like(v)
             for s, d in pairs:
@@ -1252,7 +1273,7 @@ def load_compatible(model: torch.nn.Module, state: dict, src_config: dict | Mode
     model.load_state_dict(own)
     gap = f", gap {src_config.gap} -> {model.cfg.gap}" if int(src_config.gap) != int(model.cfg.gap) else ""
     return (f"{copied} tensors copied" + (f", {len(grown)} widened ({', '.join(grown)})" if grown else "")
-            + (f", {len(new)} new" if new else "") + gap)
+            + (f", {len(new)} new" if new else "") + (f", {len(left)} left out" if left else "") + gap)
 
 
 def stats_cache(args, out: Path) -> Path:
@@ -1340,6 +1361,19 @@ UPSTATES = {"upstate_prob": 0.5, "sync_spread_s": (0.003, 0.05)}
 (``EventConfig``)."""
 
 
+def keep_training(model, names: str) -> None:
+    """``--only``: trains the parameters whose names start with one of these (comma-separated); the others keep their
+    values."""
+    starts = tuple(n.strip() for n in names.split(",") if n.strip())
+    for n in starts:
+        if not any(k.startswith(n) for k, _ in model.named_parameters()):
+            raise SystemExit(f"--only {n}: no parameter's name starts with it")
+    for k, p in model.named_parameters():
+        p.requires_grad_(k.startswith(starts))
+    n = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f"--only {names}: {n:,} parameters are trained, the others stay as they are", flush=True)
+
+
 def scene_config(args) -> SceneConfig:
     """The virtual trials' scene from the arguments: with the fast brightness changes that pixels share, or without
     (--no-virtual_fast), and with very bright objects in a share of the trials (--virtual_bright)."""
@@ -1365,8 +1399,18 @@ def scene_config(args) -> SceneConfig:
         raise SystemExit(f"--virtual_depth {share}: a share, 0 to 1")
     if share > 0:
         kw["depth_prob"] = share
+    share = float(getattr(args, "virtual_depth_error", 1.0))
+    if not 0 <= share <= 1:
+        raise SystemExit(f"--virtual_depth_error {share}: a share, 0 to 1")
+    if share != 1:
+        kw["depth_image_error"] = share
     if getattr(args, "virtual_brightness", False):
         kw.update(BRIGHTNESS)
+    share = float(getattr(args, "virtual_growth", 0.0))
+    if not 0 <= share <= 1:
+        raise SystemExit(f"--virtual_growth {share}: a share, 0 to 1")
+    if share > 0:
+        kw["growth_prob"] = share
     return SceneConfig(**kw)
 
 
@@ -1486,7 +1530,15 @@ def gfpinj_set(fields, cfg, seed, n, flip, args, inject, map_names, out, equal, 
                             max_open=getattr(args, "max_open", 32),
                             through_cuts=getattr(args, "through_cuts", False), spots=spots,
                             spot_frac=getattr(args, "gfpinj_spot_frac", 0.0),
-                            spot_weight=getattr(args, "gfpinj_spot_weight", 1.0))
+                            spot_weight=getattr(args, "gfpinj_spot_weight", 1.0),
+                            places=getattr(args, "places", 1) if train else 1)
+
+
+def lr_share(step: int, steps: int, warm: int, time_share: float = 0.0) -> float:
+    """The learning rate at a step over the largest: up over ``warm`` steps, then along a cosine to a tenth at the last of
+    ``steps``, or where ``time_share`` of the time since the first step (--lr_by_time) is further along, as far as that."""
+    done = min(1.0, max(step / steps, time_share))
+    return min(1.0, (step + 1) / warm) * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * done)))
 
 
 def _save_whole(obj, path: Path) -> None:
@@ -1519,6 +1571,8 @@ def train(args) -> None:
         indicator_record(getattr(args, "indicator", "iGluSnFR4f"), getattr(args, "indicator_tau_s", 0.024), args.gap)
     except ValueError as e:
         raise SystemExit(f"--indicator/--indicator_tau_s: {e}") from e
+    if getattr(args, "only", "") and not args.init:
+        raise SystemExit("--only needs --init: the other parameters keep that checkpoint's values")
     if not (math.isfinite(args.ema) and 0 <= args.ema < 1):
         raise SystemExit(f"--ema must be a decay in [0, 1) (0: off), not {args.ema}")
     if not (math.isfinite(args.l2sp) and args.l2sp >= 0):
@@ -1598,7 +1652,7 @@ def train(args) -> None:
                         t_reach=mcfg.window_frames, s_reach=mcfg.spatial_reach,
                         w_unfitted=args.w_unfitted, real_edge_s=args.real_edge_s,
                         frame_varfac=mcfg.frame_varfac, subpixel_features=mcfg.subpixel_features,
-                        shared_change=mcfg.shared_change, shared_images=mcfg.shared_images)
+                        shared_change=mcfg.shared_change, shared_images=mcfg.shared_images, field_fit=mcfg.field_fit)
     # event masking only in training windows, so validation metrics stay comparable across runs
     act_mask = args.activity_mask and ("real" in shares if shares is not None else args.data != "sim")
     wcfg_train = replace(wcfg, event_mask=args.event_mask, event_margin=args.event_margin,
@@ -1608,7 +1662,7 @@ def train(args) -> None:
                          step_weight=getattr(args, "step_weight", 0.0),
                          mask_support=getattr(args, "mask_support", False) and act_mask,
                          mask_synchrony=getattr(args, "mask_synchrony", False) and act_mask,
-                         others_drop=getattr(args, "others_drop", 0.0) if mcfg.shared_change or mcfg.others_maps else 0.0)
+                         others_drop=getattr(args, "others_drop", 0.0) if (mcfg.shared_change or mcfg.others_maps or mcfg.field_fit) else 0.0)
     device = torch.device(args.device if args.device != "auto" else ("cuda" if torch.cuda.is_available() else "cpu"))
     amp_dtype = amp_type(args, device)
     out = Path(args.out)
@@ -1639,7 +1693,7 @@ def train(args) -> None:
         train_files, val_files, found = kd["train_files"], kd["val_files"], kd["found"]
         files = train_files + val_files
         secs = seconds_by_session(train_files)
-    if mcfg.shared_change and mcfg.shared_images == "depth":
+    if (mcfg.shared_change and mcfg.shared_images == "depth") or mcfg.field_fit:
         print(depthimage.coverage(_statistics_in_use(shares, kd, found, train_files, val_files)
                                   + [f.stats for f in inj_train + inj_val]), flush=True)
     # on the trials that are kept: one left out above (no statistics file, no noise statistics) needs no mask.
@@ -1654,7 +1708,8 @@ def train(args) -> None:
         print(f"shared cache {shared}: started from {d}", flush=True)
     if getattr(args, "fill_cache", 0):
         fill_cache(inj_train + inj_val, getattr(args, "gfpinj_discards", "focus"), shared, found,
-                   mcfg.needed_maps() + (shared_maps_of(mcfg.shared_images) if mcfg.shared_change else ()),
+                   mcfg.needed_maps() + (shared_maps_of(mcfg.shared_images) if mcfg.shared_change else ())
+                   + (FIT_MAPS if mcfg.field_fit else ()),
                    args.fill_cache, float(getattr(args, "fill_minutes", 0.0)))
 
     model = SlabBlindSpotNet(mcfg).to(device)
@@ -1671,23 +1726,29 @@ def train(args) -> None:
         if n_skip > 0:
             state = skip_half_plane_blocks(state, icfg, n_skip)
             print(f"--init_skip_hp: the first {n_skip} blocks of its half-plane branches left out")
-        print(f"initialized from {args.init} (step {ck.get('step')}): {load_compatible(model, state, ck['config'])}")
+        print(f"initialized from {args.init} (step {ck.get('step')}): {load_compatible(model, state, ck['config'], getattr(args, 'init_drop', False))}")
         src_ind = indicator_of(ck)
         run_ind = (getattr(args, "indicator", "iGluSnFR4f"), float(getattr(args, "indicator_tau_s", 0.024)))
         if (src_ind["name"], src_ind["tau_s"]) != run_ind:
             print(f"--init: the checkpoint was trained for {src_ind['name']} (tau {1000 * src_ind['tau_s']:g} ms), "
                   f"this run is for {run_ind[0]} (tau {1000 * run_ind[1]:g} ms)", flush=True)
     n_params = sum(p.numel() for p in model.parameters())
+    if getattr(args, "only", ""):
+        keep_training(model, args.only)
     net = fast_model(model, device, args)  # forward passes; model for saving and the optimizer
     anchor =[p.detach().clone() for p in model.parameters()] if args.l2sp else None
     # --ema: the moving average (from the initial weights) is what validation scores and the checkpoints hold
     avg_model = copy.deepcopy(model).requires_grad_(False) if args.ema else None
     net_val = net if avg_model is None else fast_model(avg_model, device, args)
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
+    opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=args.lr, weight_decay=1e-4)
     scaler = torch.amp.GradScaler("cuda", enabled=amp_dtype == torch.float16)
     warm = min(1000, max(1, args.steps // 5))
-    sched = torch.optim.lr_scheduler.LambdaLR(
-        opt, lambda s: min(1.0, (s + 1) / warm) * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * min(1.0, s / args.steps)))))
+    by_time = bool(getattr(args, "lr_by_time", False))
+    if by_time and not args.max_hours > 0:
+        raise SystemExit("--lr_by_time needs --max_hours")
+    started = []  # when the first step ended
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: lr_share(
+        s, args.steps, warm, (time.time() - started[0]) / max(t0 + 3600 * args.max_hours - started[0], 1.0) if by_time and started else 0.0))
 
     sim = sim_config(args) if args.data in ("sim", "mix") and shares is None else None
     frac = args.sim_frac if args.data == "mix" and shares is None else 1.0
@@ -1736,15 +1797,15 @@ def train(args) -> None:
         # scores, which would no longer compare with those of runs without the option
         scene_val = replace(scene_cfg, bright_prob=0.0)
 
-        def virtual_set(fl, cfg, seed, n, per_trial, flip, events_cfg=ev_cfg, scene=scene_val):
+        def virtual_set(fl, cfg, seed, n, per_trial, flip, events_cfg=ev_cfg, scene=scene_val, places=1):
             """Windows of virtual trials rendered from these trials' templates (None without any)."""
             have = [f for f in fl if str(f) in kd["templates"]]
             if not have:
                 return None
             return VirtualWindowDataset([kd["templates"][str(f)] for f in have], cfg, length=n, seed=seed,
                                         scene=scene, events=events_cfg, per_trial=per_trial, flip=flip,
-                                        map_names=map_names,
-                                        groups=by_session(range(len(have)), have) if equal else None)
+                                        map_names=map_names, max_open=min(getattr(args, "max_open", 32), 8),
+                                        groups=by_session(range(len(have)), have) if equal else None, places=places)
 
         weights = None
         if getattr(args, "real_share", ""):
@@ -1766,7 +1827,8 @@ def train(args) -> None:
             if "virtual" in shares:
                 parts["virtual"] = virtual_set(
                     fl, cfg, seed + 2, n, args.per_trial, flip,
-                    events_cfg=ev_cfg if train else EventConfig(**kin_kw), scene=scene_cfg if train else scene_val)
+                    events_cfg=ev_cfg if train else EventConfig(**kin_kw), scene=scene_cfg if train else scene_val,
+                    places=getattr(args, "places", 1) if train else 1)
             if "gfpinj" in shares:
                 parts["gfpinj"] = gfpinj_set(inj_train, cfg, seed + 3, n, flip, args, inj_cfg, map_names, out,
                                              equal, train=train)
@@ -1775,6 +1837,8 @@ def train(args) -> None:
         with_maps = map_names if found is not None else ()  # only with --regstats, as every kind has them then
         if mcfg.shared_change:
             with_maps += SHARED_FIELDS
+        if mcfg.field_fit:
+            with_maps += FIT_FIELDS
         keys = (ITEM_KEYS + (("subpixel",) if mcfg.subpixel_features else ()) + with_maps
                 + (pair_keys(with_maps) if pairs_on else ()))
 
@@ -1997,6 +2061,8 @@ def train(args) -> None:
             opt.zero_grad(set_to_none=True)
             lr_step = sched.get_last_lr()[0]  # the rate this step used
             prof.before_val(step)
+            if not started:
+                started.append(time.time())
             sched.step()
             with torch.no_grad():
                 if anchor is not None:  # --l2sp: back toward the initial weights by lr x l2sp of the distance
@@ -2508,9 +2574,16 @@ def add_arguments(p) -> None:
                    help="virtual kind: share of the trials whose tissue changes with depth as their recording's does "
                         "(depthimage.recording_depth), some of them together with synchronous activity "
                         "(SceneConfig.depth_prob); needs the trials' depth images")
+    p.add_argument("--virtual_depth_error", type=float, default=1.0,
+                   help="virtual kind, with --virtual_depth: how far the depth image that the network is given is off, as the "
+                        "largest share of the way from the scene's own response to the stack's (SceneConfig.depth_image_error). "
+                        "1 was used up to `fit2`; 0.6 has the error of GFP recordings")
     p.add_argument("--virtual_brightness", action="store_true",
                    help="virtual kind: also activity-free brightness changes over seconds: the laser's power, blood, and "
                         "the laser's line through its lens (train.BRIGHTNESS)")
+    p.add_argument("--virtual_growth", type=float, default=0.0,
+                   help="virtual kind: share of the trials in which single small structures grow or shrink, as spines do "
+                        "(virtual.growing_spots, SceneConfig.growth_prob)")
     p.add_argument("--virtual_tau_s", type=float, default=None,
                    help="virtual kind: the events' decay time constant, s, in place of the recording's (SILo's tau_s "
                         "in event_statistics.json, else 0.024), e.g. 0.153 for iGluSnFR4s events on 4f templates")
@@ -2539,6 +2612,9 @@ def add_arguments(p) -> None:
                         "open, least recently used first out; 0 = no limit")
     p.add_argument("--steps", type=int, default=20000)
     p.add_argument("--max_hours", type=float, default=0.0, help="stop (and validate, save) after this long; 0 = no limit")
+    p.add_argument("--lr_by_time", action="store_true",
+                   help="the learning rate falls to its end by --max_hours, or by --steps where that comes first: for a run whose "
+                        "steps per hour are not known. Without it a run that ends by its time ends at a higher rate")
     p.add_argument("--lr", type=float, default=2e-4)
     p.add_argument("--data", choices=["sim", "real", "mix"], default="sim",
                    help="train on simulated windows (true baseline), real residuals or a mix (--sim_frac)")
@@ -2607,6 +2683,10 @@ def add_arguments(p) -> None:
     p.add_argument("--gfpinj_edge_s", type=float, default=0.25,
                    help="gfpinj kind: no onsets this close to a trial's ends, s (4s: 0.6, at least the blind window)")
     p.add_argument("--gfpinj_per_trial", type=int, default=4, help="gfpinj kind: windows cut from one rendered trial")
+    p.add_argument("--places", type=int, default=1,
+                   help="virtual and gfpinj kinds: the places of its field that a rendered training trial's windows are cut from, "
+                        "in turn. Where the whole field is rendered (--field_fit, --shared_change) further places cost little: "
+                        "with 3, and three times as many windows per trial, a window takes less than half the time")
     p.add_argument("--gfpinj_discards", choices=["focus", "recnegerr"], default="focus",
                    help="gfpinj kind: frames discarded as SILo discards them (focus: its default since December 2026)")
     p.add_argument("--pair_w_mu", type=float, default=0.0,
@@ -2691,9 +2771,15 @@ def add_arguments(p) -> None:
     p.add_argument("--val_free", action="store_true",
                    help="also validate on held-out windows simulated without activity (free_*)")
     p.add_argument("--init", default="", help="start from this checkpoint (e.g. a simulation-pretrained best.pt)")
+    p.add_argument("--init_drop", action="store_true",
+                   help="with --init: leave out the parts of the checkpoint that this network does not have (half-planes, "
+                        "pooled features, ...) instead of stopping")
     p.add_argument("--init_skip_hp", type=int, default=0, metavar="N",
                    help="leave out the first N blocks of --init's half-plane branches (this network has only the later "
                         "ones; no effect where --init has as few already)")
+    p.add_argument("--only", default="",
+                   help="train only the parameters whose names start with one of these (comma-separated), e.g. head_fit: how "
+                        "much of the field's fit counts (ModelConfig.field_fit), set anew after a training; needs --init")
     p.add_argument("--ema", type=float, default=0.0,
                    help="validate, select and save an exponential moving average of the weights, this decay per "
                         "optimizer step (0.995: a 200-step horizon), starting at the initial weights; the raw "
@@ -2790,6 +2876,10 @@ def add_arguments(p) -> None:
                    help="with --shared_change: the images of that fit besides brightness, shift and focus: the other "
                         "trials' three shared modes, or the pixels' response to depth (depthimage), with the field's "
                         "brightness given as slow changes only (ModelConfig.shared_images)")
+    p.add_argument("--field_fit", action="store_true",
+                   help="the changes that the field shares (depth, shift, focus, stretch, slow brightness) are fitted before "
+                        "the network and taken out of its movie (fieldfit; ModelConfig.field_fit); needs --regstats, and "
+                        "goes without --shared_change and, as nothing has to see the output frame, --box_radius")
     p.add_argument("--depth_images", default="",
                    help="folders (comma-separated) with the trials' depth images, <session>/<stem>_DEPTHIMAGE-80Hz.h5 "
                         "(code/depth_images.py), for trials that have none beside their statistics files")
