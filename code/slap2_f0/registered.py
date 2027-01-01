@@ -59,6 +59,7 @@ import torch
 
 from .fieldfit import GROUP as COMPONENTS
 from .fieldfit import IMAGES as FIT_IMAGES
+from .fieldfit import ValidMovie, trial_fit
 from .checkpoints import RELEASED, baseline_attrs, describe_indicator
 from .io import _discard_masked_varfac, read_pages_direct, subpixel_blur
 from .predict import host_memory_gb, load_checkpoint, movie_gain, predict_trial, prepare, tile_frames, valid_index
@@ -309,7 +310,7 @@ def prepare_unit(movie_path: Path, adata: Path, channel: int = 0, nan_thresh: fl
                  motion_thresh: float = 2.0, discard_initial_s: float = 0.0, valid_only: bool = False,
                  fast_read: bool = False, frame_varfac: bool = False, rule: str = "focus",
                  focus_loss_thresh: float = 0.1, focus_z_thresh: float = 4.0, cuts: tuple | None = None,
-                 unmix_alpha: float = 0.0) -> dict:
+                 unmix_alpha: float = 0.0, fit: tuple | None = None) -> dict:
     """Load and prepare one trial-path (``load_registered``, ``ArrayTrial``,
     ``movie_stats``) with the seconds of each step. Picklable, so that a worker
     process can prepare the next trial-paths while the GPU works (--prefetch).
@@ -317,7 +318,11 @@ def prepare_unit(movie_path: Path, adata: Path, channel: int = 0, nan_thresh: fl
     into the neighbouring trials of a continuous recording, ``frames`` of each
     (``extend_through_cuts``); ``own`` is then the trial's own frames.
     ``unmix_alpha``: as in ``load_registered``; ``added_var`` is then the noise
-    it adds."""
+    it adds.
+    ``fit`` ``(names of maps, threads)``, for models that fit the field's changes
+    first (``fieldfit``): reads the trial's maps (``maps``) and makes the fit
+    (``change``) here as well, and hands on the movie's valid pixels only (a
+    ``ValidMovie``), a tenth of the movie."""
     if cuts is not None and unmix_alpha:
         raise ValueError("the neighbours' frames are read as recorded: not with unmix_alpha")
     t0 = time.time()
@@ -366,6 +371,15 @@ def prepare_unit(movie_path: Path, adata: Path, channel: int = 0, nan_thresh: fl
             tr, Path(adata).parent, Path(adata).name[: -len("_ALIGNMENTDATA.h5")], cuts[0], int(cuts[1]), channel,
             rule, fast_read, discard_initial_s=discard_initial_s, **thresholds)
         out["load_s"] += time.time() - t4
+    if fit is not None:
+        t5, (names, threads) = time.time(), fit
+        found = read_maps(Path(adata).with_name(Path(adata).name[: -len("_ALIGNMENTDATA.h5")] + "_REGSTATS-80Hz.h5"), names, channel)
+        out["maps"] = {k: v.astype(np.float32) for k, v in found.items()}
+        out["maps_s"] = time.time() - t5
+        movie = ValidMovie(tr._f["movie"][0], tr.valid, threads=threads)  # NaN on discarded frames already
+        out["change"] = trial_fit(tr, out["maps"], movie, threads=threads).light()
+        tr._f["movie"] = [movie]
+        out["fit_s"] = time.time() - t5 - out["maps_s"]
     return out
 
 
@@ -454,6 +468,28 @@ def _pool(n: int):
     import multiprocessing as mp
     from concurrent.futures import ProcessPoolExecutor
     return ProcessPoolExecutor(n, mp_context=mp.get_context("spawn"))
+
+
+class _Loaders:
+    """``n`` worker processes that prepare the next trial-paths. Each keeps to one imaging path as far as there are
+    enough of them: what a path's maps take from its other trials is worked out once per process."""
+
+    def __init__(self, n: int, groups: list):
+        names = sorted(set(groups))
+        self.pools = [_pool(1) for _ in range(n)]
+        self.mine = {g: [w for w in range(n) if w % len(names) == i % n] for i, g in enumerate(names)}
+        self.sent = dict.fromkeys(names, 0)
+
+    def submit(self, group, fn, *args):
+        """``fn(*args)`` in the next of the group's processes: its future."""
+        mine = self.mine[group]
+        self.sent[group] += 1
+        return self.pools[mine[(self.sent[group] - 1) % len(mine)]].submit(fn, *args)
+
+    def shutdown(self, **kw) -> None:
+        """As an executor's."""
+        for pool in self.pools:
+            pool.shutdown(**kw)
 
 
 class _Done:
@@ -588,7 +624,8 @@ def run(args: argparse.Namespace) -> None:
         args.engine = "stream"
         args.valid_stats = args.fast_read = True  # not --cudnn_benchmark: slower on some GPUs
         if not low_ram:
-            args.prefetch = args.prefetch or 1
+            prefetch = args.prefetch
+            args.prefetch = prefetch or 1
             args.async_write = True
     if low_ram and (args.fast or args.prefetch > 0 or args.async_write):
         args.prefetch = 0
@@ -616,6 +653,9 @@ def run(args: argparse.Namespace) -> None:
         model.cfg = cfg
     fused, compiled = elementwise_steps(args, device) if args.engine == "stream" else (False, False)
     sparse = args.engine == "stream" and sparse_branches(args, model.cfg)
+    fits = sparse and model.cfg.field_fit  # then the fit is made where a trial is prepared, which takes longer than the network:
+    if fits and args.fast and not low_ram and not prefetch:
+        args.prefetch = 2  # a worker for each imaging path
     print(f"{args.ckpt}: {describe_indicator(ck)}", flush=True)
     print(f"{args.ckpt} (step {ck.get('step')}, box radius {model.cfg.box_radius}, varfac {model.cfg.varfac_norm}) "
           f"on {device}, {dtype}; engine {args.engine}, prefetch {args.prefetch}, async write "
@@ -655,18 +695,24 @@ def run(args: argparse.Namespace) -> None:
             raise SystemExit(f"--through_cuts: no trial table {table} (--trial_table): it says which trial ends are "
                              "cuts of one recording")
 
+    # the fit made before the network, and the maps it needs, where the trial is prepared: the GPU does not wait for them
+    from .stream import fit_threads
+    fit = (model.cfg.input_maps(), fit_threads(args.prefetch + 2)) if fits else None
+
     def prep_args(movie_path, stem):
         return (movie_path, moco / f"{stem}_ALIGNMENTDATA.h5", args.channel - 1, args.nan_thresh,
                 args.motion_thresh, args.discard_initial_s, bool(args.valid_stats), bool(args.fast_read),
                 bool(getattr(model.cfg, "frame_varfac", False)), *discard_rule(args),
-                None if table is None else (str(table), wcfg.t_reach), alpha)
+                None if table is None else (str(table), wcfg.t_reach), alpha, fit)
 
-    loaders, writer = _pool(args.prefetch), _pool(1 if args.async_write else 0)
+    path_of = [stem[stem.rfind("DMD"):] for _, stem, _ in units]
+    loaders = _Loaders(args.prefetch, path_of) if args.prefetch > 0 and units else None
+    writer = _pool(1 if args.async_write else 0)
     prepared = {}
 
     def ahead(i):  # start preparing unit i in a worker
         if loaders is not None and i < len(units) and i not in prepared:
-            prepared[i] = loaders.submit(prepare_unit, *prep_args(*units[i][:2]))
+            prepared[i] = loaders.submit(path_of[i], prepare_unit, *prep_args(*units[i][:2]))
 
     writes = []  # (future of the write's seconds, report entry, message), in unit order
 
@@ -699,13 +745,13 @@ def run(args: argparse.Namespace) -> None:
             valid, discard = tr.valid, tr.discard
             t2 = time.time()
             rows, cols = valid_index(tr)
-            maps = None
-            if model.cfg.reads_maps:  # on the registered grid, which is the trial's own here
+            maps = prep.get("maps")
+            if model.cfg.reads_maps and maps is None:  # on the registered grid, which is the trial's own here
                 found = read_maps(moco / f"{stem}_REGSTATS-80Hz.h5", model.cfg.input_maps(), args.channel - 1)
                 maps = {k: v.astype(np.float32) for k, v in found.items()}
             own, kept = prep.get("own"), {}
             if sp is not None:
-                mu, var = sp.predict(tr, st, rows, cols, movie=movie, masked=True, maps=maps)
+                mu, var = sp.predict(tr, st, rows, cols, movie=movie, masked=True, maps=maps, change=prep.get("change"))
                 tile = sp.chunk
             else:
                 # the tile size predict_trial would choose, made explicit for the report
@@ -717,21 +763,21 @@ def run(args: argparse.Namespace) -> None:
             change = kept.get("change") if sp is None else sp.change
             if own is not None:  # the trial's own frames of a movie that ran on through the cuts
                 mu, var = mu[own[0]:own[1]], var[own[0]:own[1]]
-                movie, discard = movie[own[0]:own[1]], discard[own[0]:own[1]]
+                discard = discard[own[0]:own[1]]
                 change = None if change is None else change.part(*own)
             if prep["added_var"] is not None and args.sd:  # the other channel's noise: SILo adds it itself
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore", RuntimeWarning)  # pixels without a value
                     var *= deflation(np.nanmean(np.maximum(var, 0), axis=0, dtype=np.float64),
                                      prep["added_var"][rows, cols]) ** 2
-            shape = movie.shape
-            T, R, C = shape
+            T, R, C = shape = (len(mu),) + tuple(movie.shape[1:])
             del movie
             attrs = {"checkpoint": str(args.ckpt), "step": int(ck.get("step") or 0), **baseline_attrs(ck),
                      "box_radius": int(model.cfg.box_radius), "gain": float(st["gain"]), "scale": tr.scale,
                      "align_hz": hz, "n_frames": T, "n_valid": int(valid.sum()), "n_discarded": int(discard.sum()),
                      **discard_attrs(args), "source": movie_path.name, "precision": dtype, "unmix_alpha": alpha,
                      "seconds_load": prep["load_s"], "seconds_stats": prep["stats_s"], "seconds_network": t3 - t2}
+            made = {k: prep[k] for k in ("maps_s", "fit_s") if k in prep}
             if table is not None:  # asked for, whether or not this trial ends at a cut
                 attrs["cut_context"] = True
             if prep.get("cuts"):  # the sides read through cuts of a continuous recording
@@ -748,6 +794,7 @@ def run(args: argparse.Namespace) -> None:
             del mu16, sd16
             msg = (f"{stem}: {T} frames, {R}x{C}, {int(valid.sum())} valid px, {int(discard.sum())} discarded; "
                    f"load {attrs['seconds_load']:.0f} s, stats {attrs['seconds_stats']:.0f} s, "
+                   + (f"maps {made['maps_s']:.0f} s, fit {made['fit_s']:.0f} s, " if made else "")
                    + (f"waited {wait_s:.0f} s, " if loaders is not None else "") + f"network {t3 - t2:.0f} s"
                    + (f"; loss of in-focus structure computed from the movies of {', '.join(computed)} "
                       "(giant focus-stats saves it)" if computed else ""))
@@ -757,7 +804,7 @@ def run(args: argparse.Namespace) -> None:
                 "valid_px": int(valid.sum()), "discarded": int(discard.sum()), **discard_attrs(args), "unmix_alpha": alpha,
                 "focus_computed": computed, "out_frames": int(tile),
                 "batch": args.batch,
-                "load_s": attrs["seconds_load"], "stats_s": attrs["seconds_stats"], "network_s": t3 - t2,
+                "load_s": attrs["seconds_load"], "stats_s": attrs["seconds_stats"], **made, "network_s": t3 - t2,
                 "wait_s": wait_s, "engine": args.engine, "prefetch": args.prefetch,
                 "async_write": bool(args.async_write), "cudnn_benchmark": bool(args.cudnn_benchmark),
                 "valid_stats": bool(args.valid_stats), "fast_read": bool(args.fast_read),
@@ -858,6 +905,6 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("--cudnn_benchmark", action="store_true", help="let cuDNN time its algorithms once per shape")
     p.add_argument("--fast", action="store_true",
                    help="the speed options that keep the baselines (to float16 rounding): --engine stream, --prefetch "
-                        "1 (unless given), --async_write, --valid_stats, --fast_read, --fused_ops, --sparse where the "
+                        "1 (2 for a checkpoint that fits the field's changes first; unless given), --async_write, --valid_stats, --fast_read, --fused_ops, --sparse where the "
                         "checkpoint allows it, and --compile_ops where Triton is installed (--cudnn_benchmark separately: slower on an 8 GB display GPU)")
     p.add_argument("--compile", action="store_true", help="torch.compile the model (needs Triton; --engine tiles)")
