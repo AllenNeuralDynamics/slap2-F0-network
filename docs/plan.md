@@ -4253,8 +4253,8 @@ When many sources are active at once, the tissue between them brightens as well:
 
 Do real recordings have activity-free brightness changes that F0 must follow, and how fast are they? Read from raw samples and registered movies.
 
-- **REM-like dimming** (Kort's `WISC_TEST_REC_3`, 108 min, 1-s images, both imaging paths). Four times (at 20, 45, 65 and 92 min) the image dims for 2 to 3 min and recovers within 3 to 19 s, in both paths together. Green falls by 19 to 23% in the largest region of path 1 and by 11 to 15% in that of path 2. Red falls less: 9 to 12% in path 1. The red light of lipofuscin, which has no activity, falls by 5 to 11% like the other red light, so this is a loss of light and not less calcium. In path 2 the image stays at its place in the reference stack (depth within 0.1 um, sideways within 0.3 px). More blood in front of the tissue fits all of this: it absorbs green several times more strongly than red. (Path 1 cannot be placed in depth so surely: from 45 min on its best place jumps between 77.5 and 81 um.) Length and time course fit REM sleep; the recording's sleep stages were not at hand.
-- **Awakening** (`WISC_TEST_REC_2`): four steps in path 2, green up by 4 to 7.5% within about 10 s and staying, red up by 1 to 3%, lipofuscin's red light unchanged. This fits less blood too, but the steps are small and a change of tonic glutamate is not excluded.
+- **Long dimming** (Kort's `WISC_TEST_REC_3`, 108 min, 1-s images, both imaging paths). Four times (at 20, 45, 65 and 92 min) the image dims for 2 to 3 min and recovers within 3 to 19 s, in both paths together. Green falls by 19 to 23% in the largest region of path 1 and by 11 to 15% in that of path 2. Red falls less: 9 to 12% in path 1. The red light of lipofuscin, which has no activity, falls by 5 to 11% like the other red light, so this is a loss of light and not less calcium. In path 2 the image stays at its place in the reference stack (depth within 0.1 um, sideways within 0.3 px). More blood in front of the tissue fits all of this: it absorbs green several times more strongly than red. (Path 1 cannot be placed in depth so surely: from 45 min on its best place jumps between 77.5 and 81 um.)
+- **Lasting steps** (`WISC_TEST_REC_2`): four in path 2, green up by 4 to 7.5% within about 10 s and staying, red up by 1 to 3%, lipofuscin's red light unchanged. This fits less blood too, but the steps are small and a change of tonic glutamate is not excluded.
 - **Laser** (889332_2026-12-17, awake): 1.4% within and 1.5 to 1.7% between trials, alike in green and red (r 0.80 to 0.95) and in both paths (0.75 to 0.96). On GFP 0.4 to 0.5% per octave between 0.3 and 10 s, shared by both paths.
 - **Rows:** `WISC_TEST_REC_2` has changes along the DMD's rows of 2 to 3.5%, in part shifts of the image, and in path 2 a slow change between top and bottom with a step at about 30 min.
 
@@ -4276,7 +4276,7 @@ All of these last seconds or longer, so the network's slow brightness (0.5 and 2
 
 v1 takes up less activity than v2, but hardly follows changes with depth.
 
-**Slow waves** (`WISC_TEST_REC_2`, glutamate, 12 trials around an awakening, both paths). Active pixels are the half brighter in the mean image whose fast changes are the most skewed; busy frames are the 5% with the most activity over a floor of 3 s:
+**Slow waves** (`WISC_TEST_REC_2`, glutamate, 12 trials, both paths). Active pixels are the half brighter in the mean image whose fast changes are the most skewed; busy frames are the 5% with the most activity over a floor of 3 s:
 
 | | path 1, v1 | path 1, v2 | path 2, v1 | path 2, v2 |
 |---|---|---|---|---|
@@ -4287,7 +4287,7 @@ v1 takes up less activity than v2, but hardly follows changes with depth.
 
 This is what Kort reported: with v2, more than half of the slow waves is taken for baseline. Part of the signal at quiet pixels may be a real change of brightness, so the share is an upper bound of the error there. `WISC_TEST_REC_3` says the same (21 trials, 62.5 to 69.5 min): 33 and 30% with v1, 62 and 53% with v2.
 
-**The end of a REM-like episode** (`WISC_TEST_REC_3`, the same trials; quiet pixels, 1-s means): in the episode the signal is 25 and 16% below the level after it, and F0 of both networks lies within 0.7% of the signal in it and after it. Within the three trials in which the brightness comes back, F0 follows 42 to 77% (path 1) and 16 to 58% (path 2) of the 1-s changes with v1, 83 to 90% and 49 to 75% with v2.
+**The end of a long dimming** (`WISC_TEST_REC_3`, the same trials; quiet pixels, 1-s means): in the dimming the signal is 25 and 16% below the level after it, and F0 of both networks lies within 0.7% of the signal in it and after it. Within the three trials in which the brightness comes back, F0 follows 42 to 77% (path 1) and 16 to 58% (path 2) of the 1-s changes with v1, 83 to 90% and 49 to 75% with v2.
 
 
 ### Results of the depth network (2026-12-31)
@@ -4314,7 +4314,7 @@ Kort's slow waves, path 1 / path 2, share of the 0.4 to 3 Hz signal at active pi
 | `WISC_TEST_REC_2` | 26 / 25 | 59 / 55 | 15 / 16 | 15 / 16 |
 | `WISC_TEST_REC_3` | 33 / 30 | 62 / 53 | 31 / 26 | 23 / 19 |
 
-In `WISC_TEST_REC_3` 6 to 9 points come through the depth image, whether real movement or activity is not known. At the end of its REM-like episode the signal over F0 differs by less than 0.2% between inside and after it, as with v1 and v2.
+In `WISC_TEST_REC_3` 6 to 9 points come through the depth image, whether real movement or activity is not known. At the end of its long dimming the signal over F0 differs by less than 0.2% between inside and after it, as with v1 and v2.
 
 Synchronous moments of three held-out sensor recordings (51 bursts; the signal rises by 10.9% at the sources, 4.9% at equally bright places): F0 rises by 3.0 / 2.6% with v1, 6.6 / 4.1% with v2, 2.5 / 2.0% with depth.
 
@@ -4575,6 +4575,8 @@ With v2 the traces of the sources are all but independent of each other, as Kort
 - **What the longer training changed is the level**: F0 is 0.8% higher on GFP and about 2% at active pixels of sensor recordings. On silent GFP that halves what F0 lacks and lowers the error; with the level set right the two have the same error, lower than that of v2 and `depth`.
 - At the active pixels the higher level is too high: in calm moments the signal lies 2.7% below F0, with `fitc` 0.6%. At the sources of eight mice F0 lies 2.1% above the target (`fit` 1.3%). And it follows known changes of brightness less.
 - **`fitc` is the candidate**, by the rule that F0 is rather a little low than high. More training of this kind is not worth its hours.
+
+**Released as `iGluSnFR4f_80Hz_v3`** (2027-01-01, the user's decision): `fitc`, sha256 c4ce6623..., the current network for iGluSnFR4f in place of `iGluSnFR4f_80Hz_v2`.
 
 ### What the network adds to the fit, and its window (2027-01-01)
 
