@@ -257,6 +257,26 @@ def test_the_blind_spot_with_synchronous_activity(made, monkeypatch):
     assert np.corrcoef(x, y)[0, 1] > 0.95 and abs(x.mean() - y.mean()) < 0.1 * np.ptp(y)
 
 
+def test_halves_that_lack_different_pixels_still_agree(made):
+    """The courses of the field's halves are those of all their pixels where one half lacks many and the other none, so
+    the motion is trusted, and followed, as before."""
+    fit, movie = made["fit"], made["movie"].copy()
+    r, c = np.unravel_index(fit.px, fit.shape)
+    gone = np.zeros((R, C), bool)
+    gone[r, c] = ((r // ff.TILE + c // ff.TILE) % 2 == 0) & (r < 40)
+    lack = np.arange(T) % 3 == 0
+    movie[np.ix_(lack, *(np.arange(n) for n in (R, C)))] = np.where(gone, np.nan, movie[lack])
+    got, want = fit.solve(fit.sums(movie)), made["change"]
+    for a, b in zip(got.halves, want.halves):
+        for i in (1, 2):  # depth, shift
+            assert np.corrcoef(a[lack, i], b[lack, i])[0, 1] > 0.9
+            assert np.polyfit(b[lack, i], a[lack, i], 1)[0] == pytest.approx(1, abs=0.1)
+    assert np.abs(got.gate[:, 1:3] - want.gate[:, 1:3]).max() < 0.05
+    rows, cols = np.nonzero(np.isfinite(made["mean"]))
+    w = made["mean"][rows, cols]
+    assert share(got.pixels(rows, cols, 0, T)[0], made["motion"][:, rows, cols], w) > 0.9
+
+
 def test_blocks_of_frames_and_pixels(made):
     """The sums added up from blocks of frames, or given pixel by pixel, are those of the whole movie; frames to skip
     are as frames without data."""

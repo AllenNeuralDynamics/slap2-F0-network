@@ -79,7 +79,7 @@ LIMITS = (0.5, 2.0)
 """The fit's factor stays within these, as the network's own correction does (``ModelConfig.max_log_correction``)."""
 FIELDS = FIT_FIELDS
 """What a window carries (``Change.window``)."""
-VERSION = 4
+VERSION = 5
 """Raised when the fit of the same trial changes: a cache of older ones is then not used."""
 
 
@@ -289,17 +289,21 @@ class FieldFit:
         sync, use[SYNC], use[FINE] = bool(use[SYNC] and use[FINE]), False, False
         k = np.flatnonzero(use)
         ks = np.append(k, FINE) if sync else k
-        share = np.zeros(n) if none else sums.pairs[:, 0].astype(np.float64) / max(self.gram[0, 0], 1e-300)
+        pairs = sums.pairs.sum(0, dtype=np.float64)
+        share = np.zeros(n) if none else pairs[:, 0] / max(self.gram[0, 0], 1e-300)
         w = (share >= SEEN).astype(np.float64)
         if none or w.sum() < 2 * FAST:
             return Change.nothing(self, n)
         eye, on = RIDGE * np.eye(len(ks)), w > 0
         whole = sums.half.sum(0, dtype=np.float64)[:, ks]
         at, last = np.ix_(ks, ks), len(k)
-        half = lambda h, j: ((sums.half[h][:, j] / np.maximum(share, SEEN)[:, None])  # noqa: E731
-                             @ np.linalg.inv(self._gram_half[h][np.ix_(j, j)] + RIDGE * np.eye(len(j))))
+        some = np.flatnonzero(on & (sums.count < self.px.size))  # frames in which quiet pixels are missing
+        half = lambda h, j: self._of_half(sums, h, j, some)  # noqa: E731
         halves = [half(h, k) for h in (0, 1)]
-        gates = _gates(*halves, w)
+        # the halves are compared where each of them has data
+        both_seen = w * np.all([sums.pairs[h, :, 0] >= SEEN * self._gram_half[h][0, 0] for h in (0, 1)], 0)
+        wh = both_seen if both_seen.sum() >= 2 * FAST else w
+        gates = _gates(*halves, wh)
         # each tile without its own pixels and those around it, from the pixels that have data in each frame
         gram = self.gram[at][None] - self._gram_near[:, ks][:, :, ks] + eye
         cj = (whole[None] - sums.near[:, :, ks]) @ np.linalg.inv(gram)
@@ -308,9 +312,8 @@ class FieldFit:
         takes = lambda g, c: np.linalg.solve(g[..., :last, :last], np.stack([g[..., :last, last], c], -1))  # noqa: E731
         up = np.broadcast_to(takes(gram, self.gram[k, SYNC][None] - self._gram_near[:, k, SYNC])[:, None],
                              (len(cj), n, last, 2)).copy() if sync else None
-        some = np.flatnonzero(on & (sums.count < self.px.size))  # frames in which quiet pixels are missing
         if len(some):
-            g = self._square(sums.pairs[some].astype(np.float64))
+            g = self._square(pairs[some])
             for j in range(len(cj)):
                 a = g - self._gram_near[j]
                 for t, pairs in sums.lost[j]:  # those among them that the tile leaves out anyway
@@ -323,7 +326,7 @@ class FieldFit:
         active = None
         if sync:  # as far as the halves agree on it; the rest goes back to where it is without this image
             both = [half(h, ks)[:, last:] for h in (0, 1)]
-            trust = _gates(*both, w, _slower)
+            trust = _gates(*both, wh, _slower)
             s = cj[:, :, last:] - (cj[:, :, last:] * w[:, None]).sum(1, keepdims=True) / w.sum()
             active = sum(b * g[0, 0] for b, g in zip(_slower(s, w), trust)) * self.unit[FINE] / self.unit[SYNC]
             cj = cj[:, :, :last] + up[..., 0] * cj[:, :, last:] - up[..., 1] * active
@@ -352,6 +355,18 @@ class FieldFit:
         for full_h, h in zip(both, halves):
             full_h[:, k] = (h - (h * w[:, None]).sum(0) / w.sum()) * w[:, None]
         return Change(self, course.astype(np.float32), near, quick.mean(0).astype(np.float32), gate, both)
+
+    def _of_half(self, sums: "Sums", h: int, images: np.ndarray, some: np.ndarray) -> np.ndarray:
+        """The courses ``(frames, images)`` of one half of the field, each frame from the pixels that it has data of:
+        ``some`` are the frames that lack any. (Were the half fitted as if it had all of them, what is missing in one half
+        and not in the other would pass for noise, and so for a reason to follow the field's motion less.)"""
+        at, eye = np.ix_(images, images), RIDGE * np.eye(len(images))
+        y = sums.half[h][:, images].astype(np.float64)
+        out = y @ np.linalg.inv(self._gram_half[h][at] + eye)
+        if len(some):
+            gram = self._square(sums.pairs[h, some].astype(np.float64))[:, images][:, :, images]
+            out[some] = np.linalg.solve(gram + eye, y[some][..., None])[..., 0]
+        return out
 
     def _around(self, sums: "Sums", course: np.ndarray, quick: np.ndarray, share: np.ndarray, pull: np.ndarray) -> np.ndarray:
         """The slow brightness around each cell beside the field's, ``(bins, cell rows, cell cols)``: of the quiet
@@ -401,7 +416,7 @@ class Sums:
         nb = -(-n // BIN)
         self.half = np.zeros((2, n, N_FIT), np.float32)
         self.near = np.zeros((len(fit._near), n, N_FIT), np.float32)
-        self.pairs = np.zeros((n, fit._pairs.shape[1]), np.float32)
+        self.pairs = np.zeros((2, n, fit._pairs.shape[1]), np.float32)  # per half of the field
         self.count = np.zeros(n, np.int64)  # the pixels with data in each frame
         self.lost = [[] for _ in fit._near]  # per tile: frames, and the pairs of the pixels it leaves out that lack data
         self.num, self.den = (np.zeros((nb, fit.grid[0] * fit.grid[1]), np.float32) for _ in range(2))
@@ -423,6 +438,7 @@ class Sums:
         mine = lambda k: k[np.searchsorted(k, p0):np.searchsorted(k, p1)] - p0  # noqa: E731
         for h, k in enumerate(map(mine, f._half)):
             self.half[h, at] += d[k].T @ wi[k]
+            self.pairs[h, at] += pairs[k].sum(0) if whole else ok[k].T.astype(np.float32) @ pairs[k]
         for j, k in enumerate(map(mine, f._near)):
             if not len(k):
                 continue
@@ -432,7 +448,6 @@ class Sums:
                 t = np.flatnonzero(gone.any(0))
                 if len(t):
                     self.lost[j].append((t + t0, gone[:, t].T.astype(np.float32) @ pairs[k]))
-        self.pairs[at] += pairs.sum(0) if whole else ok.T.astype(np.float32) @ pairs
         self.count[at] += ok.sum(0)
         if not d.size:
             return

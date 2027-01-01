@@ -315,6 +315,18 @@ def test_an_averaged_checkpoint(tmp_path, ckpt):
     np.testing.assert_array_equal(base[1], base[0])
     info = json.loads((out / "sess_1" / "run_info.json").read_text())["checkpoint"]
     assert Path(info["path"]) == out / "mix.pt" and info["sha256"] == silo_baseline.file_sha256(out / "mix.pt")
+    # again into the same folder: the same average goes on with its file, another one stops and leaves it as it is
+    other = torch.load(ckpt, map_location="cpu", weights_only=False)
+    other["model"]["head_mu.bias"] = other["model"]["head_mu.bias"] + 0.1
+    torch.save(other, tmp_path / "other.pt")
+    kept = (out / "mix.pt").stat().st_mtime_ns
+    for spec, rc in ((f"avg:{ckpt}=0.5|{ckpt}=0.5", 0), (f"avg:{ckpt}=0.5|{tmp_path / 'other.pt'}=0.5", 1)):
+        assert pr.main([str(data), str(out), "--ckpt", spec, "--ckpt_label", "mix", "--device", "cpu", "--out_frames", "64",
+                        "--trial_paths", "E1T1DMD1", "--scratch", str(tmp_path / "s_again")]) == rc
+        assert (out / "mix.pt").stat().st_mtime_ns == kept and info["sha256"] == silo_baseline.file_sha256(out / "mix.pt")
+    saved = torch.load(out / "mix.pt", map_location="cpu", weights_only=False)
+    assert pr._same_network(out / "mix.pt", saved)
+    assert not pr._same_network(out / "mix.pt", {**saved, "config": {**saved["config"], "gap": saved["config"]["gap"] + 1}})
 
 
 def test_baselines_of_the_other_cut_context_are_refused(tmp_path, ckpt):
