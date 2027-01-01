@@ -4575,3 +4575,42 @@ With v2 the traces of the sources are all but independent of each other, as Kort
 - **What the longer training changed is the level**: F0 is 0.8% higher on GFP and about 2% at active pixels of sensor recordings. On silent GFP that halves what F0 lacks and lowers the error; with the level set right the two have the same error, lower than that of v2 and `depth`.
 - At the active pixels the higher level is too high: in calm moments the signal lies 2.7% below F0, with `fitc` 0.6%. At the sources of eight mice F0 lies 2.1% above the target (`fit` 1.3%). And it follows known changes of brightness less.
 - **`fitc` is the candidate**, by the rule that F0 is rather a little low than high. More training of this kind is not worth its hours.
+
+### What the network adds to the fit, and its window (2027-01-01)
+
+**The fit alone against the network** (`fitc`, released as `iGluSnFR4f_80Hz_v3`). "Fit alone": mean image x fit. "Fit + median": also times each pixel's running median over 4 s of 8-frame means, the kind of baseline that SILo makes without a network.
+
+| | mean image | fit alone | fit + median | `fitc` | v2 |
+|---|---|---|---|---|---|
+| F0 at known sources of a copy of 847983, % too high (median), activity 1 to 3% of the level (n = 188) | 1.8 | 1.8 | -4.6 | -0.5 | 0.9 |
+| activity 3 to 10% (309) | 5.5 | 5.5 | -2.2 | -2.3 | -1.0 |
+| activity 10 to 30% (320) | 15.5 | 15.5 | 1.1 | -3.7 | -3.0 |
+| activity above 30% (181) | 50.0 | 50.0 | 4.4 | 0.8 | 8.0 |
+| signal over F0 at active pixels in calm moments, `WISC_TEST_REC_2`, path 1 / 2, % (0: right) | -11.0 / -7.6 | -10.8 / -7.5 | 5.3 / 12.5 | 1.0 / -1.7 | 1.7 / -1.1 |
+| the same, `WISC_TEST_REC_3` | -8.6 / -6.3 | -7.4 / -5.8 | 16.3 / 11.1 | -1.7 / 0.0 | -1.3 / -0.4 |
+| held-out GFP, brighter half of the pixels, 8-frame error, 890919 / 895958 | 100.42 / 100.26 | 97.98 / 98.14 | (sees the frame itself) | 98.16 / 98.22 | 98.36 / 98.22 |
+| the same with each trial's level set right | 100.41 / 100.26 | 97.97 / 98.14 | | 97.91 / 98.00 | 98.34 / 98.22 |
+| truth minus F0 there | 0.1 / 0.1% | 0.0 / 0.0% | 3.6 / 4.1% | 1.8 / 1.8% | 0.4 / 0.3% |
+| known change with depth / of brightness followed | 0 / 0% | 95 / 95% | 95 / 99% | 89 / 82% | 80 / 88% |
+| sources found in the copy of 847983, of 219 (none false) | | 142 | 140 | 142 | 140 |
+
+(847983 was among the GFP recordings of the training; the others were not.)
+
+- **The network's work is the level of active pixels.** The mean image holds the activity, and the fit does not take it out: F0 is too high by as much as the source is active. The network brings this to within 4%.
+- **Where nothing is active it adds next to nothing**: 0.06 to 0.14 points of error with the level set right, against the 2.1 to 2.4 points of the fit, and it puts F0 1.8% too low. It follows known changes less than the fit does.
+- **Which sources are found does not depend on it** (one recording with injected events).
+- **A running median is no replacement**: with few photons the median lies below the mean, by 2 to 5% on GFP and 5 to 17% in the sensor recordings, where the photons are fewer.
+
+**The window in time.** It was taken over from the networks before: frames 9 to about 270 (3.3 s) on each side of the output frame. No other length was trained for the networks that fit the field first. What can be tested without a training: the frames further away than K are hidden (blocks of 32 frames, seven trial-paths; the fit and the maps stay those of the whole trial).
+
+| frames seen on each side, K | 16 | 32 | 64 | 128 | all |
+|---|---|---|---|---|---|
+| held-out GFP (3), 8-frame error with the level set right (fit alone 97.67) | 98.01 | 97.87 | 97.75 | 97.66 | 97.60 |
+| F0 against that with all frames, mean: GFP | +0.5% | +0.1% | -0.1% | 0.0% | 0 |
+| sensor recordings (4; brighter half of the pixels) | +2.6% | +1.2% | +0.1% | -0.1% | 0 |
+| the same, RMS: GFP | 2.7% | 2.1% | 1.5% | 0.9% | 0 |
+| sensor recordings | 7.0% | 5.0% | 3.3% | 2.0% | 0 |
+
+- The level is settled with 64 frames (0.8 s) on each side. Further frames make F0 less noisy, by less with each doubling (0.14, 0.12, 0.09, 0.06 points), so twice the window would bring a few hundredths of a point.
+- The mean image and the maps come from the whole trial, and the fit sees all frames: the window only concerns what a pixel does by itself.
+- The network was trained with all frames, so a network trained with a short window may do better than these numbers.
