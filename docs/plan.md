@@ -4680,3 +4680,48 @@ iGluSnFR4s binds glutamate more tightly than iGluSnFR4f and lets it go more slow
 - **Synchrony.** In 832049 events of different sources fall within 50 ms of each other 1.5 to 2 times as often as by chance over the whole field, and 2.4 to 4 times for sources 3 to 10 px apart; the excess ends after 100 to 200 ms. In 837962 and 837963 only close neighbours have any.
 
 Options for training with this, all off by default: `--event_width_px 1.5,2`, `--event_tau_range_s 0.13,0.2`, `--diffuse_far 0,0.35`, `--sync_spread_s 0.005,0.15`, the design `slow_bursts`, and `--mask_widen_px 2`, which ends the mask of real windows at about 5 px from a source.
+
+### Two iGluSnFR4s networks that fit the field first (2027-01-02)
+
+Both have the design of `iGluSnFR4f_80Hz_v3` with the indicator's settings (`--gap 46 --event_margin 46 --gfpinj_tau_s 0.153`) and no iGluSnFR4f data. One thing differs from v3 because the events last longer: `--window_reach 508 --arm_rate 4`, twice the reach at half the rate.
+
+- **`igs4sfit`** starts from the weights of `iGluSnFR4s_80Hz_v1`; 1800 + 1400 steps, 3.7 h on an L40S.
+- **`igs4sext`** starts from `igs4sfit`'s and is trained as long again with the extents measured above: `--event_width_px 1.5,2 --event_tau_range_s 0.13,0.2 --diffuse_far 0,0.35 --sync_spread_s 0.005,0.15`, the design `slow_bursts`, and `--mask_widen_px 2` in stage 2.
+
+**Simulated sets** (held-out GFP with 153 ms activity; two kinds of synchronous activity, bursts / up-states; no constant on the motion's gate):
+
+| | v1 | `igs4sfit` | `igs4sext` |
+|---|---|---|---|
+| activity taken up at the sources (%), events 1.33 px wide | 26 / 24 | 0.0 / 0.4 | -0.1 / 0.0 |
+| the same between the sources (%) | 93 / 93 | 0.1 / 3.1 | -0.2 / 2.3 |
+| activity taken up at the sources (%), events as wide as measured | 48 / 45 | 0.1 / 0.6 | -0.2 / 0.2 |
+| the same between the sources (%) | 99 / 94 | 0.0 / 2.3 | -0.2 / 1.7 |
+| size of the events, 1.33 px / as measured | 0.89 / 0.75 to 0.78 | 0.99 / 0.99 | 0.99 / 0.99 to 1.00 |
+| changes of depth followed (%) | 77 / 77 | 71 / 71 | 60 / 60 |
+| changes of brightness followed (%) | 69 / 67 | 75 / 73 | 59 / 57 |
+| F0 too low without activity (%) | 0.8 / 1.0 | 2.3 / 2.6 | 3.1 / 3.5 |
+
+**Held-out recordings.** GFP 890919_12-16 / 895958_12-15 with injected events, and the mouse 837962. `motion_gate_add` is 0.1 for `igs4sfit`, as for v3, and 0.3 for `igs4sext`, the best of 0 to 0.3 for it in the simulated sets.
+
+| | v1 | `igs4sfit` | `igs4sext` |
+|---|---|---|---|
+| GFP without events: F0 too low by (%) | 0.3 / 0.6 | 1.9 / 2.1 | 2.7 / 2.9 |
+| the same: 8-frame error, % of the mean image's | 99.3 / 98.7 | 99.5 / 99.0 | 100.0 / 99.4 |
+| `base`: share of a source's mean activity in F0 (%) | -16 / -21 | 1 / -3 | 10 / 3 |
+| `small_busy`: the same (%) | 83 / 76 | 83 / 77 | 82 / 77 |
+| false sources on GFP without events, four paths | 1 | 4 | 3 |
+| injected sources found, `base`, paths 1 and 2 (%) | 100, 100 / 97, 100 | 100, 100 / 97, 100 | 100, 100 / 97, 100 |
+| injected sources found, `small_busy`, paths 1 and 2 (%) | 12, 58 / 77, 67 | 20, 60 / 78, 67 | 23, 65 / 78, 68 |
+| 837962: F0's rise just after isolated events, two paths (%) | 3.4 / 3.3 | 0.2 / 0.2 | 0.1 / 0.1 |
+| 837962: sources found | 52 / 97 | 57 / 99 | 58 / 100 |
+| 837962: size of its events, v1's = 100 | 100 / 100 | 101 / 104 | 102 / 104 |
+| 837962, quiet samples: F0 below the signal at source pixels (counts) | 0.071 | 0.074 | 0.114 |
+
+- **Fitting the field first is what keeps the activity out of F0.** `igs4sfit` already leaves nearly all synchronous activity in the signal, also at events wider than the ones it was trained with, and at the real events of 837962 its F0 no longer rises. Training with the measured extents had nothing left to improve there.
+- **`igs4sext` is not better.** In the real recording the two are alike: the same sources, events within 0.5%, F0 within 0.1% (medians). It finds a few more of the small frequent events' sources (6 of 240), but follows changes of brightness less well and has F0 0.8% lower where nothing happens. So `igs4sfit` is the one to use; one training each, so small differences may be chance.
+- **More false sources than v1.** `igs4sfit`'s four all lie where the brightness changes by 36 to 71% per micrometre of depth, have an SNR of 1.0 to 1.3 and no strong events: motion in depth that F0 does not follow completely. v1 has one of them too. More of the fitted motion (`motion_gate_add` 0.2 or 0.3 instead of 0.1) removes one of the four. In simulated trials 0.2 follows depth better (90 instead of 80%) and brightness slightly less well, so the constant stays at 0.1, with which everything above was measured.
+- **F0 is about 2% low without activity** (v1 0.3 and 0.6%). At the sources of 837962 an estimate from each source's own trace puts F0 5.7 / 3.8% too low for `igs4sfit`, 5.4 / 3.9% for `igs4sext` and 5.3 / 3.5% for v1, and nearly right at the most active quarter.
+- **Small, frequent events still raise F0.** With independent simulated sources whose events have a dF/F of 0.2 to 1, both networks keep 78 to 93% of a source's mean activity in F0 if its events are all of one size, and 28 to 78% if their sizes vary. v1 does the same (`small_busy` above), and at real sources F0 is not too high.
+- **The iGluSnFR4f network needs no new training for this.** On GFP with iGluSnFR4f activity as wide and spread as measured (1.5 to 1.7 px, far tissue 0.3), `iGluSnFR4f_80Hz_v3` takes up -1 and -2% of the synchronous activity at the sources, and events keep their size (1.00 and 1.01).
+
+Checkpoints written with this version have the setting `mask_widen_px`, which earlier versions of the code cannot read.
