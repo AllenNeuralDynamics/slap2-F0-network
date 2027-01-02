@@ -1361,6 +1361,30 @@ UPSTATES = {"upstate_prob": 0.5, "sync_spread_s": (0.003, 0.05)}
 (``EventConfig``)."""
 
 
+def pair_of(args, name: str) -> tuple | None:
+    """An option's ``lo,hi`` (None where it is not given)."""
+    text = str(getattr(args, name, "") or "")
+    if not text:
+        return None
+    try:
+        lo, hi = (float(v) for v in text.split(","))
+    except ValueError:
+        raise SystemExit(f"--{name} must be lo,hi, not {text!r}") from None
+    if not (math.isfinite(lo) and math.isfinite(hi) and 0 <= lo <= hi and (lo > 0 or name == "diffuse_far")):
+        raise SystemExit(f"--{name} must be two finite numbers, lo <= hi, positive, not {text}")
+    return lo, hi
+
+
+def diffuse_config(args) -> DiffuseConfig | None:
+    """The activity beyond the sources that ``--diffuse`` and ``--diffuse_far`` ask for (None: none)."""
+    far = pair_of(args, "diffuse_far")
+    if not getattr(args, "diffuse", False):
+        if far is not None:
+            raise SystemExit("--diffuse_far needs --diffuse")
+        return None
+    return DiffuseConfig() if far is None else DiffuseConfig(far=far)
+
+
 def keep_training(model, names: str) -> None:
     """``--only``: trains the parameters whose names start with one of these (comma-separated); the others keep their
     values."""
@@ -1439,8 +1463,12 @@ def gfpinj_fields(args) -> tuple:
     if getattr(args, "gfpinj_design_weights", ""):
         weights = {k: float(v) for k, _, v in (part.partition("=") for part in args.gfpinj_design_weights.split(","))
                    if k}
+    width = pair_of(args, "event_width_px")
     cfg = InjectConfig(designs=read_designs(getattr(args, "gfpinj_designs", "")), design_weights=weights,
-                       diffuse=DiffuseConfig() if getattr(args, "diffuse", False) else None,
+                       diffuse=diffuse_config(args), sigma_range=width, tau_range=pair_of(args, "event_tau_range_s"),
+                       # wide footprints end at 3 widths, as virtual ones (1% of the peak), not at 4: pixels within
+                       # the radius are left out of the field's fit, and with many sources few would be left
+                       radius_sigmas=4.0 if width is None else 3.0,
                        photons=getattr(args, "gfpinj_photons", "tool"), maps=getattr(args, "gfpinj_maps", "recompute"),
                        keep=float(getattr(args, "gfpinj_keep", 0.59)),
                        tau_s=float(getattr(args, "gfpinj_tau_s", 0.024)),
@@ -1661,6 +1689,7 @@ def train(args) -> None:
                          mask_widen_tau=getattr(args, "mask_widen_tau", 0.0) if act_mask else 0.0,
                          step_weight=getattr(args, "step_weight", 0.0),
                          mask_support=getattr(args, "mask_support", False) and act_mask,
+                         mask_widen_px=float(getattr(args, "mask_widen_px", 0.0)) if act_mask else 0.0,
                          mask_synchrony=getattr(args, "mask_synchrony", False) and act_mask,
                          others_drop=getattr(args, "others_drop", 0.0) if (mcfg.shared_change or mcfg.others_maps or mcfg.field_fit) else 0.0)
     device = torch.device(args.device if args.device != "auto" else ("cuda" if torch.cuda.is_available() else "cpu"))
@@ -1781,8 +1810,11 @@ def train(args) -> None:
         ev_kw = {"sync_prob": float(getattr(args, "sync_prob", 0.0))}
         if getattr(args, "sync_upstates", False):
             ev_kw.update(UPSTATES)
-        if getattr(args, "diffuse", False):
-            ev_kw["diffuse"] = DiffuseConfig()
+        spread = pair_of(args, "sync_spread_s")
+        if spread is not None:
+            ev_kw["sync_spread_s"] = spread
+        ev_kw.update(diffuse=diffuse_config(args), width_px=pair_of(args, "event_width_px"),
+                     decay_range=pair_of(args, "event_tau_range_s"))
         if hasattr(EventConfig, "sub_rate_factor"):
             ev_kw["sub_rate_factor"] = tuple(float(v) for v in getattr(args, "sub_rate_factor", "0,0").split(","))
             ev_kw["sub_size_scale"] = tuple(float(v) for v in getattr(args, "sub_size_scale", "0.1,0.5").split(","))
@@ -2538,6 +2570,9 @@ def add_arguments(p) -> None:
     p.add_argument("--mask_support", action="store_true",
                    help="with --activity_mask: also zero real-window loss on footprint_support so unmasked "
                         "sub-threshold events at fitted sources do not bias the baseline; GFP and virtual keep all")
+    p.add_argument("--mask_widen_px", type=float, default=0.0,
+                   help="with --activity_mask: how much further the mask reaches around a source, and --mask_support's, px "
+                        "(WindowConfig.mask_widen_px)")
     p.add_argument("--mask_synchrony", action="store_true",
                    help="with --activity_mask: no real-window loss on the whole field in frames in which many sources "
                         "are active at once (TrialFile.synchronous): the tissue between them brightens too, and nothing "
@@ -2556,6 +2591,19 @@ def add_arguments(p) -> None:
     p.add_argument("--diffuse", action="store_true",
                    help="virtual and gfpinj kinds: activity beyond the sources, around each and over the field "
                         "(virtual.DiffuseConfig), as sensor recordings have when many sources are active at once")
+    p.add_argument("--diffuse_far", default="",
+                   help="lo,hi: with --diffuse, the field's share of the sources' mean dF/F (DiffuseConfig.far, default 0,0.2; "
+                        "measured in iGluSnFR4s recordings: 0,0.5)")
+    p.add_argument("--sync_spread_s", default="",
+                   help="lo,hi: virtual kind, the SD of the sources' delays at a shared onset, s, log-uniform per trial "
+                        "(EventConfig.sync_spread_s; default that of --sync_upstates, 0.003,0.05)")
+    p.add_argument("--event_width_px", default="",
+                   help="lo,hi: virtual and gfpinj kinds, each source's width (the SD of its Gaussian footprint, px), uniform, in "
+                        "place of the recording's footprints' and of the injections' 1.33 (measured in iGluSnFR4s recordings: "
+                        "1.5,2)")
+    p.add_argument("--event_tau_range_s", default="",
+                   help="lo,hi: virtual and gfpinj kinds, each trial's decay time constant, s, uniform, in place of "
+                        "--virtual_tau_s and --gfpinj_tau_s (a design's own takes precedence)")
     p.add_argument("--virtual_fast", action=argparse.BooleanOptionalAction, default=True,
                    help="virtual kind: also the fast brightness changes that neighbouring pixels of a recording share "
                         "(SceneConfig.fast_global_sd, fast_field_sd). "

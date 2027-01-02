@@ -742,6 +742,9 @@ class EventConfig:
     # indicator (train --virtual_tau_s 0.153 for iGluSnFR4s)
     decay_s: Optional[float] = None
     max_width: float = 3.0  # footprint widths are limited to this (pixels)
+    # the sources' widths (px), uniform, in place of the recording's footprints', which extraction limits to 5 x 5 px
+    width_px: Optional[tuple] = None
+    decay_range: Optional[tuple] = None  # each trial's own decay (s), uniform, in place of decay_s
     sync_prob: float = 0.0
     sync_rate_hz: tuple = (0.2, 2.0)  # shared onsets, log-uniform per trial
     sync_share: tuple = (0.3, 1.0)  # share of the sources at each shared onset, uniform per trial
@@ -870,6 +873,8 @@ def draw_sources(engine: FrameEngine, tissue: np.ndarray, origin: Sequence[int],
     n_lines = engine.n_cycles * engine.p
     seconds = n_lines * line_period_s
     decay_s = stats.decay_s if cfg.decay_s is None else float(cfg.decay_s)
+    if cfg.decay_range is not None:
+        decay_s = float(rng.uniform(*cfg.decay_range))
     if not (np.isfinite(decay_s) and decay_s > 0 and np.isfinite(cfg.rise_s) and 0 <= cfg.rise_s < decay_s):
         raise ValueError(f"the events' kinetics need a finite decay > 0 and 0 <= rise < decay, not decay {decay_s} "
                          f"and rise {cfg.rise_s}")
@@ -895,7 +900,7 @@ def draw_sources(engine: FrameEngine, tissue: np.ndarray, origin: Sequence[int],
     pick = rng.choice(rows.size, n, p=weight / weight.sum())
     centre = np.stack([rows[pick], cols[pick]], 1) + rng.uniform(-0.5, 0.5, (n, 2))
     like = rng.integers(0, stats.width.size, n)  # the recording's source each one takes after
-    width = np.clip(stats.width[like], 0.5, cfg.max_width)
+    width = np.clip(stats.width[like], 0.5, cfg.max_width) if cfg.width_px is None else rng.uniform(*cfg.width_px, n)
     rate = stats.rate_hz[like] * np.exp(rng.uniform(*np.log(cfg.rate_factor)))
     size_factor = rng.uniform(*cfg.size_factor)
     sub_mult = rng.uniform(*cfg.sub_rate_factor) if cfg.sub_rate_factor[1] > 0 else 0.0

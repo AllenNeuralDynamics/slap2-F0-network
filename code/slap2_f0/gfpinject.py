@@ -144,9 +144,12 @@ SYNCHRONOUS = {
                "sync_join": 0.7, "sync_spread_s": 0.015},
     "upstates": {"rate_hz": 0.5, "sizes": SIZES, "n_sources": 150, "min_separation_px": 3.0, "state_hz": 0.8,
                  "state_s": (0.1, 0.5), "state_rate_hz": 15.0, "sync_join": 0.7},
+    "slow_bursts": {"rate_hz": 1.0, "sizes": SIZES, "n_sources": 150, "min_separation_px": 3.0, "sync_share": 0.7,
+                    "sync_join": 0.5, "sync_spread_s": (0.01, 0.15)},
 }
 """Designs of synchronous activity, by name (``--gfpinj_designs``), not among those drawn by default: shared onsets with
-a spread that a share ``sync_join`` of the sources joins, and up-states (``virtual.EventConfig.upstate_prob``):
+a spread that a share ``sync_join`` of the sources joins (``slow_bursts``: a spread drawn per trial, log-uniform, as
+iGluSnFR4s recordings have it), and up-states (``virtual.EventConfig.upstate_prob``):
 ``state_hz`` per second, ``state_s`` long, with ``state_rate_hz`` events per second in each source that joins."""
 
 FIELD_BLOCK = 128
@@ -191,8 +194,16 @@ class InjectConfig:
     svd: str = "full"  # the shared-mode maps: modes estimated again on the whole injected field (full) | kept (fixed)
     # the activity beyond the sources (``virtual.diffuse_part``), drawn for each trial (None: none)
     diffuse: Optional[DiffuseConfig] = None
+    sigma_range: Optional[tuple] = None  # each source's own width, uniform (None: sigma_px for all of them)
+    tau_range: Optional[tuple] = None  # each trial's own decay, uniform, where the design has none (None: tau_s)
 
     def __post_init__(self):
+        for name in ("sigma_range", "tau_range"):
+            v = getattr(self, name)
+            if v is not None and not (len(v) == 2 and all(math.isfinite(x) for x in v) and 0 < v[0] <= v[1]):
+                raise ValueError(f"{name} must be two finite numbers, 0 < lo <= hi, not {v}")
+        if self.tau_range is not None and not self.rise_s < self.tau_range[0]:
+            raise ValueError(f"rise_s must be below tau_range, not {self.rise_s} and {self.tau_range}")
         if self.photons not in ("tool", "model"):
             raise ValueError(f"photons must be tool or model, not {self.photons!r}")
         if self.maps not in ("recompute", "cumulant"):
@@ -223,7 +234,8 @@ class InjectConfig:
 
     @property
     def radius(self) -> float:
-        return self.radius_sigmas * self.sigma_px
+        """The largest footprint's radius (px)."""
+        return self.radius_sigmas * (self.sigma_px if self.sigma_range is None else self.sigma_range[1])
 
 
 def read_designs(spec: str) -> dict:
@@ -256,7 +268,7 @@ class Injection:
     scale : ``(n,)`` tissue amplitude per unit of size (1 / the source's frame-peak share).
     source, onset_line, size : the events: source index, one-based onset line (the recording's lines, as the
         layout's), size.
-    sigma_px, radius_px : the footprints (Gaussian, zero beyond the radius).
+    sigma_px, radius_px : the footprints (Gaussian, zero beyond the radius): one number, or one per source.
     raw_per_photon : raw units per photon (None: unknown).
     tau_s, rise_s, photon_scale : the events' decay and rise and the raw counts of a size unit (a truth file's,
         or the kinetics of the design drawn; None: the ``InjectConfig``'s).
@@ -267,8 +279,8 @@ class Injection:
     source: np.ndarray
     onset_line: np.ndarray
     size: np.ndarray
-    sigma_px: float = 1.33
-    radius_px: float = 5.32
+    sigma_px: "float | np.ndarray" = 1.33
+    radius_px: "float | np.ndarray" = 5.32
     raw_per_photon: Optional[float] = None
     design: str = ""
     tau_s: Optional[float] = None  # the events' kinetics and size unit where they differ from the config's
@@ -284,8 +296,9 @@ class Injection:
         new = np.full(len(self), -1, np.int64)
         new[idx] = np.arange(idx.size)
         ev = new[self.source] >= 0 if self.source.size else np.zeros(0, bool)
+        sigma, radius = (v[idx] if np.ndim(v) else v for v in (self.sigma_px, self.radius_px))
         return replace(self, positions=self.positions[idx], scale=self.scale[idx], source=new[self.source[ev]],
-                       onset_line=self.onset_line[ev], size=self.size[ev])
+                       onset_line=self.onset_line[ev], size=self.size[ev], sigma_px=sigma, radius_px=radius)
 
 
 def truth_events(truth_file, dmd: int, trial: int) -> Injection:
@@ -378,7 +391,10 @@ def draw_events(n_sources: int, first_line: float, last_line: float, line_period
 
     share = float(design.get("sync_share", 0.0))
     common = train(mean_gap / share) if share > 0 else np.zeros(0)
-    join, spread = float(design.get("sync_join", 1.0)), float(design.get("sync_spread_s", 0.0)) / line_period_s
+    join, spread = float(design.get("sync_join", 1.0)), design.get("sync_spread_s", 0.0)
+    if np.ndim(spread):  # lo, hi: the trial's own, log-uniform
+        spread = np.exp(rng.uniform(*np.log(spread)))
+    spread = float(spread) / line_period_s
     starts = lengths = np.zeros(0)
     if states:  # up-states: a source's events in them keep no dead time
         starts = np.sort(rng.uniform(lo, hi, rng.poisson(float(design["state_hz"]) * (hi - lo) * line_period_s)))
@@ -465,10 +481,11 @@ def expected_counts(engine: FrameEngine, inj: Injection, courses: np.ndarray, ph
     lo, hi = motion.min(0), motion.max(0)
     y0 = engine.photon_row + engine.margin  # registered position at zero motion
     x0 = engine.photon_col + engine.margin
-    rad, s2 = float(inj.radius_px), 2.0 * float(inj.sigma_px) ** 2
+    radii, sigmas = (np.broadcast_to(np.asarray(v, np.float64), (len(inj),)) for v in (inj.radius_px, inj.sigma_px))
     active = np.flatnonzero(np.any(courses != 0, axis=1))
     for j in active:
         pr, pc = inj.positions[j]
+        rad, s2 = float(radii[j]), 2.0 * float(sigmas[j]) ** 2
         # a slot's samples lie at y0 - motion, in [y0 - hi, y0 - lo] over the trial: every slot whose range
         # overlaps the footprint's (the distance test below drops the samples outside it)
         rows = np.flatnonzero((y0 - lo[0] >= pr - rad - 1) & (y0 - hi[0] <= pr + rad + 1)
@@ -1126,8 +1143,8 @@ def support_mask(inj: Injection, box: Sequence[int]) -> np.ndarray:
     r0, r1, c0, c1 = box
     rr, cc = np.mgrid[r0:r1, c0:c1]
     out = np.zeros((r1 - r0, c1 - c0), bool)
-    reach = inj.radius_px + math.sqrt(2)
-    for p in inj.positions:
+    for p, radius in zip(inj.positions, np.broadcast_to(np.asarray(inj.radius_px, np.float64), (len(inj),))):
+        reach = radius + math.sqrt(2)
         out |= (rr - p[0]) ** 2 + (cc - p[1]) ** 2 <= reach * reach
     return out
 
@@ -1242,14 +1259,20 @@ class GFPInjectDataset(Dataset):
             place_rng = np.random.default_rng((self.seed, zlib.crc32(field_.session.encode()), field_.path, k, variant))
             pos = place(cands, n_src, sep, place_rng) + shift  # on the reference grid, then on the trial's
         else:
-            pos = place(np.asarray(summ["candidates"]), n_src, sep, rng)
+            place_rng, pos = rng, place(np.asarray(summ["candidates"]), n_src, sep, rng)
+        sigma = self.inject.sigma_px  # a source keeps its width through the session, as its place
+        if self.inject.sigma_range is not None:
+            sigma = place_rng.uniform(*self.inject.sigma_range, pos.shape[0])
+        tau = float(d["tau_s"]) if "tau_s" in d else None
+        if tau is None and self.inject.tau_range is not None:
+            tau = float(rng.uniform(*self.inject.tau_range))
         at = layout["attrs"]
         first = float(at.get("first_line", at["cycle0"] * at["lines_per_cycle"] + 1))
         last = float(at.get("last_line", at["total_lines"]))  # total_lines: the recording's last line
         src, on, sz = draw_events(pos.shape[0], first, last, float(at["line_period_s"]), d, self.inject, rng)
         inj = Injection(positions=pos, scale=np.full(pos.shape[0], 1.0 / self.inject.keep), source=src,
-                        onset_line=on, size=sz, sigma_px=self.inject.sigma_px, radius_px=self.inject.radius,
-                        design=name, tau_s=float(d["tau_s"]) if "tau_s" in d else None,
+                        onset_line=on, size=sz, sigma_px=sigma, radius_px=self.inject.radius_sigmas * sigma,
+                        design=name, tau_s=tau,
                         rise_s=float(d["rise_s"]) if "rise_s" in d else None)
         if keep_all:
             return inj

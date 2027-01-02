@@ -167,6 +167,7 @@ class TrialFile:
         self.path = Path(path)
         self.channel = channel
         self._active_share = None  # synchronous()
+        self._near_support = None  # support_within(): (px, mask)
         self._f = h5py.File(self.path, "r")
         self.n_channels, self.n_frames, self.n_rows, self.n_cols = self._f["movie"].shape
         self.attrs = {k: _scalar(v) for k, v in self._f.attrs.items()}
@@ -228,6 +229,14 @@ class TrialFile:
         extra_s = (widen_tau - float(made)) * self.activity_mask_tau_s
         return int(np.ceil((extra_s + 1 / SILO_HZ) * hz - 1e-6)) if extra_s > 0 else 0
 
+    def support_within(self, px: float) -> np.ndarray:
+        """The pixels within ``px`` of a footprint's (``footprint_support``), ``(rows, cols)``."""
+        if px <= 0:
+            return self.support
+        if self._near_support is None or self._near_support[0] != px:
+            self._near_support = (px, _dilate_disk(self.support, px))
+        return self._near_support[1]
+
     def synchronous(self, widen_tau: float = 0.0) -> np.ndarray:
         """The frames ``(frames,)`` in which many sources are active at once: the share of all footprints' pixels that
         ``mask/activity`` marks is above ``SYNC_SHARE`` and ``SYNC_TIMES`` its median over the trial, or was within
@@ -260,12 +269,13 @@ class TrialFile:
         return _dilate_forward(near[:, None, None], self.mask_extra_frames(widen_tau))[:, 0, 0]
 
     def read(self, t0: int, nt: int, r0: int, nr: int, c0: int, nc: int, activity_mask: bool = False,
-             frame_varfac: bool = False, mask_widen_tau: float = 0.0) -> Patch:
+             frame_varfac: bool = False, mask_widen_tau: float = 0.0, mask_widen_px: float = 0.0) -> Patch:
         """Window starting at (t0, r0, c0) of size (nt, nr, nc); may extend past
         the trial on any side, where it is filled with NaN (movie) or 0.
         ``activity_mask`` also reads ``mask/activity`` (KeyError without it),
         its forward widening raised to ``mask_widen_tau`` decay constants
-        (``mask_extra_frames``; 0: as exported);
+        (``mask_extra_frames``; 0: as exported) and its pixels widened by
+        ``mask_widen_px``;
         ``frame_varfac`` returns ``varfac`` as ``(nt, nr, nc)``."""
         if activity_mask and not self.has_activity_mask:
             raise KeyError(f"{self.path}: no mask/activity (export with giant export-f0 --activity-mask)")
@@ -288,8 +298,10 @@ class TrialFile:
             if am is not None:
                 k = self.mask_extra_frames(mask_widen_tau)
                 a = max(0, ts - k)  # the frames before the window reach into it
-                m = self._f["mask/activity"][a:te, rs:re, cs:ce] > 0
-                am[dt, dr, dc] = _dilate_forward(m, k)[ts - a:]
+                e = int(np.ceil(mask_widen_px))  # the pixels beside the window reach into it
+                r, c = max(0, rs - e), max(0, cs - e)
+                m = self._f["mask/activity"][a:te, r:re + e, c:ce + e] > 0
+                am[dt, dr, dc] = _dilate_disk(_dilate_forward(m, k)[ts - a:], mask_widen_px)[:, rs - r:re - r, cs - c:ce - c]
             valid = self.valid[rs:re, cs:ce]
             disc_t = self.discard[ts:te]
             movie[dt, dr, dc][:, ~valid] = np.nan
@@ -311,6 +323,19 @@ class TrialFile:
             lab[dr, dc] = self.labeled[rs:re, cs:ce] & valid
             sup[dr, dc] = self.support[rs:re, cs:ce] & valid
         return Patch(movie, activity, mean, vf, lab, sup, (t0, r0, c0), am, sub)
+
+
+def _dilate_disk(m: np.ndarray, px: float) -> np.ndarray:
+    """(..., row, col) bool: True where any pixel within ``px`` is."""
+    if px <= 0:
+        return m
+    e, (h, w), out = int(np.ceil(px)), m.shape[-2:], m.copy()
+    for i in range(-e, e + 1):
+        for j in range(-e, e + 1):
+            if (i or j) and i * i + j * j <= px * px and abs(i) < h and abs(j) < w:
+                out[..., max(i, 0):h + min(i, 0), max(j, 0):w + min(j, 0)] |= \
+                    m[..., max(-i, 0):h - max(i, 0), max(-j, 0):w - max(j, 0)]
+    return out
 
 
 def _dilate_forward(m: np.ndarray, k: int) -> np.ndarray:
