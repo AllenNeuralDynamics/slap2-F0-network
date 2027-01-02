@@ -202,8 +202,6 @@ class InjectConfig:
             v = getattr(self, name)
             if v is not None and not (len(v) == 2 and all(math.isfinite(x) for x in v) and 0 < v[0] <= v[1]):
                 raise ValueError(f"{name} must be two finite numbers, 0 < lo <= hi, not {v}")
-        if self.tau_range is not None and not self.rise_s < self.tau_range[0]:
-            raise ValueError(f"rise_s must be below tau_range, not {self.rise_s} and {self.tau_range}")
         if self.photons not in ("tool", "model"):
             raise ValueError(f"photons must be tool or model, not {self.photons!r}")
         if self.maps not in ("recompute", "cumulant"):
@@ -224,9 +222,11 @@ class InjectConfig:
             raise ValueError("keep, sigma_px, radius_sigmas and photon_scale must be positive")
         for where, k in [("", vars(self))] + [(f"design {n}: ", d) for n, d in self.designs.items()]:
             tau = float(k.get("tau_s", self.tau_s))
+            if self.tau_range is not None and (not where or "tau_s" not in k):  # the shortest that a trial may draw
+                tau = float(self.tau_range[0])
             rise = float(k.get("rise_s", self.rise_s))
             if not (math.isfinite(tau) and math.isfinite(rise) and tau > 0 and 0 <= rise < tau):
-                raise ValueError(f"{where}tau_s must be finite and positive and rise_s in [0, tau_s), not {tau} and "
+                raise ValueError(f"{where}tau_s (tau_range) must be finite and positive and rise_s in [0, tau_s), not {tau} and "
                                  f"{rise}")
             gaps = (float(k.get("min_interval_s", self.min_interval_s)), float(k.get("edge_s", self.edge_s)))
             if not all(math.isfinite(v) and v >= 0 for v in gaps):

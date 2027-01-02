@@ -68,9 +68,12 @@ def test_widths_and_decay_of_the_drawn_injections(tmp_path, maps):
 
 def test_settings_are_checked():
     for bad in (dict(sigma_range=(2.0, 1.5)), dict(sigma_range=(0.0, 1.0)), dict(tau_range=(0.1, float("nan"))),
-                dict(tau_range=(0.01, 0.02), rise_s=0.015)):
+                dict(tau_range=(0.01, 0.02), rise_s=0.015),
+                dict(tau_s=0.2, tau_range=(0.1, 0.1), designs={"x": {"rate_hz": 1.0, "sizes": (1.0,), "rise_s": 0.1}})):
         with pytest.raises(ValueError):
             gi.InjectConfig(**bad)
+    gi.InjectConfig(tau_range=(0.1, 0.1), designs={"x": {"rate_hz": 1.0, "sizes": (1.0,), "rise_s": 0.1, "tau_s": 0.2}})  # its own
+    gi.InjectConfig(tau_range=(0.13, 0.2), rise_s=0.03)  # above the 24 ms of tau_s, which no trial takes
     assert gi.InjectConfig(sigma_range=(1.5, 2.0), radius_sigmas=3.0).radius == 6.0
     assert pair_of(Namespace(event_width_px="1.5,2"), "event_width_px") == (1.5, 2.0)
     assert pair_of(Namespace(), "event_width_px") is None and pair_of(Namespace(diffuse_far="0,0.5"), "diffuse_far") == (0, 0.5)
@@ -155,6 +158,9 @@ def test_the_wider_mask_of_real_windows(tmp_path):
             np.testing.assert_array_equal(got[0], whole[8 + r:16 + r, 8 + c:16 + c])
         np.testing.assert_array_equal(tr.support_within(2), want)
         assert tr.support_within(0) is tr.support and tr.support_within(2) is tr.support_within(2)
+        for bad in (-1.0, float("nan"), float("inf")):
+            with pytest.raises(ValueError, match="mask_widen_px"):
+                tr.read(0, 4, 0, R, 0, C, activity_mask=True, mask_widen_px=bad)
     stats, kw = load_stats([fn]), dict(real_edge_s=0.0, activity_mask=True)
     asis, wide, both = (_window([fn], stats, **kw, **x)["weight"].numpy() > 0 for x in
                         ({}, dict(mask_widen_px=2.0), dict(mask_widen_px=2.0, mask_support=True)))
@@ -177,4 +183,31 @@ def test_the_options_reach_the_config(tmp_path, capsys):
         main(base + ["--out", str(out)] + extra + MODEL)
         inj = json.loads((out / "config.json").read_text())["kinds"]["gfpinj"]["inject"]
         assert (inj["sigma_range"], inj["tau_range"], inj["radius_sigmas"], inj["diffuse"] and inj["diffuse"]["far"]) == want
+    capsys.readouterr()
+
+
+def test_virtual_windows_take_the_settings_in_training_and_validation(tmp_path, monkeypatch, capsys):
+    """Both kinds of windows have the widths and decays asked for; the rise is checked against the shortest decay drawn, not
+    against the templates' own; the mask's width must be a width."""
+    import slap2_f0.train as tr
+    import test_mixdata as tm
+    from slap2_f0.cli import main
+
+    data, reg, lays, _ = tm.make_data(tmp_path)
+    seen, real = [], tr.VirtualWindowDataset
+
+    class Spy(real):
+        def __init__(self, *args, **kw):
+            seen.append(kw["events"])
+            super().__init__(*args, **kw)
+
+    monkeypatch.setattr(tr, "VirtualWindowDataset", Spy)
+    base = ["train", str(data), "--shares", "virtual=1", "--regstats", str(reg), "--layouts", str(lays), "--val_sessions",
+            tm.SESSIONS[3], "--steps", "1", "--virtual_rise_s", "0.03"]
+    main(base + ["--out", str(tmp_path / "a"), "--event_width_px", "1.5,2", "--event_tau_range_s", "0.13,0.2"] + tm.MODEL)
+    assert len(seen) >= 2 and {(e.width_px, e.decay_range) for e in seen} == {((1.5, 2.0), (0.13, 0.2))}
+    for extra, what in ((["--event_tau_range_s", "0.02,0.2"], "shortest of --event_tau_range_s"), ([], "--virtual_rise_s 0.03 is not"),
+                        (["--mask_widen_px", "-1"], "mask_widen_px must be"), (["--mask_widen_px", "2"], "needs --activity_mask")):
+        with pytest.raises(SystemExit, match=what):
+            main(base + ["--out", str(tmp_path / "b")] + extra + tm.MODEL)
     capsys.readouterr()

@@ -279,6 +279,8 @@ class TrialFile:
         ``frame_varfac`` returns ``varfac`` as ``(nt, nr, nc)``."""
         if activity_mask and not self.has_activity_mask:
             raise KeyError(f"{self.path}: no mask/activity (export with giant export-f0 --activity-mask)")
+        if not (np.isfinite(mask_widen_px) and mask_widen_px >= 0):
+            raise ValueError(f"mask_widen_px must be finite and >= 0, not {mask_widen_px}")
         movie = np.full((nt, nr, nc), np.nan, np.float32)
         activity = np.zeros((nt, nr, nc), np.float32)
         am = np.zeros((nt, nr, nc), bool) if activity_mask else None

@@ -1592,9 +1592,16 @@ def train(args) -> None:
             raise SystemExit(f"{flag} must be finite and {'positive' if flag == '--virtual_tau_s' else '>= 0'}, "
                              f"not {v}")
     rise = EventConfig().rise_s if vr is None else vr  # the rise the trials get without the flag
+    drawn = pair_of(args, "event_tau_range_s")  # takes the place of --virtual_tau_s
+    flag, vt = ("--virtual_tau_s", vt) if drawn is None else ("the shortest of --event_tau_range_s", drawn[0])
     if vt is not None and not rise < vt:
         raise SystemExit(f"--virtual_rise_s ({rise}{' by default' if vr is None else ''}) must be shorter than "
-                         f"--virtual_tau_s ({vt})")
+                         f"{flag} ({vt})")
+    px = float(getattr(args, "mask_widen_px", 0.0))
+    if not (math.isfinite(px) and px >= 0):
+        raise SystemExit(f"--mask_widen_px must be finite and >= 0, not {px}")
+    if px > 0 and not args.activity_mask:
+        raise SystemExit("--mask_widen_px needs --activity_mask")
     try:  # the indicator record every checkpoint is saved with: refused before any work
         indicator_record(getattr(args, "indicator", "iGluSnFR4f"), getattr(args, "indicator_tau_s", 0.024), args.gap)
     except ValueError as e:
@@ -1713,7 +1720,7 @@ def train(args) -> None:
     if shares is not None or getattr(args, "regstats", ""):
         kd = kind_data(args, shares or {}, train_files, val_files, gfp_files, gfp_orig, stats, cache)
         vr, vt = getattr(args, "virtual_rise_s", None), getattr(args, "virtual_tau_s", None)
-        if vr is not None and vt is None:  # the rise against each template recording's own decay
+        if vr is not None and vt is None and drawn is None:  # the rise against each template recording's own decay
             slow = sorted({v[2].decay_s for v in kd["templates"].values() if v[2] is not None and vr >= v[2].decay_s})
             if slow:
                 raise SystemExit(f"--virtual_rise_s {vr} is not shorter than the decay of recordings whose templates "
@@ -1813,8 +1820,7 @@ def train(args) -> None:
         spread = pair_of(args, "sync_spread_s")
         if spread is not None:
             ev_kw["sync_spread_s"] = spread
-        ev_kw.update(diffuse=diffuse_config(args), width_px=pair_of(args, "event_width_px"),
-                     decay_range=pair_of(args, "event_tau_range_s"))
+        ev_kw["diffuse"] = diffuse_config(args)
         if hasattr(EventConfig, "sub_rate_factor"):
             ev_kw["sub_rate_factor"] = tuple(float(v) for v in getattr(args, "sub_rate_factor", "0,0").split(","))
             ev_kw["sub_size_scale"] = tuple(float(v) for v in getattr(args, "sub_size_scale", "0.1,0.5").split(","))
@@ -1822,6 +1828,7 @@ def train(args) -> None:
         # training and the validation windows alike
         kin_kw = {k: float(v) for k, v in (("decay_s", getattr(args, "virtual_tau_s", None)),
                                            ("rise_s", getattr(args, "virtual_rise_s", None))) if v is not None}
+        kin_kw.update(width_px=pair_of(args, "event_width_px"), decay_range=pair_of(args, "event_tau_range_s"))
         kin_kw["rate_factor"] = rates  # the events' rates (--virtual_rate_factor), in both as well
         ev_cfg = EventConfig(**ev_kw, **kin_kw)
         scene_cfg = scene_config(args)
