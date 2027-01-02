@@ -159,6 +159,9 @@ class WindowConfig:
     # with activity_mask: the mask's forward widening after each event frame, in decay constants of the indicator
     # (0: as exported, 2; it can only be raised). iGluSnFR4s needs 3: see docs/plan.md, "Mask widening"
     mask_widen_tau: float = 0.0
+    # with activity_mask: how much further the mask, and mask_support's, reach around a source (px; 0: as exported, about
+    # 3 px from its centre, where an event still has half of its dF/F: docs/plan.md, "The extent of events")
+    mask_widen_px: float = 0.0
     # with activity_mask: also zero real-window loss on footprint_support (sub-threshold events escape mask/activity)
     mask_support: bool = False
     # read 3-D per-frame varfac (nt, nr, nc) instead of trial-mean 2-D varfac (nr, nc)
@@ -446,7 +449,7 @@ class WindowDataset(Dataset):
             else:
                 masked = c.activity_mask and not exact
                 p = tr.read(t0, nt, r0, ns, c0, ns, activity_mask=masked, frame_varfac=c.frame_varfac,
-                            mask_widen_tau=c.mask_widen_tau)
+                            mask_widen_tau=c.mask_widen_tau, mask_widen_px=c.mask_widen_px)
                 movie, mean_image, varfac = p.movie, p.mean_image, p.varfac
                 subpixel = p.subpixel if p.subpixel is not None else np.zeros((nt, 2), np.float32)
                 labeled, support = p.labeled, p.support
@@ -480,7 +483,9 @@ class WindowDataset(Dataset):
                         if a < b:
                             weight[a - t0:b - t0][tr.synchronous(c.mask_widen_tau)[a:b]] = 0
                     if c.mask_support:
-                        weight *= ~support.astype(bool)[None]
+                        near = support if c.mask_widen_px <= 0 else _crop(
+                            tr.support_within(c.mask_widen_px).astype(np.float32), r0, ns, c0, ns, 0.0) > 0.5
+                        weight *= ~near.astype(bool)[None]
                 if c.event_mask > 0 and not exact:
                     rms = np.sqrt(np.maximum(_crop(st["mean_act2"], r0, ns, c0, ns, 0.0), 0))
                     ev = np.nan_to_num(p.activity) > c.event_mask * np.maximum(rms, 1e-6)[None]

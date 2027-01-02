@@ -4616,3 +4616,112 @@ With v2 the traces of the sources are all but independent of each other, as Kort
 - The level is settled with 64 frames (0.8 s) on each side. Further frames make F0 less noisy, by less with each doubling (0.14, 0.12, 0.09, 0.06 points), so twice the window would bring a few hundredths of a point.
 - The mean image and the maps come from the whole trial, and the fit sees all frames: the window only concerns what a pixel does by itself.
 - The network was trained with all frames, so a network trained with a short window may do better than these numbers.
+
+### How much faster would a smaller network be? (2027-01-01)
+
+Times of `iGluSnFR4f_80Hz_v3` after the speed-up, on the T4 of the stage capsule (776270, five trials, seconds per trial, both paths together):
+
+| | s per trial |
+|---|---|
+| GPU (past branch 17.0, future branch 12.9, fusion 12.8, fit and pixel statistics 2.7, other) | 47 |
+| loading, path 1 / path 2, each in its own process | 40 / 23 |
+| writing (52 s of work, two processes) | 26 |
+
+- **With today's loading a smaller network gains at most 15%** (47 to 40 s): the process that loads path 1 is the next limit, right behind the GPU.
+- The network itself would get faster: with half the width (80 thousand weights in place of 310 thousand) the layers take 0.53 of the time, with a quarter (21 thousand) 0.35 (GeForce RTX 4060 Ti, random weights). The GPU's 47 s would become about 27 or 19 s. To see that, two loading processes per path and a third one for writing are needed (about 16 and 17 s per trial), if the capsule's memory and disk keep up.
+- Not tested: whether a smaller network is as good.
+
+### Do the predicted SDs mean the right thing? (2027-01-01)
+
+z = (movie - F0) / SD, where F0 is first scaled per pixel so that its level is right: the question here is the SD alone. (The SD describes the noise of one pixel in one frame around the true F0. It holds neither the error of F0 nor the photons of an event.)
+
+| | held-out GFP (eight trial-paths), v3 | v2 | quiet pixels of `WISC_TEST_REC_2` and `_3`, v3 | v2 |
+|---|---|---|---|---|
+| squared residual over the predicted variance (1: right) | 0.998 | 0.996 | 0.965 | 0.931 |
+| the same in fifths of the pixels, dim to bright | 0.99 to 1.00 | | 0.91 to 1.00 | 0.89 to 0.95 |
+| single pixels, 5 to 95% (GFP: no more than by chance) | 0.87 to 1.10 | | 0.75 to 1.11 | 0.73 to 1.07 |
+| single frames, 1 to 99% | 0.88 to 1.12 | | 0.77 to 1.25 | 0.75 to 1.13 |
+| beyond 2 / 3 / 4 / 5 SD, % (normal noise: 4.6 / 0.27 / 0.006 / 0.00006) | 4.6 / 1.6 / 0.59 / 0.24 | | 4.7 / 2.3 / 1.1 / 0.57 | 4.6 / 2.2 / 1.1 / 0.55 |
+| correlation of z with the next frame, 2 and 3 frames on | 0.63 / 0.26 / 0.08 | | 0.70 / 0.35 / 0.13 | the same |
+| with the neighbouring pixel | 0.34 | | 0.30 | 0.29 |
+| variance of sums over 3 x 3 pixels and 1 / 2 / 4 / 8 / 32 frames, over that of independent noise | 2.1 / 3.5 / 5.1 / 6.2 / 6.7 | | 1.9 / 3.3 / 4.9 / 6.0 / 6.7 | 1.9 / 3.2 / 4.8 / 5.8 / 6.5 |
+| variance of the sum over the whole field in a frame, over that of independent noise | 7.5 | 2.2 | 6.4 | 2.8 |
+
+At the sources of the test sets with known activity (squared residual after the known activity is taken out, over the predicted variance):
+
+| mean activity of the pixel, % of the level | pixels | predicted variance with activity over that without | quiet frames | during events |
+|---|---|---|---|---|
+| below 3 | 8028 | 1.02 | 0.98 | 1.41 |
+| 3 to 10 | 1202 | 1.09 | 0.93 | 1.49 |
+| 10 to 30 | 29 | 1.29 | 0.81 | 1.63 |
+| elsewhere | 12195 | 1.01 | 1.00 | 1.38 |
+
+- **For one pixel in one frame the SD is right**: within 0.2% in variance on GFP, 3.5% too high in the sensor recordings (9% at the dimmest pixels). It follows the changes from frame to frame (motion, photon counts) better than a constant SD per pixel, or one that only grows with F0.
+- **An SD is not a probability.** With a few photons per frame the noise is skewed: 1.6% of the samples lie beyond 3 SD, six times as many as for normal noise, and 0.24% beyond 5 SD.
+- **Sums need their own factor.** Making the frames and registering them spreads each photon over neighbouring frames and pixels, so the noise of a sum is larger than independent noise would give: in SD 1.5 times for 3 x 3 pixels in one frame, 2.5 times over 8 frames. GIAnT-Python's calibrated event strength measures this on the recording; other uses of the SD have to do it themselves.
+- **At busy sources the SD is somewhat too high**: 4% where the activity is 3 to 10% of the level, 11% where it is more, all the time and not only during events. The network takes its variance from the movie around the frame, and activity adds to it. Events at such sources get a slightly lower z, never a higher one. v2 does the same.
+- **The whole field moves together more than with v2**, because v3 leaves fast shared changes of brightness in the movie and reports them beside F0. It matters for averages over many sources, not for one.
+
+## The extent of iGluSnFR4s events
+
+iGluSnFR4s binds glutamate more tightly than iGluSnFR4f and lets it go more slowly, so its events need not have the shape that the simulated and the injected ones were given. Measured in the registered movies of four iGluSnFR4s recordings (832049, 837963 twice, and 837962, which is held out of training and only a check), and in the same way in three iGluSnFR4f recordings (810196, 829704, 876767):
+
+| | iGluSnFR4s | iGluSnFR4f | used so far |
+|---|---|---|---|
+| width of an isolated event (SD of its Gaussian footprint), registered movie | 1.73, 1.76, 1.85, 1.94 px | 1.59, 1.77, 1.80 px | |
+| the same in the tissue (an event injected with 1.33 px measures 1.42) | 1.65 to 1.87 px | 1.5 to 1.7 px | 1.33 px injected, about 1.6 px virtual |
+| its dF/F at 3 to 4, 4 to 5, 5 to 6, 6 to 8 px, share of the centre's | 43, 17, 8, 3% | similar | mask of real windows: to about 3 px |
+| decay time constant | 133, 180, 182, 197 ms | 24 ms | 153 ms, 24 ms |
+| activity of the tissue more than 8 px from every source, share of the sources' mean dF/F (`DiffuseConfig.far`) | 0 to 0.35 | 0.03 to 0.3 | 0 to 0.2 |
+
+- **Width.** From the change of each pixel at the onsets of isolated events, pooled over a recording's events; the estimate returns known widths of 1.33 to 2.2 px within 0.03. iGluSnFR4s events are 5 to 10% wider than iGluSnFR4f's, and both are wider than the injected ones. The footprints that SILo writes cannot show this, as they end at 5 x 5 px. A single event does not light up tissue beyond about 8 px, and does not spread with time.
+- **Decay.** Events chosen by a filter that holds the decay seem to last longer than they do; here they were chosen by their rise alone, which returns 152 ms for simulated 153 ms. At the end of the blind window (46 frames, 575 ms) 1 to 7% of an event is left.
+- **Tissue far from the sources.** The slope of its dF/F on the sources' is 10 to 78% in iGluSnFR4s recordings and 5 to 38% in iGluSnFR4f ones, but that includes the changes of brightness and focus that both share. Those cancel in the difference between the sources and the tissue 5 to 8 px from them; the far tissue's share of the activity is then its covariance with this difference over the sources' own. In simulations it returns 14 to 22% for `far` 0.12 and 39 to 50% for 0.35, with and without brightness changes. In recordings: 45, 12, 14, 8, 7, 29, 7 and below 0% for iGluSnFR4s (per path), and 42, 9 and 4% for iGluSnFR4f.
+- **Synchrony.** In 832049 events of different sources fall within 50 ms of each other 1.5 to 2 times as often as by chance over the whole field, and 2.4 to 4 times for sources 3 to 10 px apart; the excess ends after 100 to 200 ms. In 837962 and 837963 only close neighbours have any.
+
+Options for training with this, all off by default: `--event_width_px 1.5,2`, `--event_tau_range_s 0.13,0.2`, `--diffuse_far 0,0.35`, `--sync_spread_s 0.005,0.15`, the design `slow_bursts`, and `--mask_widen_px 2`, which ends the mask of real windows at about 5 px from a source.
+
+### Two iGluSnFR4s networks that fit the field first (2027-01-02)
+
+Both have the design of `iGluSnFR4f_80Hz_v3` with the indicator's settings (`--gap 46 --event_margin 46 --gfpinj_tau_s 0.153`) and no iGluSnFR4f data. One thing differs from v3 because the events last longer: `--window_reach 508 --arm_rate 4`, twice the reach at half the rate.
+
+- **`igs4sfit`** starts from the weights of `iGluSnFR4s_80Hz_v1`; 1800 + 1400 steps, 3.7 h on an L40S.
+- **`igs4sext`** starts from `igs4sfit`'s and is trained as long again with the extents measured above: `--event_width_px 1.5,2 --event_tau_range_s 0.13,0.2 --diffuse_far 0,0.35 --sync_spread_s 0.005,0.15`, the design `slow_bursts`, and `--mask_widen_px 2` in stage 2.
+
+**Simulated sets** (held-out GFP with 153 ms activity; two kinds of synchronous activity, bursts / up-states; no constant on the motion's gate):
+
+| | v1 | `igs4sfit` | `igs4sext` |
+|---|---|---|---|
+| activity taken up at the sources (%), events 1.33 px wide | 26 / 24 | 0.0 / 0.4 | -0.1 / 0.0 |
+| the same between the sources (%) | 93 / 93 | 0.1 / 3.1 | -0.2 / 2.3 |
+| activity taken up at the sources (%), events as wide as measured | 48 / 45 | 0.1 / 0.6 | -0.2 / 0.2 |
+| the same between the sources (%) | 99 / 94 | 0.0 / 2.3 | -0.2 / 1.7 |
+| size of the events, 1.33 px / as measured | 0.89 / 0.75 to 0.78 | 0.99 / 0.99 | 0.99 / 0.99 to 1.00 |
+| changes of depth followed (%) | 77 / 77 | 71 / 71 | 60 / 60 |
+| changes of brightness followed (%) | 69 / 67 | 75 / 73 | 59 / 57 |
+| F0 too low without activity (%) | 0.8 / 1.0 | 2.3 / 2.6 | 3.1 / 3.5 |
+
+**Held-out recordings.** GFP 890919_12-16 / 895958_12-15 with injected events, and the mouse 837962. `motion_gate_add` is 0.1 for `igs4sfit`, as for v3, and 0.3 for `igs4sext`, the best of 0 to 0.3 for it in the simulated sets.
+
+| | v1 | `igs4sfit` | `igs4sext` |
+|---|---|---|---|
+| GFP without events: F0 too low by (%) | 0.3 / 0.6 | 1.9 / 2.1 | 2.7 / 2.9 |
+| the same: 8-frame error, % of the mean image's | 99.3 / 98.7 | 99.5 / 99.0 | 100.0 / 99.4 |
+| `base`: share of a source's mean activity in F0 (%) | -16 / -21 | 1 / -3 | 10 / 3 |
+| `small_busy`: the same (%) | 83 / 76 | 83 / 77 | 82 / 77 |
+| false sources on GFP without events, four paths | 1 | 4 | 3 |
+| injected sources found, `base`, paths 1 and 2 (%) | 100, 100 / 97, 100 | 100, 100 / 97, 100 | 100, 100 / 97, 100 |
+| injected sources found, `small_busy`, paths 1 and 2 (%) | 12, 58 / 77, 67 | 20, 60 / 78, 67 | 23, 65 / 78, 68 |
+| 837962: F0's rise just after isolated events, two paths (%) | 3.4 / 3.3 | 0.2 / 0.2 | 0.1 / 0.1 |
+| 837962: sources found | 52 / 97 | 57 / 99 | 58 / 100 |
+| 837962: size of its events, v1's = 100 | 100 / 100 | 101 / 104 | 102 / 104 |
+| 837962, quiet samples: F0 below the signal at source pixels (counts) | 0.071 | 0.074 | 0.114 |
+
+- **Fitting the field first is what keeps the activity out of F0.** `igs4sfit` already leaves nearly all synchronous activity in the signal, also at events wider than the ones it was trained with, and at the real events of 837962 its F0 no longer rises. Training with the measured extents had nothing left to improve there.
+- **`igs4sext` is not better.** In the real recording the two are alike: the same sources, events within 0.5%, F0 within 0.1% (medians). It finds a few more of the small frequent events' sources (6 of 240), but follows changes of brightness less well and has F0 0.8% lower where nothing happens. So `igs4sfit` is the one to use; one training each, so small differences may be chance.
+- **More false sources than v1.** `igs4sfit`'s four all lie where the brightness changes by 36 to 71% per micrometre of depth, have an SNR of 1.0 to 1.3 and no strong events: motion in depth that F0 does not follow completely. v1 has one of them too. More of the fitted motion (`motion_gate_add` 0.2 or 0.3 instead of 0.1) removes one of the four. In simulated trials 0.2 follows depth better (90 instead of 80%) and brightness slightly less well, so the constant stays at 0.1, with which everything above was measured.
+- **F0 is about 2% low without activity** (v1 0.3 and 0.6%). At the sources of 837962 an estimate from each source's own trace puts F0 5.7 / 3.8% too low for `igs4sfit`, 5.4 / 3.9% for `igs4sext` and 5.3 / 3.5% for v1, and nearly right at the most active quarter.
+- **Small, frequent events still raise F0.** With independent simulated sources whose events have a dF/F of 0.2 to 1, both networks keep 78 to 93% of a source's mean activity in F0 if its events are all of one size, and 28 to 78% if their sizes vary. v1 does the same (`small_busy` above), and at real sources F0 is not too high.
+- **The iGluSnFR4f network needs no new training for this.** On GFP with iGluSnFR4f activity as wide and spread as measured (1.5 to 1.7 px, far tissue 0.3), `iGluSnFR4f_80Hz_v3` takes up -1 and -2% of the synchronous activity at the sources, and events keep their size (1.00 and 1.01).
+
+Checkpoints written with this version have the setting `mask_widen_px`, which earlier versions of the code cannot read.
