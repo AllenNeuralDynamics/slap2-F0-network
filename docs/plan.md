@@ -4661,3 +4661,22 @@ At the sources of the test sets with known activity (squared residual after the 
 - **Sums need their own factor.** Making the frames and registering them spreads each photon over neighbouring frames and pixels, so the noise of a sum is larger than independent noise would give: in SD 1.5 times for 3 x 3 pixels in one frame, 2.5 times over 8 frames. GIAnT-Python's calibrated event strength measures this on the recording; other uses of the SD have to do it themselves.
 - **At busy sources the SD is somewhat too high**: 4% where the activity is 3 to 10% of the level, 11% where it is more, all the time and not only during events. The network takes its variance from the movie around the frame, and activity adds to it. Events at such sources get a slightly lower z, never a higher one. v2 does the same.
 - **The whole field moves together more than with v2**, because v3 leaves fast shared changes of brightness in the movie and reports them beside F0. It matters for averages over many sources, not for one.
+
+## The extent of iGluSnFR4s events
+
+iGluSnFR4s binds glutamate more tightly than iGluSnFR4f and lets it go more slowly, so its events need not have the shape that the simulated and the injected ones were given. Measured in the registered movies of four iGluSnFR4s recordings (832049, 837963 twice, and 837962, which is held out of training and only a check), and in the same way in three iGluSnFR4f recordings (810196, 829704, 876767):
+
+| | iGluSnFR4s | iGluSnFR4f | used so far |
+|---|---|---|---|
+| width of an isolated event (SD of its Gaussian footprint), registered movie | 1.73, 1.76, 1.85, 1.94 px | 1.59, 1.77, 1.80 px | |
+| the same in the tissue (an event injected with 1.33 px measures 1.42) | 1.65 to 1.87 px | 1.5 to 1.7 px | 1.33 px injected, about 1.6 px virtual |
+| its dF/F at 3 to 4, 4 to 5, 5 to 6, 6 to 8 px, share of the centre's | 43, 17, 8, 3% | similar | mask of real windows: to about 3 px |
+| decay time constant | 133, 180, 182, 197 ms | 24 ms | 153 ms, 24 ms |
+| activity of the tissue more than 8 px from every source, share of the sources' mean dF/F (`DiffuseConfig.far`) | 0 to 0.35 | 0.03 to 0.3 | 0 to 0.2 |
+
+- **Width.** From the change of each pixel at the onsets of isolated events, pooled over a recording's events; the estimate returns known widths of 1.33 to 2.2 px within 0.03. iGluSnFR4s events are 5 to 10% wider than iGluSnFR4f's, and both are wider than the injected ones. The footprints that SILo writes cannot show this, as they end at 5 x 5 px. A single event does not light up tissue beyond about 8 px, and does not spread with time.
+- **Decay.** Events chosen by a filter that holds the decay seem to last longer than they do; here they were chosen by their rise alone, which returns 152 ms for simulated 153 ms. At the end of the blind window (46 frames, 575 ms) 1 to 7% of an event is left.
+- **Tissue far from the sources.** The slope of its dF/F on the sources' is 10 to 78% in iGluSnFR4s recordings and 5 to 38% in iGluSnFR4f ones, but that includes the changes of brightness and focus that both share. Those cancel in the difference between the sources and the tissue 5 to 8 px from them; the far tissue's share of the activity is then its covariance with this difference over the sources' own. In simulations it returns 14 to 22% for `far` 0.12 and 39 to 50% for 0.35, with and without brightness changes. In recordings: 45, 12, 14, 8, 7, 29, 7 and below 0% for iGluSnFR4s (per path), and 42, 9 and 4% for iGluSnFR4f.
+- **Synchrony.** In 832049 events of different sources fall within 50 ms of each other 1.5 to 2 times as often as by chance over the whole field, and 2.4 to 4 times for sources 3 to 10 px apart; the excess ends after 100 to 200 ms. In 837962 and 837963 only close neighbours have any.
+
+Options for training with this, all off by default: `--event_width_px 1.5,2`, `--event_tau_range_s 0.13,0.2`, `--diffuse_far 0,0.35`, `--sync_spread_s 0.005,0.15`, the design `slow_bursts`, and `--mask_widen_px 2`, which ends the mask of real windows at about 5 px from a source.

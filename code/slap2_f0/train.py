@@ -2593,7 +2593,7 @@ def add_arguments(p) -> None:
                         "(virtual.DiffuseConfig), as sensor recordings have when many sources are active at once")
     p.add_argument("--diffuse_far", default="",
                    help="lo,hi: with --diffuse, the field's share of the sources' mean dF/F (DiffuseConfig.far, default 0,0.2; "
-                        "measured in iGluSnFR4s recordings: 0,0.5)")
+                        "measured in iGluSnFR4s recordings: 0,0.35)")
     p.add_argument("--sync_spread_s", default="",
                    help="lo,hi: virtual kind, the SD of the sources' delays at a shared onset, s, log-uniform per trial "
                         "(EventConfig.sync_spread_s; default that of --sync_upstates, 0.003,0.05)")
